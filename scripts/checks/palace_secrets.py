@@ -51,7 +51,7 @@ from checklib import emit, label, line, read_var, run
 NAME = "palace-secrets"
 PROBE_WING = "palace_probe"
 PROBE_WAIT_S = int(os.environ.get("PALACE_SECRETS_PROBE_WAIT_S", "1200"))
-PROBE_MIN_READ_S = 15  # probe_wait reads at least twice (10 s apart) even when the scan used up PROBE_WAIT_S
+PROBE_MIN_READS = 2  # probe_wait's stability rule needs two reads; it takes them even when the scan used up PROBE_WAIT_S
 BACKUP_DAYS = 7
 PAGE = 2000
 TABLES = ("mempalace_drawers", "mempalace_private_drawers")
@@ -351,9 +351,10 @@ def probe_wait(conn, path: Path, fakes: dict, placeholder, deadline: float) -> t
     seen = None
     rows: list = []
     total = 0
-    floor = time.time() + PROBE_MIN_READ_S
+    reads = 0
     while True:
         rows = _rows_for(conn, str(path))
+        reads += 1
         total = max((r[3] or 0 for r in rows), default=0)
         if rows and total and len(rows) >= total:
             if seen == len(rows):
@@ -361,7 +362,9 @@ def probe_wait(conn, path: Path, fakes: dict, placeholder, deadline: float) -> t
                     [f"{d}\n{m}" for _i, d, m, _t in rows], fakes, placeholder
                 )
             seen = len(rows)
-        if time.time() >= max(deadline, floor):
+        # a count of reads, not a time floor: a slow first query (statement_timeout is 120 s) must not leave one
+        # read (CodeRabbit #364)
+        if reads >= PROBE_MIN_READS and time.time() >= deadline:
             break
         time.sleep(10)
     return "not measured", f"probe not filed within {PROBE_WAIT_S // 60} min ({wait_state(rows, total)})"
