@@ -3437,12 +3437,42 @@ def _needle_status() -> dict:
             {"label": lbl, "age_s": None if age is None else round(age, 1)} for lbl, age in redact.vault_status()
         ]
         redact.patterns()
-    except redact.SecretPatternsUnavailable as exc:
-        # this module's own wording (labels and reasons, raised without chained CLI output), never a value
-        return {**out, "ok": False, "error": str(exc)}
-    except Exception as exc:  # noqa: BLE001
-        return {**out, "ok": False, "error": f"patterns unavailable ({type(exc).__name__})"}
-    return {**out, "ok": True, "error": None}
+    except Exception as exc:  # noqa: BLE001 -- answered with a code only
+        # Lead ruling (#361 round 1): the response carries an allowlisted code and a configured label,
+        # never exception text; the text goes to this daemon's log, through the redactor.
+        text = str(exc) if isinstance(exc, redact.SecretPatternsUnavailable) else type(exc).__name__
+        try:
+            logged = redact.redact(text)
+        except Exception:  # noqa: BLE001 -- a redactor that cannot load logs nothing of the text
+            logged = "(text withheld: the redactor is unavailable)"
+        _log.warning("redact needles: patterns do not load: %s", logged)
+        configured = {n["label"] for n in out["needles"]}
+        m = re.search(r"vault item ([a-z0-9-]+)", text)
+        return {
+            **out,
+            "ok": False,
+            "error": _needle_reason(text) if isinstance(exc, redact.SecretPatternsUnavailable) else "unavailable",
+            "label": m.group(1) if m and m.group(1) in configured else None,
+        }
+    return {**out, "ok": True, "error": None, "label": None}
+
+
+# The only words /redact/needles answers with when the needles do not load (mirrors the check's reason()).
+NEEDLE_REASONS = (
+    ("vault-locked-or-empty", "empty"),
+    ("vault-unreachable", "unreachable"),
+    ("vault-error", "answered rc"),
+    ("value-too-short", "too short"),
+    ("too-many-items", "more than"),
+    ("config-invalid", "secret_vault_items"),
+    ("config-unreadable", "config"),
+    ("max-keep-passed", "limit"),
+)
+
+
+def _needle_reason(text: str) -> str:
+    t = text.lower()
+    return next((code for code, needle in NEEDLE_REASONS if needle in t), "unavailable")
 
 
 @app.get("/redact/needles")

@@ -32,7 +32,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -49,6 +51,10 @@ def reason(error: str) -> str:
     """An allowlisted reason code for a probe or journal error. Never any text of the error itself:
     sanitising does not make arbitrary exception text safe (xreview 2026-11-15)."""
     e = error.lower()
+    # The probe passes the daemon's code (or its own) as the last word: taken only if allowlisted.
+    last = e.rsplit(" ", 1)[-1]
+    if last in PROBE_CODES:
+        return last
     for code, needle in (
         ("daemon-unreachable", "daemon unreachable"),
         ("daemon-error", "daemon answered"),
@@ -116,20 +122,95 @@ def _probe() -> tuple[str | None, list[str]]:
     labels = [str(it.get("label", "?")) for it in items if isinstance(it, dict)]
     env_file = Path(os.environ.get("PALACE_CHECKS_DSN_FILE") or "~/.config/palace-daemon/env").expanduser()
     key = read_var(env_file, "PALACE_API_KEY")
-    base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
-    req = urllib.request.Request(base + "/redact/needles", headers={"X-API-Key": key})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # no proxy carries the key
+    if not key:  # missing or empty: refuse rather than ask an open daemon (lead ruling #361)
+        return "key-missing", labels
+    base = _daemon_base(read_var(env_file, "PALACE_DAEMON_URL") or "http://127.0.0.1:8085")
+    if base is None:  # the key goes to this host's daemon on loopback only
+        return "daemon-error", labels
+    got = _fetch(base + "/redact/needles", key)
+    if got == "unreachable":
+        return "daemon-unreachable", labels
+    status, raw = got
     try:
-        with opener.open(req, timeout=60) as r:
-            doc = json.loads(r.read(1 << 16))
-    except urllib.error.HTTPError as exc:
-        return f"daemon answered {exc.code}", labels
-    except (OSError, ValueError):
-        return "daemon unreachable", labels
-    if not isinstance(doc, dict) or doc.get("ok") is not True:
-        err = doc.get("error") if isinstance(doc, dict) else None
-        return (err if isinstance(err, str) and err else "patterns unavailable"), labels
-    return None, labels
+        doc = json.loads(raw) if status == 200 else None
+    except ValueError:
+        doc = None
+    if not _valid(doc):
+        return "daemon-error", labels
+    if doc["ok"]:
+        return None, labels
+    code = doc["error"] if doc["error"] in PROBE_CODES else "daemon-error"
+    lbl = doc["label"]
+    return (f"vault item {lbl}: {code}" if lbl in labels else code), labels
+
+
+PROBE_CODES = frozenset({
+    "daemon-unreachable", "daemon-error", "key-missing", "vault-locked-or-empty", "vault-unreachable",
+    "vault-error", "value-too-short", "too-many-items", "config-invalid", "config-unreadable",
+    "max-keep-passed", "unavailable",
+})
+_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
+OP_TIMEOUT = 5.0  # connect, and each read
+TOTAL_DEADLINE = 10.0  # the whole call
+
+
+def _daemon_base(raw: str) -> str | None:
+    """http://<loopback>[:port] from the daemon's own PALACE_DAEMON_URL, else None (refused)."""
+    try:
+        u = urllib.parse.urlsplit(raw.strip())
+        port = u.port
+    except ValueError:
+        return None
+    if u.scheme != "http" or u.hostname not in _LOOPBACK or u.path not in ("", "/") or u.query or u.username:
+        return None
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    return f"http://{host}" + (f":{port}" if port else "")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # a 3xx comes back as an HTTPError: daemon-error
+        return None
+
+
+def _fetch(url: str, key: str):
+    """(status, body) or "unreachable" (connect failure, a timeout, or the total deadline). No proxy,
+    no redirect followed; the key goes to this URL only."""
+    out: dict = {}
+
+    def work() -> None:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        req = urllib.request.Request(url, headers={"X-API-Key": key})
+        try:
+            with opener.open(req, timeout=OP_TIMEOUT) as r:
+                out["got"] = (r.status, r.read(1 << 16))
+        except urllib.error.HTTPError as exc:
+            out["got"] = (exc.code, b"")
+        except (urllib.error.URLError, OSError):
+            out["got"] = "unreachable"
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(TOTAL_DEADLINE)
+    return out.get("got", "unreachable")
+
+
+def _valid(doc) -> bool:
+    """Exactly the /redact/needles shape: ok, error, label, refresher, needles[{label, age_s}]."""
+    if not isinstance(doc, dict) or set(doc) != {"ok", "error", "label", "refresher", "needles"}:
+        return False
+    if not isinstance(doc["ok"], bool) or not isinstance(doc["refresher"], bool) or not isinstance(doc["needles"], list):
+        return False
+    if doc["ok"] != (doc["error"] is None) or not (doc["error"] is None or isinstance(doc["error"], str)):
+        return False
+    if not (doc["label"] is None or isinstance(doc["label"], str)):
+        return False
+    for n in doc["needles"]:
+        if not (isinstance(n, dict) and set(n) == {"label", "age_s"} and isinstance(n["label"], str)):
+            return False
+        age = n["age_s"]
+        if not (age is None or (isinstance(age, (int, float)) and not isinstance(age, bool))):
+            return False
+    return True
 
 
 def _journal() -> list[str] | None:
