@@ -51,6 +51,7 @@ from checklib import emit, label, line, read_var, run
 NAME = "palace-secrets"
 PROBE_WING = "palace_probe"
 PROBE_WAIT_S = int(os.environ.get("PALACE_SECRETS_PROBE_WAIT_S", "1200"))
+PROBE_MIN_READ_S = 15  # probe_wait reads at least twice (10 s apart) even when the scan used up PROBE_WAIT_S
 BACKUP_DAYS = 7
 PAGE = 2000
 TABLES = ("mempalace_drawers", "mempalace_private_drawers")
@@ -342,11 +343,16 @@ def _rows_for(conn, source: str):
 
 def probe_wait(conn, path: Path, fakes: dict, placeholder, deadline: float) -> tuple:
     """Wait until THIS run's probe has every chunk filed (count == chunk_total, stable across two reads), then
-    judge it."""
+    judge it.
+
+    At least two reads happen however late the wait starts (4d141a62): the deadline is set when the probe is
+    queued, before the scan, and the scan of the whole palace (~28 min on 2026-11-28) can use all of it. The
+    loop used to run zero times then, reporting "not mined: 0 drawers" for a probe filed 41 s into the run."""
     seen = None
     rows: list = []
     total = 0
-    while time.time() < deadline:
+    floor = time.time() + PROBE_MIN_READ_S
+    while True:
         rows = _rows_for(conn, str(path))
         total = max((r[3] or 0 for r in rows), default=0)
         if rows and total and len(rows) >= total:
@@ -355,6 +361,8 @@ def probe_wait(conn, path: Path, fakes: dict, placeholder, deadline: float) -> t
                     [f"{d}\n{m}" for _i, d, m, _t in rows], fakes, placeholder
                 )
             seen = len(rows)
+        if time.time() >= max(deadline, floor):
+            break
         time.sleep(10)
     return "not measured", f"probe not filed within {PROBE_WAIT_S // 60} min ({wait_state(rows, total)})"
 
