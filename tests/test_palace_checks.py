@@ -1176,6 +1176,30 @@ class PalaceSecretsProbeWait(unittest.TestCase):
         self.assertEqual(state, "not measured")
         self.assertIn("2 of 2 filed, count not yet stable", why)
 
+    def test_a_deadline_the_scan_used_up_still_reads_a_filed_probe(self):
+        # 4d141a62, 2026-11-28 15:08: the deadline is set before the scan of 1.58 M drawers (~28 min), so it had
+        # passed when probe_wait began; the loop never read once and said "not mined: 0 drawers" while the probe had
+        # been filed 41 s into the run. A probe that is filed must be judged however late the wait starts.
+        rows = [("d1", "doc", "{}", 1)]
+        clock = iter(range(5000, 5000 + 1000, 10))   # starts 4,999 s after the deadline; 10 s per call
+        judged = ("ok", "judged")
+        with mock.patch.object(psec, "_rows_for", return_value=rows) as reads, \
+                mock.patch.object(psec.time, "sleep"), mock.patch.object(psec.time, "time", side_effect=lambda: next(clock)), \
+                mock.patch.object(psec, "judge_probe", return_value=judged):
+            got = psec.probe_wait(mock.MagicMock(), Path("/p/x.jsonl"), {}, None, deadline=1)
+        self.assertEqual(got, judged)
+        self.assertEqual(reads.call_count, 2)   # two reads: the stability rule, no more
+
+    def test_a_late_wait_with_nothing_filed_still_ends_promptly(self):
+        """Control: the floor is two reads, not a second full wait."""
+        clock = iter(range(5000, 5000 + 1000, 10))
+        with mock.patch.object(psec, "_rows_for", return_value=[]) as reads, mock.patch.object(psec.time, "sleep"), \
+                mock.patch.object(psec.time, "time", side_effect=lambda: next(clock)):
+            state, why = psec.probe_wait(mock.MagicMock(), Path("/p/x.jsonl"), {}, None, deadline=1)
+        self.assertEqual(state, "not measured")
+        self.assertIn("not mined: 0 drawers", why)
+        self.assertLessEqual(reads.call_count, 4)
+
     def test_an_ok_probe_names_its_lane_the_backlog_and_the_request_path_instrument(self):
         # review #344 r1 (1)+(3): priority 1 hides the p2 backlog unless the line names it; the request path is
         # the daemon watchdog's job, not this probe's
