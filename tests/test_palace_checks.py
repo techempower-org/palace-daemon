@@ -1169,12 +1169,50 @@ class PalaceSecretsProbeWait(unittest.TestCase):
 
     def test_all_filed_but_not_stable_names_the_unmet_condition(self):
         # review #344 r1 (2): the deadline expired on stability, not on the count
-        rows = [("d1", "doc", "{}", 2), ("d2", "doc", "{}", 2)]
-        with mock.patch.object(psec, "_rows_for", return_value=rows), mock.patch.object(psec.time, "sleep"), \
-                mock.patch.object(psec.time, "time", side_effect=[0, 10**9, 10**9]):   # one read, then the deadline
+        # (4d141a62: the wait always takes two reads, so "not stable" now means the count changed between them)
+        first = [("d1", "doc", "{}", 2), ("d2", "doc", "{}", 2)]
+        second = first + [("d3", "doc", "{}", 3)]
+        with mock.patch.object(psec, "_rows_for", side_effect=[first, second]), mock.patch.object(psec.time, "sleep"), \
+                mock.patch.object(psec.time, "time", return_value=10**9):   # past the deadline throughout
             state, why = psec.probe_wait(mock.MagicMock(), Path("/p/x.jsonl"), {}, None, deadline=1)
         self.assertEqual(state, "not measured")
-        self.assertIn("2 of 2 filed, count not yet stable", why)
+        self.assertIn("3 of 3 filed, count not yet stable", why)
+
+    def test_a_slow_first_read_still_gets_its_second_read(self):
+        # CodeRabbit #364: a time floor let a first query slower than the floor end the wait after one read
+        rows = [("d1", "doc", "{}", 1)]
+        clock = iter([5000, 5000 + 120, 5000 + 130, 5000 + 140, 5000 + 150])   # the first read takes 120 s
+        judged = ("ok", "judged")
+        with mock.patch.object(psec, "_rows_for", return_value=rows) as reads, mock.patch.object(psec.time, "sleep"), \
+                mock.patch.object(psec.time, "time", side_effect=lambda: next(clock)), \
+                mock.patch.object(psec, "judge_probe", return_value=judged):
+            got = psec.probe_wait(mock.MagicMock(), Path("/p/x.jsonl"), {}, None, deadline=1)
+        self.assertEqual(got, judged)
+        self.assertEqual(reads.call_count, 2)
+
+    def test_a_deadline_the_scan_used_up_still_reads_a_filed_probe(self):
+        # 4d141a62, 2026-11-28 15:08: the deadline is set before the scan of 1.58 M drawers (~28 min), so it had
+        # passed when probe_wait began; the loop never read once and said "not mined: 0 drawers" while the probe had
+        # been filed 41 s into the run. A probe that is filed must be judged however late the wait starts.
+        rows = [("d1", "doc", "{}", 1)]
+        clock = iter(range(5000, 5000 + 1000, 10))   # starts 4,999 s after the deadline; 10 s per call
+        judged = ("ok", "judged")
+        with mock.patch.object(psec, "_rows_for", return_value=rows) as reads, \
+                mock.patch.object(psec.time, "sleep"), mock.patch.object(psec.time, "time", side_effect=lambda: next(clock)), \
+                mock.patch.object(psec, "judge_probe", return_value=judged):
+            got = psec.probe_wait(mock.MagicMock(), Path("/p/x.jsonl"), {}, None, deadline=1)
+        self.assertEqual(got, judged)
+        self.assertEqual(reads.call_count, 2)   # two reads: the stability rule, no more
+
+    def test_a_late_wait_with_nothing_filed_still_ends_promptly(self):
+        """Control: the floor is two reads, not a second full wait."""
+        clock = iter(range(5000, 5000 + 1000, 10))
+        with mock.patch.object(psec, "_rows_for", return_value=[]) as reads, mock.patch.object(psec.time, "sleep"), \
+                mock.patch.object(psec.time, "time", side_effect=lambda: next(clock)):
+            state, why = psec.probe_wait(mock.MagicMock(), Path("/p/x.jsonl"), {}, None, deadline=1)
+        self.assertEqual(state, "not measured")
+        self.assertIn("not mined: 0 drawers", why)
+        self.assertLessEqual(reads.call_count, 4)
 
     def test_an_ok_probe_names_its_lane_the_backlog_and_the_request_path_instrument(self):
         # review #344 r1 (1)+(3): priority 1 hides the p2 backlog unless the line names it; the request path is
