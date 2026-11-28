@@ -17,6 +17,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT / "scripts"))
@@ -53,7 +54,11 @@ class TestMineSourceClient(unittest.TestCase):
         self.env = Path(self.tmp.name) / "env"
         self.url = f"http://127.0.0.1:{self.srv.server_port}"
         self._write_env(KEY, self.url)
-        os.environ["PALACE_DAEMON_ENV_FILE"] = str(self.env)
+        # The whole environment is restored after each test (CodeRabbit #363): NO_PROXY is cleared so a
+        # session that exempts loopback cannot hide a proxy bug, and that must not leak into later tests.
+        env = patch.dict(os.environ, {"PALACE_DAEMON_ENV_FILE": str(self.env)})
+        env.start()
+        self.addCleanup(env.stop)
         os.environ.pop("NO_PROXY", None)
         os.environ.pop("no_proxy", None)
 
@@ -61,7 +66,6 @@ class TestMineSourceClient(unittest.TestCase):
         self.srv.shutdown()
         self.srv.server_close()
         self.tmp.cleanup()
-        os.environ.pop("PALACE_DAEMON_ENV_FILE", None)
 
     def _write_env(self, key, url):
         lines = ([f"PALACE_API_KEY={key}"] if key else []) + ([f"PALACE_DAEMON_URL={url}"] if url else [])
