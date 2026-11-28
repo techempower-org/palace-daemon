@@ -20,6 +20,8 @@ can't silently bypass the contract.
 """
 from __future__ import annotations
 
+from typing import Literal  # noqa: F401  (resolved from the string annotation on MineBody.source)
+
 from pydantic import BaseModel, Field, field_validator
 
 import rooms
@@ -189,6 +191,15 @@ class MineBody(BaseModel):
             "Queue the mine and answer 202 immediately instead of blocking until the "
             "subprocess finishes. Hooks use this: a blocking /mine made the 30s hook "
             "timeout fire on every real mine, journal a replay, and run the mine twice."
+        ),
+    )
+    source: "Literal['livekit-calls'] | None" = Field(
+        None,
+        description=(
+            "Route through a mempalace source adapter (`mempalace mine --source`) instead of the "
+            "built-in pipeline. An allowlist: an adapter decides where drawers go (livekit-calls "
+            "files into the private collection), so which ones a caller may name is policy. "
+            "Blocking only, and exclusive with wing/mode/extract/limit/tunnels."
         ),
     )
 

@@ -1,0 +1,22 @@
+[Unit]
+Description=File livekit-voice call records into the palace's private collection, through the daemon (mempalace#589)
+Documentation=file://%h/Projects/palace-daemon/scripts/mine_source.py
+# The mine runs in the daemon (POST /mine with source), so it inherits the daemon's needle seed and makes
+# no vault call of its own; it used to run `mempalace mine --source livekit-calls` here, 5 vault calls a run.
+# A failed run retries, bounded (2026-10-28).
+StartLimitIntervalSec=4h
+StartLimitBurst=6
+
+[Service]
+Type=oneshot
+Restart=on-failure
+RestartSec=10min
+# No EnvironmentFile: the daemon's env file holds secrets; mine_source.py reads only the key, quietly.
+ExecStart=%h/.local/share/palace-daemon/venv/bin/python %h/Projects/palace-daemon/scripts/mine_source.py %h/.local/share/livekit-voice/calls livekit-calls
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+TimeoutStartSec=35min
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
