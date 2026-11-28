@@ -8,8 +8,9 @@ rather than store the password again. That is the intended trade (a stale palace
 recoverable, a re-mined password is not), and this check is what makes it visible.
 
 Two instruments:
-- a probe: load the redaction patterns in this process exactly as a write does (it fetches every
-  configured needle); a failure here is a write that would be refused now;
+- a probe: ask the daemon (GET /redact/needles) whether the patterns its writes use load now, from
+  the values its refresher keeps (no vault call here; 2026-11-28, row c81d2860); a failure, or a
+  daemon that cannot answer, is a write that would be refused now;
 - the daemon's journal over the last ``WINDOW_MIN`` minutes: writes refused with
   ``SecretPatternsUnavailable``, by needle label.
 
@@ -26,14 +27,17 @@ would know without a line on the Watch.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from checklib import emit, label, line, run
+from checklib import emit, label, line, read_var, run
 
 NAME = "palace-redact-needles"
 WINDOW_MIN = 20
@@ -46,6 +50,8 @@ def reason(error: str) -> str:
     sanitising does not make arbitrary exception text safe (xreview 2026-11-15)."""
     e = error.lower()
     for code, needle in (
+        ("daemon-unreachable", "daemon unreachable"),
+        ("daemon-error", "daemon answered"),
         ("vault-locked-or-empty", "empty"),
         ("vault-unreachable", "unreachable"),
         ("vault-error", "answered rc"),
@@ -100,15 +106,29 @@ JOURNAL_CMD = ["journalctl", "-u", "palace-daemon", "--since", f"-{WINDOW_MIN}mi
 
 
 def _probe() -> tuple[str | None, list[str]]:
+    """Ask the daemon (GET /redact/needles) whether the patterns its writes use load now, from the values
+    its refresher keeps. This makes no vault call. Loading the patterns here instead fetched every needle
+    in this process: 5 CLI calls a run, 30 an hour, the vault's top consumer on 2026-11-28 (row c81d2860).
+    Labels come from the local config, never from the response."""
     from mempalace.config import MempalaceConfig
-    from mempalace.redact import SecretPatternsUnavailable, patterns
 
     items = MempalaceConfig()._file_config.get("secret_vault_items", []) or []
     labels = [str(it.get("label", "?")) for it in items if isinstance(it, dict)]
+    env_file = Path(os.environ.get("PALACE_CHECKS_DSN_FILE") or "~/.config/palace-daemon/env").expanduser()
+    key = read_var(env_file, "PALACE_API_KEY")
+    base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
+    req = urllib.request.Request(base + "/redact/needles", headers={"X-API-Key": key})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # no proxy carries the key
     try:
-        patterns()
-    except SecretPatternsUnavailable as exc:
-        return str(exc), labels
+        with opener.open(req, timeout=60) as r:
+            doc = json.loads(r.read(1 << 16))
+    except urllib.error.HTTPError as exc:
+        return f"daemon answered {exc.code}", labels
+    except (OSError, ValueError):
+        return "daemon unreachable", labels
+    if not isinstance(doc, dict) or doc.get("ok") is not True:
+        err = doc.get("error") if isinstance(doc, dict) else None
+        return (err if isinstance(err, str) and err else "patterns unavailable"), labels
     return None, labels
 
 

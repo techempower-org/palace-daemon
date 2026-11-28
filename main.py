@@ -3422,6 +3422,38 @@ from daemon_tools import (  # noqa: E402
 )
 
 
+def _needle_status() -> dict:
+    """The redact needles as this daemon's writes see them: each configured label with the age of its
+    kept value (None: none kept), whether the refresher runs, and whether the patterns a write uses
+    load now. Never a value. With the refresher alive, loading fetches nothing from the vault."""
+    try:
+        from mempalace import redact
+    except Exception as exc:  # noqa: BLE001 -- reported, never raised
+        return {"ok": False, "error": f"mempalace.redact unavailable ({type(exc).__name__})", "needles": [], "refresher": False}
+    alive = getattr(redact, "_refresher_alive", None)
+    out: dict = {"refresher": bool(alive()) if callable(alive) else False, "needles": []}
+    try:
+        out["needles"] = [
+            {"label": lbl, "age_s": None if age is None else round(age, 1)} for lbl, age in redact.vault_status()
+        ]
+        redact.patterns()
+    except redact.SecretPatternsUnavailable as exc:
+        # this module's own wording (labels and reasons, raised without chained CLI output), never a value
+        return {**out, "ok": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        return {**out, "ok": False, "error": f"patterns unavailable ({type(exc).__name__})"}
+    return {**out, "ok": True, "error": None}
+
+
+@app.get("/redact/needles")
+async def redact_needles(x_api_key: str | None = Header(default=None)):
+    """Whether the palace can write now as far as the redact needles go (row c81d2860): the needles
+    check reads this instead of loading the patterns in its own process, which fetched every needle
+    from the vault on every run (5 CLI calls every 10 min, the vault's top consumer on 2026-11-28)."""
+    _check_auth(x_api_key)
+    return await asyncio.to_thread(_needle_status)
+
+
 @app.get("/mine/status")
 async def mine_status(x_api_key: str | None = Header(default=None)):
     """Ingest queue status — so hooks and agents never have to guess (#233).
