@@ -784,10 +784,58 @@ def _mine_child_env(extra: dict | None = None) -> dict:
     return env
 
 
+# How long a mine spawn waits for the refresher's first good pass after a start (Sen 2026-11-28 11:2x). The
+# first pass of 5 needles took ~55 s under load (11-28 11:16:31-11:17:25); past this bound the mine spawns
+# anyway and fetches its own needles (the fail-safe), and no later spawn waits again.
+NEEDLE_WAIT_S = 120.0
+_needle_wait = {"done": False}
+
+
+def _needles_ready() -> bool | None:
+    """True when this daemon holds a value for every configured needle, False when one is still missing,
+    None when there is nothing to wait for (a mempalace without the seed, no needles configured, or the
+    state cannot be read)."""
+    try:
+        from mempalace import redact
+
+        if getattr(redact, "NEEDLE_SEED_VERSION", None) != 1:
+            return None
+        alive = getattr(redact, "_refresher_alive", None)
+        if not (callable(alive) and alive()):  # no refresher of ours: nothing will fill the values
+            return None
+        status = redact.vault_status()
+    except Exception:  # noqa: BLE001 -- unreadable: do not hold mines back on it
+        return None
+    if not status:
+        return None
+    return all(age is not None for _label, age in status)
+
+
+async def _await_needles() -> None:
+    """Hold a mine spawn until the refresher's first good pass, bounded by NEEDLE_WAIT_S, once per process:
+    a mine spawned right after a restart otherwise gets no seed and fetches every needle itself (11-28
+    11:16:20, pid 3383252: 5 vault calls). A locked vault costs one bounded wait, not one per queued mine."""
+    if _needle_wait["done"]:
+        return
+    deadline = _time.monotonic() + NEEDLE_WAIT_S
+    while True:
+        ready = await asyncio.to_thread(_needles_ready)
+        if ready is not False:
+            break
+        if _time.monotonic() >= deadline:
+            _log.warning(
+                "mine spawn: the redact needles are not all held after %.0f s; mines fetch their own", NEEDLE_WAIT_S
+            )
+            break
+        await asyncio.sleep(1.0)
+    _needle_wait["done"] = True
+
+
 async def _spawn_mine(cmd: list[str], extra_env: dict | None = None):
     """Every mine child is started here: low priority, an allowlisted environment, and the daemon's redact
     needles handed over through one inherited pipe (``_needle_seed``), whose fd is closed here as soon as
-    the spawn returns or raises."""
+    the spawn returns or raises. Right after a start it first waits for the refresher (``_await_needles``)."""
+    await _await_needles()
     with _needle_seed() as (seed_fds, seed_env):
         return await asyncio.create_subprocess_exec(
             *_low_priority(cmd),
