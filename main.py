@@ -788,6 +788,9 @@ def _mine_child_env(extra: dict | None = None) -> dict:
 # first pass of 5 needles took ~55 s under load (11-28 11:16:31-11:17:25); past this bound the mine spawns
 # anyway and fetches its own needles (the fail-safe), and no later spawn waits again.
 NEEDLE_WAIT_S = 120.0
+# POST /mine with a source adapter waits this long for the palace lock (mempalace mine --wait-lock), as the
+# hourly call-records timer did when it ran the mine itself.
+SOURCE_MINE_WAIT_LOCK_S = 600
 _needle_wait = {"done": False}
 
 
@@ -4603,6 +4606,20 @@ async def mine(
     extract = body.extract
     limit = body.limit
     tunnels = body.tunnels
+    source = body.source
+    if source is not None:
+        # A source-adapter mine (the hourly call-records timer): the adapter owns routing, so a pipeline
+        # field it would silently drop is a caller mistake. Blocking only: the background queue and the
+        # repair replay carry no adapter, and a scheduled caller wants the exit status. It comes here at
+        # all for _spawn_mine's needle seed (5 vault calls an hour outside the daemon, 2026-11-28).
+        clash = sorted(f for f in ("wing", "mode", "extract", "limit", "tunnels") if f in body.model_fields_set)
+        if clash or body.background:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'source' mines are blocking and take no {', '.join(clash) or 'background'}",
+            )
+        if not dir_path.is_dir():
+            raise HTTPException(status_code=400, detail=f"'source' mines take a directory: {directory}")
 
     # What counts as a mineable path depends on the mode, so this runs after
     # the body fields are read. Projects mode takes one document (#252 /
@@ -4648,6 +4665,17 @@ async def mine(
     # queued mines through the same code path. Pass-through fields preserve
     # extract/limit on replay. Use the UN-translated raw_dir so replay
     # translates fresh (path-map may differ between original + replay).
+    if (
+        source is not None
+        and _repair_state["in_progress"]
+        and _repair_state.get("mode") == "rebuild"
+    ):
+        # The replay below cannot carry an adapter; the hourly caller simply runs again next hour.
+        return {
+            "skipped": True,
+            "reason": "repair-in-progress",
+            "systemMessage": "Source mine skipped — palace is rebuilding; the next scheduled run picks it up.",
+        }
     if (
         _repair_state["in_progress"]
         and _repair_state.get("mode") == "rebuild"
@@ -4713,13 +4741,18 @@ async def mine(
         }
 
     mempalace_bin = os.path.join(os.path.dirname(sys.executable), "mempalace")
-    cmd = [mempalace_bin, "mine", directory, "--mode", mode, "--wing", wing]
-    if extract:
-        cmd += ["--extract", extract]
-    if limit:
-        cmd += ["--limit", str(limit)]
-    if not _tunnels_for_target(dir_path, tunnels):
-        cmd += ["--no-tunnels"]
+    if source is not None:
+        # --wait-lock: a mine started outside the daemon may hold the palace lock; wait (bounded) as the
+        # timer's own direct run did, instead of failing the hour.
+        cmd = [mempalace_bin, "mine", directory, "--source", source, "--wait-lock", str(SOURCE_MINE_WAIT_LOCK_S)]
+    else:
+        cmd = [mempalace_bin, "mine", directory, "--mode", mode, "--wing", wing]
+        if extract:
+            cmd += ["--extract", extract]
+        if limit:
+            cmd += ["--limit", str(limit)]
+        if not _tunnels_for_target(dir_path, tunnels):
+            cmd += ["--no-tunnels"]
 
     async def _run_mine_subprocess():
         proc = await _spawn_mine(cmd)

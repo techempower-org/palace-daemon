@@ -114,7 +114,7 @@ class TestMineRouteSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["returncode"], 0)
 
     async def test_a_source_mine_passes_no_mode_wing_or_tunnels_flag(self):
-        argv, _, _ = await self._run(wing="calls")
+        argv, _, _ = await self._run()
         for flag in ("--mode", "--wing", "--no-tunnels", "--extract", "--limit"):
             self.assertNotIn(flag, argv)
 
@@ -133,8 +133,10 @@ class TestMineRouteSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cm.exception.status_code, 400)
         enq.assert_not_called()
 
-    async def test_extract_or_limit_with_a_source_is_refused(self):
-        for extra in ({"extract": "general"}, {"limit": 3}, {"mode": "projects"}):
+    async def test_any_pipeline_field_with_a_source_is_refused_not_ignored(self):
+        """The adapter owns routing; a field it would silently drop is a caller mistake, so it is a 400."""
+        for extra in ({"extract": "general"}, {"limit": 3}, {"mode": "projects"}, {"mode": "convos"},
+                      {"wing": "calls"}, {"tunnels": False}):
             req, body = self._req(**extra)
             with self.subTest(extra=extra), self.assertRaises(HTTPException) as cm:
                 await main.mine(req, body, x_api_key=None)
