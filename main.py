@@ -3422,6 +3422,68 @@ from daemon_tools import (  # noqa: E402
 )
 
 
+def _needle_status() -> dict:
+    """The redact needles as this daemon's writes see them: each configured label with the age of its
+    kept value (None: none kept), whether the refresher runs, and whether the patterns a write uses
+    load now. Never a value. With the refresher alive, loading fetches nothing from the vault."""
+    try:
+        from mempalace import redact
+    except Exception as exc:  # noqa: BLE001 -- reported, never raised
+        return {"ok": False, "error": f"mempalace.redact unavailable ({type(exc).__name__})", "needles": [], "refresher": False}
+    alive = getattr(redact, "_refresher_alive", None)
+    out: dict = {"refresher": bool(alive()) if callable(alive) else False, "needles": []}
+    try:
+        out["needles"] = [
+            {"label": lbl, "age_s": None if age is None else round(age, 1)} for lbl, age in redact.vault_status()
+        ]
+        redact.patterns()
+    except Exception as exc:  # noqa: BLE001 -- answered with a code only
+        # Lead ruling (#361 round 1): the response carries an allowlisted code and a configured label,
+        # never exception text; the text goes to this daemon's log, through the redactor.
+        text = str(exc) if isinstance(exc, redact.SecretPatternsUnavailable) else type(exc).__name__
+        try:
+            logged = redact.redact(text)
+        except Exception:  # noqa: BLE001 -- a redactor that cannot load logs nothing of the text
+            logged = "(text withheld: the redactor is unavailable)"
+        _log.warning("redact needles: patterns do not load: %s", logged)
+        configured = {n["label"] for n in out["needles"]}
+        m = re.search(r"vault item ([a-z0-9-]+)", text)
+        return {
+            **out,
+            "ok": False,
+            "error": _needle_reason(text) if isinstance(exc, redact.SecretPatternsUnavailable) else "unavailable",
+            "label": m.group(1) if m and m.group(1) in configured else None,
+        }
+    return {**out, "ok": True, "error": None, "label": None}
+
+
+# The only words /redact/needles answers with when the needles do not load (mirrors the check's reason()).
+NEEDLE_REASONS = (
+    ("vault-locked-or-empty", "empty"),
+    ("vault-unreachable", "unreachable"),
+    ("vault-error", "answered rc"),
+    ("value-too-short", "too short"),
+    ("too-many-items", "more than"),
+    ("config-invalid", "secret_vault_items"),
+    ("config-unreadable", "config"),
+    ("max-keep-passed", "limit"),
+)
+
+
+def _needle_reason(text: str) -> str:
+    t = text.lower()
+    return next((code for code, needle in NEEDLE_REASONS if needle in t), "unavailable")
+
+
+@app.get("/redact/needles")
+async def redact_needles(x_api_key: str | None = Header(default=None)):
+    """Whether the palace can write now as far as the redact needles go (row c81d2860): the needles
+    check reads this instead of loading the patterns in its own process, which fetched every needle
+    from the vault on every run (5 CLI calls every 10 min, the vault's top consumer on 2026-11-28)."""
+    _check_auth(x_api_key)
+    return await asyncio.to_thread(_needle_status)
+
+
 @app.get("/mine/status")
 async def mine_status(x_api_key: str | None = Header(default=None)):
     """Ingest queue status — so hooks and agents never have to guess (#233).
