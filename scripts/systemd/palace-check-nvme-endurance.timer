@@ -1,0 +1,11 @@
+[Unit]
+Description=palace lane check: NVMe endurance and write rate (daily)
+
+[Timer]
+OnCalendar=*-*-* 07:15
+# daily, 5 min after palace-nvme-smart.timer writes the health log: samples ~24 h apart, the rate reads per day
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

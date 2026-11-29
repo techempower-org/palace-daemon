@@ -1,0 +1,38 @@
+[Unit]
+Description=palace lane check: the palace host NVMe's endurance used, write rate and estimated days left
+Documentation=file://@HOME@/Projects/palace-daemon/docs/CHECKS.md
+# Wants= as well as After= (review #366 r2): a Persistent catch-up at boot can fire this timer before the producer's,
+# and After= alone orders only units already queued; Wants= queues the producer, so the report is written first.
+Wants=palace-nvme-smart.service
+After=palace-nvme-smart.service
+
+# A SYSTEM unit run as the checks owner (User=), not a user unit: on this host
+# kernel.apparmor_restrict_unprivileged_userns=1 stops a user manager's namespaces from mounting, so a user unit's
+# ProtectSystem/ProtectHome are silently skipped (measured 2026-11-29: a sandboxed user unit wrote outside its
+# ReadWritePaths). The system manager builds the namespaces for real. @USER@/@HOME@ are filled in by
+# install-nvme-endurance.sh, so no account name is in this repo.
+[Service]
+Type=oneshot
+User=@USER@
+Environment=PATH=/usr/bin:/bin
+Environment=HOME=@HOME@
+ExecStart=@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/nvme_endurance.py
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=5min
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+# The one deviation from "only its line and history file": the whole checks directory is writable, because
+# checklib writes <name>.line.tmp and renames it (a rename needs the directory), and _save() does the same for the
+# history. It reads /run/palace-nvme-endurance/smart.json (palace-nvme-smart.service, root, 07:10); no root here,
+# no sudo, no secrets file.
+ReadWritePaths=@HOME@/.local/state/checks

@@ -1,0 +1,10 @@
+[Unit]
+Description=Read the palace host NVMe health log (daily, before palace-check-nvme-endurance)
+
+[Timer]
+OnCalendar=*-*-* 07:10
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

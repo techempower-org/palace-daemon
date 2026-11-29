@@ -12,9 +12,15 @@ mkdir -p "$HOME/.local/state/palace-secrets" && chmod 0700 "$HOME/.local/state/p
 want="$(sed -n 's/^PALACE_CHECKS_DIR=//p' "$HOME/.config/palace-checks/env" | tr -d '"')"
 [ "$want" = "$lines" ] || { echo "install-checks: PALACE_CHECKS_DIR must be $lines (the units' writable path)" >&2; exit 4; }
 dest="$HOME/.config/systemd/user"; mkdir -p "$dest"
-for f in "$here"/palace-check-*.service "$here"/palace-check-*.timer; do install -m 0644 "$f" "$dest/"; done
+# A check with a .service.in template is a SYSTEM unit (its own installer, e.g. install-nvme-endurance.sh): skip it here.
+system_check() { [ -e "$here/$(basename "${1%.*}").service.in" ]; }
+for f in "$here"/palace-check-*.service "$here"/palace-check-*.timer; do
+  system_check "$f" && continue
+  install -m 0644 "$f" "$dest/"
+done
 systemctl --user daemon-reload
 for t in "$here"/palace-check-*.timer; do
+  system_check "$t" && continue
   name="$(basename "$t")"
   systemctl --user enable --now "$name"
   systemctl --user start "${name%.timer}.service" || echo "install-checks: first run of ${name%.timer} failed; see journalctl --user -u ${name%.timer}" >&2
