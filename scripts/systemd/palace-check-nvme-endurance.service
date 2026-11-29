@@ -1,0 +1,16 @@
+[Unit]
+Description=palace lane check: the palace host NVMe's endurance used, write rate and estimated days left
+Documentation=file://%h/Projects/palace-daemon/docs/CHECKS.md
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/palace-daemon/venv/bin/python %h/Projects/palace-daemon/scripts/checks/nvme_endurance.py
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=5min
+UMask=0077
+LimitCORE=0
+# No NoNewPrivileges: the health log needs root, read by one fixed argv (sudo -n /usr/sbin/smartctl -j -i -A
+# <device>; the device from NVME_ENDURANCE_DEVICE, default /dev/nvme0). Nothing else runs as root. It writes only
+# its line and nvme-endurance.history under ~/.local/state/checks (checklib). No secrets file is loaded.
