@@ -5,6 +5,10 @@
 # The check's unit is rendered from its .in template with the invoking account (SUDO_USER) and its home. Before the
 # timers are enabled, a transient unit with the rendered unit's exact sandbox properties must fail a write outside
 # its ReadWritePaths and succeed one inside (review #366 r2): a sandbox that silently does nothing stops the install.
+# What the probe catches, measured as root (review #366 r3 note 4): removing ProtectHome= (the outside probe is under
+# the home dir, and systemd leaves /home, /root and /run/user to ProtectHome= even under ProtectSystem=strict) or
+# ReadWritePaths= (the inside write fails). It does NOT catch removing or weakening ProtectSystem=; the exact-property
+# test in tests/test_nvme_endurance_units.py is what catches that, and every other property.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
@@ -20,7 +24,7 @@ sed -e "s#@USER@#$user#g" -e "s#@HOME@#$home#g" "$here/palace-check-nvme-enduran
 
 # The sandbox lines of the rendered unit, as systemd-run properties (everything that confines it; not ExecStart).
 sandbox_props() {
-  grep -E '^(User|UMask|NoNewPrivileges|ProtectSystem|ProtectHome|PrivateTmp|PrivateNetwork|ProtectKernelTunables|ProtectKernelModules|ProtectControlGroups|CapabilityBoundingSet|ReadWritePaths)=' "$1" \
+  grep -E '^(User|UMask|LimitCORE|NoNewPrivileges|ProtectSystem|ProtectHome|PrivateTmp|PrivateNetwork|ProtectKernelTunables|ProtectKernelModules|ProtectControlGroups|CapabilityBoundingSet|ReadWritePaths)=' "$1" \
     | sed 's/^/-p\n/'
 }
 sandbox_selfcheck() {
