@@ -1,0 +1,32 @@
+[Unit]
+Description=Read the palace host NVMe health log for the palace-nvme-endurance check (root, read-only)
+Documentation=file://%h/Projects/palace-daemon/docs/CHECKS.md
+
+# A SYSTEM unit (installed under /etc/systemd/system, not by install-checks.sh). The NVMe health log needs root;
+# this unit does that one read and nothing else, so the check itself runs unprivileged with NoNewPrivileges and no
+# sudo (review #366 r1). It writes only smartctl's JSON for /dev/nvme0 (the device is fixed here and in
+# scripts/checks/nvme_endurance.py; a new drive is a change to both) into its RuntimeDirectory: 0755, the JSON 0644,
+# nothing else in it. smartctl's own exit status is inside the JSON (smartctl.exit_status) and the check fails on it.
+[Service]
+Type=oneshot
+RuntimeDirectory=palace-nvme-endurance
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+ExecStart=/bin/sh -c '/usr/sbin/smartctl -j -i -A /dev/nvme0 > /run/palace-nvme-endurance/smart.json.tmp; mv -f /run/palace-nvme-endurance/smart.json.tmp /run/palace-nvme-endurance/smart.json'
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO
+DevicePolicy=closed
+DeviceAllow=/dev/nvme0 r
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+TimeoutStartSec=2min

@@ -38,7 +38,97 @@ class Parse(unittest.TestCase):
             ne.parse({"model_name": "x"})
 
     def test_the_model_is_sanitised(self):
-        self.assertEqual(ne.parse({**_doc(), "model_name": "A;rm -rf /\nB"})["model"], "Arm -rf B")
+        self.assertEqual(ne.parse({**_doc(), "model_name": "A;rm -rf /\nB"})["model"], "Arm -rf /B")
+
+
+def _report(code=0, device="/dev/nvme0", model="KXG50ZNV256G NVMe TOSHIBA 256GB", msgs=None, **health):
+    doc = _doc(**health)
+    doc["model_name"] = model
+    doc["device"] = {"name": device, "type": "nvme"}
+    doc["smartctl"] = {"exit_status": code}
+    if msgs:
+        doc["smartctl"]["messages"] = [{"string": m, "severity": "error"} for m in msgs]
+    return doc
+
+
+class Identity(unittest.TestCase):
+    """review #366 r1 (1) and (2): a non-zero smartctl exit, or a report for another device or drive, fails closed."""
+
+    def test_a_clean_report_for_the_fixed_device_passes(self):
+        ne.identity(_report())
+
+    def test_a_non_zero_exit_fails_whatever_the_json_says(self):
+        with self.assertRaisesRegex(ValueError, r"smartctl exited 4: Read NVMe Identify Controller failed"):
+            ne.identity(_report(code=4, msgs=["Read NVMe Identify Controller failed"]))
+        with self.assertRaisesRegex(ValueError, "exit status missing"):
+            ne.identity({k: v for k, v in _report().items() if k != "smartctl"})
+
+    def test_another_device_or_drive_fails(self):
+        with self.assertRaisesRegex(ValueError, "not /dev/nvme0"):
+            ne.identity(_report(device="/dev/nvme1"))
+        with self.assertRaisesRegex(ValueError, "update MODEL"):
+            ne.identity(_report(model="SOME NEW DRIVE 1TB"))
+
+    def test_the_device_is_fixed_in_the_script(self):
+        self.assertEqual(ne.DEVICE, "/dev/nvme0")
+        self.assertNotIn("NVME_ENDURANCE_DEVICE", open(ne.__file__, encoding="utf-8").read())
+
+
+class ReadReport(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = __import__("pathlib").Path(self.tmp.name) / "smart.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, doc, age_s=0):
+        import json
+        self.path.write_text(json.dumps(doc) if not isinstance(doc, str) else doc)
+        t = __import__("time").time() - age_s
+        os.utime(self.path, (t, t))
+
+    def test_missing_unparsable_and_stale_fail(self):
+        now = __import__("time").time()
+        with self.assertRaisesRegex(ValueError, "has not run"):
+            ne.read_report(self.path, now)
+        self._write("{not json")
+        with self.assertRaisesRegex(ValueError, "unreadable"):
+            ne.read_report(self.path, now)
+        self._write(_report(), age_s=3 * 3600)
+        with self.assertRaisesRegex(ValueError, "h old"):
+            ne.read_report(self.path, now)
+
+    def test_a_fresh_clean_report_reads(self):
+        self._write(_report(percentage_used=94))
+        self.assertEqual(ne.parse(ne.read_report(self.path, __import__("time").time()))["percentage_used"], 94)
+
+
+class Epoch(unittest.TestCase):
+    """review #366 r1 (4): a counter reset starts a new epoch; samples from before it are never reused."""
+
+    def test_the_reviewers_sequence(self):
+        # 90, then 100, a reset to 10, now 95: the old 90 must not be the base (it would understate the writes)
+        # (timed so the pre-reset 90 sits exactly 24 h back: a per-sample filter picks it, an epoch cannot)
+        now = 100 * DAY
+        hist = [{"t": now - 24 * 3600, "units": 90}, {"t": now - 20 * 3600, "units": 100},
+                {"t": now - 10 * 3600, "units": 10}]
+        per_day, span = ne.rate(hist, now, 95)
+        self.assertAlmostEqual(span, 10)
+        self.assertAlmostEqual(per_day, (95 - 10) * ne.UNIT_BYTES / (10 / 24))
+        self.assertEqual([s["units"] for s in ne.epoch(hist, 95)], [10])
+
+    def test_a_reading_below_the_newest_sample_is_a_new_epoch_with_no_rate(self):
+        now = 100 * DAY
+        hist = [{"t": now - 24 * 3600, "units": 500}]
+        self.assertEqual(ne.epoch(hist, 20), [])
+        self.assertEqual(ne.rate(hist, now, 20), (None, 0.0))
+
+    def test_out_of_order_history_is_ordered_by_time(self):
+        now = 100 * DAY
+        hist = [{"t": now - 10 * 3600, "units": 200}, {"t": now - 30 * 3600, "units": 100}]
+        self.assertEqual([s["units"] for s in ne.epoch(hist, 250)], [100, 200])
 
 
 class Rate(unittest.TestCase):
