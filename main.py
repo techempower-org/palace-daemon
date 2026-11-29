@@ -2377,7 +2377,16 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True) -> dict:
             # slot just taken: give it back before re-raising.
             release()
             raise
-        def _on_done(_f, _loop=loop, _release=release):
+        # One release per call, from whichever path gets there first; both run
+        # on the loop thread, so the flag needs no lock (row 7bfcebcf).
+        released = [False]
+
+        def _release_once(_release=release, _flag=released):
+            if not _flag[0]:
+                _flag[0] = True
+                _release()
+
+        def _on_done(_f, _loop=loop, _release=_release_once):
             # The worker can outlive the loop (shutdown, or a test's loop
             # closing under a still-parked thread). A slot on a dead loop is
             # meaningless; never let bookkeeping raise inside a worker thread.
@@ -2408,6 +2417,18 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True) -> dict:
             }
         except Exception as e:
             return {"jsonrpc": "2.0", "id": request_dict.get("id"), "error": {"code": -32000, "message": str(e)}}
+        finally:
+            # A FINISHED concurrent future means the callable has returned, so
+            # the slot is free now. _on_done alone could land AFTER this caller
+            # resumes: set_result marks the future done, then runs its callbacks
+            # outside its lock, and wrap_future's callback, added in that gap,
+            # wakes the caller before the preempted worker schedules _on_done.
+            # The caller's next call then met its own slot still held ("daemon
+            # busy", a ~1-in-8 test flake on a lane host, 2026-11-28). A
+            # timed-out call's future is not done, so it keeps its slot until
+            # the thread ends, as before.
+            if cfut.done():
+                _release_once()
 
         try:
             if result and "error" in result:
