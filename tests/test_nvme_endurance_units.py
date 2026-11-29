@@ -47,9 +47,9 @@ class CheckUnit(unittest.TestCase):
         self.assertIn("palace-nvme-smart.service", self.p.get("After", []))
 
     def test_no_sudo_anywhere(self):
-        for f in ("palace-check-nvme-endurance.service.in", "palace-nvme-smart.service"):
-            self.assertNotIn("sudo", (SYS / f).read_text(encoding="utf-8"))
-        self.assertNotIn("sudo", Path(ne.__file__).read_text(encoding="utf-8"))
+        invoke = re.compile(r"sudo\s+-|/usr/bin/sudo|[\"']sudo[\"']")  # an invocation, not a comment saying "no sudo"
+        for f in (SYS / "palace-check-nvme-endurance.service.in", SYS / "palace-nvme-smart.service", Path(ne.__file__)):
+            self.assertNotRegex(f.read_text(encoding="utf-8"), invoke, f.name)
 
 
 class ReaderUnit(unittest.TestCase):

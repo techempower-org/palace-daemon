@@ -1,6 +1,9 @@
 [Unit]
 Description=palace lane check: the palace host NVMe's endurance used, write rate and estimated days left
 Documentation=file://@HOME@/Projects/palace-daemon/docs/CHECKS.md
+# Wants= as well as After= (review #366 r2): a Persistent catch-up at boot can fire this timer before the producer's,
+# and After= alone orders only units already queued; Wants= queues the producer, so the report is written first.
+Wants=palace-nvme-smart.service
 After=palace-nvme-smart.service
 
 # A SYSTEM unit run as the checks owner (User=), not a user unit: on this host
