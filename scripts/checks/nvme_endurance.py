@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CHECK nvme-endurance: how much of the palace host's NVMe rated write endurance is used, how fast it is being
+"""CHECK palace-nvme-endurance: how much of the palace host's NVMe rated write endurance is used, how fast it is being
 written, and roughly how many days remain at that rate.
 
 2026-11-29 (Flow 02bdcda0): the palace host's root NVMe, which also holds the database's data directory and WAL,
@@ -7,7 +7,7 @@ read 94% of its rated endurance used, critical_warning 4 (reliability degraded) 
 40 days from its rating, while nothing showed it. This puts the days-left number on the plan.
 
 Each run reads the controller's health log (``sudo -n smartctl -j -i -A <device>``, a fixed argv), appends one
-sample to ``<checks dir>/nvme-endurance.history`` (JSON lines: time, data units written, percentage used) and
+sample to ``<checks dir>/palace-nvme-endurance.history`` (JSON lines: time, data units written, percentage used) and
 reports the write rate against the sample nearest 24 h before (at least ``MIN_SPAN_H`` back; the oldest one
 otherwise).
 
@@ -34,7 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from checklib import checks_dir, emit, line, run
 
-NAME = "nvme-endurance"
+NAME = "palace-nvme-endurance"
 DEVICE = os.environ.get("NVME_ENDURANCE_DEVICE", "/dev/nvme0")
 SMARTCTL = "/usr/sbin/smartctl"
 UNIT_BYTES = 512_000  # an NVMe "data unit" is 1000 sectors of 512 bytes
@@ -114,7 +114,7 @@ def assess(h: dict, per_day: float | None, span_h: float) -> tuple[str, str]:
 
 
 def _history_path() -> Path:
-    return checks_dir() / "nvme-endurance.history"
+    return checks_dir() / "palace-nvme-endurance.history"
 
 
 def _load(path: Path, now: float) -> list[dict]:

@@ -13,4 +13,4 @@ UMask=0077
 LimitCORE=0
 # No NoNewPrivileges: the health log needs root, read by one fixed argv (sudo -n /usr/sbin/smartctl -j -i -A
 # <device>; the device from NVME_ENDURANCE_DEVICE, default /dev/nvme0). Nothing else runs as root. It writes only
-# its line and nvme-endurance.history under ~/.local/state/checks (checklib). No secrets file is loaded.
+# its line and palace-nvme-endurance.history under ~/.local/state/checks (checklib). No secrets file is loaded.

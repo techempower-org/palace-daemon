@@ -1,4 +1,4 @@
-"""CHECK nvme-endurance: parse, rate and verdict on fictional health logs (Flow 02bdcda0)."""
+"""CHECK palace-nvme-endurance: parse, rate and verdict on fictional health logs (Flow 02bdcda0)."""
 from __future__ import annotations
 
 import os
