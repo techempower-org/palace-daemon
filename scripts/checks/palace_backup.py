@@ -216,15 +216,27 @@ def integrity_of(path: Path, opener=None) -> tuple[str, str]:
 
 
 def globals_integrity_of(path: Path, opener=None) -> tuple[str, str]:
-    """('ok'|'fail', why): gzip decompresses the whole globals file (exit 0) and it creates a role. The file is
-    small (a few hundred bytes), so it is read whole."""
+    """('ok'|'fail', why): gzip decompresses the whole globals file (exit 0) and it creates a role. The stream is
+    drained to its end in chunks whatever its size (review #367 r1: stopping early leaves gzip blocked on a full
+    pipe), and only one line at a chunk boundary is carried over, so memory stays bounded."""
     proc = (opener or (lambda p: subprocess.Popen(["gzip", "-dc", str(p)], stdout=subprocess.PIPE,
                                                   stderr=subprocess.DEVNULL)))(path)
-    data = proc.stdout.read(1 << 20)
+    role, carry = False, b""
+    while True:
+        chunk = proc.stdout.read(1 << 20)
+        if not chunk:
+            break
+        buf = carry + chunk
+        cut = buf.rfind(b"\n") + 1
+        if not role and re.search(rb"(?m)^CREATE ROLE \S+;$", buf[:cut]):
+            role = True
+        carry = buf[cut:][-TAIL:]
+    if not role and re.search(rb"(?m)^CREATE ROLE \S+;$", carry):
+        role = True
     rc = proc.wait()
     if rc != 0:
         return "fail", f"gzip exit {rc}"
-    if not re.search(rb"(?m)^CREATE ROLE \S+;$", data):
+    if not role:
         return "fail", "no CREATE ROLE line"
     return "ok", "role present"
 
