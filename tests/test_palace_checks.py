@@ -1816,6 +1816,16 @@ class PalaceBackup(unittest.TestCase):
         self.assertEqual(pbk.globals_integrity_of(Path("g"), self._opener(role))[0], "ok")
         self.assertEqual(pbk.globals_integrity_of(Path("g"), self._opener(b"-- cluster dump\n"))[0], "fail")
         self.assertEqual(pbk.globals_integrity_of(Path("g"), self._opener(role, rc=1)), ("fail", "gzip exit 1"))
+        # review #367 r1: the reader drains to the end (a reader that stops at 1 MiB leaves gzip blocked on a full
+        # pipe), so a role line past the first MiB is still found and the whole stream is consumed
+        big = io.BytesIO(b"-- x\n" * (1 << 19) + b"CREATE ROLE palace;\n")
+
+        class Proc:
+            stdout = big
+
+            def wait(self):
+                return 0 if big.tell() == len(big.getvalue()) else 141      # SIGPIPE-like when left unread
+        self.assertEqual(pbk.globals_integrity_of(Path("g"), lambda _p: Proc()), ("ok", "role present"))
 
     def test_the_integrity_run_records_the_globals_result(self):
         found = [("mempalace-20261120.sql.gz", 4, self.NOW - 3600)]
