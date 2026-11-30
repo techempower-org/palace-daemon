@@ -1788,6 +1788,56 @@ class PalaceBackup(unittest.TestCase):
         twice = whole + b"\\unrestrict a\n\\unrestrict b\n"
         self.assertEqual(pbk.integrity_of(Path("d"), self._opener(twice))[0], "fail")
 
+    # The dump's globals file (mempalace-globals-<date>.sql.gz: the role and its settings, no passwords) is half of
+    # the backup: a rebuild from the database dump alone lacks the role's statement_timeout (restore drill
+    # 2026-11-29, review of the dump script, r1).
+    def test_the_newest_dump_without_its_globals_file_warns(self):
+        found = self._dumps([4e9] * 3)
+        rec = self.wrap(self.good(found))
+        state, fact = pbk.assess(found, self.NOW, self.unit(), "active", rec, (found[-1][1], found[-1][2]),
+                                 globals_ok=False)
+        self.assertEqual(state, "warn", fact)
+        self.assertIn("no globals file", fact)
+        ok, fact = pbk.assess(found, self.NOW, self.unit(), "active", rec, (found[-1][1], found[-1][2]),
+                              globals_ok=True)
+        self.assertEqual(ok, "ok", fact)
+        self.assertIn("globals present", fact)
+
+    def test_a_failed_globals_integrity_fails(self):
+        found = self._dumps([4e9] * 3)
+        done = dict(self.good(found), globals="fail")
+        state, fact = pbk.assess(found, self.NOW, self.unit(), "active", self.wrap(done),
+                                 (found[-1][1], found[-1][2]), globals_ok=True)
+        self.assertEqual(state, "fail", fact)
+        self.assertIn("globals file failed its integrity check", fact)
+
+    def test_globals_integrity_needs_the_whole_stream_and_the_role(self):
+        role = b"--\n-- PostgreSQL database cluster dump\n--\nCREATE ROLE palace;\nALTER ROLE palace SET x TO '1';\n"
+        self.assertEqual(pbk.globals_integrity_of(Path("g"), self._opener(role))[0], "ok")
+        self.assertEqual(pbk.globals_integrity_of(Path("g"), self._opener(b"-- cluster dump\n"))[0], "fail")
+        self.assertEqual(pbk.globals_integrity_of(Path("g"), self._opener(role, rc=1)), ("fail", "gzip exit 1"))
+        # review #367 r1: the reader drains to the end (a reader that stops at 1 MiB leaves gzip blocked on a full
+        # pipe), so a role line past the first MiB is still found and the whole stream is consumed
+        big = io.BytesIO(b"-- x\n" * (1 << 19) + b"CREATE ROLE palace;\n")
+
+        class Proc:
+            stdout = big
+
+            def wait(self):
+                return 0 if big.tell() == len(big.getvalue()) else 141      # SIGPIPE-like when left unread
+        self.assertEqual(pbk.globals_integrity_of(Path("g"), lambda _p: Proc()), ("ok", "role present"))
+
+    def test_the_integrity_run_records_the_globals_result(self):
+        found = [("mempalace-20261120.sql.gz", 4, self.NOW - 3600)]
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": d}), \
+                mock.patch.object(pbk, "integrity_of", return_value=("ok", "x")):
+            pbk.integrity_run(Path(d), found, {"ActiveState": "inactive"}, self.NOW)
+            self.assertEqual(pbk.read_integrity()["last_completed"]["globals"], "absent")
+            Path(d, "mempalace-globals-20261120.sql.gz").write_bytes(b"x")
+            with mock.patch.object(pbk, "globals_integrity_of", return_value=("ok", "role present")):
+                pbk.integrity_run(Path(d), found, {"ActiveState": "inactive"}, self.NOW)
+            self.assertEqual(pbk.read_integrity()["last_completed"]["globals"], "ok")
+
     def test_only_dump_names_count_and_oldest_first(self):
         with tempfile.TemporaryDirectory() as d:
             for n in ("mempalace-20261120.sql.gz", "mempalace-20261118.sql.gz", ".mempalace-20261121.sql.gz.tmp",

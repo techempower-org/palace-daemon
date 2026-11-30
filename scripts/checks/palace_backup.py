@@ -132,6 +132,8 @@ def integrity_facts(rec: dict | None, current: tuple[int, float] | None, newest:
             fails.append("the dump changed since its integrity run")
         elif days > INTEGRITY_MAX_DAYS:
             warns.append(f"integrity older than {INTEGRITY_MAX_DAYS} d")
+        if done.get("globals") == "fail":
+            fails.append("the globals file failed its integrity check")
     since = rec.get("running_since")
     if since:
         since = float(since)
@@ -141,11 +143,23 @@ def integrity_facts(rec: dict | None, current: tuple[int, float] | None, newest:
             fact.append(f"integrity re-run in progress since {hhmm(since)}")
 
 
+def globals_name(dump: str) -> str:
+    """The globals file written by the same run as ``dump`` (the role and its settings, no passwords)."""
+    return f"mempalace-globals-{DUMP.match(dump).group(1)}.sql.gz"
+
+
 def assess(found: list[tuple[str, int, float]], now: float, unit: dict, timer_active: str,
-           integrity: dict | None, integrity_current: tuple[int, float] | None = None) -> tuple[str, str]:
+           integrity: dict | None, integrity_current: tuple[int, float] | None = None,
+           globals_ok: bool | None = None) -> tuple[str, str]:
     """(state, fact). ``integrity_current`` is (size, mtime) of the dump the integrity record names, as it
-    is now, or None when that dump has aged out."""
+    is now, or None when that dump has aged out. ``globals_ok``: whether the newest dump's globals file exists
+    and is non-empty (None: not looked at)."""
     fails, warns, fact = [], [], []
+    if found and globals_ok is not None:
+        if globals_ok:
+            fact.append("globals present")
+        else:
+            warns.append("no globals file for the newest dump (a rebuild would lack the role's settings)")
     if found:
         name, size, mtime = found[-1]
         age_h = (now - mtime) / 3600
@@ -201,6 +215,32 @@ def integrity_of(path: Path, opener=None) -> tuple[str, str]:
     return "ok", "whole stream, closing line last"
 
 
+def globals_integrity_of(path: Path, opener=None) -> tuple[str, str]:
+    """('ok'|'fail', why): gzip decompresses the whole globals file (exit 0) and it creates a role. The stream is
+    drained to its end in chunks whatever its size (review #367 r1: stopping early leaves gzip blocked on a full
+    pipe), and only one line at a chunk boundary is carried over, so memory stays bounded."""
+    proc = (opener or (lambda p: subprocess.Popen(["gzip", "-dc", str(p)], stdout=subprocess.PIPE,
+                                                  stderr=subprocess.DEVNULL)))(path)
+    role, carry = False, b""
+    while True:
+        chunk = proc.stdout.read(1 << 20)
+        if not chunk:
+            break
+        buf = carry + chunk
+        cut = buf.rfind(b"\n") + 1
+        if not role and re.search(rb"(?m)^CREATE ROLE \S+;$", buf[:cut]):
+            role = True
+        carry = buf[cut:][-TAIL:]
+    if not role and re.search(rb"(?m)^CREATE ROLE \S+;$", carry):
+        role = True
+    rc = proc.wait()
+    if rc != 0:
+        return "fail", f"gzip exit {rc}"
+    if not role:
+        return "fail", "no CREATE ROLE line"
+    return "ok", "role present"
+
+
 def integrity_file() -> Path:
     return checks_dir() / f"{NAME}.integrity.json"
 
@@ -238,8 +278,10 @@ def integrity_run(directory: Path, found, unit: dict, now: float) -> str | None:
     rec.update({"running_since": now, "running_dump": name})          # last_completed stays as it was
     write_integrity(rec)
     result, why = integrity_of(directory / name)
+    gpath = directory / globals_name(name)
+    gresult = globals_integrity_of(gpath)[0] if gpath.is_file() else "absent"
     write_integrity({"last_completed": {"result": result, "why": why, "dump": name, "size": size, "mtime": mtime,
-                                        "started": now, "at": dt.datetime.now().timestamp()},
+                                        "globals": gresult, "started": now, "at": dt.datetime.now().timestamp()},
                      "running_since": None})
     return None
 
@@ -280,7 +322,13 @@ def body(do_integrity: bool) -> None:
             current = (st.st_size, st.st_mtime)
         except OSError:
             current = None
-    state, fact = assess(found, dt.datetime.now().timestamp(), unit, timer, rec, current)
+    gok = None
+    if found:
+        try:
+            gok = (directory / globals_name(found[-1][0])).stat().st_size > 0
+        except OSError:
+            gok = False
+    state, fact = assess(found, dt.datetime.now().timestamp(), unit, timer, rec, current, gok)
     if deferred:
         fact += f" ({deferred})"
         state = "warn" if state == "ok" else state
