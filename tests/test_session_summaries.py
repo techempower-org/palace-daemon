@@ -54,7 +54,7 @@ class Stub:
     """A gateway (/v1/chat/completions) and a palace (/mcp) on 127.0.0.1, recording what they were sent."""
 
     def __init__(self, gw_status=200):
-        self.seen, self.gw_status = [], gw_status
+        self.seen, self.gw_status, self.stops = [], gw_status, []  # stops: finish reasons to return, in order
         stub = self
 
         class H(BaseHTTPRequestHandler):
@@ -71,7 +71,8 @@ class Stub:
                         self.wfile.write(b'{"error":"QUOTED-REQUEST"}')
                         return
                     out = {"model": "anthropic/claude-sonnet-5-5", "usage": {"prompt_tokens": 1200, "completion_tokens": 300},
-                           "choices": [{"message": {"content": "## Goal\nFixed the probe."}}]}
+                           "choices": [{"message": {"content": "## Goal\nFixed the probe."},
+                                        "finish_reason": stub.stops.pop(0) if stub.stops else "stop"}]}
                     hdr = {"x-litellm-response-cost": "0.0054"}
                 else:
                     out = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps({"success": True, "drawer_id": "drawer_test_1"})}]}}
@@ -312,6 +313,70 @@ class TestRunner(Case):
         self.assertEqual(rc, 0)
         self.assertNoCalls()
         self.assertIn("sensitive markers", out)
+
+    def gw_calls(self, env=None):
+        return [c for c in (env or self.env)["stub"].seen if c[0].endswith("/chat/completions")]
+
+    def test_a_cut_summary_retries_once_at_twice_the_cap_and_is_filed(self):
+        self.env["stub"].stops = ["length", "stop"]
+        rc, out, _ = self.run_main(self.env)
+        self.assertEqual(rc, 0)
+        gw = self.gw_calls()
+        self.assertEqual([c[2]["max_tokens"] for c in gw], [ss.MAX_OUT, 2 * ss.MAX_OUT])
+        self.assertGreaterEqual(ss.MAX_OUT, 3000)
+        self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
+        self.assertIn(f"ok {SID}", out)
+
+    def test_a_summary_cut_twice_is_never_filed_and_never_retried(self):
+        self.env["stub"].stops = ["max_tokens", "length"]
+        rc, out, _ = self.run_main(self.env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.gw_calls()), 2)
+        self.assertFalse(any(c[0] == "/mcp" for c in self.env["stub"].seen))
+        self.assertIn("hit the output cap twice; not filed", out)
+        led = [json.loads(x) for x in (self.env["state"] / "done.jsonl").read_text().splitlines()]
+        self.assertEqual((led[0]["session"], led[0]["drawer"], led[0]["skipped"]), (SID, None, "length"))
+        self.env["stub"].seen.clear()
+        self.assertEqual(self.run_main(self.env)[0], 0)
+        self.assertNoCalls()
+
+    def test_the_worst_case_covers_a_retry_on_every_call(self):
+        chars = 300_000
+        one_retry = (2 * (chars / 3 + 2000) * ss.PRICE_IN + 3 * ss.MAX_OUT * ss.PRICE_OUT) / 1e6
+        self.assertGreaterEqual(ss.worst_case_usd(chars), one_retry)
+
+    SIG = "**Signature on file** (JP 2026-10-28): `~/private/signature/jp-signature.png` on familiar (0600)"
+
+    def test_the_rule_text_naming_a_private_path_does_not_skip_a_session(self):
+        for line in ss._load_rule_text():
+            with self.subTest(line=line[:24]):
+                env = self.make_env()
+                self.append(env, rec("user", f"<system-reminder>{line} and in the vault</system-reminder>ok") + "\n")
+                rc, out, _ = self.run_main(env)
+                self.assertEqual(rc, 0)
+                self.assertNotIn("sensitive markers", out)
+                self.assertTrue(any(c[0] == "/mcp" for c in env["stub"].seen))
+
+    def test_a_near_match_of_the_rule_text_still_skips(self):
+        for text in [
+            self.SIG + " and ~/private/notes.md",                                        # one more private path
+            self.SIG.replace("jp-signature.png", "jp-signature.png/../keys"),            # an extra path token
+            self.SIG.replace("signature/jp-signature.png", "signature/keys/jp-signature.png"),
+            self.SIG.replace("(0600)", "(0644)"),                                        # not the literal sentence
+        ]:
+            with self.subTest(text=text[-30:]):
+                env = self.make_env()
+                self.append(env, rec("user", [{"type": "tool_result", "content": text}]) + "\n")
+                rc, out, _ = self.run_main(env)
+                self.assertEqual(rc, 0)
+                self.assertNoCalls(env)
+                self.assertIn("sensitive markers", out)
+
+    def test_an_unreadable_rule_text_file_stops_the_run(self):
+        with mock.patch.object(ss, "RULE_TEXT_FILE", self.env["tmp"] / "missing.txt"):
+            with mock.patch.object(ss._load_rule_text, "__defaults__", (self.env["tmp"] / "missing.txt",)):
+                self.assertEqual(self.run_main(self.env)[0], 5)
+        self.assertNoCalls()
 
     def test_a_transcript_over_the_size_bound_is_left_for_the_batch_path(self):
         rc, out, _ = self.run_main(self.env, "echo 1", "--max-mb", "0.001")
