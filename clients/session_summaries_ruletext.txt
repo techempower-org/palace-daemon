@@ -1,0 +1,8 @@
+# Fleet-rule sentences that NAME a private path without reading it (Sen 2026-12-01 20:1x ruling).
+# clients/session_summaries.py removes each line below, matched whole and literally, before the session-wide
+# sensitive-marker check, and only there. Every other marker hit still skips the session: a private path that
+# is read, a call record, any text beyond these exact strings (a near-match is not on this list).
+# Census 2026-12-01 over 217 sessions skipped as sensitive: 212 hit only these strings.
+# One string per line; lines starting with # are comments. Add a line only with the lead's ruling.
+**Signature on file** (JP 2026-10-28): `~/private/signature/jp-signature.png` on familiar (0600)
+his signature PNG lives at familiar `~/private/signature/jp-signature.png` (0600)

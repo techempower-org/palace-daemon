@@ -47,7 +47,8 @@ MODEL_ALIAS = "claude-sonnet"
 # Registry list price of anthropic/claude-sonnet-5-5 (forge-gateway registry/models.yaml), USD per Mtok. Used only
 # for the pre-call worst case; the booked cost is the gateway's own (x-litellm-response-cost, then its spend log).
 PRICE_IN, PRICE_OUT = 2.00, 10.00
-MAX_OUT = 1500  # summary tokens per call
+MAX_OUT = 3000  # summary tokens per call; 1500 cut 7 of the first 20 (2026-12-01 20:0x). A cut call retries once at 2x.
+LENGTH_STOPS = ("length", "max_tokens")  # finish reasons that mean the model hit max_tokens: never filed
 CHUNK_CHARS = 360_000  # ~120k tokens at 3 chars/token: one call each
 MIN_PROSE_CHARS = 2_000  # shorter sessions carry nothing worth a drawer
 QUIET_SECONDS = 2 * 3600  # a transcript written to in the last 2 h may be a live session
@@ -179,11 +180,19 @@ def _post(url: str, body: dict, headers: dict, timeout: int = 300) -> tuple[dict
         raise Fail(f"{url.split('/')[-1]}: {type(e).__name__}", 3) from None
 
 
-def complete(gw: str, key: str, system: str, user: str) -> dict:
-    """One Claude call through the gateway. Returns text, tokens and the gateway's cost for it."""
+class Truncated(Exception):
+    """A call still hit max_tokens after its one retry at 2x: the summary would be cut, so it is never filed."""
+
+    def __init__(self, usd: float):
+        super().__init__("the summary hit the output cap twice")
+        self.usd = usd
+
+
+def complete(gw: str, key: str, system: str, user: str, max_out: int = MAX_OUT) -> dict:
+    """One Claude call through the gateway. Returns text, tokens, the gateway's cost and the finish reason."""
     data, hdrs = _post(
         f"{gw.rstrip('/')}/v1/chat/completions",
-        {"model": MODEL_ALIAS, "max_tokens": MAX_OUT,
+        {"model": MODEL_ALIAS, "max_tokens": max_out,
          "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]},
         {"authorization": f"Bearer {key}"},
     )
@@ -193,27 +202,48 @@ def complete(gw: str, key: str, system: str, user: str) -> dict:
         cost = float(hdrs.get("x-litellm-response-cost", ""))
     except ValueError:
         cost = (pin * PRICE_IN + pout * PRICE_OUT) / 1e6
-    text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-    return {"text": text.strip(), "in": pin, "out": pout, "usd": cost, "model": data.get("model") or MODEL_ALIAS}
+    choice = (data.get("choices") or [{}])[0]
+    text = (choice.get("message") or {}).get("content") or ""
+    return {"text": text.strip(), "in": pin, "out": pout, "usd": cost, "model": data.get("model") or MODEL_ALIAS,
+            "stop": str(choice.get("finish_reason") or "")}
 
 
 def summarise(gw: str, key: str, prose: str) -> dict:
+    """Summarise in chunks, then merge. A call that stops on max_tokens retries once at 2x; a second cut raises
+    Truncated (Sen 2026-12-01 20:1x: never file a 'length' stop)."""
     chunks = [prose[i:i + CHUNK_CHARS] for i in range(0, len(prose), CHUNK_CHARS)] or [""]
-    calls = []
+    calls: list[dict] = []
+
+    def call(system: str, user: str) -> dict:
+        r = complete(gw, key, system, user)
+        calls.append(r)
+        if r["stop"] in LENGTH_STOPS:
+            r = complete(gw, key, system, user, 2 * MAX_OUT)
+            calls.append(r)
+            if r["stop"] in LENGTH_STOPS:
+                raise Truncated(sum(c["usd"] for c in calls))
+        return r
+
+    parts_done = []
     for i, c in enumerate(chunks):
         part = f" (part {i + 1} of {len(chunks)})" if len(chunks) > 1 else ""
-        calls.append(complete(gw, key, SYSTEM_PROMPT, f"Session transcript{part}:\n<transcript>\n{_as_data(c, 'transcript')}\n</transcript>"))
-    if len(calls) > 1:
-        parts = "\n\n".join(f"### Part {i + 1}\n{_as_data(c['text'], 'parts')}" for i, c in enumerate(calls))
-        calls.append(complete(gw, key, MERGE_PROMPT, f"<parts>\n{parts}\n</parts>"))
-    return {"text": calls[-1]["text"], "in": sum(c["in"] for c in calls), "out": sum(c["out"] for c in calls),
-            "usd": sum(c["usd"] for c in calls), "calls": len(calls), "model": calls[-1]["model"]}
+        parts_done.append(call(SYSTEM_PROMPT, f"Session transcript{part}:\n<transcript>\n{_as_data(c, 'transcript')}\n</transcript>"))
+    final = parts_done[-1]
+    if len(parts_done) > 1:
+        parts = "\n\n".join(f"### Part {i + 1}\n{_as_data(c['text'], 'parts')}" for i, c in enumerate(parts_done))
+        final = call(MERGE_PROMPT, f"<parts>\n{parts}\n</parts>")
+    return {"text": final["text"], "in": sum(c["in"] for c in calls), "out": sum(c["out"] for c in calls),
+            "usd": sum(c["usd"] for c in calls), "calls": len(calls), "model": final["model"]}
 
 
 def worst_case_usd(prose_chars: int) -> float:
+    """Every call retried once at 2x: input sent twice, output up to MAX_OUT + 2*MAX_OUT; the merge's input is
+    its parts, each at most 2*MAX_OUT tokens, plus 2000 tokens of prompt per call."""
     n = max(1, -(-prose_chars // CHUNK_CHARS))
     calls = n + (1 if n > 1 else 0)
-    return (prose_chars / 3 * PRICE_IN + calls * (MAX_OUT * PRICE_OUT + 2000 * PRICE_IN)) / 1e6
+    merge_in = n * 2 * MAX_OUT if n > 1 else 0
+    tokens_in = 2 * (prose_chars / 3 + merge_in + calls * 2000)
+    return (tokens_in * PRICE_IN + calls * 3 * MAX_OUT * PRICE_OUT) / 1e6
 
 
 def drawer_text(sid: str, wing: str, first: str, last: str, turns: int, s: dict, today: str) -> str:
@@ -314,12 +344,29 @@ def _mentions_project(raw: str, wing: str) -> bool:
     return any(re.search(rf"/Projects/{re.escape(n)}(?![A-Za-z0-9_.-])", raw, re.IGNORECASE) for n in names)
 
 
+RULE_TEXT_FILE = Path(__file__).with_name("session_summaries_ruletext.txt")
+
+
+def _load_rule_text(path: Path = RULE_TEXT_FILE) -> tuple[str, ...]:
+    """The allowlisted fleet-rule sentences (one per non-comment line). Unreadable raises: fail closed."""
+    return tuple(line for line in path.read_text(encoding="utf-8").splitlines()
+                 if line.strip() and not line.startswith("#"))
+
+
 def _load_sensitive():
     """The palace's own rule for private text (mempalace.sensitive: ~/private reads, call records, live
-    transcriptions, plus the configured markers). An unreadable marker config raises: fail closed."""
+    transcriptions, plus the configured markers), applied after the allowlisted rule text is removed, whole and
+    literally (a sentence that only names a private path, e.g. CLAUDE.md's signature line). An unreadable marker
+    config or allowlist raises: fail closed."""
     from mempalace.sensitive import configured_markers, is_marked
     extra = configured_markers()
-    return lambda text: is_marked(text, extra)
+    rule_text = _load_rule_text()
+
+    def sensitive(text: str) -> bool:
+        for r in rule_text:
+            text = text.replace(r, " ")
+        return is_marked(text, extra)
+    return sensitive
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -406,7 +453,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"would: {path.stem} wing {wing} {len(prose)} chars worst ${worst:.2f}")
                 n += 1
                 continue
-            s = summarise(a.gateway_url, key, prose)
+            try:
+                s = summarise(a.gateway_url, key, prose)
+            except Truncated as t:
+                # Not filed; ledgered so a later run does not pay for it again (the gateway log has the spend).
+                with ledger.open("a") as fh:
+                    fh.write(json.dumps({"session": path.stem, "wing": wing, "chars": len(prose), "usd": round(t.usd, 6),
+                                         "drawer": None, "skipped": "length",
+                                         "at": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
+                print(f"skip {path.stem} wing {wing}: {t}; not filed (${t.usd:.4f} spent)")
+                continue
             if not s["text"]:
                 raise Fail(f"{path.stem}: the model returned no summary", 3)
             did = file_drawer(a.palace_url, api_key, wing, drawer_text(path.stem, wing, first, last, turns, s, today), str(path), path.stem)
