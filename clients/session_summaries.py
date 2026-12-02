@@ -51,6 +51,7 @@ MAX_OUT = 1500  # summary tokens per call
 CHUNK_CHARS = 360_000  # ~120k tokens at 3 chars/token: one call each
 MIN_PROSE_CHARS = 2_000  # shorter sessions carry nothing worth a drawer
 QUIET_SECONDS = 2 * 3600  # a transcript written to in the last 2 h may be a live session
+MAX_MB = 50.0  # larger transcripts (29 on familiar, up to 1.2 GB) go to the batch path (Sen 2026-12-01 20:0x)
 
 SYSTEM_PROMPT = """You write the archival summary of one Claude Code working session for a private memory palace.
 
@@ -118,19 +119,16 @@ def _text_of(content, role: str) -> str:
     return "\n".join(parts)
 
 
-def session_prose(path: Path, body: str | None = None) -> tuple[str, str, str, int]:
+def session_prose(path: Path, check=None) -> tuple[str, str, str, int]:
     """(prose, first timestamp, last timestamp, turns) of a transcript: user/assistant text only, hook blocks
-    stripped, credential shapes redacted, sidechain and meta records skipped. `body` is the file's text as the
-    privacy checks already read it, so the prose sent is exactly the text they inspected (CodeRabbit on
-    4a66d63: a second read could pick up records appended after the checks)."""
+    stripped, credential shapes redacted, sidechain and meta records skipped. One streamed pass: `check(line,
+    record)` sees EVERY record (tool output included) before it is dropped, and may raise to skip the session, so
+    the prose sent is exactly the text the checks inspected (CodeRabbit on 4a66d63) and only the prose is ever
+    held (Sen 2026-12-01 20:0x). Raises Unparseable on a non-empty line that is not JSON."""
     lines, first, last, turns = [], "", "", 0
-    if body is None:
-        body = path.read_text(errors="replace")
-    for raw in body.split("\n"):
-        try:
-            o = json.loads(raw)
-        except ValueError:
-            continue
+    for raw, o in _records(path):
+        if check is not None:
+            check(raw, o)
         if not isinstance(o, dict) or o.get("type") not in ("user", "assistant"):
             continue
         if o.get("isSidechain") or o.get("isMeta"):
@@ -269,35 +267,44 @@ def candidates(projects: Path, done: set[str], now: float) -> list[Path]:
     return sorted(files, key=lambda p: p.stat().st_size, reverse=True)
 
 
-def _decoded_strings(raw: str) -> str:
-    """Every string value in every JSON record, decoded (escapes such as \\n, \\" and \\u… resolved), so the
-    privacy checks see what the raw bytes only show escaped (commit security review on 2acf004)."""
-    out: list[str] = []
-
-    def walk(v) -> None:
-        if isinstance(v, str):
-            out.append(v)
-        elif isinstance(v, dict):
-            for x in v.values():
-                walk(x)
-        elif isinstance(v, list):
-            for x in v:
-                walk(x)
-
-    # Split on "\n" only, as JSONL is written: splitlines() also splits on  , \x1c and friends, which can sit
-    # inside a string and cut a record in two (commit security review on 0047d78).
-    for line in raw.split("\n"):
-        if not line.strip():
-            continue
-        try:
-            walk(json.loads(line))
-        except ValueError:
-            raise Unparseable from None
-    return "\n".join(out)
-
-
 class Unparseable(Exception):
     """A non-empty transcript line that is not JSON: the privacy checks cannot see it whole, so skip the session."""
+
+
+class Private(Exception):
+    """A record the palace keeps private, or one that works in a skipped wing: skip the whole session."""
+
+
+def _strings_of(v, out: list[str]) -> list[str]:
+    """Every string value in one JSON record, decoded (escapes such as \\n, \\" and \\u… resolved), so the privacy
+    checks see what the raw line only shows escaped (commit security review on 2acf004)."""
+    if isinstance(v, str):
+        out.append(v)
+    elif isinstance(v, dict):
+        for x in v.values():
+            _strings_of(x, out)
+    elif isinstance(v, list):
+        for x in v:
+            _strings_of(x, out)
+    return out
+
+
+def _records(path: Path):
+    """(raw line, record) for every non-empty line of a transcript, streamed: one line in memory at a time, never
+    the whole file (a 1.2 GB transcript held whole, three ways, took ~7-9 GB on familiar, 2026-12-01 19:5x).
+    Binary lines split on b"\\n" only, as JSONL is written: str.splitlines() would also split on U+2028, \\x1c and
+    friends, which can sit inside a string and cut a record in two (commit security review on 0047d78). A
+    non-empty line that is not JSON raises Unparseable: the checks cannot see it whole."""
+    with path.open("rb") as fh:
+        for b in fh:
+            line = b.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                o = json.loads(line)
+            except ValueError:
+                raise Unparseable from None
+            yield line, o
 
 
 def _mentions_project(raw: str, wing: str) -> bool:
@@ -328,10 +335,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="list what would run and its worst case; no calls")
     ap.add_argument("--include-wing", action="append", default=[], help=f"lift a default skip ({', '.join(DEFAULT_SKIP_WINGS)})")
     ap.add_argument("--session", action="append", default=[], help="only these session ids (a canary); every other rule still applies")
+    ap.add_argument("--max-mb", type=float, default=MAX_MB, help=f"skip transcripts larger than this (default {MAX_MB:g})")
     a = ap.parse_args(argv)
     # A finite, positive cap only: nan passes `<= 0` and then `spent + worst >= nan` is never true, so the stop
-    # would never fire (CodeRabbit on 4a66d63).
-    if not (a.gateway_url and a.key_file and a.spend_cmd) or not math.isfinite(a.daily_cap) or a.daily_cap <= 0:
+    # would never fire (CodeRabbit on 4a66d63). The same for the size bound.
+    if (not (a.gateway_url and a.key_file and a.spend_cmd) or not math.isfinite(a.daily_cap) or a.daily_cap <= 0
+            or not math.isfinite(a.max_mb) or a.max_mb <= 0):
         ap.print_usage(sys.stderr)
         return 22
     state = Path(a.state_dir)
@@ -351,7 +360,14 @@ def main(argv: list[str] | None = None) -> int:
         key = Path(a.key_file).read_text().strip()
         api_key = os.environ.get("PALACE_API_KEY", "")
         n = 0
-        for path in candidates(Path(a.projects), done, time.time()):
+        found = candidates(Path(a.projects), done, time.time())
+        # A size bound (Sen 2026-12-01 20:0x): transcripts over it go to the batch path, never this live runner.
+        limit = int(a.max_mb * 1024 * 1024)
+        big = [p for p in found if p.stat().st_size > limit]
+        if big:
+            print(f"left for the batch path: {len(big)} transcripts over {a.max_mb:g} MB "
+                  f"(largest {big[0].stat().st_size / 1048576:.0f} MB)")
+        for path in (p for p in found if p.stat().st_size <= limit):
             if a.session and path.stem not in a.session:
                 continue
             if a.max_sessions and n >= a.max_sessions:
@@ -359,25 +375,25 @@ def main(argv: list[str] | None = None) -> int:
             wing = launch_wing(str(path)) or "unknown"
             if wing == "unknown" or wing in skip_wings:
                 continue  # an unresolvable wing fails closed
-            # The privacy checks read the WHOLE raw file (every record: tool inputs and results, hook blocks,
-            # sidechains, unparsed lines), never the stripped prose, so nothing the palace would keep private
-            # can slip past a parser difference (commit security review on 88e0944).
-            body = path.read_text(errors="replace")  # read once: the checks and the prose see the same text
+            # The privacy checks read EVERY raw record (tool inputs and results, hook blocks, sidechains), raw and
+            # decoded, never the stripped prose, so nothing the palace would keep private can slip past a parser
+            # difference (commit security review on 88e0944); one record at a time, in the same pass as the prose.
+            def check(line: str, o) -> None:
+                text = line + "\n" + "\n".join(_strings_of(o, []))  # escaped text too: a marker inside a string
+                if sensitive(text):
+                    raise Private("holds text the palace keeps private (sensitive markers)")
+                touched = next((w for w in skip_wings if _mentions_project(text, w)), None)
+                if touched:
+                    raise Private(f"works in the skipped wing {touched}")
+
             try:
-                raw = body + "\n" + _decoded_strings(body)  # escaped text too: a marker or path inside a JSON string
+                prose, first, last, turns = session_prose(path, check)
             except Unparseable:
                 print(f"skip {path.stem} wing {wing}: a line is not JSON; the privacy checks cannot read it whole")
                 continue
-            if sensitive(raw):
-                print(f"skip {path.stem} wing {wing}: holds text the palace keeps private (sensitive markers)")
+            except Private as e:
+                print(f"skip {path.stem} wing {wing}: {e}")
                 continue
-            touched = next((w for w in skip_wings if _mentions_project(raw, w)), None)
-            if touched:
-                print(f"skip {path.stem} wing {wing}: works in the skipped wing {touched}")
-                continue
-            del raw
-            prose, first, last, turns = session_prose(path, body)
-            del body
             if len(prose) < MIN_PROSE_CHARS:
                 continue
             worst = worst_case_usd(len(prose))

@@ -216,7 +216,11 @@ class TestPureFunctions(Case):
         sep = " "
         rec_ = json.dumps({"type": "user", "message": {"content": f"a{sep}/home/jp/Projects/money/x"}}, ensure_ascii=False)
         self.assertIn(sep, rec_)
-        self.assertIn("/Projects/money/x", ss._decoded_strings(rec_))
+        p = self.tmpdir() / "sep.jsonl"
+        p.write_text(rec_ + "\n", encoding="utf-8")
+        got = list(ss._records(p))
+        self.assertEqual(len(got), 1)
+        self.assertIn("/Projects/money/x", "\n".join(ss._strings_of(got[0][1], [])))
 
 
 class TestRunner(Case):
@@ -289,22 +293,58 @@ class TestRunner(Case):
                 self.assertEqual(self.run_main(self.env, "echo 1", "--daily-cap", cap)[0], 22)
         self.assertNoCalls()
 
-    def test_a_record_appended_after_the_checks_is_never_sent(self):
-        # A session writes again between the privacy checks and the prose: only the text the checks read is sent.
+    def test_a_private_record_appended_mid_pass_is_still_checked(self):
+        # A session writes again while the runner reads it: the checks and the prose are one pass, so the new
+        # record is checked before any of its text could be sent.
         p = next(self.env["projects"].glob("*/*.jsonl"))
-        real = ss._decoded_strings
+        real, appended = ss._strings_of, []
 
-        def checks_then_append(raw):
-            out = real(raw)
-            with p.open("a") as fh:
-                fh.write(rec("user", "LATE-RECORD-TEXT written after the checks") + "\n")
-            os.utime(p, (OLD, OLD))
-            return out
+        def append_once(v, out):
+            if not appended:
+                appended.append(1)
+                with p.open("a") as fh:
+                    fh.write(rec("user", [{"type": "tool_result", "content": "cat /home/jp/private/notes.md"}]) + "\n")
+                os.utime(p, (OLD, OLD))
+            return real(v, out)
 
-        with mock.patch.object(ss, "_decoded_strings", checks_then_append):
-            self.assertEqual(self.run_main(self.env)[0], 0)
-        self.assertTrue(any(c[0].endswith("/chat/completions") for c in self.env["stub"].seen))
-        self.assertNotIn("LATE-RECORD-TEXT", json.dumps([c[2] for c in self.env["stub"].seen]))
+        with mock.patch.object(ss, "_strings_of", append_once):
+            rc, out, _ = self.run_main(self.env)
+        self.assertEqual(rc, 0)
+        self.assertNoCalls()
+        self.assertIn("sensitive markers", out)
+
+    def test_a_transcript_over_the_size_bound_is_left_for_the_batch_path(self):
+        rc, out, _ = self.run_main(self.env, "echo 1", "--max-mb", "0.001")
+        self.assertEqual(rc, 0)
+        self.assertNoCalls()
+        self.assertIn("left for the batch path: 1 transcripts over 0.001 MB", out)
+        for bad in ("0", "nan", "inf"):
+            with self.subTest(max_mb=bad):
+                self.assertEqual(self.run_main(self.env, "echo 1", "--max-mb", bad)[0], 22)
+
+    def test_the_pass_holds_one_line_and_the_prose_never_the_file(self):
+        # ~24 MB of tool output plus a little prose: the peak must stay near one line, far below the file size
+        # (2026-12-01: a 1.2 GB transcript held whole took ~7-9 GB on familiar).
+        import tracemalloc
+        p = self.tmpdir() / "big.jsonl"
+        blob = "tool output line " * 12_000  # ~200 KB per tool result
+        with p.open("w") as fh:
+            fh.write(rec("user", "Please look at the logs. " * 100) + "\n")
+            for _ in range(120):
+                fh.write(rec("user", [{"type": "tool_result", "content": blob}]) + "\n")
+            fh.write(rec("assistant", [{"type": "text", "text": "Found it."}]) + "\n")
+        size = p.stat().st_size
+        self.assertGreater(size, 20 * 1024 * 1024)
+        seen = []
+        tracemalloc.start()
+        try:
+            prose, *_ = ss.session_prose(p, lambda line, o: seen.append(len(line)))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(seen), 122)  # the check saw every record, tool output included
+        self.assertIn("Found it.", prose)
+        self.assertLess(peak, 4 * 1024 * 1024, f"peak {peak} bytes for a {size}-byte transcript")
 
     def test_a_key_inside_a_transcript_never_reaches_the_gateway(self):
         leaked = "sk-ant-api03-" + "Z" * 40
