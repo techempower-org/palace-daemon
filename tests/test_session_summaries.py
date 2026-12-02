@@ -260,3 +260,43 @@ def test_unreadable_sensitive_markers_stop_the_run(env, monkeypatch):
     monkeypatch.setattr(ss, "_load_sensitive", boom)
     assert run(env) == 5
     assert env["stub"].seen == []
+
+
+@pytest.mark.parametrize(("text", "kept"), [
+    ("FORGE_FOUNDRY_KEY=abcdefgh12345678", "FORGE_FOUNDRY_KEY=[REDACTED]"),
+    ('"db_password": "abcdefgh12345678"', '"db_password": [REDACTED]'),
+    ("Authorization: Bearer abc.def-ghi_jkl012", "Bearer [REDACTED]"),
+    ("token eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl here", "[REDACTED]"),
+])
+def test_redact_covers_env_assignments_headers_and_jwts(text, kept):
+    out = ss.redact(text)
+    assert kept in out and "abcdefgh12345678" not in out and "eyJzdWIiOiIx" not in out
+
+
+def test_private_text_in_a_tool_result_skips_the_session(env, capsys):
+    # The prose has no marker: only a tool result read ~/private. The raw-file check must still catch it.
+    p = next(env["projects"].glob("*/*.jsonl"))
+    with p.open("a") as fh:
+        fh.write(rec("user", [{"type": "tool_result", "content": "cat /home/jp/private/notes.md: secret plans"}]) + "\n")
+    import os
+    os.utime(p, (1_000_000_000, 1_000_000_000))
+    assert run(env) == 0
+    assert env["stub"].seen == []
+    assert "sensitive markers" in capsys.readouterr().out
+
+
+def test_a_session_that_works_in_a_skipped_wing_is_skipped(env, capsys):
+    p = next(env["projects"].glob("*/*.jsonl"))
+    with p.open("a") as fh:
+        fh.write(json.dumps({"type": "user", "cwd": "/home/jp/Projects/money/scratch", "message": {"content": "x"}}) + "\n")
+    import os
+    os.utime(p, (1_000_000_000, 1_000_000_000))
+    assert run(env) == 0
+    assert env["stub"].seen == []
+    assert "skipped wing money" in capsys.readouterr().out
+
+
+def test_an_unresolvable_wing_is_skipped(env, monkeypatch):
+    monkeypatch.setattr(ss, "_load_launch_wing", lambda: (lambda path: ""))
+    assert run(env) == 0
+    assert env["stub"].seen == []

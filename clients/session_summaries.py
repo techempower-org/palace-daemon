@@ -85,7 +85,12 @@ _REDACTIONS = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
     re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
-    re.compile(r"(?i)\b(bearer|api[-_ ]?key|password|passwd|secret|token)(\s*[:=]\s*)['\"]?[^\s'\"]{8,}"),
+    # A labelled value, the label kept: FORGE_FOUNDRY_KEY=…, api-key: …, "password": "…", db_token=… (any name
+    # holding key/token/secret/password/passwd/credential, prefixes and suffixes included).
+    re.compile(r"(?i)([A-Za-z0-9_-]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]*['\"]?)"
+               r"(\s*[:=]\s*)['\"]?[^\s'\"]{8,}"),
+    re.compile(r"(?i)(bearer|basic)(\s+)[A-Za-z0-9._~+/-]{8,}=*"),  # Authorization header values
+    re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"),  # JWTs
     re.compile(r"\b[A-Fa-f0-9]{40,}\b"),
     re.compile(r"\b[A-Za-z0-9+/]{48,}={0,2}"),
 )
@@ -258,6 +263,13 @@ def candidates(projects: Path, done: set[str], now: float) -> list[Path]:
     return sorted(files, key=lambda p: p.stat().st_size, reverse=True)
 
 
+def _mentions_project(raw: str, wing: str) -> bool:
+    """Does the raw transcript touch the project behind a skipped wing (a cwd, a path, a tool input)? Matches
+    /Projects/<name> for the wing's name with '_' or '-' as written, followed by a path or string end."""
+    names = {wing, wing.replace("_", "-"), wing.replace("_", ".")}
+    return any(re.search(rf"/Projects/{re.escape(n)}(?:[/\"'\s]|$)", raw) for n in names)
+
+
 def _load_sensitive():
     """The palace's own rule for private text (mempalace.sensitive: ~/private reads, call records, live
     transcriptions, plus the configured markers). An unreadable marker config raises: fail closed."""
@@ -302,12 +314,23 @@ def main(argv: list[str] | None = None) -> int:
         for path in candidates(Path(a.projects), done, time.time()):
             if a.max_sessions and n >= a.max_sessions:
                 break
-            prose, first, last, turns = session_prose(path)
             wing = launch_wing(str(path)) or "unknown"
-            if len(prose) < MIN_PROSE_CHARS or wing in skip_wings:
-                continue
-            if sensitive(prose):
+            if wing == "unknown" or wing in skip_wings:
+                continue  # an unresolvable wing fails closed
+            # The privacy checks read the WHOLE raw file (every record: tool inputs and results, hook blocks,
+            # sidechains, unparsed lines), never the stripped prose, so nothing the palace would keep private
+            # can slip past a parser difference (commit security review on 88e0944).
+            raw = path.read_text(errors="replace")
+            if sensitive(raw):
                 print(f"skip {path.stem} wing {wing}: holds text the palace keeps private (sensitive markers)")
+                continue
+            touched = next((w for w in skip_wings if _mentions_project(raw, w)), None)
+            if touched:
+                print(f"skip {path.stem} wing {wing}: works in the skipped wing {touched}")
+                continue
+            del raw
+            prose, first, last, turns = session_prose(path)
+            if len(prose) < MIN_PROSE_CHARS:
                 continue
             worst = worst_case_usd(len(prose))
             spent = spend_today(a.spend_cmd)
