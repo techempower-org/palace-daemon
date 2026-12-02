@@ -37,7 +37,7 @@ def rec(type_, content, **kw):
 def write_session(path: Path, extra_user: str = "") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
-        rec("user", "Please fix the gateway probe. " + extra_user + "the probe and the key " * 150, ts="2026-11-30T10:00:00Z"),
+        rec("user", "Please fix the gateway probe. " + extra_user + "the probe and the key " * 400, ts="2026-11-30T10:00:00Z"),
         rec("assistant", [{"type": "thinking", "thinking": "SECRET-THOUGHT"},
                           {"type": "text", "text": "I will look at the probe."},
                           {"type": "tool_use", "name": "Bash", "input": {"command": "TOOL-CALL-TEXT"}}]),
@@ -357,6 +357,22 @@ class TestRunner(Case):
         led = {r["session"]: r for r in map(json.loads, (self.env["state"] / "done.jsonl").read_text().splitlines())}
         self.assertEqual((led[SID]["drawer"], led[SID]["skipped"], led[SID]["stop"]), (None, "empty", "stop"))
         self.assertEqual(sum(c[0] == "/mcp" for c in self.env["stub"].seen), 1)
+
+    def test_a_session_shorter_than_the_minimum_is_ledgered_short_and_never_sent(self):
+        self.assertGreaterEqual(ss.MIN_PROSE_CHARS, 8000)
+        for p in self.env["projects"].glob("*/*.jsonl"):
+            p.write_text(rec("user", "short session " * 400) + "\n" + rec("assistant", [{"type": "text", "text": "ok"}]) + "\n")
+            os.utime(p, (OLD, OLD))
+        rc, out, _ = self.run_main(self.env, "echo 1", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn(f"skip {SID} wing", out)
+        self.assertFalse((self.env["state"] / "done.jsonl").exists())  # a dry run never writes the ledger
+        rc, out, _ = self.run_main(self.env)
+        self.assertEqual(rc, 0)
+        self.assertNoCalls()
+        self.assertIn("short (", out)
+        led = [json.loads(x) for x in (self.env["state"] / "done.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["session"], r["skipped"], r["drawer"]) for r in led], [(SID, "short", None)])
 
     def test_the_worst_case_covers_a_retry_on_every_call(self):
         chars = 300_000
