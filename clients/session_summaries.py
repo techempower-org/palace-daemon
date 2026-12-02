@@ -278,12 +278,20 @@ def _decoded_strings(raw: str) -> str:
             for x in v:
                 walk(x)
 
-    for line in raw.splitlines():
+    # Split on "\n" only, as JSONL is written: splitlines() also splits on  , \x1c and friends, which can sit
+    # inside a string and cut a record in two (commit security review on 0047d78).
+    for line in raw.split("\n"):
+        if not line.strip():
+            continue
         try:
             walk(json.loads(line))
         except ValueError:
-            continue
+            raise Unparseable from None
     return "\n".join(out)
+
+
+class Unparseable(Exception):
+    """A non-empty transcript line that is not JSON: the privacy checks cannot see it whole, so skip the session."""
 
 
 def _mentions_project(raw: str, wing: str) -> bool:
@@ -347,7 +355,11 @@ def main(argv: list[str] | None = None) -> int:
             # sidechains, unparsed lines), never the stripped prose, so nothing the palace would keep private
             # can slip past a parser difference (commit security review on 88e0944).
             raw = path.read_text(errors="replace")
-            raw = raw + "\n" + _decoded_strings(raw)  # escaped text too: a marker or path inside a JSON string
+            try:
+                raw = raw + "\n" + _decoded_strings(raw)  # escaped text too: a marker or path inside a JSON string
+            except Unparseable:
+                print(f"skip {path.stem} wing {wing}: a line is not JSON; the privacy checks cannot read it whole")
+                continue
             if sensitive(raw):
                 print(f"skip {path.stem} wing {wing}: holds text the palace keeps private (sensitive markers)")
                 continue
