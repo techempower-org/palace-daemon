@@ -55,6 +55,7 @@ class Stub:
 
     def __init__(self, gw_status=200):
         self.seen, self.gw_status, self.stops = [], gw_status, []  # stops: finish reasons to return, in order
+        self.texts = []  # summary texts to return, in order (default: a short real one)
         stub = self
 
         class H(BaseHTTPRequestHandler):
@@ -71,7 +72,7 @@ class Stub:
                         self.wfile.write(b'{"error":"QUOTED-REQUEST"}')
                         return
                     out = {"model": "anthropic/claude-sonnet-5-5", "usage": {"prompt_tokens": 1200, "completion_tokens": 300},
-                           "choices": [{"message": {"content": "## Goal\nFixed the probe."},
+                           "choices": [{"message": {"content": stub.texts.pop(0) if stub.texts else "## Goal\nFixed the probe."},
                                         "finish_reason": stub.stops.pop(0) if stub.stops else "stop"}]}
                     hdr = {"x-litellm-response-cost": "0.0054"}
                 else:
@@ -339,6 +340,23 @@ class TestRunner(Case):
         self.env["stub"].seen.clear()
         self.assertEqual(self.run_main(self.env)[0], 0)
         self.assertNoCalls()
+
+    def test_an_empty_summary_skips_that_session_and_the_run_goes_on(self):
+        # Two sessions: the larger answers empty, the smaller still gets its drawer.
+        p = next(self.env["projects"].glob("*/*.jsonl"))
+        big = write_session(p, extra_user="a longer session " * 300)
+        os.utime(big, (OLD, OLD))
+        small = write_session(p.with_name("11111111-2222-3333-4444-555555555555.jsonl"))
+        os.utime(small, (OLD, OLD))
+        self.env["stub"].texts = [""]
+        rc, out, _ = self.run_main(self.env)
+        self.assertEqual(rc, 0)
+        self.assertIn(f"skip {SID} wing", out)
+        self.assertIn("the model returned no summary (finish stop)", out)
+        self.assertIn("ok 11111111-2222-3333-4444-555555555555", out)
+        led = {r["session"]: r for r in map(json.loads, (self.env["state"] / "done.jsonl").read_text().splitlines())}
+        self.assertEqual((led[SID]["drawer"], led[SID]["skipped"], led[SID]["stop"]), (None, "empty", "stop"))
+        self.assertEqual(sum(c[0] == "/mcp" for c in self.env["stub"].seen), 1)
 
     def test_the_worst_case_covers_a_retry_on_every_call(self):
         chars = 300_000
