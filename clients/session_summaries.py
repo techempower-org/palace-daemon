@@ -233,7 +233,7 @@ def summarise(gw: str, key: str, prose: str) -> dict:
         parts = "\n\n".join(f"### Part {i + 1}\n{_as_data(c['text'], 'parts')}" for i, c in enumerate(parts_done))
         final = call(MERGE_PROMPT, f"<parts>\n{parts}\n</parts>")
     return {"text": final["text"], "in": sum(c["in"] for c in calls), "out": sum(c["out"] for c in calls),
-            "usd": sum(c["usd"] for c in calls), "calls": len(calls), "model": final["model"]}
+            "usd": sum(c["usd"] for c in calls), "calls": len(calls), "model": final["model"], "stop": final["stop"]}
 
 
 def worst_case_usd(prose_chars: int) -> float:
@@ -464,7 +464,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"skip {path.stem} wing {wing}: {t}; not filed (${t.usd:.4f} spent)")
                 continue
             if not s["text"]:
-                raise Fail(f"{path.stem}: the model returned no summary", 3)
+                # One empty answer is that session's, not the run's (2026-12-01 20:27: dc8d7bf6, 0 completion
+                # tokens, gateway status success, stopped the whole run). Ledgered so no later run pays again.
+                with ledger.open("a") as fh:
+                    fh.write(json.dumps({"session": path.stem, "wing": wing, "chars": len(prose), "usd": round(s["usd"], 6),
+                                         "drawer": None, "skipped": "empty", "stop": s["stop"],
+                                         "at": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
+                print(f"skip {path.stem} wing {wing}: the model returned no summary (finish {s['stop'] or '?'}); "
+                      f"not filed (${s['usd']:.4f} spent)")
+                continue
             did = file_drawer(a.palace_url, api_key, wing, drawer_text(path.stem, wing, first, last, turns, s, today), str(path), path.stem)
             rec = {"session": path.stem, "wing": wing, "chars": len(prose), "in": s["in"], "out": s["out"],
                    "usd": round(s["usd"], 6), "drawer": did, "at": dt.datetime.now().isoformat(timespec="seconds")}
