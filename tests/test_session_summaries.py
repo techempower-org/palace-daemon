@@ -262,15 +262,18 @@ def test_unreadable_sensitive_markers_stop_the_run(env, monkeypatch):
     assert env["stub"].seen == []
 
 
+FAKE = "abcd" + "efgh" + "1234" + "5678"  # built: a made-up value, no key-shaped literal in the source
+
+
 @pytest.mark.parametrize(("text", "kept"), [
-    ("FORGE_FOUNDRY_KEY=abcdefgh12345678", "FORGE_FOUNDRY_KEY=[REDACTED]"),
-    ('"db_password": "abcdefgh12345678"', '"db_password": [REDACTED]'),
+    ("FORGE_FOUNDRY_KEY=" + FAKE, "FORGE_FOUNDRY_KEY=[REDACTED]"),
+    ('"db_password": "' + FAKE + '"', '"db_password": [REDACTED]'),
     ("Authorization: Bearer abc.def-ghi_jkl012", "Bearer [REDACTED]"),
     ("token eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl here", "[REDACTED]"),
 ])
 def test_redact_covers_env_assignments_headers_and_jwts(text, kept):
     out = ss.redact(text)
-    assert kept in out and "abcdefgh12345678" not in out and "eyJzdWIiOiIx" not in out
+    assert kept in out and FAKE not in out and "eyJzdWIiOiIx" not in out
 
 
 def test_private_text_in_a_tool_result_skips_the_session(env, capsys):
