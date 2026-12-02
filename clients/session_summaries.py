@@ -50,7 +50,9 @@ PRICE_IN, PRICE_OUT = 2.00, 10.00
 MAX_OUT = 3000  # summary tokens per call; 1500 cut 7 of the first 20 (2026-12-01 20:0x). A cut call retries once at 2x.
 LENGTH_STOPS = ("length", "max_tokens")  # finish reasons that mean the model hit max_tokens: never filed
 CHUNK_CHARS = 360_000  # ~120k tokens at 3 chars/token: one call each
-MIN_PROSE_CHARS = 2_000  # shorter sessions carry nothing worth a drawer
+# Shorter sessions are ledgered skipped=short, never summarised: at 2000 a ~700-token session got a 1000-1350-token
+# summary, longer than its source (Sen 2026-12-01 20:4x: waste of the credit and noise in the palace).
+MIN_PROSE_CHARS = 8_000
 QUIET_SECONDS = 2 * 3600  # a transcript written to in the last 2 h may be a live session
 MAX_MB = 50.0  # larger transcripts (29 on familiar, up to 1.2 GB) go to the batch path (Sen 2026-12-01 20:0x)
 
@@ -442,6 +444,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"skip {path.stem} wing {wing}: {e}")
                 continue
             if len(prose) < MIN_PROSE_CHARS:
+                print(f"skip {path.stem} wing {wing}: short ({len(prose)} prose chars < {MIN_PROSE_CHARS})")
+                if not a.dry_run:  # ledgered so it can be revisited by a cheaper pass, never re-read by this one
+                    with ledger.open("a") as fh:
+                        fh.write(json.dumps({"session": path.stem, "wing": wing, "chars": len(prose), "usd": 0.0,
+                                             "drawer": None, "skipped": "short",
+                                             "at": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
                 continue
             worst = worst_case_usd(len(prose))
             spent = spend_today(a.spend_cmd)
