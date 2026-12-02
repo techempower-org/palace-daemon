@@ -303,3 +303,43 @@ def test_an_unresolvable_wing_is_skipped(env, monkeypatch):
     monkeypatch.setattr(ss, "_load_launch_wing", lambda: (lambda path: ""))
     assert run(env) == 0
     assert env["stub"].seen == []
+
+
+def test_session_limits_the_run_to_the_named_ids(env):
+    assert run(env, "echo 1", "--session", "00000000-0000-0000-0000-000000000000") == 0
+    assert env["stub"].seen == []
+    assert run(env, "echo 1", "--session", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee") == 0
+    assert any(c[0] == "/mcp" for c in env["stub"].seen)
+
+
+@pytest.mark.parametrize("payload", [
+    "cd /home/jp/Projects/money\nls",          # escaped newline right after the name in the raw JSON
+    'see "/home/jp/Projects/MONEY"',          # case
+    "path /home/jp/Projects/money\\tx",        # a backslash right after the name
+])
+def test_a_skipped_wing_hidden_behind_json_escapes_is_still_found(env, capsys, payload):
+    p = next(env["projects"].glob("*/*.jsonl"))
+    with p.open("a") as fh:
+        fh.write(rec("user", [{"type": "tool_result", "content": payload}]) + "\n")
+    import os
+    os.utime(p, (1_000_000_000, 1_000_000_000))
+    assert run(env) == 0
+    assert env["stub"].seen == []
+    assert "skipped wing money" in capsys.readouterr().out
+
+
+def test_a_private_marker_with_escapes_in_the_raw_json_is_found(env, capsys):
+    # The marker as decoded text; in the raw line JSON writes it with escaped quotes.
+    p = next(env["projects"].glob("*/*.jsonl"))
+    with p.open("a") as fh:
+        fh.write(rec("user", [{"type": "tool_result", "content": '{"t": 1.5, "text": "hello"}'}]) + "\n")
+    import os
+    os.utime(p, (1_000_000_000, 1_000_000_000))
+    assert run(env) == 0
+    assert env["stub"].seen == []
+    assert "sensitive markers" in capsys.readouterr().out
+
+
+def test_a_longer_project_name_is_not_a_skipped_wing():
+    assert not ss._mentions_project("/home/jp/Projects/moneybags/x", "money")
+    assert ss._mentions_project("/home/jp/Projects/money", "money")

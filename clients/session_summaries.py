@@ -263,11 +263,34 @@ def candidates(projects: Path, done: set[str], now: float) -> list[Path]:
     return sorted(files, key=lambda p: p.stat().st_size, reverse=True)
 
 
+def _decoded_strings(raw: str) -> str:
+    """Every string value in every JSON record, decoded (escapes such as \\n, \\" and \\u… resolved), so the
+    privacy checks see what the raw bytes only show escaped (commit security review on 2acf004)."""
+    out: list[str] = []
+
+    def walk(v) -> None:
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    for line in raw.splitlines():
+        try:
+            walk(json.loads(line))
+        except ValueError:
+            continue
+    return "\n".join(out)
+
+
 def _mentions_project(raw: str, wing: str) -> bool:
     """Does the raw transcript touch the project behind a skipped wing (a cwd, a path, a tool input)? Matches
     /Projects/<name> for the wing's name with '_' or '-' as written, followed by a path or string end."""
     names = {wing, wing.replace("_", "-"), wing.replace("_", ".")}
-    return any(re.search(rf"/Projects/{re.escape(n)}(?:[/\"'\s]|$)", raw) for n in names)
+    return any(re.search(rf"/Projects/{re.escape(n)}(?![A-Za-z0-9_.-])", raw, re.IGNORECASE) for n in names)
 
 
 def _load_sensitive():
@@ -290,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state-dir", default=str(Path.home() / ".local" / "state" / "palace-summaries"))
     ap.add_argument("--dry-run", action="store_true", help="list what would run and its worst case; no calls")
     ap.add_argument("--include-wing", action="append", default=[], help=f"lift a default skip ({', '.join(DEFAULT_SKIP_WINGS)})")
+    ap.add_argument("--session", action="append", default=[], help="only these session ids (a canary); every other rule still applies")
     a = ap.parse_args(argv)
     if not (a.gateway_url and a.key_file and a.spend_cmd) or a.daily_cap <= 0:
         ap.print_usage(sys.stderr)
@@ -312,6 +336,8 @@ def main(argv: list[str] | None = None) -> int:
         api_key = os.environ.get("PALACE_API_KEY", "")
         n = 0
         for path in candidates(Path(a.projects), done, time.time()):
+            if a.session and path.stem not in a.session:
+                continue
             if a.max_sessions and n >= a.max_sessions:
                 break
             wing = launch_wing(str(path)) or "unknown"
@@ -321,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
             # sidechains, unparsed lines), never the stripped prose, so nothing the palace would keep private
             # can slip past a parser difference (commit security review on 88e0944).
             raw = path.read_text(errors="replace")
+            raw = raw + "\n" + _decoded_strings(raw)  # escaped text too: a marker or path inside a JSON string
             if sensitive(raw):
                 print(f"skip {path.stem} wing {wing}: holds text the palace keeps private (sensitive markers)")
                 continue
