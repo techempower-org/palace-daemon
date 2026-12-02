@@ -30,6 +30,7 @@ import argparse
 import datetime as dt
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -87,8 +88,10 @@ _REDACTIONS = (
     re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
     # A labelled value, the label kept: FORGE_FOUNDRY_KEY=…, api-key: …, "password": "…", db_token=… (any name
     # holding key/token/secret/password/passwd/credential, prefixes and suffixes included).
-    re.compile(r"(?i)([A-Za-z0-9_-]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]*['\"]?)"
-               r"(\s*[:=]\s*)['\"]?[^\s'\"]{8,}"),
+    # A quoted value is taken whole (a passphrase with spaces); an unquoted one runs to whitespace. The suffix
+    # takes '-' too (api-key-production=…) (CodeRabbit on 4a66d63).
+    re.compile(r"(?i)([A-Za-z0-9_-]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_-]*['\"]?)"
+               r"(\s*[:=]\s*)(?:\"[^\"\n]{4,}\"|'[^'\n]{4,}'|[^\s'\"]{8,})"),
     re.compile(r"(?i)(bearer|basic)(\s+)[A-Za-z0-9._~+/-]{8,}=*"),  # Authorization header values
     re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"),  # JWTs
     re.compile(r"\b[A-Fa-f0-9]{40,}\b"),
@@ -115,29 +118,32 @@ def _text_of(content, role: str) -> str:
     return "\n".join(parts)
 
 
-def session_prose(path: Path) -> tuple[str, str, str, int]:
+def session_prose(path: Path, body: str | None = None) -> tuple[str, str, str, int]:
     """(prose, first timestamp, last timestamp, turns) of a transcript: user/assistant text only, hook blocks
-    stripped, credential shapes redacted, sidechain and meta records skipped."""
+    stripped, credential shapes redacted, sidechain and meta records skipped. `body` is the file's text as the
+    privacy checks already read it, so the prose sent is exactly the text they inspected (CodeRabbit on
+    4a66d63: a second read could pick up records appended after the checks)."""
     lines, first, last, turns = [], "", "", 0
-    with path.open(errors="replace") as fh:
-        for raw in fh:
-            try:
-                o = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(o, dict) or o.get("type") not in ("user", "assistant"):
-                continue
-            if o.get("isSidechain") or o.get("isMeta"):
-                continue
-            msg = o.get("message") or {}
-            text = _HOOK_BLOCK.sub("", _text_of(msg.get("content"), o["type"])).strip()
-            if not text:
-                continue
-            ts = str(o.get("timestamp") or "")
-            first = first or ts
-            last = ts or last
-            turns += 1
-            lines.append(f"[{o['type']}] {text}")
+    if body is None:
+        body = path.read_text(errors="replace")
+    for raw in body.split("\n"):
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(o, dict) or o.get("type") not in ("user", "assistant"):
+            continue
+        if o.get("isSidechain") or o.get("isMeta"):
+            continue
+        msg = o.get("message") or {}
+        text = _HOOK_BLOCK.sub("", _text_of(msg.get("content"), o["type"])).strip()
+        if not text:
+            continue
+        ts = str(o.get("timestamp") or "")
+        first = first or ts
+        last = ts or last
+        turns += 1
+        lines.append(f"[{o['type']}] {text}")
     return redact("\n\n".join(lines)), first, last, turns
 
 
@@ -323,7 +329,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--include-wing", action="append", default=[], help=f"lift a default skip ({', '.join(DEFAULT_SKIP_WINGS)})")
     ap.add_argument("--session", action="append", default=[], help="only these session ids (a canary); every other rule still applies")
     a = ap.parse_args(argv)
-    if not (a.gateway_url and a.key_file and a.spend_cmd) or a.daily_cap <= 0:
+    # A finite, positive cap only: nan passes `<= 0` and then `spent + worst >= nan` is never true, so the stop
+    # would never fire (CodeRabbit on 4a66d63).
+    if not (a.gateway_url and a.key_file and a.spend_cmd) or not math.isfinite(a.daily_cap) or a.daily_cap <= 0:
         ap.print_usage(sys.stderr)
         return 22
     state = Path(a.state_dir)
@@ -354,9 +362,9 @@ def main(argv: list[str] | None = None) -> int:
             # The privacy checks read the WHOLE raw file (every record: tool inputs and results, hook blocks,
             # sidechains, unparsed lines), never the stripped prose, so nothing the palace would keep private
             # can slip past a parser difference (commit security review on 88e0944).
-            raw = path.read_text(errors="replace")
+            body = path.read_text(errors="replace")  # read once: the checks and the prose see the same text
             try:
-                raw = raw + "\n" + _decoded_strings(raw)  # escaped text too: a marker or path inside a JSON string
+                raw = body + "\n" + _decoded_strings(body)  # escaped text too: a marker or path inside a JSON string
             except Unparseable:
                 print(f"skip {path.stem} wing {wing}: a line is not JSON; the privacy checks cannot read it whole")
                 continue
@@ -368,7 +376,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"skip {path.stem} wing {wing}: works in the skipped wing {touched}")
                 continue
             del raw
-            prose, first, last, turns = session_prose(path)
+            prose, first, last, turns = session_prose(path, body)
+            del body
             if len(prose) < MIN_PROSE_CHARS:
                 continue
             worst = worst_case_usd(len(prose))

@@ -184,6 +184,7 @@ class TestPureFunctions(Case):
         fake = "abcd" + "efgh" + "1234" + "5678"  # built: a made-up value, no key-shaped literal in the source
         for text, kept in [
             ("FORGE_FOUNDRY_KEY=" + fake, "FORGE_FOUNDRY_KEY=[REDACTED]"),
+            ("api-key-production=" + fake, "api-key-production=[REDACTED]"),
             ('"db_password": "' + fake + '"', '"db_password": [REDACTED]'),
             ("Authorization: Bearer abc.def-ghi_jkl012", "Bearer [REDACTED]"),
             ("token eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl here", "[REDACTED]"),
@@ -193,6 +194,15 @@ class TestPureFunctions(Case):
                 self.assertIn(kept, out)
                 self.assertNotIn(fake, out)
                 self.assertNotIn("eyJzdWIiOiIx", out)
+
+    def test_redact_takes_a_quoted_passphrase_whole(self):
+        for text, kept in [
+            ('"password": "correct horse battery staple"', '"password": [REDACTED]'),
+            ("db_secret='correct horse battery staple'", "db_secret=[REDACTED]"),
+        ]:
+            with self.subTest(text=text[:12]):
+                out = ss.redact(text)
+                self.assertEqual(out, kept)
 
     def test_a_longer_project_name_is_not_a_skipped_wing(self):
         self.assertFalse(ss._mentions_project("/home/jp/Projects/moneybags/x", "money"))
@@ -272,7 +282,27 @@ class TestRunner(Case):
     def test_usage_errors(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(ss.main(["--key-file", "x", "--spend-cmd", "echo 1"]), 22)
-        self.assertEqual(self.run_main(self.env, "echo 1", "--daily-cap", "0")[0], 22)
+        for cap in ("0", "-5", "nan", "inf"):
+            with self.subTest(cap=cap):
+                self.assertEqual(self.run_main(self.env, "echo 1", "--daily-cap", cap)[0], 22)
+        self.assertNoCalls()
+
+    def test_a_record_appended_after_the_checks_is_never_sent(self):
+        # A session writes again between the privacy checks and the prose: only the text the checks read is sent.
+        p = next(self.env["projects"].glob("*/*.jsonl"))
+        real = ss._decoded_strings
+
+        def checks_then_append(raw):
+            out = real(raw)
+            with p.open("a") as fh:
+                fh.write(rec("user", "LATE-RECORD-TEXT written after the checks") + "\n")
+            os.utime(p, (OLD, OLD))
+            return out
+
+        with mock.patch.object(ss, "_decoded_strings", checks_then_append):
+            self.assertEqual(self.run_main(self.env)[0], 0)
+        self.assertTrue(any(c[0].endswith("/chat/completions") for c in self.env["stub"].seen))
+        self.assertNotIn("LATE-RECORD-TEXT", json.dumps([c[2] for c in self.env["stub"].seen]))
 
     def test_a_key_inside_a_transcript_never_reaches_the_gateway(self):
         leaked = "sk-ant-api03-" + "Z" * 40
