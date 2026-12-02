@@ -91,7 +91,7 @@ _REDACTIONS = (
     # A quoted value is taken whole (a passphrase with spaces); an unquoted one runs to whitespace. The suffix
     # takes '-' too (api-key-production=…) (CodeRabbit on 4a66d63).
     re.compile(r"(?i)([A-Za-z0-9_-]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_-]*['\"]?)"
-               r"(\s*[:=]\s*)(?:\"[^\"\n]{4,}\"|'[^'\n]{4,}'|[^\s'\"]{8,})"),
+               r"(\s*[:=]\s*)(?:\"[^\"\n]{4,}\"|'[^'\n]{4,}'|['\"]?[^\s'\"]{8,})"),  # last: unterminated quote
     re.compile(r"(?i)(bearer|basic)(\s+)[A-Za-z0-9._~+/-]{8,}=*"),  # Authorization header values
     re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"),  # JWTs
     re.compile(r"\b[A-Fa-f0-9]{40,}\b"),

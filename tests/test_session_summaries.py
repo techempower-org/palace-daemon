@@ -199,6 +199,8 @@ class TestPureFunctions(Case):
         for text, kept in [
             ('"password": "correct horse battery staple"', '"password": [REDACTED]'),
             ("db_secret='correct horse battery staple'", "db_secret=[REDACTED]"),
+            ('"password": "hunter2hunter2', '"password": [REDACTED]'),           # unterminated (a cut-off line)
+            ("api_token=\"hunter2hunter2'", "api_token=[REDACTED]'"),           # mismatched quotes
         ]:
             with self.subTest(text=text[:12]):
                 out = ss.redact(text)
