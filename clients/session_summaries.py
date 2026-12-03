@@ -291,6 +291,21 @@ _SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 DEFAULT_SKIP_WINGS = ("money", "private_calls", "wifey")
 
 
+def load_skip_wings(path: Path | None = None) -> tuple[str, ...]:
+    """DEFAULT_SKIP_WINGS plus the private wings named in the skip-wings file, one per line ('#' starts a comment).
+    Wings whose very names are private live only in that file (default ~/.config/palace-daemon/skip-wings, override
+    PALACE_SKIP_WINGS_FILE), never in this public repo. No file means the defaults alone. A file that cannot be read,
+    or that group or others can read (it must be 0600 or stricter), raises: fail closed."""
+    if path is None:
+        path = Path(os.environ.get("PALACE_SKIP_WINGS_FILE") or Path.home() / ".config/palace-daemon/skip-wings")
+    if not path.exists():
+        return DEFAULT_SKIP_WINGS
+    if path.stat().st_mode & 0o077:
+        raise PermissionError("the skip-wings file is readable by group or others; chmod 600 it")
+    extra = (line.split("#", 1)[0].strip() for line in path.read_text(encoding="utf-8").splitlines())
+    return DEFAULT_SKIP_WINGS + tuple(dict.fromkeys(w for w in extra if w and w not in DEFAULT_SKIP_WINGS))
+
+
 def candidates(projects: Path, done: set[str], now: float) -> list[Path]:
     """Top-level session transcripts, largest first: a session id stem only (a Syncthing conflict copy such as
     <id>.sync-conflict-… is a duplicate, never its own session), not done, quiet for QUIET_SECONDS."""
@@ -397,7 +412,13 @@ def main(argv: list[str] | None = None) -> int:
     ledger = state / "done.jsonl"
     done = {json.loads(line)["session"] for line in ledger.read_text().splitlines() if line.strip()} if ledger.exists() else set()
     launch_wing = _load_launch_wing()
-    skip_wings = set(DEFAULT_SKIP_WINGS) - set(a.include_wing)
+    try:
+        all_skips = load_skip_wings()
+    except Exception as e:  # noqa: BLE001 -- never run with a private wing silently dropped from the skip list
+        print(f"session_summaries: the skip-wings file is unusable ({e}); stopping", file=sys.stderr)
+        return 5
+    print(f"session_summaries: {len(all_skips) - len(DEFAULT_SKIP_WINGS)} private skip wing(s) loaded", file=sys.stderr)
+    skip_wings = set(all_skips) - set(a.include_wing)
     try:
         sensitive = _load_sensitive()
     except Exception as e:  # noqa: BLE001 -- any failure here must stop the run: never classify without the markers

@@ -110,7 +110,8 @@ class Case(unittest.TestCase):
         os.utime(s, (OLD, OLD))
         key = tmp / "headless.key"
         key.write_text("sk-test-not-a-real-key\n")
-        patcher = mock.patch.dict(os.environ, {"PALACE_API_KEY": "palace-test-key"})
+        patcher = mock.patch.dict(os.environ, {"PALACE_API_KEY": "palace-test-key",
+                                               "PALACE_SKIP_WINGS_FILE": str(tmp / "skip-wings")})
         patcher.start()
         self.addCleanup(patcher.stop)
         stub = Stub()
@@ -469,6 +470,35 @@ class TestRunner(Case):
         self.assertNoCalls()
         self.assertEqual(self.run_main(self.env, "echo 1", "--include-wing", "money")[0], 0)
         self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
+
+    def write_skip_file(self, text: str, mode: int = 0o600) -> Path:
+        f = self.env["tmp"] / "skip-wings"
+        f.write_text(text)
+        f.chmod(mode)
+        return f
+
+    def test_a_wing_named_only_in_the_private_skip_file_is_skipped_and_never_logged(self):
+        self.write_skip_file("# private wings\nquietwing  # a note\n\n")
+        self.only_session(self.env, "-home-jp-Projects-quietwing")
+        rc, out, err = self.run_main(self.env)
+        self.assertEqual(rc, 0)
+        self.assertNoCalls()
+        self.assertIn("1 private skip wing(s) loaded", err)
+        self.assertNotIn("quietwing", err)
+        self.assertEqual(self.run_main(self.env, "echo 1", "--include-wing", "quietwing")[0], 0)
+        self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
+
+    def test_a_skip_file_others_can_read_stops_the_run(self):
+        self.write_skip_file("quietwing\n", 0o644)
+        rc, _, err = self.run_main(self.env)
+        self.assertEqual(rc, 5)
+        self.assertNoCalls()
+        self.assertIn("skip-wings file is unusable", err)
+
+    def test_no_skip_file_means_the_defaults(self):
+        self.assertEqual(ss.load_skip_wings(self.env["tmp"] / "absent"), ss.DEFAULT_SKIP_WINGS)
+        f = self.write_skip_file("money\nquietwing\nquietwing\n")
+        self.assertEqual(ss.load_skip_wings(f), ss.DEFAULT_SKIP_WINGS + ("quietwing",))
 
     def test_a_syncthing_conflict_copy_is_never_its_own_session(self):
         p = next(self.env["projects"].glob("*/*.jsonl"))
