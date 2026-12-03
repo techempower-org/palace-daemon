@@ -488,6 +488,15 @@ class TestRunner(Case):
         self.assertEqual(self.run_main(self.env, "echo 1", "--include-wing", "quietwing")[0], 0)
         self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
 
+    def test_a_session_that_mentions_a_private_wing_is_skipped_without_naming_it(self):
+        self.write_skip_file("quietwing\n")
+        self.only_session(self.env, "-home-jp-Projects-demo", "Then I edited ~/Projects/quietwing/notes.md. ")
+        rc, out, err = self.run_main(self.env)
+        self.assertEqual(rc, 0)
+        self.assertNoCalls()
+        self.assertIn("works in a private skipped wing", out)
+        self.assertNotIn("quietwing", out + err)
+
     def test_a_skip_file_others_can_read_stops_the_run(self):
         self.write_skip_file("quietwing\n", 0o644)
         rc, _, err = self.run_main(self.env)

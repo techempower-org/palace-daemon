@@ -453,8 +453,9 @@ def main(argv: list[str] | None = None) -> int:
                 if sensitive(text):
                     raise Private("holds text the palace keeps private (sensitive markers)")
                 touched = next((w for w in skip_wings if _mentions_project(text, w)), None)
-                if touched:
-                    raise Private(f"works in the skipped wing {touched}")
+                if touched:  # a private wing's name never reaches the log (commit security review on 6d5e410)
+                    raise Private(f"works in the skipped wing {touched}" if touched in DEFAULT_SKIP_WINGS
+                                  else "works in a private skipped wing")
 
             try:
                 prose, first, last, turns = session_prose(path, check)
