@@ -240,6 +240,36 @@ def summarise(gw: str, key: str, prose: str) -> dict:
             "usd": sum(c["usd"] for c in calls), "calls": len(calls), "model": final["model"], "stop": final["stop"]}
 
 
+# The output gate (xreview 375 r1): the prompt asks for no figures, the gate makes it so. Checked on the FINAL text,
+# code blocks and quotes included; a hit gets one rewrite call, and a second hit is never filed. Rule names only are
+# ever printed or ledgered, never the matched text.
+FIGURE_RULES = {
+    "currency": re.compile(r"[$\u20ac\u00a3\u00a5]\s?\d"),
+    "amount-word": re.compile(r"\d[\d,.]*\s?(?:USD|EUR|GBP|dollars?|bucks)\b", re.IGNORECASE),
+    "long-digits": re.compile(r"(?<![\w.-])\d{10,}(?![\w.-])"),
+}
+REWRITE_PROMPT = """You are given an archival session summary between <summary> tags. Return it unchanged except: remove
+every dollar or other currency amount, balance, account number and benefit or case detail, writing such work at
+project level ("worked on a money task"). Keep the sections. Return only the summary."""
+
+
+def figure_rules(text: str) -> list[str]:
+    return [name for name, rx in FIGURE_RULES.items() if rx.search(text)]
+
+
+def gate_figures(gw: str, key: str, s: dict) -> list[str]:
+    """Rewrite once if the summary carries figures; return the rules still hit (empty = fit to file). s is updated in
+    place with the rewrite's text and cost."""
+    if not figure_rules(s["text"]):
+        return []
+    r = complete(gw, key, REWRITE_PROMPT, f"<summary>\n{_as_data(s['text'], 'summary')}\n</summary>")
+    s.update({"text": r["text"], "usd": s["usd"] + r["usd"], "calls": s["calls"] + 1, "stop": r["stop"],
+              "in": s["in"] + r["in"], "out": s["out"] + r["out"]})
+    if r["stop"] in LENGTH_STOPS or not r["text"]:
+        return ["rewrite-unusable"]
+    return figure_rules(r["text"])
+
+
 def worst_case_usd(prose_chars: int) -> float:
     """Every call retried once at 2x: input sent twice, output up to MAX_OUT + 2*MAX_OUT; the merge's input is
     its parts, each at most 2*MAX_OUT tokens, plus 2000 tokens of prompt per call."""
@@ -363,6 +393,21 @@ def _mentions_project(raw: str, wing: str) -> bool:
     return any(re.search(rf"/Projects/{re.escape(n)}(?![A-Za-z0-9_.-])", raw, re.IGNORECASE) for n in names)
 
 
+def _works_inside(cwd: str, launch_dir: str, wing: str) -> bool:
+    """Is the session working INSIDE a wing's project (its own session), not merely mentioning it? For a wing whose
+    mention is lifted, so its sessions stay out even where the launch-wing rule resolves elsewhere (a subdirectory or
+    a worktree: commit security review on c2af267). True when the launch folder (Claude's encoded path) or a record's
+    cwd sits under /Projects/<wing> or a /wt/<wing>* worktree; a '-' after the name matches too (fails closed)."""
+    names = {wing, wing.replace("_", "-"), wing.replace("_", ".")}
+    for n in names:
+        enc = "-home-jp-Projects-" + n.replace(".", "-")
+        if launch_dir == enc or launch_dir.startswith(enc + "-"):
+            return True
+        if cwd and re.search(rf"/(?:Projects|wt)/{re.escape(n)}(?![A-Za-z0-9_.])", cwd, re.IGNORECASE):
+            return True
+    return False
+
+
 RULE_TEXT_FILE = Path(__file__).with_name("session_summaries_ruletext.txt")
 
 
@@ -460,8 +505,16 @@ def main(argv: list[str] | None = None) -> int:
             # The privacy checks read EVERY raw record (tool inputs and results, hook blocks, sidechains), raw and
             # decoded, never the stripped prose, so nothing the palace would keep private can slip past a parser
             # difference (commit security review on 88e0944); one record at a time, in the same pass as the prose.
+            lifted = [w for w in a.lift_mention if w in skip_wings]
+            if any(_works_inside("", path.parent.name, w) for w in lifted):
+                continue  # launched inside a lifted wing's project: that wing's own session
+
             def check(line: str, o) -> None:
                 text = line + "\n" + "\n".join(_strings_of(o, []))  # escaped text too: a marker inside a string
+                cwd = o.get("cwd") if isinstance(o, dict) and isinstance(o.get("cwd"), str) else ""
+                inside = next((w for w in lifted if _works_inside(cwd, "", w)), None)
+                if inside:
+                    raise Private(f"works in the skipped wing {inside}")
                 if sensitive(text):
                     raise Private("holds text the palace keeps private (sensitive markers)")
                 touched = next((w for w in mention_wings if _mentions_project(text, w)), None)
@@ -513,6 +566,15 @@ def main(argv: list[str] | None = None) -> int:
                                          "drawer": None, "skipped": "empty", "stop": s["stop"],
                                          "at": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
                 print(f"skip {path.stem} wing {wing}: the model returned no summary (finish {s['stop'] or '?'}); "
+                      f"not filed (${s['usd']:.4f} spent)")
+                continue
+            hit = gate_figures(a.gateway_url, key, s)
+            if hit:
+                with ledger.open("a") as fh:
+                    fh.write(json.dumps({"session": path.stem, "wing": wing, "chars": len(prose), "usd": round(s["usd"], 6),
+                                         "drawer": None, "skipped": "privacy-gate", "rules": hit,
+                                         "at": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
+                print(f"skip {path.stem} wing {wing}: the summary kept figures after one rewrite ({', '.join(hit)}); "
                       f"not filed (${s['usd']:.4f} spent)")
                 continue
             did = file_drawer(a.palace_url, api_key, wing, drawer_text(path.stem, wing, first, last, turns, s, today), str(path), path.stem)

@@ -541,16 +541,89 @@ class TestRunner(Case):
         self.assertIn("skipped wing money", out)
 
     def test_lift_mention_summarises_a_session_that_only_mentions_money(self):
-        self.append(self.env, json.dumps({"type": "user", "cwd": "/home/jp/Projects/money/scratch", "message": {"content": "x"}}) + "\n")
+        # A mention (a path read from elsewhere), not a cwd inside money.
+        self.append(self.env, rec("user", "Then I read /home/jp/Projects/money/docs/BACKENDS.md for the row.") + "\n")
+        self.assertIn("skipped wing money", self.run_main(self.env)[1])  # positive control: without the lift it skips
         rc, out, _ = self.run_main(self.env, "echo 1", "--lift-mention", "money")
         self.assertEqual(rc, 0)
         self.assertNotIn("skipped wing money", out)
         self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
 
     def test_lift_mention_keeps_the_wings_own_sessions_skipped(self):
-        self.only_session(self.env, "-home-jp-Projects-money")
+        # The resolver is pinned to "money", so an "unknown" fallback cannot fake the skip (xreview 375 r1).
+        with mock.patch.object(ss, "_load_launch_wing", lambda: (lambda path: "money")):
+            self.assertEqual(self.run_main(self.env, "echo 1", "--lift-mention", "money")[0], 0)
+            self.assertNoCalls()
+            self.assertEqual(self.run_main(self.env, "echo 1", "--include-wing", "money")[0], 0)  # positive control
+            self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
+
+    def test_lift_mention_keeps_a_private_launch_wing_skipped_and_unnamed(self):
+        self.write_skip_file("quietwing\n")
+        with mock.patch.object(ss, "_load_launch_wing", lambda: (lambda path: "quietwing")):
+            rc, out, err = self.run_main(self.env, "echo 1", "--lift-mention", "money")
+        self.assertEqual(rc, 0)
+        self.assertNoCalls()
+        self.assertNotIn("quietwing", out + err)
+
+    def assertNotFiled(self):
+        self.assertFalse(any(c[0] == "/mcp" for c in self.env["stub"].seen), "a drawer was filed")
+
+    def figures_case(self, texts):
+        self.env["stub"].texts = list(texts)
+        rc, out, _ = self.run_main(self.env)
+        self.assertEqual(rc, 0)
+        led = [json.loads(x) for x in (self.env["state"] / "done.jsonl").read_text().splitlines()]
+        return out, led[-1]
+
+    def test_a_summary_that_keeps_figures_after_the_rewrite_is_not_filed(self):
+        for bad in ("## Goal\nPaid the $1,234.56 balance.", "## Goal\nx\n```\nbalance 1234.56 USD\n```",
+                    "## Identifiers\nacct 4111222233334444"):
+            with self.subTest(bad=bad[:20]):
+                self.env = self.make_env()
+                out, led = self.figures_case([bad, bad])
+                self.assertNotFiled()
+                self.assertEqual((led["drawer"], led["skipped"]), (None, "privacy-gate"))
+                self.assertNotIn("1234", out)
+                self.assertNotIn("1,234", out)
+
+    def test_a_clean_rewrite_is_filed_without_the_figures(self):
+        out, led = self.figures_case(["## Goal\nMoved $40 to the reserve.", "## Goal\nWorked on a money task."])
+        self.assertTrue(led["drawer"])
+        sent = json.dumps([c[2] for c in self.env["stub"].seen if c[0] == "/mcp"])
+        self.assertNotIn("$40", sent)
+        self.assertIn("money task", sent)
+
+    def test_a_merged_multi_part_summary_with_figures_is_not_filed(self):
+        p = next(self.env["projects"].glob("*/*.jsonl"))
+        os.utime(write_session(p, extra_user="a longer session " * 2000), (OLD, OLD))
+        with mock.patch.object(ss, "CHUNK_CHARS", 12000):
+            out, led = self.figures_case(["## Goal\nCost $9.99 in all."] * 40)
+        self.assertGreater(sum(c[0] != "/mcp" for c in self.env["stub"].seen), 3, "precondition: several parts")
+        self.assertNotFiled()
+        self.assertEqual(led["skipped"], "privacy-gate")
+
+    def test_a_project_level_summary_passes_the_gate_untouched(self):
+        self.assertEqual(ss.figure_rules("## Goal\nWorked on a money task; PR 375, commit c2af267, 2026-12-04 11:05."), [])
+
+    def test_lift_mention_still_skips_a_session_whose_cwd_is_inside_money(self):
+        # Launched elsewhere, but it works with its cwd in a money subdirectory or a money worktree.
+        for cwd in ("/home/jp/Projects/money/scratch", "/home/jp/srv/wt/money-feature"):
+            with self.subTest(cwd=cwd):
+                self.env = self.make_env()
+                self.append(self.env, json.dumps({"type": "user", "cwd": cwd, "message": {"content": "x"}}) + "\n")
+                rc, out, _ = self.run_main(self.env, "echo 1", "--lift-mention", "money")
+                self.assertEqual(rc, 0)
+                self.assertNoCalls()
+                self.assertIn("skipped wing money", out)
+
+    def test_lift_mention_skips_a_session_launched_in_a_money_subdirectory(self):
+        self.only_session(self.env, "-home-jp-Projects-money-scratch")
         self.assertEqual(self.run_main(self.env, "echo 1", "--lift-mention", "money")[0], 0)
         self.assertNoCalls()
+
+    def test_works_inside_does_not_take_a_longer_project_name(self):
+        self.assertFalse(ss._works_inside("/home/jp/Projects/moneybags/x", "-home-jp-Projects-moneybags", "money"))
+        self.assertTrue(ss._works_inside("/home/jp/Projects/money", "", "money"))
 
     def test_lift_mention_refuses_a_wing_that_is_not_a_default_skip(self):
         self.write_skip_file("quietwing\n")
