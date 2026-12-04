@@ -540,6 +540,30 @@ class TestRunner(Case):
         self.assertNoCalls()
         self.assertIn("skipped wing money", out)
 
+    def test_lift_mention_summarises_a_session_that_only_mentions_money(self):
+        self.append(self.env, json.dumps({"type": "user", "cwd": "/home/jp/Projects/money/scratch", "message": {"content": "x"}}) + "\n")
+        rc, out, _ = self.run_main(self.env, "echo 1", "--lift-mention", "money")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("skipped wing money", out)
+        self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
+
+    def test_lift_mention_keeps_the_wings_own_sessions_skipped(self):
+        self.only_session(self.env, "-home-jp-Projects-money")
+        self.assertEqual(self.run_main(self.env, "echo 1", "--lift-mention", "money")[0], 0)
+        self.assertNoCalls()
+
+    def test_lift_mention_refuses_a_wing_that_is_not_a_default_skip(self):
+        self.write_skip_file("quietwing\n")
+        rc, out, err = self.run_main(self.env, "echo 1", "--lift-mention", "quietwing")
+        self.assertEqual(rc, 22)
+        self.assertNoCalls()
+        self.assertNotIn("quietwing", out + err)
+
+    def test_the_prompts_keep_money_and_benefit_details_out(self):
+        for p in (ss.SYSTEM_PROMPT, ss.MERGE_PROMPT):
+            self.assertIn("dollar amount", p)
+            self.assertIn("project level", p)
+
     def test_an_unresolvable_wing_is_skipped(self):
         with mock.patch.object(ss, "_load_launch_wing", lambda: (lambda path: "")):
             self.assertEqual(self.run_main(self.env)[0], 0)
