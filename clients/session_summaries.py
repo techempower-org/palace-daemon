@@ -240,13 +240,22 @@ def summarise(gw: str, key: str, prose: str) -> dict:
             "usd": sum(c["usd"] for c in calls), "calls": len(calls), "model": final["model"], "stop": final["stop"]}
 
 
-# The output gate (xreview 375 r1): the prompt asks for no figures, the gate makes it so. Checked on the FINAL text,
-# code blocks and quotes included; a hit gets one rewrite call, and a second hit is never filed. Rule names only are
-# ever printed or ledgered, never the matched text.
+# The output gate (xreview 375 r1/r2). Its scope is FIGURES: currency amounts, labelled balances and account or card
+# numbers, checked on the FINAL text, code blocks and quotes included. Non-numeric benefit or case detail is kept out
+# by the prompt, by the sensitive-marker hold (a session that read private text is never sent) and by the private
+# skip wings; this regex gate does not claim to catch prose. A hit gets one rewrite call; a second hit, or an unusable
+# rewrite, is never filed. Rule names only are ever printed or ledgered, never the matched text.
 FIGURE_RULES = {
-    "currency": re.compile(r"[$\u20ac\u00a3\u00a5]\s?\d"),
-    "amount-word": re.compile(r"\d[\d,.]*\s?(?:USD|EUR|GBP|dollars?|bucks)\b", re.IGNORECASE),
-    "long-digits": re.compile(r"(?<![\w.-])\d{10,}(?![\w.-])"),
+    "currency": re.compile(r"[$\u20ac\u00a3\u00a5]\s*[-+]?\s*\.?\d"),
+    "amount-word": re.compile(
+        r"\d[\d,.]*\s?(?:USD|EUR|GBP|dollars?|bucks)\b|\b(?:USD|EUR|GBP)\s?[-+]?\.?\d", re.IGNORECASE),
+    "balance": re.compile(
+        r"\b(?:balance|owed|owes|deposit(?:ed)?|refund(?:ed)?|income|rent|overdraft)\b\s*(?:of|is|was|:|=)?\s*[-+]?\.?\d",
+        re.IGNORECASE),
+    "account-number": re.compile(
+        r"\b(?:acct|account|routing|card|iban)\b\.?\s*(?:no\.?|number|#)?\s*[:#]?\s*\d[\d -]{3,}", re.IGNORECASE),
+    "grouped-digits": re.compile(r"(?<![\w.])\d{4}(?:[ -]\d{4}){2,}(?!\d)"),
+    "long-digits": re.compile(r"(?<![\w.-])\d{10,}(?!\w)"),
 }
 REWRITE_PROMPT = """You are given an archival session summary between <summary> tags. Return it unchanged except: remove
 every dollar or other currency amount, balance, account number and benefit or case detail, writing such work at
@@ -277,7 +286,10 @@ def worst_case_usd(prose_chars: int) -> float:
     calls = n + (1 if n > 1 else 0)
     merge_in = n * 2 * MAX_OUT if n > 1 else 0
     tokens_in = 2 * (prose_chars / 3 + merge_in + calls * 2000)
-    return (tokens_in * PRICE_IN + calls * 3 * MAX_OUT * PRICE_OUT) / 1e6
+    # The figures gate's one rewrite (xreview 375 r2): its input is the summary (at most 2*MAX_OUT) plus its prompt,
+    # its output at most MAX_OUT; it is not retried.
+    rewrite_in, rewrite_out = 2 * MAX_OUT + 2000, MAX_OUT
+    return ((tokens_in + rewrite_in) * PRICE_IN + (calls * 3 * MAX_OUT + rewrite_out) * PRICE_OUT) / 1e6
 
 
 def drawer_text(sid: str, wing: str, first: str, last: str, turns: int, s: dict, today: str) -> str:
@@ -400,9 +412,10 @@ def _works_inside(cwd: str, launch_dir: str, wing: str) -> bool:
     cwd sits under /Projects/<wing> or a /wt/<wing>* worktree; a '-' after the name matches too (fails closed)."""
     names = {wing, wing.replace("_", "-"), wing.replace("_", ".")}
     for n in names:
-        enc = "-home-jp-Projects-" + n.replace(".", "-")
-        if launch_dir == enc or launch_dir.startswith(enc + "-"):
-            return True
+        for base in ("-home-jp-Projects-", "-home-jp-srv-wt-"):
+            enc = base + n.replace(".", "-")
+            if launch_dir == enc or launch_dir.startswith(enc + "-"):
+                return True
         if cwd and re.search(rf"/(?:Projects|wt)/{re.escape(n)}(?![A-Za-z0-9_.])", cwd, re.IGNORECASE):
             return True
     return False

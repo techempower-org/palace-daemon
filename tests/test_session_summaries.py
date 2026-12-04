@@ -605,6 +605,30 @@ class TestRunner(Case):
     def test_a_project_level_summary_passes_the_gate_untouched(self):
         self.assertEqual(ss.figure_rules("## Goal\nWorked on a money task; PR 375, commit c2af267, 2026-12-04 11:05."), [])
 
+    def test_ordinary_identifiers_pass_the_gate(self):
+        for ok in ("commit 21dfbbbe88ce08cdc7dee07e21e45d7f273ec2e1", "raven 01M916ESX3S8V6PQD0N3G58KS2",
+                   "row 2d23b6d5, Flow 86fbb701", "palace-daemon #375 and mempalace#668", "at 11:05:03 on 2026-12-04",
+                   "48 passed, 35 subtests", "drawer_palace_nemotron_references_3dfc6bc8d90d62ca8afc8e6f",
+                   "port 8085, pid 2091716", "MemoryMax=1500M", "line 22817 and line 338536", "uuid 4f2a9c1e-7b3d-4e8f"):
+            with self.subTest(ok=ok):
+                self.assertEqual(ss.figure_rules(ok), [])
+
+    def test_figure_forms_the_gate_catches(self):
+        for bad in ("$-40", "$.50", "$  40", "USD 40", "40 dollars", "Balance: 1234.56", "balance of 12",
+                    "Account 4111 2222 3333 4444", "Account 4111222233334444.", "acct #55123", "card number 4111-2222",
+                    "4111-2222-3333-4444", "routing 121000358", "\u20ac12", "owed 300"):
+            with self.subTest(bad=bad):
+                self.assertTrue(ss.figure_rules(bad), "missed a figure form")
+
+    def test_the_worst_case_reserves_the_rewrite(self):
+        n = 9000
+        chunks = max(1, -(-n // ss.CHUNK_CHARS))
+        calls = chunks + (1 if chunks > 1 else 0)
+        merge_in = chunks * 2 * ss.MAX_OUT if chunks > 1 else 0
+        without = (2 * (n / 3 + merge_in + calls * 2000) * ss.PRICE_IN + calls * 3 * ss.MAX_OUT * ss.PRICE_OUT) / 1e6
+        rewrite = ((2 * ss.MAX_OUT + 2000) * ss.PRICE_IN + ss.MAX_OUT * ss.PRICE_OUT) / 1e6
+        self.assertAlmostEqual(ss.worst_case_usd(n), without + rewrite)
+
     def test_lift_mention_still_skips_a_session_whose_cwd_is_inside_money(self):
         # Launched elsewhere, but it works with its cwd in a money subdirectory or a money worktree.
         for cwd in ("/home/jp/Projects/money/scratch", "/home/jp/srv/wt/money-feature"):
@@ -616,10 +640,19 @@ class TestRunner(Case):
                 self.assertNoCalls()
                 self.assertIn("skipped wing money", out)
 
-    def test_lift_mention_skips_a_session_launched_in_a_money_subdirectory(self):
-        self.only_session(self.env, "-home-jp-Projects-money-scratch")
-        self.assertEqual(self.run_main(self.env, "echo 1", "--lift-mention", "money")[0], 0)
-        self.assertNoCalls()
+    def test_lift_mention_skips_a_session_launched_in_a_money_subdirectory_or_worktree(self):
+        # The resolver is pinned to an allowed wing, so only the launch-folder rule can skip (xreview 375 r2).
+        with mock.patch.object(ss, "_load_launch_wing", lambda: (lambda path: "demo")):
+            for folder in ("-home-jp-Projects-money-scratch", "-home-jp-srv-wt-money-feature"):
+                with self.subTest(folder=folder):
+                    self.env = self.make_env()
+                    self.only_session(self.env, folder)
+                    self.assertEqual(self.run_main(self.env, "echo 1", "--lift-mention", "money")[0], 0)
+                    self.assertNoCalls()
+            self.env = self.make_env()
+            self.only_session(self.env, "-home-jp-Projects-demo")  # positive control: an unrelated launch is summarised
+            self.assertEqual(self.run_main(self.env, "echo 1", "--lift-mention", "money")[0], 0)
+            self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
 
     def test_works_inside_does_not_take_a_longer_project_name(self):
         self.assertFalse(ss._works_inside("/home/jp/Projects/moneybags/x", "-home-jp-Projects-moneybags", "money"))
