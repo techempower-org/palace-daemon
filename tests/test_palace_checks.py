@@ -487,6 +487,21 @@ class PalaceChecks(unittest.TestCase):
             "CHECK palace-dream-night fail"
         )
 
+    def test_a_locked_vault_is_named_with_its_action_never_the_error_text(self):
+        # 2026-12-04: after the 07:37 reboot both secret checks read only "SecretPatternsUnavailable".
+        SecretPatternsUnavailable = type("SecretPatternsUnavailable", (RuntimeError,), {})
+        locked = SecretPatternsUnavailable("vault item example-shared: vault answered rc 1, empty")
+        out = checklib.exc_reason(locked)
+        assert out.startswith("SecretPatternsUnavailable (vault-locked-or-empty)") and "unlock the vault" in out
+        assert "example-shared" not in out
+        odd = checklib.exc_reason(SecretPatternsUnavailable("hunter2-secret did something"))
+        assert odd == "SecretPatternsUnavailable (unavailable)" and "hunter2" not in odd
+        assert checklib.exc_reason(KeyError("hunter2")) == "KeyError"
+
+    def test_both_secret_checks_report_through_exc_reason(self):
+        for name in ("secret_drawers.py", "palace_secrets.py"):
+            assert "exc_reason(exc)" in (CHECKS / name).read_text(), name
+
     def test_a_judge_error_shows_its_type_never_its_text(self):
         leak = {**GOOD, "error": "URLError: http://user:hunter2-secret@host/x"}
         out = dream.assess([_night("2026-11-15", 5, leak)], RAN, NOW)

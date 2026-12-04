@@ -71,6 +71,21 @@ def emit(name: str, text: str) -> None:
         pass
 
 
+def exc_reason(exc: BaseException) -> str:
+    """The exception's class name and, for the redactor's SecretPatternsUnavailable, its allowlisted reason code
+    (redact_needles.reason: never any text of the error) and the action that clears it. 2026-12-04: after a reboot
+    both secret checks read "SecretPatternsUnavailable" for two hours while the vault was simply locked."""
+    name = type(exc).__name__
+    if name != "SecretPatternsUnavailable":
+        return name
+    from redact_needles import reason  # the checks dir is on sys.path for every check
+
+    code = reason(str(exc))
+    if code == "vault-locked-or-empty":
+        return f"{name} ({code}): unlock the vault (bw), then rerun this check"
+    return f"{name} ({code})"
+
+
 def run(name: str, body) -> int:
     """Run a check's body; anything it raises becomes its fail line. Always 0."""
     try:

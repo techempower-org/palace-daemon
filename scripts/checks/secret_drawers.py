@@ -35,7 +35,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from checklib import emit, label, line, read_var, run
+from checklib import emit, exc_reason, label, line, read_var, run
 
 NAME = "palace-secret-drawers"
 WINDOW_HOURS = 24
@@ -258,7 +258,7 @@ def body() -> None:
             line(
                 NAME,
                 "fail",
-                f"query failed: {type(exc).__name__} (read {now.astimezone():%H:%M})",
+                f"query failed: {exc_reason(exc)} (read {now.astimezone():%H:%M})",
                 "owner palace lane",
             ),
         )
