@@ -269,8 +269,10 @@ def figure_rules(text: str) -> list[str]:
 def gate_figures(gw: str, key: str, s: dict) -> list[str]:
     """Rewrite once if the summary carries figures; return the rules still hit (empty = fit to file). s is updated in
     place with the rewrite's text and cost."""
+    s["rewrites"] = 0
     if not figure_rules(s["text"]):
         return []
+    s["rewrites"] = 1
     r = complete(gw, key, REWRITE_PROMPT, f"<summary>\n{_as_data(s['text'], 'summary')}\n</summary>")
     s.update({"text": r["text"], "usd": s["usd"] + r["usd"], "calls": s["calls"] + 1, "stop": r["stop"],
               "in": s["in"] + r["in"], "out": s["out"] + r["out"]})
@@ -585,14 +587,15 @@ def main(argv: list[str] | None = None) -> int:
             if hit:
                 with ledger.open("a") as fh:
                     fh.write(json.dumps({"session": path.stem, "wing": wing, "chars": len(prose), "usd": round(s["usd"], 6),
-                                         "drawer": None, "skipped": "privacy-gate", "rules": hit,
+                                         "drawer": None, "skipped": "privacy-gate", "rules": hit, "rewrites": s["rewrites"],
                                          "at": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
                 print(f"skip {path.stem} wing {wing}: the summary kept figures after one rewrite ({', '.join(hit)}); "
                       f"not filed (${s['usd']:.4f} spent)")
                 continue
             did = file_drawer(a.palace_url, api_key, wing, drawer_text(path.stem, wing, first, last, turns, s, today), str(path), path.stem)
             rec = {"session": path.stem, "wing": wing, "chars": len(prose), "in": s["in"], "out": s["out"],
-                   "usd": round(s["usd"], 6), "drawer": did, "at": dt.datetime.now().isoformat(timespec="seconds")}
+                   "usd": round(s["usd"], 6), "drawer": did, "rewrites": s.get("rewrites", 0),
+                   "at": dt.datetime.now().isoformat(timespec="seconds")}
             with ledger.open("a") as fh:
                 fh.write(json.dumps(rec) + "\n")
             print(f"ok {path.stem} wing {wing} in {s['in']} out {s['out']} ${s['usd']:.4f} drawer {did}")

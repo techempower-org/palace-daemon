@@ -582,13 +582,14 @@ class TestRunner(Case):
                 self.env = self.make_env()
                 out, led = self.figures_case([bad, bad])
                 self.assertNotFiled()
-                self.assertEqual((led["drawer"], led["skipped"]), (None, "privacy-gate"))
+                self.assertEqual((led["drawer"], led["skipped"], led["rewrites"]), (None, "privacy-gate", 1))
                 self.assertNotIn("1234", out)
                 self.assertNotIn("1,234", out)
 
     def test_a_clean_rewrite_is_filed_without_the_figures(self):
         out, led = self.figures_case(["## Goal\nMoved $40 to the reserve.", "## Goal\nWorked on a money task."])
         self.assertTrue(led["drawer"])
+        self.assertEqual(led["rewrites"], 1)  # the ledger measures the gate (Sen 11:2x)
         sent = json.dumps([c[2] for c in self.env["stub"].seen if c[0] == "/mcp"])
         self.assertNotIn("$40", sent)
         self.assertIn("money task", sent)
@@ -601,6 +602,11 @@ class TestRunner(Case):
         self.assertGreater(sum(c[0] != "/mcp" for c in self.env["stub"].seen), 3, "precondition: several parts")
         self.assertNotFiled()
         self.assertEqual(led["skipped"], "privacy-gate")
+
+    def test_a_clean_summary_is_ledgered_with_no_rewrite(self):
+        out, led = self.figures_case(["## Goal\nWorked on a money task."])
+        self.assertTrue(led["drawer"])
+        self.assertEqual(led["rewrites"], 0)
 
     def test_a_project_level_summary_passes_the_gate_untouched(self):
         self.assertEqual(ss.figure_rules("## Goal\nWorked on a money task; PR 375, commit c2af267, 2026-12-04 11:05."), [])
