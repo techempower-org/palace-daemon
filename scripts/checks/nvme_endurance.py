@@ -41,7 +41,7 @@ from checklib import checks_dir, emit, line, run
 
 NAME = "palace-nvme-endurance"
 DEVICE = "/dev/nvme0"                          # fixed: the system unit's argv names the same device
-MODEL = "KXG50ZNV256G NVMe TOSHIBA 256GB"      # the drive this history belongs to; a new drive is a code change
+MODEL = "KINGSTON SNV3S1000G"                 # the drive this history belongs to (in since 2026-12-04, replacing the worn KXG50ZNV256G); a new drive is a code change
 SOURCE = Path("/run/palace-nvme-endurance/smart.json")
 MAX_AGE_S = 2 * 3600                            # written 07:10, read 07:15
 UNIT_BYTES = 512_000                            # an NVMe "data unit" is 1000 sectors of 512 bytes
@@ -51,7 +51,7 @@ WARN_DAYS = 180
 MIN_SPAN_H = 6
 KEEP_DAYS = 60
 CRIT_BITS = ("spare below threshold", "temperature", "reliability degraded", "read-only", "volatile backup failed")
-NEXT = "owner palace lane: cut the write rate (Flow 02bdcda0); a new drive is JP's (the JP Queue card for the drive)"
+NEXT = "owner palace lane: cut the write rate (Flow 02bdcda0); a new drive is a code change here (MODEL)"
 
 
 def _text(value: object, limit: int = 80) -> str:

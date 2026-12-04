@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed — *CHECK palace-nvme-endurance follows the replaced drive*
+
+- familiar's root NVMe was replaced on 2026-12-04 (the worn KXG50ZNV256G, 95 % used, by a KINGSTON SNV3S1000G, 0 % used). `MODEL` names the new drive; the old model now fails closed like any other. The write counter restarts lower, so the check's epoch rule starts a new history on its own.
+
 ### Changed — *judged-parent indexes; the install script's show diff stops reporting noise*
 
 - **Indexes:** `mempalace_drawers` gets `((metadata->>'parent_drawer_id'))` and `((metadata->>'parent_entry_id'))` (2026-11-21, 10 MB each).

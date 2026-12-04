@@ -41,7 +41,7 @@ class Parse(unittest.TestCase):
         self.assertEqual(ne.parse({**_doc(), "model_name": "A;rm -rf /\nB"})["model"], "Arm -rf /B")
 
 
-def _report(code=0, device="/dev/nvme0", model="KXG50ZNV256G NVMe TOSHIBA 256GB", msgs=None, **health):
+def _report(code=0, device="/dev/nvme0", model="KINGSTON SNV3S1000G", msgs=None, **health):
     doc = _doc(**health)
     doc["model_name"] = model
     doc["device"] = {"name": device, "type": "nvme"}
@@ -68,6 +68,8 @@ class Identity(unittest.TestCase):
             ne.identity(_report(device="/dev/nvme1"))
         with self.assertRaisesRegex(ValueError, "update MODEL"):
             ne.identity(_report(model="SOME NEW DRIVE 1TB"))
+        with self.assertRaisesRegex(ValueError, "update MODEL"):   # the drive replaced on 2026-12-04
+            ne.identity(_report(model="KXG50ZNV256G NVMe TOSHIBA 256GB"))
 
     def test_the_device_is_fixed_in_the_script(self):
         self.assertEqual(ne.DEVICE, "/dev/nvme0")
