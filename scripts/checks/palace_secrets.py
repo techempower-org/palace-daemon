@@ -46,7 +46,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from checklib import emit, label, line, read_var, run
+from checklib import emit, exc_reason, label, line, read_var, run
 
 NAME = "palace-secrets"
 PROBE_WING = "palace_probe"
@@ -702,7 +702,7 @@ def body() -> None:
             redacted, failed = redact_rows(conn, mine, bdir)
         redacted, failed = redacted + e_done, failed + e_bad
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
-        error = type(exc).__name__
+        error = exc_reason(exc)
     finally:
         leftovers = probe_files_cleanup(pdir)  # files first: needs no database
         if conn is not None:
