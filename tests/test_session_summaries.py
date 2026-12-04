@@ -540,6 +540,142 @@ class TestRunner(Case):
         self.assertNoCalls()
         self.assertIn("skipped wing money", out)
 
+    def test_lift_mention_summarises_a_session_that_only_mentions_money(self):
+        # A mention (a path read from elsewhere), not a cwd inside money.
+        self.append(self.env, rec("user", "Then I read /home/jp/Projects/money/docs/BACKENDS.md for the row.") + "\n")
+        self.assertIn("skipped wing money", self.run_main(self.env)[1])  # positive control: without the lift it skips
+        rc, out, _ = self.run_main(self.env, "echo 1", "--lift-mention", "money")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("skipped wing money", out)
+        self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
+
+    def test_lift_mention_keeps_the_wings_own_sessions_skipped(self):
+        # The resolver is pinned to "money", so an "unknown" fallback cannot fake the skip (xreview 375 r1).
+        with mock.patch.object(ss, "_load_launch_wing", lambda: (lambda path: "money")):
+            self.assertEqual(self.run_main(self.env, "echo 1", "--lift-mention", "money")[0], 0)
+            self.assertNoCalls()
+            self.assertEqual(self.run_main(self.env, "echo 1", "--include-wing", "money")[0], 0)  # positive control
+            self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
+
+    def test_lift_mention_keeps_a_private_launch_wing_skipped_and_unnamed(self):
+        self.write_skip_file("quietwing\n")
+        with mock.patch.object(ss, "_load_launch_wing", lambda: (lambda path: "quietwing")):
+            rc, out, err = self.run_main(self.env, "echo 1", "--lift-mention", "money")
+        self.assertEqual(rc, 0)
+        self.assertNoCalls()
+        self.assertNotIn("quietwing", out + err)
+
+    def assertNotFiled(self):
+        self.assertFalse(any(c[0] == "/mcp" for c in self.env["stub"].seen), "a drawer was filed")
+
+    def figures_case(self, texts):
+        self.env["stub"].texts = list(texts)
+        rc, out, _ = self.run_main(self.env)
+        self.assertEqual(rc, 0)
+        led = [json.loads(x) for x in (self.env["state"] / "done.jsonl").read_text().splitlines()]
+        return out, led[-1]
+
+    def test_a_summary_that_keeps_figures_after_the_rewrite_is_not_filed(self):
+        for bad in ("## Goal\nPaid the $1,234.56 balance.", "## Goal\nx\n```\nbalance 1234.56 USD\n```",
+                    "## Identifiers\nacct 4111222233334444"):
+            with self.subTest(bad=bad[:20]):
+                self.env = self.make_env()
+                out, led = self.figures_case([bad, bad])
+                self.assertNotFiled()
+                self.assertEqual((led["drawer"], led["skipped"], led["rewrites"]), (None, "privacy-gate", 1))
+                self.assertNotIn("1234", out)
+                self.assertNotIn("1,234", out)
+
+    def test_a_clean_rewrite_is_filed_without_the_figures(self):
+        out, led = self.figures_case(["## Goal\nMoved $40 to the reserve.", "## Goal\nWorked on a money task."])
+        self.assertTrue(led["drawer"])
+        self.assertEqual(led["rewrites"], 1)  # the ledger measures the gate (Sen 11:2x)
+        sent = json.dumps([c[2] for c in self.env["stub"].seen if c[0] == "/mcp"])
+        self.assertNotIn("$40", sent)
+        self.assertIn("money task", sent)
+
+    def test_a_merged_multi_part_summary_with_figures_is_not_filed(self):
+        p = next(self.env["projects"].glob("*/*.jsonl"))
+        os.utime(write_session(p, extra_user="a longer session " * 2000), (OLD, OLD))
+        with mock.patch.object(ss, "CHUNK_CHARS", 12000):
+            out, led = self.figures_case(["## Goal\nCost $9.99 in all."] * 40)
+        self.assertGreater(sum(c[0] != "/mcp" for c in self.env["stub"].seen), 3, "precondition: several parts")
+        self.assertNotFiled()
+        self.assertEqual(led["skipped"], "privacy-gate")
+
+    def test_a_clean_summary_is_ledgered_with_no_rewrite(self):
+        out, led = self.figures_case(["## Goal\nWorked on a money task."])
+        self.assertTrue(led["drawer"])
+        self.assertEqual(led["rewrites"], 0)
+
+    def test_a_project_level_summary_passes_the_gate_untouched(self):
+        self.assertEqual(ss.figure_rules("## Goal\nWorked on a money task; PR 375, commit c2af267, 2026-12-04 11:05."), [])
+
+    def test_ordinary_identifiers_pass_the_gate(self):
+        for ok in ("commit 21dfbbbe88ce08cdc7dee07e21e45d7f273ec2e1", "raven 01M916ESX3S8V6PQD0N3G58KS2",
+                   "row 2d23b6d5, Flow 86fbb701", "palace-daemon #375 and mempalace#668", "at 11:05:03 on 2026-12-04",
+                   "48 passed, 35 subtests", "drawer_palace_nemotron_references_3dfc6bc8d90d62ca8afc8e6f",
+                   "port 8085, pid 2091716", "MemoryMax=1500M", "line 22817 and line 338536", "uuid 4f2a9c1e-7b3d-4e8f"):
+            with self.subTest(ok=ok):
+                self.assertEqual(ss.figure_rules(ok), [])
+
+    def test_figure_forms_the_gate_catches(self):
+        for bad in ("$-40", "$.50", "$  40", "USD 40", "40 dollars", "Balance: 1234.56", "balance of 12",
+                    "Account 4111 2222 3333 4444", "Account 4111222233334444.", "acct #55123", "card number 4111-2222",
+                    "4111-2222-3333-4444", "routing 121000358", "\u20ac12", "owed 300"):
+            with self.subTest(bad=bad):
+                self.assertTrue(ss.figure_rules(bad), "missed a figure form")
+
+    def test_the_worst_case_reserves_the_rewrite(self):
+        n = 9000
+        chunks = max(1, -(-n // ss.CHUNK_CHARS))
+        calls = chunks + (1 if chunks > 1 else 0)
+        merge_in = chunks * 2 * ss.MAX_OUT if chunks > 1 else 0
+        without = (2 * (n / 3 + merge_in + calls * 2000) * ss.PRICE_IN + calls * 3 * ss.MAX_OUT * ss.PRICE_OUT) / 1e6
+        rewrite = ((2 * ss.MAX_OUT + 2000) * ss.PRICE_IN + ss.MAX_OUT * ss.PRICE_OUT) / 1e6
+        self.assertAlmostEqual(ss.worst_case_usd(n), without + rewrite)
+
+    def test_lift_mention_still_skips_a_session_whose_cwd_is_inside_money(self):
+        # Launched elsewhere, but it works with its cwd in a money subdirectory or a money worktree.
+        for cwd in ("/home/jp/Projects/money/scratch", "/home/jp/srv/wt/money-feature"):
+            with self.subTest(cwd=cwd):
+                self.env = self.make_env()
+                self.append(self.env, json.dumps({"type": "user", "cwd": cwd, "message": {"content": "x"}}) + "\n")
+                rc, out, _ = self.run_main(self.env, "echo 1", "--lift-mention", "money")
+                self.assertEqual(rc, 0)
+                self.assertNoCalls()
+                self.assertIn("skipped wing money", out)
+
+    def test_lift_mention_skips_a_session_launched_in_a_money_subdirectory_or_worktree(self):
+        # The resolver is pinned to an allowed wing, so only the launch-folder rule can skip (xreview 375 r2).
+        with mock.patch.object(ss, "_load_launch_wing", lambda: (lambda path: "demo")):
+            for folder in ("-home-jp-Projects-money-scratch", "-home-jp-srv-wt-money-feature"):
+                with self.subTest(folder=folder):
+                    self.env = self.make_env()
+                    self.only_session(self.env, folder)
+                    self.assertEqual(self.run_main(self.env, "echo 1", "--lift-mention", "money")[0], 0)
+                    self.assertNoCalls()
+            self.env = self.make_env()
+            self.only_session(self.env, "-home-jp-Projects-demo")  # positive control: an unrelated launch is summarised
+            self.assertEqual(self.run_main(self.env, "echo 1", "--lift-mention", "money")[0], 0)
+            self.assertTrue(any(c[0] == "/mcp" for c in self.env["stub"].seen))
+
+    def test_works_inside_does_not_take_a_longer_project_name(self):
+        self.assertFalse(ss._works_inside("/home/jp/Projects/moneybags/x", "-home-jp-Projects-moneybags", "money"))
+        self.assertTrue(ss._works_inside("/home/jp/Projects/money", "", "money"))
+
+    def test_lift_mention_refuses_a_wing_that_is_not_a_default_skip(self):
+        self.write_skip_file("quietwing\n")
+        rc, out, err = self.run_main(self.env, "echo 1", "--lift-mention", "quietwing")
+        self.assertEqual(rc, 22)
+        self.assertNoCalls()
+        self.assertNotIn("quietwing", out + err)
+
+    def test_the_prompts_keep_money_and_benefit_details_out(self):
+        for p in (ss.SYSTEM_PROMPT, ss.MERGE_PROMPT):
+            self.assertIn("dollar amount", p)
+            self.assertIn("project level", p)
+
     def test_an_unresolvable_wing_is_skipped(self):
         with mock.patch.object(ss, "_load_launch_wing", lambda: (lambda path: "")):
             self.assertEqual(self.run_main(self.env)[0], 0)
