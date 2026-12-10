@@ -136,6 +136,74 @@ class FoldedDropIns(unittest.TestCase):
     def test_no_comment_describes_a_cap_that_is_not_set(self):
         self.assertNotIn("MemoryMax=2G drop-in", UNIT.read_text())
 
+    def test_malloc_arenas_are_capped_in_the_unit(self):
+        """2026-12-10 (row d1a7cc71): MALLOC_ARENA_MAX=8 lived only in a host drop-in since 11-23."""
+        self.assertEqual(_effective_environment().get("MALLOC_ARENA_MAX"), "8")
+
+    def test_the_environment_reader_sees_resets_overrides_and_unsets(self):
+        """The reader above must fail where systemd would not apply the cap."""
+        base = "[Service]\nEnvironment=MALLOC_ARENA_MAX=8\n"
+        self.assertEqual(_effective_environment(base).get("MALLOC_ARENA_MAX"), "8")
+        self.assertNotIn("MALLOC_ARENA_MAX", _effective_environment(base + "Environment=\n"))
+        self.assertEqual(
+            _effective_environment(base + 'Environment="A=1" MALLOC_ARENA_MAX=16\n')["MALLOC_ARENA_MAX"], "16")
+        self.assertNotIn("MALLOC_ARENA_MAX", _effective_environment(base + "UnsetEnvironment=MALLOC_ARENA_MAX\n"))
+        # systemd removes after every Environment= is in, wherever the UnsetEnvironment= line sits
+        self.assertNotIn("MALLOC_ARENA_MAX", _effective_environment(
+            "[Service]\nUnsetEnvironment=MALLOC_ARENA_MAX\nEnvironment=MALLOC_ARENA_MAX=8\n"))
+        # NAME=VALUE removes only that exact assignment; an empty UnsetEnvironment= clears the removal list
+        self.assertEqual(_effective_environment(base + "UnsetEnvironment=MALLOC_ARENA_MAX=16\n")["MALLOC_ARENA_MAX"], "8")
+        self.assertNotIn("MALLOC_ARENA_MAX", _effective_environment(base + "UnsetEnvironment=MALLOC_ARENA_MAX=8\n"))
+        self.assertEqual(_effective_environment(
+            base + "UnsetEnvironment=MALLOC_ARENA_MAX\nUnsetEnvironment=\n")["MALLOC_ARENA_MAX"], "8")
+        self.assertNotIn("MALLOC_ARENA_MAX", _effective_environment(base.replace("[Service]", "[Unit]")))
+        self.assertEqual(_effective_environment(base + "#Environment=MALLOC_ARENA_MAX=1\n")["MALLOC_ARENA_MAX"], "8")
+        with self.assertRaises(ValueError):
+            _effective_environment(base + "Environment=A=1 \\\n  MALLOC_ARENA_MAX=2\n")
+
+
+def _effective_environment(text: str | None = None) -> dict:
+    """[Service] Environment= as systemd applies it within this one file: assignments in order, the last one
+    wins, an empty Environment= resets the list. UnsetEnvironment= entries are collected (an empty one clears
+    them) and applied after every assignment, as systemd does: NAME drops the variable, NAME=VALUE drops it only
+    when that is its value. Words are split as systemd does for these keys (quotes group, whitespace
+    separates). A continued line raises: this reader does not model it, so the unit must not use one. Drop-ins
+    and EnvironmentFile= are host state, checked at deploy."""
+    import shlex
+
+    env: dict = {}
+    unset: list = []
+    section = None
+    for raw in (UNIT.read_text() if text is None else text).splitlines():
+        ln = raw.strip()
+        if not ln or ln[0] in "#;":
+            continue
+        if ln.startswith("[") and ln.endswith("]"):
+            section = ln[1:-1]
+            continue
+        if ln.endswith("\\"):
+            raise ValueError(f"continued line not modelled: {raw!r}")
+        if section != "Service" or "=" not in ln:
+            continue
+        key, value = (p.strip() for p in ln.split("=", 1))
+        if key == "Environment":
+            if not value:
+                env.clear()
+                continue
+            for word in shlex.split(value):
+                name, _, val = word.partition("=")
+                env[name] = val
+        elif key == "UnsetEnvironment":
+            if not value:
+                unset.clear()
+                continue
+            unset.extend(shlex.split(value))
+    for word in unset:
+        name, eq, val = word.partition("=")
+        if not eq or env.get(name) == val:
+            env.pop(name, None)
+    return env
+
 
 if __name__ == "__main__":
     unittest.main()

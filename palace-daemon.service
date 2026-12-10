@@ -38,6 +38,12 @@ Environment=PALACE_DAEMON_STRICT=0
 # "fresh deploy pulls a different model and silently reorders top-5" risk).
 # See docs/evals/2026-05-30-retrieval-determinism.md.
 Environment=PALACE_RERANK_MODEL=ms-marco-TinyBERT-L-2-v2
+# Cap glibc malloc arenas (row 86fbb701; a host drop-in from 2026-11-23, folded in 2026-12-10, row d1a7cc71).
+# Before: 6.8 GB anon in 12 h on 2026-11-20 with 4.8 GB of it in arenas, and an 8.1 GB burst at the 02:15
+# backup that ended in a watchdog kill. With 8 arenas: no burst over the backup in the 24 h trial, and
+# 0.72 GB RSS + 1.25 GB swap after 5 d 23 h (2026-12-10). It did not remove the slow slope; jemalloc or a
+# malloc_trim after index builds is the next arm if that slope matters.
+Environment=MALLOC_ARENA_MAX=8
 EnvironmentFile=/home/jp/.config/palace-daemon/env
 Restart=always
 RestartSec=10
