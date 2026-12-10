@@ -136,6 +136,16 @@ class FoldedDropIns(unittest.TestCase):
     def test_no_comment_describes_a_cap_that_is_not_set(self):
         self.assertNotIn("MemoryMax=2G drop-in", UNIT.read_text())
 
+    def test_malloc_arenas_are_capped_in_the_unit(self):
+        """2026-12-10 (row d1a7cc71): MALLOC_ARENA_MAX=8 lived only in a host drop-in since 11-23."""
+        # Environment= repeats, and configparser keeps only the last one: read every line.
+        env = [
+            ln.split("=", 1)[1].strip()
+            for ln in UNIT.read_text().splitlines()
+            if ln.startswith("Environment=")
+        ]
+        self.assertIn("MALLOC_ARENA_MAX=8", env)
+
 
 if __name__ == "__main__":
     unittest.main()
