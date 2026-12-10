@@ -148,6 +148,14 @@ class FoldedDropIns(unittest.TestCase):
         self.assertEqual(
             _effective_environment(base + 'Environment="A=1" MALLOC_ARENA_MAX=16\n')["MALLOC_ARENA_MAX"], "16")
         self.assertNotIn("MALLOC_ARENA_MAX", _effective_environment(base + "UnsetEnvironment=MALLOC_ARENA_MAX\n"))
+        # systemd removes after every Environment= is in, wherever the UnsetEnvironment= line sits
+        self.assertNotIn("MALLOC_ARENA_MAX", _effective_environment(
+            "[Service]\nUnsetEnvironment=MALLOC_ARENA_MAX\nEnvironment=MALLOC_ARENA_MAX=8\n"))
+        # NAME=VALUE removes only that exact assignment; an empty UnsetEnvironment= clears the removal list
+        self.assertEqual(_effective_environment(base + "UnsetEnvironment=MALLOC_ARENA_MAX=16\n")["MALLOC_ARENA_MAX"], "8")
+        self.assertNotIn("MALLOC_ARENA_MAX", _effective_environment(base + "UnsetEnvironment=MALLOC_ARENA_MAX=8\n"))
+        self.assertEqual(_effective_environment(
+            base + "UnsetEnvironment=MALLOC_ARENA_MAX\nUnsetEnvironment=\n")["MALLOC_ARENA_MAX"], "8")
         self.assertNotIn("MALLOC_ARENA_MAX", _effective_environment(base.replace("[Service]", "[Unit]")))
         self.assertEqual(_effective_environment(base + "#Environment=MALLOC_ARENA_MAX=1\n")["MALLOC_ARENA_MAX"], "8")
         with self.assertRaises(ValueError):
@@ -156,12 +164,15 @@ class FoldedDropIns(unittest.TestCase):
 
 def _effective_environment(text: str | None = None) -> dict:
     """[Service] Environment= as systemd applies it within this one file: assignments in order, the last one
-    wins, an empty Environment= resets the list, UnsetEnvironment= drops a name. Words are split as systemd
-    does for this key (quotes group, whitespace separates). A continued line raises: this reader does not
-    model it, so the unit must not use one. Drop-ins and EnvironmentFile= are host state, checked at deploy."""
+    wins, an empty Environment= resets the list. UnsetEnvironment= entries are collected (an empty one clears
+    them) and applied after every assignment, as systemd does: NAME drops the variable, NAME=VALUE drops it only
+    when that is its value. Words are split as systemd does for these keys (quotes group, whitespace
+    separates). A continued line raises: this reader does not model it, so the unit must not use one. Drop-ins
+    and EnvironmentFile= are host state, checked at deploy."""
     import shlex
 
     env: dict = {}
+    unset: list = []
     section = None
     for raw in (UNIT.read_text() if text is None else text).splitlines():
         ln = raw.strip()
@@ -183,8 +194,14 @@ def _effective_environment(text: str | None = None) -> dict:
                 name, _, val = word.partition("=")
                 env[name] = val
         elif key == "UnsetEnvironment":
-            for word in shlex.split(value):
-                env.pop(word.partition("=")[0], None)
+            if not value:
+                unset.clear()
+                continue
+            unset.extend(shlex.split(value))
+    for word in unset:
+        name, eq, val = word.partition("=")
+        if not eq or env.get(name) == val:
+            env.pop(name, None)
     return env
 
 
