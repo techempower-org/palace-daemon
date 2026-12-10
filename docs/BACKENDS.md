@@ -27,6 +27,7 @@ Measured on the palace host on 2026-10-27 from the running daemon (pid 115558,
 | Apache AGE | live (store) | `/graph`, KG queries | #210: server-side aggregates | unclear | — |
 | flashrank `ms-marco-TinyBERT-L-2-v2` | live | rerank (`PALACE_RERANK_ENABLED=true`, `PALACE_RERANK_MODEL` to override) | #276: live-rerank coverage in CI | none | — |
 | all-MiniLM-L6-v2 (via mempalace) | live | query embeddings | #225: no query-embedding cache | none | — |
+| Anthropic Claude via the forge gateway (`anthropic/claude-sonnet-5-5`) | not measured | one summary drawer per Claude Code session (`clients/session_summaries.py`), with a figure gate and a daily spend cap | gateway URL (`FORGE_GATEWAY_URL`, no default) and key file (`FORGE_KEY_FILE`, no default); gateway identity unclear | forge key file named by `FORGE_KEY_FILE`; vault item unclear | unclear |
 
 ## Clients
 
