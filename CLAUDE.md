@@ -16,7 +16,7 @@
 
 ### 4. Memory Protocol
 - **Silent Mode:** Ensure `silent_save` is enabled in MemPalace settings to prevent blocking the chat flow.
-- **Roadmap Sync:** Before finishing, check `wing=palace_daemon, room=planning` to ensure the next steps are documented for the next session.
+- **Roadmap Sync:** Before finishing, check `wing=palace_daemon, room=planning` to ensure the next steps are documented for the next session. Mechanism: none yet (2026-12-10).
 - **Wing/room layout:** Per the palace-taxonomy spec, `wing = project slug` (no `wing_` prefix), `room ∈ {architecture, decisions, problems, planning, sessions, references, discoveries}`. The session hooks already enforce this on auto-saves.
 
 ### 5. Upgrading mempalace
