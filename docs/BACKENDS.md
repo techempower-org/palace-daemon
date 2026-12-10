@@ -12,29 +12,29 @@ Measured on the palace host on 2026-10-27 from the running daemon (pid 115558,
 
 ## Ingest endpoints
 
-| Endpoint | Tier | Fed by | Needs |
-| --- | --- | --- | --- |
-| `POST /mine` (+ `GET /mine/status`) | live | Stop/PreCompact hooks, `mempalace mine`, the drain queue | #249: drain in-process with a warm embedder |
-| `POST /silent-save` | live | the silent hook save (`hook_silent_save: true`) | #259: `session_id` as a field |
-| `POST /memory` | live | MCP and CLI writes | — |
-| a call-record route for livekit-voice | missing | — | lands with memorypalace's call-record adapter |
+| Endpoint | Tier | Fed by | Needs | Token | Token-less by |
+| --- | --- | --- | --- |---|---|
+| `POST /mine` (+ `GET /mine/status`) | live | Stop/PreCompact hooks, `mempalace mine`, the drain queue | #249: drain in-process with a warm embedder | unclear | — |
+| `POST /silent-save` | live | the silent hook save (`hook_silent_save: true`) | #259: `session_id` as a field | unclear | — |
+| `POST /memory` | live | MCP and CLI writes | — | unclear | — |
+| a call-record route for livekit-voice | missing | — | lands with memorypalace's call-record adapter | unclear | — |
 
 ## Storage and model backends
 
-| Backend | Tier | Role | Needs |
-| --- | --- | --- | --- |
-| PostgreSQL + pgvector (`mempalace-db` container, `:5433`) | live | drawers, BM25, trigram, HNSW | #256: the daemon runs pinned at its MemoryMax |
-| Apache AGE | live (store) | `/graph`, KG queries | #210: server-side aggregates |
-| flashrank `ms-marco-TinyBERT-L-2-v2` | live | rerank (`PALACE_RERANK_ENABLED=true`, `PALACE_RERANK_MODEL` to override) | #276: live-rerank coverage in CI |
-| all-MiniLM-L6-v2 (via mempalace) | live | query embeddings | #225: no query-embedding cache |
+| Backend | Tier | Role | Needs | Token | Token-less by |
+| --- | --- | --- | --- |---|---|
+| PostgreSQL + pgvector (`mempalace-db` container, `:5433`) | live | drawers, BM25, trigram, HNSW | #256: the daemon runs pinned at its MemoryMax | unclear | — |
+| Apache AGE | live (store) | `/graph`, KG queries | #210: server-side aggregates | unclear | — |
+| flashrank `ms-marco-TinyBERT-L-2-v2` | live | rerank (`PALACE_RERANK_ENABLED=true`, `PALACE_RERANK_MODEL` to override) | #276: live-rerank coverage in CI | none | — |
+| all-MiniLM-L6-v2 (via mempalace) | live | query embeddings | #225: no query-embedding cache | none | — |
 
 ## Clients
 
-| Client | Tier | Path |
-| --- | --- | --- |
-| MCP (search-only) | live | `clients/mempalace-mcp.py` via `mempalace-mcp-wrapper.sh` |
-| HTTP API | live | `X-API-Key`, key in `~/.config/palace-daemon/env` |
-| `mempal-fast.py` | not measured | stdlib-only Stop hook client (skips the mempalace import); no live caller found in `~/.claude/hooks` on 2026-10-27 |
+| Client | Tier | Path | Token | Token-less by |
+| --- | --- | --- |---|---|
+| MCP (search-only) | live | `clients/mempalace-mcp.py` via `mempalace-mcp-wrapper.sh` | unclear | — |
+| HTTP API | live | `X-API-Key`, key in `~/.config/palace-daemon/env` | unclear | — |
+| `mempal-fast.py` | not measured | stdlib-only Stop hook client (skips the mempalace import); no live caller found in `~/.claude/hooks` on 2026-10-27 | unclear | — |
 
 ## Backups
 
