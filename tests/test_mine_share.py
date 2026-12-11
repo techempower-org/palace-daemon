@@ -194,25 +194,39 @@ class TestMineShare(unittest.TestCase):
         self.assertIn("[PALACE_API_KEY]", out)
         self.assertIn("[PALACE_API_KEY]", err)
 
-    def test_redaction_is_on_the_rendered_text_whatever_the_key_looks_like(self):
-        """xreview r4 on #382: a key that only appears once a value is rendered (None inside a list, a list's own
-        repr) is still redacted, on the success and the failure path, because redaction runs on the final text."""
-        for key, echo in (("None", [None]), ("[1, 2]", [1, 2])):
+    def test_a_key_of_another_shape_is_never_sent(self):
+        """xreview r5 on #382: the output guarantee holds for token-shaped keys (20+ of [A-Za-z0-9_-]); any other
+        key is refused before a request is built, so it is never sent and never needs redacting."""
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        for key in ("None", "[1, 2]", "1", "]x", "PALACE_API_KEY", "a" * 19, "has space in it but long enough"):
             with self.subTest(key=key):
                 (self.root / "env").write_text(
                     f"PALACE_API_KEY={key}\nPALACE_DAEMON_URL=http://127.0.0.1:{self.srv.server_port}\n")
-                tag = str(abs(hash(key)))
-                self.put("lane-a", self.home / "Projects" / "raven", f"ok{tag}.jsonl", mtime=OLD)
-                self.put("lane-a", self.home / "Projects" / "raven", f"no{tag}.jsonl", mtime=OLD + 1)
-                # by path, not by order: the failed file of the first subtest is retried in the second
-                self.srv.answer = lambda body, e=echo: (
-                    (200, {"returncode": 0, "stdout": e, "stderr": ""}) if "/ok" in body["dir"]
-                    else (200, {"returncode": 2, "stdout": "", "stderr": {"e": e}}))
-                rc, out, err = self.run_sweep()
+                rc, _, err = self.run_sweep()
                 self.assertEqual(rc, 1)
-                self.assertNotIn(str(echo), out + err)
-                self.assertIn("[PALACE_API_KEY]", out)
-                self.assertIn("[PALACE_API_KEY]", err)
+                self.assertIn("not token-shaped", err)
+        self.assertEqual(self.srv.seen, [])
+
+    def test_redact_leaves_no_sent_key_in_any_text(self):
+        """The argument in mine_source's comment, checked: random texts built from key pieces, marker pieces and
+        brackets never keep a sent key after redact(), with two keys sent and one key containing the marker's run."""
+        import random
+        import mine_source
+        rnd = random.Random(382)
+        alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+        keys = ["PALACE_API_KEY_PALACE_API", "".join(rnd.choice(alpha) for _ in range(24))]
+        saved = list(mine_source._SENT_KEYS)
+        mine_source._SENT_KEYS[:] = keys
+        try:
+            pieces = [mine_source.REDACTED, "[", "]", "PALACE_API_KEY", "_", "-", " "] + [
+                k[i:j] for k in keys for i in range(0, len(k), 3) for j in (i + 5, len(k))]
+            for _ in range(20000):
+                text = "".join(rnd.choice(pieces + keys) for _ in range(rnd.randint(1, 12)))
+                out = mine_source.redact(text)
+                for k in keys:
+                    self.assertNotIn(k, out, text)
+        finally:
+            mine_source._SENT_KEYS[:] = saved
 
     def test_a_cut_never_leaves_part_of_a_key(self):
         """Redaction runs before the tail cut: a key straddling the cut leaves no fragment."""

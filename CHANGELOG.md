@@ -7,6 +7,7 @@
 - `scripts/mine_share.py` walks `<share>/<host>/<encoded launch dir>/<id>.jsonl` (default `/srv/fleet/transcripts`) and posts to `/mine` each settled, top-level transcript whose id has no copy under the palace host's own `~/.claude/projects`.
   - One file per POST, convos mode, blocking, under the wing the Stop hook would give it (`hook._launch_wing`: one rule, one copy).
   - The POST is `mine_source.post_body`, now shared: the key read quietly, loopback only, no proxy, no redirect.
+  - Output guarantee for both clients: every line goes out through `say()`, which redacts the final text, and `post_body` sends only a token-shaped key (20+ of `[A-Za-z0-9_-]`), which makes that redaction complete. The reasoning is in `mine_source.py`, and a randomised test checks it.
   - Skipped: `~/.cache` probe launches, subagent transcripts, symlinks, Syncthing conflict copies, and files changed in the last hour.
   - A file mined with rc 0 is recorded by size and mtime (state 0600 in the unit's `StateDirectory`) and not posted again until it changes.
 - **Conflict copies are not sessions.** Measured 2026-12-10: the 5 files that looked share-only were `<id>.sync-conflict-*.jsonl` copies of one session already mined. 32 of their 45,754 records were missing from its main transcript; mining them would have re-filed the whole session five times. With them skipped, the share held no transcript the palace host lacks. The timer is the guard for the day a host's sync stops covering `~/.claude`.

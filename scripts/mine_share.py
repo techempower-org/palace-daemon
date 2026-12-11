@@ -69,7 +69,7 @@ def _load_state(path: Path) -> dict:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        print(f"{WHO}: state {path} unreadable ({type(exc).__name__}); starting empty", file=sys.stderr)
+        say(f"{WHO}: state {path} unreadable ({type(exc).__name__}); starting empty", err=True)
         return {}
     return doc if isinstance(doc, dict) else {}
 
@@ -106,7 +106,7 @@ def candidates(share: Path, local: Path, settle_s: float, now: float) -> list[tu
                 if f.is_symlink() or not f.is_file() or f.name in local_ids or _CONFLICT in f.name:
                     continue
                 if os.path.realpath(f) != str(f):  # a link anywhere on the way, or a path that left the root
-                    print(f"{WHO}: {f} does not resolve to itself; skipped", file=sys.stderr)
+                    say(f"{WHO}: {f} does not resolve to itself; skipped", err=True)
                     continue
                 st = f.stat()
                 if now - st.st_mtime < settle_s:
@@ -115,7 +115,7 @@ def candidates(share: Path, local: Path, settle_s: float, now: float) -> list[tu
                 # is built from the home dir, never from --local (the 2026-12-10 control found that)
                 wing = hook._launch_wing(str(hook_root / proj.name / f.name))
                 if not wing:
-                    print(f"{WHO}: no wing for {f}; skipped", file=sys.stderr)
+                    say(f"{WHO}: no wing for {f}; skipped", err=True)
                     continue
                 out.append((st.st_mtime, f, wing, st))
     out.sort(key=lambda t: (t[0], str(t[1])))
@@ -137,13 +137,13 @@ def main(argv: list[str]) -> int:
     share, local = Path(args.share), Path(args.local)
     for name, d in (("share", share), ("local", local)):
         if not d.is_dir():
-            print(f"{WHO}: --{name} {d} is not a directory", file=sys.stderr)
+            say(f"{WHO}: --{name} {d} is not a directory", err=True)
             return 2
     # The daemon opens the path we send, so it must be absolute and mean what it says: the root given by its real
     # path (no link on the way), each file resolving to itself below it (candidates()).
     if not share.is_absolute() or os.path.realpath(share) != str(share):
-        print(f"{WHO}: --share {share} must be an absolute path with no link in it (real path: "
-              f"{os.path.realpath(share)})", file=sys.stderr)
+        say(f"{WHO}: --share {share} must be an absolute path with no link in it (real path: "
+              f"{os.path.realpath(share)})", err=True)
         return 2
     state_path = Path(args.state) if args.state else _default_state()
     state = _load_state(state_path)
@@ -153,13 +153,13 @@ def main(argv: list[str]) -> int:
         if state.get(str(f)) == [st.st_size, st.st_mtime_ns]:
             continue
         todo.append((f, wing, st))
-    print(f"{WHO}: {len(todo)} to mine (cap {args.max}){' [dry run]' if args.dry_run else ''}")
+    say(f"{WHO}: {len(todo)} to mine (cap {args.max}){' [dry run]' if args.dry_run else ''}")
 
     mined = failed = skipped = 0
     for f, wing, st in todo[: max(args.max, 0)]:
         label = f"{f.parent.parent.name}/{f.parent.name}/{f.name} wing={wing} {st.st_size / 1048576:.1f} MB"
         if args.dry_run:
-            print(f"  would mine {label}")
+            say(f"  would mine {label}")
             continue
         status, doc = post_body({"dir": str(f), "mode": "convos", "wing": wing}, timeout=TIMEOUT_S, who=WHO)
         if status == 0:
@@ -183,7 +183,7 @@ def main(argv: list[str]) -> int:
             failed += 1
             say(f"{WHO}: {label}: mine rc {shown(rc, head=40)}: {shown(doc.get('stderr') or '', tail=TAIL)}", err=True)
     if not args.dry_run:
-        print(f"{WHO}: mined {mined} skipped {skipped} failed {failed}")
+        say(f"{WHO}: mined {mined} skipped {skipped} failed {failed}")
     return 1 if failed else 0
 
 

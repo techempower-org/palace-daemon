@@ -16,6 +16,7 @@ argv or output) and goes to this host's daemon on a loopback address only: no pr
 from __future__ import annotations
 
 import json
+import re
 import os
 import sys
 import urllib.error
@@ -51,11 +52,15 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
     env = _env_file()
     key = read_var(env, "PALACE_API_KEY")
     if not key:
-        print(f"{who}: no PALACE_API_KEY in the daemon's env file; not asking", file=sys.stderr)
+        say(f"{who}: no PALACE_API_KEY in the daemon's env file; not asking", err=True)
+        return 0, None
+    if not KEY_SHAPE.fullmatch(key):
+        # The output guarantee rests on this (see redact()): never send, so never record, a key of another shape.
+        say(f"{who}: the daemon's PALACE_API_KEY is not token-shaped (20+ of A-Z a-z 0-9 _ -); not asking", err=True)
         return 0, None
     base = _daemon_base(read_var(env, "PALACE_DAEMON_URL") or "http://127.0.0.1:8085")
     if base is None:
-        print(f"{who}: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", file=sys.stderr)
+        say(f"{who}: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", err=True)
         return 0, None
     data = json.dumps(body).encode()
     req = urllib.request.Request(
@@ -71,7 +76,7 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read(1 << 16)
     except (urllib.error.URLError, OSError) as exc:
-        print(f"{who}: daemon unreachable ({type(exc).__name__})", file=sys.stderr)
+        say(f"{who}: daemon unreachable ({type(exc).__name__})", err=True)
         return 0, None
     try:
         doc = json.loads(raw)
@@ -80,12 +85,17 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
     return status, doc if isinstance(doc, dict) else None
 
 
-# Every key post_body has sent in this process. The daemon's answer is printed, and a key it echoes back can sit in
-# any field, at any depth, in any type, or only in the rendered form of a container. So redaction happens on the
-# final text, never on the parsed answer (xreview r1-r4 on #382): shown() renders a value and redacts it BEFORE it
-# is cut (a cut must not leave part of a key), and say() redacts the whole line on its way out.
+# The output guarantee (xreview r1-r5 on #382): no line these clients print contains a key post_body has sent.
+#   - Every line goes out through say(), which redacts the final rendered text. Redacting the parsed answer field by
+#     field could not be complete: a key can sit in any field, at any depth, in any type, or only in a rendered repr.
+#   - Every sent key matches KEY_SHAPE: 20+ characters of [A-Za-z0-9_-]. The marker's in-alphabet run is 14
+#     characters between brackets, which are outside that alphabet. So after str.replace no key can remain: one
+#     lying wholly outside the inserted markers would have been replaced, and one overlapping a marker would have to
+#     contain a bracket. Replacing a second key cannot re-form the first for the same reason.
+#   - shown() redacts BEFORE it cuts, so a cut never leaves part of a key; say() then redacts the whole line again.
 _SENT_KEYS: list[str] = []
 REDACTED = "[PALACE_API_KEY]"
+KEY_SHAPE = re.compile(r"[A-Za-z0-9_-]{20,}")
 
 
 def redact(text: str) -> str:
