@@ -25,6 +25,11 @@ the Stop hook would give it here: hook._launch_wing on ~/.claude/projects/<enc>/
 copy of it. The POST is mine_source.post_body: the key read quietly from the daemon's env file, loopback
 only, no proxy, no redirect.
 
+Trust: the share is the same trust as ~/.claude/projects, whose paths the hooks post the same way. On the palace
+host it is 0700, this uid only. The checks here (an absolute root with no link in it, each file resolving to
+itself below it, no symlinked file or directory) are made before the POST; the daemon opens the path later, so a
+writer with this uid could still swap an entry in between. That writer could also edit ~/.claude/projects.
+
 A file mined with rc 0 is recorded by (size, mtime_ns) in the state file (0600) and not posted again until
 it changes. The miner is idempotent anyway (file_already_mined with check_mtime), so the state only saves a
 subprocess and the mine lock per settled file per run.
@@ -49,7 +54,7 @@ from mine_source import post_body  # noqa: E402
 
 WHO = "mine_share"
 _CONFLICT = ".sync-conflict-"  # Syncthing's conflict-copy infix
-TIMEOUT_S = 3600.0  # one 100 MB transcript, blocking
+TIMEOUT_S = 3600.0  # urllib socket timeout: per blocking read, not a whole-request deadline (the unit has that)
 TAIL = 300
 
 
@@ -100,6 +105,9 @@ def candidates(share: Path, local: Path, settle_s: float, now: float) -> list[tu
             for f in sorted(proj.glob("*.jsonl")):
                 if f.is_symlink() or not f.is_file() or f.name in local_ids or _CONFLICT in f.name:
                     continue
+                if os.path.realpath(f) != str(f):  # a link anywhere on the way, or a path that left the root
+                    print(f"{WHO}: {f} does not resolve to itself; skipped", file=sys.stderr)
+                    continue
                 st = f.stat()
                 if now - st.st_mtime < settle_s:
                     continue
@@ -131,6 +139,12 @@ def main(argv: list[str]) -> int:
         if not d.is_dir():
             print(f"{WHO}: --{name} {d} is not a directory", file=sys.stderr)
             return 2
+    # The daemon opens the path we send, so it must be absolute and mean what it says: the root given by its real
+    # path (no link on the way), each file resolving to itself below it (candidates()).
+    if not share.is_absolute() or os.path.realpath(share) != str(share):
+        print(f"{WHO}: --share {share} must be an absolute path with no link in it (real path: "
+              f"{os.path.realpath(share)})", file=sys.stderr)
+        return 2
     state_path = Path(args.state) if args.state else _default_state()
     state = _load_state(state_path)
 
@@ -161,7 +175,7 @@ def main(argv: list[str]) -> int:
             print(f"  skipped {label}: {str(doc.get('reason', ''))[:200]}")
             continue
         rc = doc.get("returncode")
-        if rc == 0:
+        if type(rc) is int and rc == 0:  # JSON false and 0.0 also == 0: neither is a mine's exit code (xreview r1)
             mined += 1
             state[str(f)] = [st.st_size, st.st_mtime_ns]
             _save_state(state_path, state)

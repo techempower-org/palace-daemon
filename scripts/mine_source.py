@@ -75,7 +75,11 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
         doc = json.loads(raw)
     except ValueError:
         doc = None
-    return status, doc if isinstance(doc, dict) else None
+    if not isinstance(doc, dict):
+        return status, None
+    # The callers print the daemon's text (detail, reason, stdout, stderr): a key echoed back stops here (xreview
+    # r1 on #382). Top-level strings are the only ones printed.
+    return status, {k: v.replace(key, "[PALACE_API_KEY]") if isinstance(v, str) else v for k, v in doc.items()}
 
 
 def main(argv: list[str]) -> int:
@@ -94,7 +98,7 @@ def main(argv: list[str]) -> int:
         print(f"mine_source: skipped by the daemon: {str(doc.get('reason', ''))[:200]}")
         return 0
     rc = doc.get("returncode")
-    if not isinstance(rc, int):
+    if type(rc) is not int:  # bool is an int subclass: JSON false is not an exit code (xreview r1 on #382)
         print("mine_source: the daemon's answer has no returncode", file=sys.stderr)
         return 1
     for name in ("stdout", "stderr"):

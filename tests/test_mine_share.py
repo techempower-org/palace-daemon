@@ -62,7 +62,7 @@ class TestMineShare(unittest.TestCase):
         self.addCleanup(self.srv.shutdown)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(os.path.realpath(tmp.name))  # the sweep refuses a share path with a link in it
         self.home = self.root / "jp"
         for d in ("raven", "techempower-admin"):
             (self.home / "Projects" / d).mkdir(parents=True)
@@ -129,7 +129,9 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.srv.seen, [])
 
-    def test_body_is_one_file_convos_blocking_with_the_hooks_wing(self):
+    def test_body_is_exactly_one_file_convos_no_background_with_the_hooks_wing(self):
+        """Exact body: no 'background' field, so the daemon's MineBody default (False, blocking) applies. That the
+        daemon then blocks is its own contract (tests of /mine), not proved here."""
         launch = self.home / "Projects" / "techempower-admin" / "scratch"
         p = self.put("lane-a", launch, "1234.jsonl")
         rc, _, err = self.run_sweep()
@@ -137,6 +139,49 @@ class TestMineShare(unittest.TestCase):
         want_wing = hook._launch_wing(str(self.local / self.enc(launch) / "1234.jsonl"))
         self.assertEqual(want_wing, "techempower_admin")
         self.assertEqual(self.srv.seen, [{"dir": str(p), "mode": "convos", "wing": want_wing}])
+
+    def test_malformed_returncode_is_a_failure_and_not_recorded(self):
+        """JSON false and 0.0 compare equal to 0 in Python (xreview r1 on #382)."""
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        for bad in (False, 0.0, None, "0"):
+            with self.subTest(returncode=bad):
+                self.srv.answer = lambda body, bad=bad: (200, {"returncode": bad, "stdout": "", "stderr": ""})
+                self.assertEqual(self.run_sweep()[0], 1)
+                self.assertFalse(self.state.exists())
+
+    def test_a_key_echoed_by_the_daemon_is_not_printed(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.put("lane-a", self.home / "Projects" / "raven", "bbbb.jsonl", mtime=OLD + 1)
+        answers = iter([(200, {"returncode": 0, "stdout": f"ok {KEY}", "stderr": ""}),
+                        (200, {"returncode": 2, "stdout": "", "stderr": f"bad {KEY}"})])
+        self.srv.answer = lambda body: next(answers)
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertNotIn(KEY, out + err)
+        self.assertIn("[PALACE_API_KEY]", out)
+        self.assertIn("[PALACE_API_KEY]", err)
+
+    def test_share_root_must_be_absolute_and_link_free(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        link = self.root / "share-link"
+        link.symlink_to(self.share)
+        for bad in (str(link), os.path.relpath(self.share)):
+            with self.subTest(share=bad):
+                rc, _, err = self.run_sweep("--share", bad)
+                self.assertEqual(rc, 2)
+                self.assertIn("no link", err)
+        self.assertEqual(self.srv.seen, [])
+
+    def test_linked_host_or_project_directories_are_not_walked(self):
+        outside = self.root / "outside"
+        real = self.put("lane-x", self.home / "Projects" / "raven", "aaaa.jsonl")
+        os.rename(self.share / "lane-x", outside)
+        (self.share / "lane-a").mkdir(parents=True)
+        (self.share / "lane-a" / real.parent.name).symlink_to(outside / real.parent.name)
+        (self.share / "lane-b").symlink_to(outside)
+        rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.srv.seen, [])
 
     def test_wing_comes_from_the_hooks_path_whatever_local_is(self):
         """The 2026-12-10 control: --local outside ~/.claude/projects gave every file 'no wing'."""
@@ -153,10 +198,16 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.run_sweep()[0], 0)
         self.assertEqual(len(self.srv.seen), 1)
         self.assertEqual(oct(self.state.stat().st_mode & 0o777), "0o600")
+        # size alone (same mtime), then mtime alone (same size): either is a change (xreview r1 on #382)
         p.write_text('{"type":"user"}\n{"type":"assistant"}\n')
-        os.utime(p, (OLD + 60, OLD + 60))
+        os.utime(p, (OLD, OLD))
         self.assertEqual(self.run_sweep()[0], 0)
         self.assertEqual(len(self.srv.seen), 2)
+        os.utime(p, (OLD + 60, OLD + 60))
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.seen), 3)
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.seen), 3)
 
     def test_failure_is_exit_1_and_retried(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")

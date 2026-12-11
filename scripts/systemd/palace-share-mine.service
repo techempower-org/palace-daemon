@@ -18,7 +18,8 @@ StateDirectoryMode=0700
 Nice=10
 IOSchedulingClass=idle
 MemoryMax=256M
-# --max 10 files, each up to an hour blocking (TIMEOUT_S); the daemon serialises mines anyway
+# The whole-run deadline. TIMEOUT_S bounds each socket read, not a request, so a slow answer is stopped here;
+# a stopped client does not cancel the mine already running in the daemon (it finishes there, idempotently).
 TimeoutStartSec=11h
 NoNewPrivileges=yes
 UMask=0077
