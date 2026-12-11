@@ -54,7 +54,7 @@ sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parent / "clients"))
 
 import hook  # noqa: E402
-from mine_source import post_body, say, shown  # noqa: E402
+from mine_source import load_key, post_body, say, shown  # noqa: E402
 
 WHO = "mine_share"
 _CONFLICT = ".sync-conflict-"  # Syncthing's conflict-copy infix
@@ -138,9 +138,18 @@ def main(argv: list[str]) -> int:
         args = ap.parse_args(argv[1:])
     except SystemExit as exc:
         return 2 if exc.code else 0
+    # The key is read and registered for redaction before any line with variable text (xreview r6 on #382). A dry
+    # run sends nothing, so it goes on without one; a real run stops here.
+    if load_key(WHO) is None and not args.dry_run:
+        return 1
     share, local = Path(args.share), Path(args.local)
     for name, d in (("share", share), ("local", local)):
-        if not d.is_dir():
+        try:
+            is_dir = d.is_dir()
+        except OSError as exc:  # EIO from a soft NFS mount whose server is away: a retry, not a usage error
+            say(f"{WHO}: --{name} {d} could not be read: {type(exc).__name__}: {exc.strerror}", err=True)
+            return 1
+        if not is_dir:
             say(f"{WHO}: --{name} {d} is not a directory", err=True)
             return 2
     # The daemon opens the path we send, so it must be absolute and mean what it says: the root given by its real

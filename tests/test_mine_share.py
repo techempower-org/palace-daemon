@@ -249,6 +249,41 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.srv.seen, [])
         self.assertFalse(self.state.exists())
 
+    def test_a_key_printed_before_the_first_post_is_redacted_in_a_fresh_process(self):
+        """xreview r6 on #382: the key is registered before any variable line. A fresh process (no keys left over
+        from earlier sweeps in this test process) whose unreadable state file's path contains the key."""
+        import subprocess
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        state = self.root / KEY / "mined.json"
+        state.parent.mkdir()
+        state.write_text("{not json")
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_PROXY", "no_proxy")}
+        env.update(HOME=str(self.home), PALACE_DAEMON_ENV_FILE=os.environ["PALACE_DAEMON_ENV_FILE"])
+        p = subprocess.run(
+            [sys.executable, str(_ROOT / "scripts" / "mine_share.py"), "--share", str(self.share), "--local",
+             str(self.local), "--state", str(state)], capture_output=True, text=True, env=env, timeout=60)
+        self.assertNotIn(KEY, p.stdout + p.stderr)
+        self.assertIn("unreadable", p.stderr)
+        self.assertIn("[PALACE_API_KEY]", p.stderr)
+        self.assertEqual(len(self.srv.seen), 1, p.stderr)
+
+    def test_an_io_error_on_the_first_directory_check_is_exit_1(self):
+        """xreview r6 on #382: EIO at the initial is_dir() is a retry (1), not a traceback or a usage error (2)."""
+        real_is_dir = Path.is_dir
+        share = self.share
+
+        def is_dir(p, *a, **kw):
+            if p == share:
+                raise OSError(5, "Input/output error")
+            return real_is_dir(p, *a, **kw)
+
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        with patch.object(Path, "is_dir", is_dir):
+            rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertIn("could not be read", err)
+        self.assertEqual(self.srv.seen, [])
+
     def test_share_root_must_be_absolute_and_link_free(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         link = self.root / "share-link"

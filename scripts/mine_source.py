@@ -43,6 +43,25 @@ def post_mine(directory: str, adapter: str) -> tuple[int, dict | None]:
     return post_body({"dir": directory, "source": adapter})
 
 
+def load_key(who: str = "mine_source") -> str | None:
+    """The daemon's key, read quietly and REGISTERED for redaction before anything else is printed; None = refused.
+
+    Each client calls this first thing in main() (xreview r6 on #382: a line printed before the first POST, such as
+    a state path, could otherwise carry the key while it was not yet registered). Only a token-shaped key is
+    accepted: the output guarantee rests on that shape (see the comment above _SENT_KEYS).
+    """
+    key = read_var(_env_file(), "PALACE_API_KEY")
+    if not key:
+        say(f"{who}: no PALACE_API_KEY in the daemon's env file; not asking", err=True)
+        return None
+    if not KEY_SHAPE.fullmatch(key):
+        say(f"{who}: the daemon's PALACE_API_KEY is not token-shaped (20+ of A-Z a-z 0-9 _ -); not asking", err=True)
+        return None
+    if key not in _SENT_KEYS:
+        _SENT_KEYS.append(key)
+    return key
+
+
 def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") -> tuple[int, dict | None]:
     """POST ``body`` to this host's daemon /mine: the key read quietly, loopback only, no proxy, no redirect.
 
@@ -50,13 +69,8 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
     Shared with mine_share.py, which posts {dir, mode, wing} for one transcript.
     """
     env = _env_file()
-    key = read_var(env, "PALACE_API_KEY")
-    if not key:
-        say(f"{who}: no PALACE_API_KEY in the daemon's env file; not asking", err=True)
-        return 0, None
-    if not KEY_SHAPE.fullmatch(key):
-        # The output guarantee rests on this (see redact()): never send, so never record, a key of another shape.
-        say(f"{who}: the daemon's PALACE_API_KEY is not token-shaped (20+ of A-Z a-z 0-9 _ -); not asking", err=True)
+    key = load_key(who)
+    if key is None:
         return 0, None
     base = _daemon_base(read_var(env, "PALACE_DAEMON_URL") or "http://127.0.0.1:8085")
     if base is None:
@@ -67,8 +81,6 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
         base + "/mine", data=data, method="POST",
         headers={"X-API-Key": key, "Content-Type": "application/json"},
     )
-    if key not in _SENT_KEYS:
-        _SENT_KEYS.append(key)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as r:
@@ -85,7 +97,9 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
     return status, doc if isinstance(doc, dict) else None
 
 
-# The output guarantee (xreview r1-r5 on #382): no line these clients print contains a key post_body has sent.
+# The output guarantee (xreview r1-r6 on #382): no line these clients print after load_key() contains the key it
+# accepted. Both call it before any line that carries variable text (mine_share: first thing after argument parsing;
+# mine_source: its only variable output follows post_body, which calls it).
 #   - Every line goes out through say(), which redacts the final rendered text. Redacting the parsed answer field by
 #     field could not be complete: a key can sit in any field, at any depth, in any type, or only in a rendered repr.
 #   - Every sent key matches KEY_SHAPE: 20+ characters of [A-Za-z0-9_-]. The marker's in-alphabet run is 14
