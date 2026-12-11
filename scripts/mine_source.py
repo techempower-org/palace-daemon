@@ -90,6 +90,9 @@ def _scrub(v, key: str):
         return {_scrub(k, key): _scrub(x, key) for k, x in v.items()}
     if isinstance(v, list):
         return [_scrub(x, key) for x in v]
+    # numbers and booleans: callers render them with str(), so the check is on exactly that text (xreview r3 on #382)
+    if v is not None and key in str(v):
+        return str(v).replace(key, "[PALACE_API_KEY]")
     return v
 
 

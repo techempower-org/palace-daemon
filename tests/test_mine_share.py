@@ -179,6 +179,21 @@ class TestMineShare(unittest.TestCase):
                 self.assertNotIn(KEY, out + err)
                 self.assertIn("[PALACE_API_KEY]", out + err)
 
+    def test_a_numeric_key_echoed_as_a_number_is_not_printed(self):
+        """xreview r3 on #382: a key of digits comes back as a JSON number, which callers str() as well."""
+        digits = "1" + "234567890" * 3
+        (self.root / "env").write_text(f"PALACE_API_KEY={digits}\nPALACE_DAEMON_URL=http://127.0.0.1:{self.srv.server_port}\n")
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.put("lane-a", self.home / "Projects" / "raven", "bbbb.jsonl", mtime=OLD + 1)
+        answers = iter([(200, {"returncode": 0, "stdout": int(digits), "stderr": ""}),
+                        (200, {"returncode": 2, "stdout": "", "stderr": [int(digits)]})])
+        self.srv.answer = lambda body: next(answers)
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertNotIn(digits, out + err)
+        self.assertIn("[PALACE_API_KEY]", out)
+        self.assertIn("[PALACE_API_KEY]", err)
+
     def test_share_root_must_be_absolute_and_link_free(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         link = self.root / "share-link"
