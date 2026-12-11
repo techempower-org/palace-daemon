@@ -1,0 +1,17 @@
+[Unit]
+# Another mine holding the palace lock fails a run; retry, bounded (2026-10-28).
+StartLimitIntervalSec=4h
+StartLimitBurst=6
+Description=File configured Slack channels into the palace (mempalace#593; channels under slack_sources in ~/.mempalace/config.json)
+
+[Service]
+Type=oneshot
+Restart=on-failure
+RestartSec=10min
+EnvironmentFile=%h/.config/palace-daemon/env
+EnvironmentFile=%h/.config/palace-slack/env
+Environment=PALACE_DAEMON_URL=
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=2G
+ExecStart=%h/.local/share/palace-daemon/venv/bin/mempalace mine %h/.config/palace-slack --source slack --wait-lock 600
