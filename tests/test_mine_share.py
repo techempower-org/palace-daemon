@@ -249,19 +249,53 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.srv.seen, [])
         self.assertFalse(self.state.exists())
 
+    def run_fresh(self, state: Path):
+        """The script in a fresh process: no keys registered by earlier sweeps in this test process."""
+        import subprocess
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_PROXY", "no_proxy")}
+        env.update(HOME=str(self.home), PALACE_DAEMON_ENV_FILE=os.environ["PALACE_DAEMON_ENV_FILE"])
+        return subprocess.run(
+            [sys.executable, str(_ROOT / "scripts" / "mine_share.py"), "--share", str(self.share), "--local",
+             str(self.local), "--state", str(state)], capture_output=True, text=True, env=env, timeout=60)
+
+    def test_a_state_path_that_cannot_be_written_is_one_line_with_no_key(self):
+        """xreview r7 on #382: --state an existing DIRECTORY whose name holds the key. The load warns, the POST
+        succeeds, the save fails: one redacted line and exit 1, no traceback."""
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        state = self.root / KEY
+        state.mkdir()
+        p = self.run_fresh(state)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertNotIn(KEY, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("not written", p.stderr)
+        self.assertEqual(len(self.srv.seen), 1)
+
+    def test_guarded_prints_an_uncaught_exception_by_type_only(self):
+        """The last resort: the exception's text never reaches the output, registered key or not."""
+        from mine_source import guarded
+
+        def boom(argv):
+            raise ValueError(f"/state/{KEY}/mined.json and an unregistered {'z' * 30}")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = guarded(boom, [], "mine_share")
+        self.assertEqual(rc, 1)
+        self.assertIn("unexpected ValueError at test_mine_share.py:", err.getvalue())
+        self.assertNotIn(KEY, err.getvalue())
+        self.assertNotIn("z" * 30, err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(guarded(lambda a: (_ for _ in ()).throw(KeyboardInterrupt()), [], "x"), 130)
+
     def test_a_key_printed_before_the_first_post_is_redacted_in_a_fresh_process(self):
         """xreview r6 on #382: the key is registered before any variable line. A fresh process (no keys left over
         from earlier sweeps in this test process) whose unreadable state file's path contains the key."""
-        import subprocess
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         state = self.root / KEY / "mined.json"
         state.parent.mkdir()
         state.write_text("{not json")
-        env = {k: v for k, v in os.environ.items() if k not in ("NO_PROXY", "no_proxy")}
-        env.update(HOME=str(self.home), PALACE_DAEMON_ENV_FILE=os.environ["PALACE_DAEMON_ENV_FILE"])
-        p = subprocess.run(
-            [sys.executable, str(_ROOT / "scripts" / "mine_share.py"), "--share", str(self.share), "--local",
-             str(self.local), "--state", str(state)], capture_output=True, text=True, env=env, timeout=60)
+        p = self.run_fresh(state)
         self.assertNotIn(KEY, p.stdout + p.stderr)
         self.assertIn("unreadable", p.stderr)
         self.assertIn("[PALACE_API_KEY]", p.stderr)

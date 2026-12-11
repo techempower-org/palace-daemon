@@ -97,10 +97,12 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
     return status, doc if isinstance(doc, dict) else None
 
 
-# The output guarantee (xreview r1-r6 on #382): no line these clients print after load_key() contains the key it
+# The output guarantee (xreview r1-r7 on #382): no line these clients print after load_key() contains the key it
 # accepted. Both call it before any line that carries variable text (mine_share: first thing after argument parsing;
 # mine_source: its only variable output follows post_body, which calls it).
-#   - Every line goes out through say(), which redacts the final rendered text. Redacting the parsed answer field by
+#   - Every line goes out through say(), which redacts the final rendered text. That includes an uncaught exception:
+#     guarded() wraps each main() and prints only the exception's type and raise site, never Python's traceback or
+#     the exception's text. Redacting the parsed answer field by
 #     field could not be complete: a key can sit in any field, at any depth, in any type, or only in a rendered repr.
 #   - Every sent key matches KEY_SHAPE: 20+ characters of [A-Za-z0-9_-]. The marker's in-alphabet run is 14
 #     characters between brackets, which are outside that alphabet. So after str.replace no key can remain: one
@@ -132,6 +134,26 @@ def say(line: str, err: bool = False) -> None:
     print(redact(line), file=sys.stderr if err else sys.stdout)
 
 
+def guarded(fn, argv: list[str], who: str) -> int:
+    """Run ``fn(argv)``; an uncaught exception becomes one line of its TYPE and raise site, never its message.
+
+    Python's own traceback printer writes to stderr around say(), and an exception's text can hold a path or a value
+    (xreview r7 on #382: a state path holding the key, raised before or after load_key). The type name and a line
+    number of this code carry no data, so this line is safe whatever has been registered. Exit 1; ^C exits 130.
+    """
+    try:
+        return fn(argv)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # noqa: BLE001 — the last resort; the specific errors are handled where they arise
+        tb = exc.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        where = f"{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb is not None else "?"
+        say(f"{who}: stopped by an unexpected {type(exc).__name__} at {where} (its text is not printed)", err=True)
+        return 1
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
         print("usage: mine_source.py <directory> <adapter>", file=sys.stderr)
@@ -158,4 +180,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(guarded(main, sys.argv, "mine_source"))

@@ -54,7 +54,7 @@ sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parent / "clients"))
 
 import hook  # noqa: E402
-from mine_source import load_key, post_body, say, shown  # noqa: E402
+from mine_source import guarded, load_key, post_body, say, shown  # noqa: E402
 
 WHO = "mine_share"
 _CONFLICT = ".sync-conflict-"  # Syncthing's conflict-copy infix
@@ -196,7 +196,11 @@ def main(argv: list[str]) -> int:
         if type(rc) is int and rc == 0:  # JSON false and 0.0 also == 0: neither is a mine's exit code (xreview r1)
             mined += 1
             state[str(f)] = [st.st_size, st.st_mtime_ns]
-            _save_state(state_path, state)
+            try:
+                _save_state(state_path, state)
+            except OSError as exc:  # xreview r7: a state path that cannot be written (a directory, a full disk)
+                say(f"{WHO}: state {state_path} not written: {type(exc).__name__}: {exc.strerror}; stopping", err=True)
+                return 1
             say(f"  mined {label}: {shown(doc.get('stdout') or '', tail=TAIL)}")
         else:
             failed += 1
@@ -207,4 +211,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(guarded(main, sys.argv, WHO))
