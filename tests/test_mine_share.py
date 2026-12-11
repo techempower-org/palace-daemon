@@ -238,6 +238,17 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertNotIn(KEY[-8:], out + err)
 
+    def test_an_unreadable_share_is_one_line_and_exit_1(self):
+        """The share is a soft NFS mount on the palace host: a server away is an I/O error, not a traceback."""
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        with patch.object(Path, "iterdir", side_effect=OSError(5, "Input/output error")):
+            rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertIn("could not be read", err)
+        self.assertIn("Input/output error", err)
+        self.assertEqual(self.srv.seen, [])
+        self.assertFalse(self.state.exists())
+
     def test_share_root_must_be_absolute_and_link_free(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         link = self.root / "share-link"

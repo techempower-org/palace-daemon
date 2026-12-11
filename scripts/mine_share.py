@@ -26,9 +26,13 @@ copy of it. The POST is mine_source.post_body: the key read quietly from the dae
 only, no proxy, no redirect.
 
 Trust: the share is the same trust as ~/.claude/projects, whose paths the hooks post the same way. On the palace
-host it is 0700, this uid only. The checks here (an absolute root with no link in it, each file resolving to
-itself below it, no symlinked file or directory) are made before the POST; the daemon opens the path later, so a
-writer with this uid could still swap an entry in between. That writer could also edit ~/.claude/projects.
+host it is 0700 and this uid's; it may be an NFS export, whose server's same user (and root) can write it too, the
+same administrative domain. The checks here (an absolute root with no link in it, each file resolving to itself
+below it, no symlinked file or directory) are made before the POST; the daemon opens the path later, so a writer
+with that access could still swap an entry in between. That writer could also edit ~/.claude/projects.
+
+A share that cannot be read (a soft NFS mount whose server is away answers with an I/O error) is one line and exit
+1, so the unit's bounded retry runs; nothing is recorded.
 
 A file mined with rc 0 is recorded by (size, mtime_ns) in the state file (0600) and not posted again until
 it changes. The miner is idempotent anyway (file_already_mined with check_mtime), so the state only saves a
@@ -148,8 +152,14 @@ def main(argv: list[str]) -> int:
     state_path = Path(args.state) if args.state else _default_state()
     state = _load_state(state_path)
 
+    try:
+        found = candidates(share, local, args.settle_min * 60, time.time())
+    except OSError as exc:  # a soft NFS mount whose server is away; retried by the unit, nothing recorded
+        say(f"{WHO}: the share or the local projects dir could not be read: {type(exc).__name__}: {exc.strerror}",
+            err=True)
+        return 1
     todo = []
-    for mtime, f, wing, st in candidates(share, local, args.settle_min * 60, time.time()):
+    for mtime, f, wing, st in found:
         if state.get(str(f)) == [st.st_size, st.st_mtime_ns]:
             continue
         todo.append((f, wing, st))
