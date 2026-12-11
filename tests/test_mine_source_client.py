@@ -24,7 +24,7 @@ sys.path.insert(0, str(_ROOT / "scripts"))
 
 import mine_source  # noqa: E402
 
-KEY = "k" + "test" * 4  # built at run time
+KEY = "k" + "test" * 5  # built at run time; token-shaped (20+ chars), as post_body requires
 
 
 class _Stub(BaseHTTPRequestHandler):

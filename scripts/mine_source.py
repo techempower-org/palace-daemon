@@ -16,6 +16,7 @@ argv or output) and goes to this host's daemon on a loopback address only: no pr
 from __future__ import annotations
 
 import json
+import re
 import os
 import sys
 import urllib.error
@@ -39,34 +40,118 @@ def _env_file() -> Path:
 
 def post_mine(directory: str, adapter: str) -> tuple[int, dict | None]:
     """(HTTP status, JSON body or None); status 0 = not asked (refused before sending, or unreachable)."""
-    env = _env_file()
-    key = read_var(env, "PALACE_API_KEY")
+    return post_body({"dir": directory, "source": adapter})
+
+
+def load_key(who: str = "mine_source") -> str | None:
+    """The daemon's key, read quietly and REGISTERED for redaction before anything else is printed; None = refused.
+
+    Each client calls this first thing in main() (xreview r6 on #382: a line printed before the first POST, such as
+    a state path, could otherwise carry the key while it was not yet registered). Only a token-shaped key is
+    accepted: the output guarantee rests on that shape (see the comment above _SENT_KEYS).
+    """
+    key = read_var(_env_file(), "PALACE_API_KEY")
     if not key:
-        print("mine_source: no PALACE_API_KEY in the daemon's env file; not asking", file=sys.stderr)
+        say(f"{who}: no PALACE_API_KEY in the daemon's env file; not asking", err=True)
+        return None
+    if not KEY_SHAPE.fullmatch(key):
+        say(f"{who}: the daemon's PALACE_API_KEY is not token-shaped (20+ of A-Z a-z 0-9 _ -); not asking", err=True)
+        return None
+    if key not in _SENT_KEYS:
+        _SENT_KEYS.append(key)
+    return key
+
+
+def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") -> tuple[int, dict | None]:
+    """POST ``body`` to this host's daemon /mine: the key read quietly, loopback only, no proxy, no redirect.
+
+    (HTTP status, JSON body or None); status 0 = not asked (refused before sending, or unreachable).
+    Shared with mine_share.py, which posts {dir, mode, wing} for one transcript.
+    """
+    env = _env_file()
+    key = load_key(who)
+    if key is None:
         return 0, None
     base = _daemon_base(read_var(env, "PALACE_DAEMON_URL") or "http://127.0.0.1:8085")
     if base is None:
-        print("mine_source: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", file=sys.stderr)
+        say(f"{who}: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", err=True)
         return 0, None
-    data = json.dumps({"dir": directory, "source": adapter}).encode()
+    data = json.dumps(body).encode()
     req = urllib.request.Request(
         base + "/mine", data=data, method="POST",
         headers={"X-API-Key": key, "Content-Type": "application/json"},
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(req, timeout=TIMEOUT_S) as r:
+        with opener.open(req, timeout=timeout) as r:
             status, raw = r.status, r.read(1 << 20)
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read(1 << 16)
     except (urllib.error.URLError, OSError) as exc:
-        print(f"mine_source: daemon unreachable ({type(exc).__name__})", file=sys.stderr)
+        say(f"{who}: daemon unreachable ({type(exc).__name__})", err=True)
         return 0, None
     try:
         doc = json.loads(raw)
     except ValueError:
         doc = None
     return status, doc if isinstance(doc, dict) else None
+
+
+# The output guarantee (xreview r1-r7 on #382): no line these clients print after load_key() contains the key it
+# accepted. Both call it before any line that carries variable text (mine_share: first thing after argument parsing;
+# mine_source: its only variable output follows post_body, which calls it).
+#   - Every line goes out through say(), which redacts the final rendered text. That includes an uncaught exception:
+#     guarded() wraps each main() and prints only the exception's type and raise site, never Python's traceback or
+#     the exception's text. Redacting the parsed answer field by
+#     field could not be complete: a key can sit in any field, at any depth, in any type, or only in a rendered repr.
+#   - Every sent key matches KEY_SHAPE: 20+ characters of [A-Za-z0-9_-]. The marker's in-alphabet run is 14
+#     characters between brackets, which are outside that alphabet. So after str.replace no key can remain: one
+#     lying wholly outside the inserted markers would have been replaced, and one overlapping a marker would have to
+#     contain a bracket. Replacing a second key cannot re-form the first for the same reason.
+#   - shown() redacts BEFORE it cuts, so a cut never leaves part of a key; say() then redacts the whole line again.
+_SENT_KEYS: list[str] = []
+REDACTED = "[PALACE_API_KEY]"
+KEY_SHAPE = re.compile(r"[A-Za-z0-9_-]{20,}")
+
+
+def redact(text: str) -> str:
+    for k in _SENT_KEYS:
+        text = text.replace(k, REDACTED)
+    return text
+
+
+def shown(v, head: int = 0, tail: int = 0) -> str:
+    """``str(v)`` redacted, then cut to its first ``head`` or last ``tail`` characters (0 = whole)."""
+    text = redact(str(v)).strip()
+    if head:
+        return text[:head]
+    if tail:
+        return text[-tail:]
+    return text
+
+
+def say(line: str, err: bool = False) -> None:
+    print(redact(line), file=sys.stderr if err else sys.stdout)
+
+
+def guarded(fn, argv: list[str], who: str) -> int:
+    """Run ``fn(argv)``; an uncaught exception becomes one line of its TYPE and raise site, never its message.
+
+    Python's own traceback printer writes to stderr around say(), and an exception's text can hold a path or a value
+    (xreview r7 on #382: a state path holding the key, raised before or after load_key). The type name and a line
+    number of this code carry no data, so this line is safe whatever has been registered. Exit 1; ^C exits 130.
+    """
+    try:
+        return fn(argv)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # noqa: BLE001 — the last resort; the specific errors are handled where they arise
+        tb = exc.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        where = f"{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb is not None else "?"
+        say(f"{who}: stopped by an unexpected {type(exc).__name__} at {where} (its text is not printed)", err=True)
+        return 1
 
 
 def main(argv: list[str]) -> int:
@@ -78,22 +163,21 @@ def main(argv: list[str]) -> int:
     if status == 0:
         return 1
     if status != 200 or doc is None:
-        detail = (doc or {}).get("detail", "")
-        print(f"mine_source: daemon answered {status} {str(detail)[:200]}".rstrip(), file=sys.stderr)
+        say(f"mine_source: daemon answered {status} {shown((doc or {}).get('detail', ''), head=200)}".rstrip(), err=True)
         return 1
     if doc.get("skipped"):
-        print(f"mine_source: skipped by the daemon: {str(doc.get('reason', ''))[:200]}")
+        say(f"mine_source: skipped by the daemon: {shown(doc.get('reason', ''), head=200)}")
         return 0
     rc = doc.get("returncode")
-    if not isinstance(rc, int):
-        print("mine_source: the daemon's answer has no returncode", file=sys.stderr)
+    if type(rc) is not int:  # bool is an int subclass: JSON false is not an exit code (xreview r1 on #382)
+        say("mine_source: the daemon's answer has no returncode", err=True)
         return 1
     for name in ("stdout", "stderr"):
-        text = str(doc.get(name) or "").strip()
+        text = shown(doc.get(name) or "", tail=TAIL)
         if text:
-            print(text[-TAIL:], file=sys.stdout if name == "stdout" else sys.stderr)
+            say(text, err=name == "stderr")
     return rc
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(guarded(main, sys.argv, "mine_source"))

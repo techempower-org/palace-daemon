@@ -1,0 +1,26 @@
+[Unit]
+Description=Mine the fleet share's transcripts that reach this host no other way, through the daemon (row ebd7f627)
+Documentation=file://%h/Projects/palace-daemon/scripts/mine_share.py
+# Lane hosts copy ~/.claude/projects to /srv/fleet/transcripts/<host>/; ids already under this host's
+# ~/.claude/projects are mined from there and skipped here. One file per POST /mine, convos, blocking.
+# A failed run retries, bounded (the calls-mine shape).
+StartLimitIntervalSec=4h
+StartLimitBurst=6
+
+[Service]
+Type=oneshot
+Restart=on-failure
+RestartSec=10min
+# No EnvironmentFile: the daemon's env file holds secrets; mine_source.post_body reads only the key, quietly.
+ExecStart=%h/.local/share/palace-daemon/venv/bin/python %h/Projects/palace-daemon/scripts/mine_share.py
+StateDirectory=palace-share-mine
+StateDirectoryMode=0700
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+# The whole-run deadline. TIMEOUT_S bounds each socket read, not a request, so a slow answer is stopped here;
+# a stopped client does not cancel the mine already running in the daemon (it finishes there, idempotently).
+TimeoutStartSec=11h
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
