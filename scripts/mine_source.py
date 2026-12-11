@@ -77,9 +77,20 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
         doc = None
     if not isinstance(doc, dict):
         return status, None
-    # The callers print the daemon's text (detail, reason, stdout, stderr): a key echoed back stops here (xreview
-    # r1 on #382). Top-level strings are the only ones printed.
-    return status, {k: v.replace(key, "[PALACE_API_KEY]") if isinstance(v, str) else v for k, v in doc.items()}
+    # The callers print the daemon's fields through str(), whatever their type: a key echoed back anywhere in the
+    # answer, nested or not, stops here (xreview r1 and r2 on #382).
+    return status, _scrub(doc, key)
+
+
+def _scrub(v, key: str):
+    """``v`` with ``key`` replaced in every string inside it: dict keys and values, list items, at any depth."""
+    if isinstance(v, str):
+        return v.replace(key, "[PALACE_API_KEY]")
+    if isinstance(v, dict):
+        return {_scrub(k, key): _scrub(x, key) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_scrub(x, key) for x in v]
+    return v
 
 
 def main(argv: list[str]) -> int:

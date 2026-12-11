@@ -161,6 +161,24 @@ class TestMineShare(unittest.TestCase):
         self.assertIn("[PALACE_API_KEY]", out)
         self.assertIn("[PALACE_API_KEY]", err)
 
+    def test_a_key_nested_in_any_answer_field_is_not_printed(self):
+        """xreview r2 on #382: callers str() fields of any type, so the scrub must reach dicts, lists and keys."""
+        raven = self.home / "Projects" / "raven"
+        answers = {
+            "success, list stdout": (200, {"returncode": 0, "stdout": ["ok", {"k": KEY}], "stderr": ""}),
+            "skip, dict reason": (200, {"skipped": True, "reason": {KEY: [KEY]}}),
+            "http 400, nested detail": (400, {"detail": {"message": KEY, "loc": [[KEY]]}}),
+            "failure, dict stderr": (200, {"returncode": 5, "stdout": "", "stderr": {"tail": [KEY]}}),
+            "malformed returncode": (200, {"returncode": KEY, "stdout": "", "stderr": ""}),
+        }
+        for i, (case, answer) in enumerate(answers.items()):
+            with self.subTest(case=case):
+                self.put("lane-a", raven, f"n{i}.jsonl", mtime=OLD + i)
+                self.srv.answer = lambda body, a=answer: a
+                rc, out, err = self.run_sweep()
+                self.assertNotIn(KEY, out + err)
+                self.assertIn("[PALACE_API_KEY]", out + err)
+
     def test_share_root_must_be_absolute_and_link_free(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         link = self.root / "share-link"
