@@ -725,10 +725,25 @@ class PalaceChecks(unittest.TestCase):
             and "realhostname1" not in out
         )
 
+    CADENCE = re.compile(
+        r"^(every \d+ min|every \d+ h|hourly|daily \d\d:\d\d|weekly (Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d\d:\d\d)$"
+    )
+
+    @staticmethod
+    def _table(first_col):
+        """The header and rows of the CHECKS.md table whose first column is ``first_col`` (up to its blank line)."""
+        lines = (CHECKS.parent.parent / "docs" / "CHECKS.md").read_text().splitlines()
+        start = next(i for i, r in enumerate(lines) if r.startswith(f"| {first_col} |"))
+        block = []
+        for r in lines[start:]:
+            if not r.startswith("|"):
+                break
+            block.append(r)
+        cols = [c.strip() for c in block[0].strip("|").split("|")]
+        return cols, [r for r in block[2:]]
+
     def test_the_registry_has_the_plan_columns_and_parseable_cadences(self):
-        text = (CHECKS.parent.parent / "docs" / "CHECKS.md").read_text()
-        header = next(r for r in text.splitlines() if r.startswith("| name |"))
-        cols = [c.strip() for c in header.strip("|").split("|")]
+        cols, rows = self._table("name")
         for need in (
             "name",
             "host",
@@ -739,7 +754,6 @@ class PalaceChecks(unittest.TestCase):
             "the miss behind it",
         ):
             assert need in cols, need
-        rows = [r for r in text.splitlines() if r.startswith("| palace-")]
         timers = sorted(
             p.name for p in (CHECKS.parent / "systemd").glob("palace-check-*.timer")
         )
@@ -748,13 +762,33 @@ class PalaceChecks(unittest.TestCase):
             named,
             timers,
         )  # one row per installed check timer, no more, no less
-        cadence = re.compile(
-            r"^(every \d+ min|every \d+ h|hourly|daily \d\d:\d\d|weekly (Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d\d:\d\d)$"
-        )
+        cadence = self.CADENCE
         for r in rows:
             cells = [c.strip() for c in r.strip("|").split("|")]
             assert cadence.match(cells[cols.index("cadence")]), cells[0]
             assert re.fullmatch(r"[a-z0-9-]+", cells[0])
+
+    def test_every_other_timer_is_a_listed_job_with_its_real_cadence(self):
+        # Rows 42a4d587 / ff5101bd: timers ran from no repo and no doc said what a red one meant.
+        cols, rows = self._table("job")
+        for need in ("job", "host", "timer", "cadence", "does", "red means", "where to look"):
+            assert need in cols, need
+        systemd = CHECKS.parent / "systemd"
+        timers = sorted(
+            p.name for p in systemd.glob("*.timer") if not p.name.startswith("palace-check-")
+        )
+        cells = {r.strip("|").split("|")[2].strip(): [c.strip() for c in r.strip("|").split("|")] for r in rows}
+        assert sorted(cells) == timers, (sorted(cells), timers)  # one row per job timer
+        for timer, row in cells.items():
+            assert self.CADENCE.match(row[cols.index("cadence")]), row[0]
+            assert (systemd / timer.replace(".timer", ".service")).exists() or (
+                systemd / (timer.replace(".timer", ".service") + ".in")
+            ).exists(), timer
+            spec = (systemd / timer).read_text()
+            cal = re.search(r"^OnCalendar=(.+)$", spec, re.M).group(1).strip()
+            daily = re.fullmatch(r"\*-\*-\* (\d\d):(\d\d)(?::00)?", cal)
+            want = "hourly" if cal == "hourly" else f"daily {daily.group(1)}:{daily.group(2)}" if daily else None
+            assert row[cols.index("cadence")] == want, (timer, cal, row[cols.index("cadence")])
 
     def test_a_bad_item_naming_a_host_in_its_label_never_reaches_the_line(self):
         with self.env(

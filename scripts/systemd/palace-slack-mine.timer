@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily: configured Slack channels into the palace
+
+[Timer]
+OnCalendar=*-*-* 08:30:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

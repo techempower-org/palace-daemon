@@ -25,6 +25,18 @@ This repo is public, so **no host name appears here or in a line**: `host` names
 
 **palace-vacuum** (`scripts/checks/palace_vacuum.py [schema.table …]`, on demand, no timer): a manual `VACUUM (ANALYZE)` that lifts the role's 30 s `statement_timeout` for its own session, reads it back as `0`, and refuses to start otherwise. On 2026-11-21 five of seven hand-run VACUUMs were cancelled at 30 s. `warn` = a table still has autovacuum switched off; `fail` = a refused name, no DSN, or postgres raised (its type only, never its text). Run-book: [ops/manual-vacuum.md](ops/manual-vacuum.md).
 
+## Jobs: timers that write no CHECK line
+
+These do work rather than report on it, so they write no `CHECK` line. A job that fails shows as its service's `Result=failed`, which `systemctl --user --failed` and the journal show. The mine jobs restart on failure, 10 min apart and at most 6 starts in 4 h, because another mine holding the palace lock fails a run. Their units are in `scripts/systemd/`, byte for byte as installed (rows 42a4d587, ff5101bd).
+
+| job | host | timer | cadence | does | red means | where to look |
+|---|---|---|---|---|---|---|
+| palace-calls-mine | palace host | palace-calls-mine.timer | hourly | files the voice pipeline's call records into the private collection through the daemon (`scripts/mine_source.py`) | `Result=failed` after the bounded retries: the daemon refused or was unreachable, or the records dir was unreadable | `systemctl --user show palace-calls-mine.service -p Result -p ExecMainStatus`, then its journal |
+| palace-share-mine | palace host | palace-share-mine.timer | hourly | mines the fleet share's transcripts that reach this host no other way (`scripts/mine_share.py`; prints counts only) | exit 1: the share is unreadable (one line), the key is missing, or the state file could not be written | as above, `palace-share-mine.service` |
+| palace-outline-mine | palace host | palace-outline-mine.timer | daily 08:45 | files the wiki into the palace (`mempalace mine --source outline`; it waits up to 600 s for the palace lock) | `Result=failed` after the bounded retries: the wiki API or the palace lock | as above, `palace-outline-mine.service` |
+| palace-slack-mine | palace host | palace-slack-mine.timer | daily 08:30 | files the configured channels (`slack_sources` in the palace config) into the palace (`mempalace mine --source slack`) | as for outline-mine: the chat API or the palace lock | as above, `palace-slack-mine.service` |
+| palace-nvme-smart | palace host | palace-nvme-smart.timer | daily 07:10 | a system unit (root): writes the NVMe health report that palace-nvme-endurance reads at 07:15 | the report is missing or older than 2 h, which palace-nvme-endurance reads as **fail** | `systemctl show palace-nvme-smart.service -p Result` |
+
 ## Running them
 
 Scripts are in `scripts/checks/`: pure functions, tested in `tests/test_palace_checks.py` (unittest) on fictional fixtures. Units are in `scripts/systemd/palace-check-*.{service,timer}`, installed by `scripts/systemd/install-checks.sh`. Every unit:
