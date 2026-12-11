@@ -194,6 +194,36 @@ class TestMineShare(unittest.TestCase):
         self.assertIn("[PALACE_API_KEY]", out)
         self.assertIn("[PALACE_API_KEY]", err)
 
+    def test_redaction_is_on_the_rendered_text_whatever_the_key_looks_like(self):
+        """xreview r4 on #382: a key that only appears once a value is rendered (None inside a list, a list's own
+        repr) is still redacted, on the success and the failure path, because redaction runs on the final text."""
+        for key, echo in (("None", [None]), ("[1, 2]", [1, 2])):
+            with self.subTest(key=key):
+                (self.root / "env").write_text(
+                    f"PALACE_API_KEY={key}\nPALACE_DAEMON_URL=http://127.0.0.1:{self.srv.server_port}\n")
+                tag = str(abs(hash(key)))
+                self.put("lane-a", self.home / "Projects" / "raven", f"ok{tag}.jsonl", mtime=OLD)
+                self.put("lane-a", self.home / "Projects" / "raven", f"no{tag}.jsonl", mtime=OLD + 1)
+                # by path, not by order: the failed file of the first subtest is retried in the second
+                self.srv.answer = lambda body, e=echo: (
+                    (200, {"returncode": 0, "stdout": e, "stderr": ""}) if "/ok" in body["dir"]
+                    else (200, {"returncode": 2, "stdout": "", "stderr": {"e": e}}))
+                rc, out, err = self.run_sweep()
+                self.assertEqual(rc, 1)
+                self.assertNotIn(str(echo), out + err)
+                self.assertIn("[PALACE_API_KEY]", out)
+                self.assertIn("[PALACE_API_KEY]", err)
+
+    def test_a_cut_never_leaves_part_of_a_key(self):
+        """Redaction runs before the tail cut: a key straddling the cut leaves no fragment."""
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        tail = mine_share.TAIL
+        stdout = "y" * 50 + KEY + "z" * (tail - 8)   # cut raw, the last 8 characters of the key would survive
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": stdout, "stderr": ""})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(KEY[-8:], out + err)
+
     def test_share_root_must_be_absolute_and_link_free(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         link = self.root / "share-link"

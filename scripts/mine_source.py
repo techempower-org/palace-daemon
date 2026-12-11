@@ -62,6 +62,8 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
         base + "/mine", data=data, method="POST",
         headers={"X-API-Key": key, "Content-Type": "application/json"},
     )
+    if key not in _SENT_KEYS:
+        _SENT_KEYS.append(key)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as r:
@@ -75,25 +77,35 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
         doc = json.loads(raw)
     except ValueError:
         doc = None
-    if not isinstance(doc, dict):
-        return status, None
-    # The callers print the daemon's fields through str(), whatever their type: a key echoed back anywhere in the
-    # answer, nested or not, stops here (xreview r1 and r2 on #382).
-    return status, _scrub(doc, key)
+    return status, doc if isinstance(doc, dict) else None
 
 
-def _scrub(v, key: str):
-    """``v`` with ``key`` replaced in every string inside it: dict keys and values, list items, at any depth."""
-    if isinstance(v, str):
-        return v.replace(key, "[PALACE_API_KEY]")
-    if isinstance(v, dict):
-        return {_scrub(k, key): _scrub(x, key) for k, x in v.items()}
-    if isinstance(v, list):
-        return [_scrub(x, key) for x in v]
-    # numbers and booleans: callers render them with str(), so the check is on exactly that text (xreview r3 on #382)
-    if v is not None and key in str(v):
-        return str(v).replace(key, "[PALACE_API_KEY]")
-    return v
+# Every key post_body has sent in this process. The daemon's answer is printed, and a key it echoes back can sit in
+# any field, at any depth, in any type, or only in the rendered form of a container. So redaction happens on the
+# final text, never on the parsed answer (xreview r1-r4 on #382): shown() renders a value and redacts it BEFORE it
+# is cut (a cut must not leave part of a key), and say() redacts the whole line on its way out.
+_SENT_KEYS: list[str] = []
+REDACTED = "[PALACE_API_KEY]"
+
+
+def redact(text: str) -> str:
+    for k in _SENT_KEYS:
+        text = text.replace(k, REDACTED)
+    return text
+
+
+def shown(v, head: int = 0, tail: int = 0) -> str:
+    """``str(v)`` redacted, then cut to its first ``head`` or last ``tail`` characters (0 = whole)."""
+    text = redact(str(v)).strip()
+    if head:
+        return text[:head]
+    if tail:
+        return text[-tail:]
+    return text
+
+
+def say(line: str, err: bool = False) -> None:
+    print(redact(line), file=sys.stderr if err else sys.stdout)
 
 
 def main(argv: list[str]) -> int:
@@ -105,20 +117,19 @@ def main(argv: list[str]) -> int:
     if status == 0:
         return 1
     if status != 200 or doc is None:
-        detail = (doc or {}).get("detail", "")
-        print(f"mine_source: daemon answered {status} {str(detail)[:200]}".rstrip(), file=sys.stderr)
+        say(f"mine_source: daemon answered {status} {shown((doc or {}).get('detail', ''), head=200)}".rstrip(), err=True)
         return 1
     if doc.get("skipped"):
-        print(f"mine_source: skipped by the daemon: {str(doc.get('reason', ''))[:200]}")
+        say(f"mine_source: skipped by the daemon: {shown(doc.get('reason', ''), head=200)}")
         return 0
     rc = doc.get("returncode")
     if type(rc) is not int:  # bool is an int subclass: JSON false is not an exit code (xreview r1 on #382)
-        print("mine_source: the daemon's answer has no returncode", file=sys.stderr)
+        say("mine_source: the daemon's answer has no returncode", err=True)
         return 1
     for name in ("stdout", "stderr"):
-        text = str(doc.get(name) or "").strip()
+        text = shown(doc.get(name) or "", tail=TAIL)
         if text:
-            print(text[-TAIL:], file=sys.stdout if name == "stdout" else sys.stderr)
+            say(text, err=name == "stderr")
     return rc
 
 

@@ -50,7 +50,7 @@ sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parent / "clients"))
 
 import hook  # noqa: E402
-from mine_source import post_body  # noqa: E402
+from mine_source import post_body, say, shown  # noqa: E402
 
 WHO = "mine_share"
 _CONFLICT = ".sync-conflict-"  # Syncthing's conflict-copy infix
@@ -167,22 +167,21 @@ def main(argv: list[str]) -> int:
             break  # the daemon cannot be asked: the rest would fail the same way
         if status != 200 or doc is None:
             failed += 1
-            print(f"{WHO}: {label}: daemon answered {status} {str((doc or {}).get('detail', ''))[:200]}",
-                  file=sys.stderr)
+            say(f"{WHO}: {label}: daemon answered {status} {shown((doc or {}).get('detail', ''), head=200)}", err=True)
             continue
         if doc.get("skipped"):
             skipped += 1
-            print(f"  skipped {label}: {str(doc.get('reason', ''))[:200]}")
+            say(f"  skipped {label}: {shown(doc.get('reason', ''), head=200)}")
             continue
         rc = doc.get("returncode")
         if type(rc) is int and rc == 0:  # JSON false and 0.0 also == 0: neither is a mine's exit code (xreview r1)
             mined += 1
             state[str(f)] = [st.st_size, st.st_mtime_ns]
             _save_state(state_path, state)
-            print(f"  mined {label}: {str(doc.get('stdout') or '').strip()[-TAIL:]}")
+            say(f"  mined {label}: {shown(doc.get('stdout') or '', tail=TAIL)}")
         else:
             failed += 1
-            print(f"{WHO}: {label}: mine rc {rc}: {str(doc.get('stderr') or '').strip()[-TAIL:]}", file=sys.stderr)
+            say(f"{WHO}: {label}: mine rc {shown(rc, head=40)}: {shown(doc.get('stderr') or '', tail=TAIL)}", err=True)
     if not args.dry_run:
         print(f"{WHO}: mined {mined} skipped {skipped} failed {failed}")
     return 1 if failed else 0
