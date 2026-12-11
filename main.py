@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import tempfile
 import sqlite3
 import sys
@@ -3007,6 +3008,42 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
 
 
 # ── REST convenience endpoints ────────────────────────────────────────────────
+
+def _git_facts() -> dict:
+    """The running tree's commit, read once at import (realm-sigil contract; status.realm.watch sigil-coverage).
+    Three git calls, 5 s each at most (15 s worst case, once per process; 19 ms measured on the live tree). A call
+    that fails or times out is told apart from one that printed nothing: a status that could not be read counts as
+    dirty, never as clean (xreview r1 on #333)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def git(*args: str) -> str | None:
+        try:
+            return subprocess.run(["git", "-C", here, *args], capture_output=True, text=True, timeout=5,
+                                  check=True).stdout.strip()
+        except Exception:
+            return None
+    status = git("status", "--porcelain", "--untracked-files=no")
+    short = git("rev-parse", "--short", "HEAD")
+    return {"hash": short or "dev",
+            "branch": git("rev-parse", "--abbrev-ref", "HEAD") or "unknown",
+            "dirty": status is None or bool(status) or not short}
+
+
+_GIT = _git_facts()
+_STARTED = datetime.now(timezone.utc)
+
+
+@app.get("/api/version")
+async def api_version():
+    """realm-sigil version contract; unauthenticated like /health (names a commit, nothing about the palace)."""
+    from realm_sigil import version_dict
+    now = datetime.now(timezone.utc)
+    return JSONResponse(content=version_dict(
+        "palace-daemon", "MemPalace HTTP daemon", "fantasy", "https://github.com/techempower-org/palace-daemon",
+        hash=_GIT["hash"], branch=_GIT["branch"], dirty=_GIT["dirty"],
+        started=_STARTED.strftime("%Y-%m-%dT%H:%M:%SZ"), uptime=int((now - _STARTED).total_seconds())),
+        headers={"Cache-Control": "no-store"})
+
 
 @app.get("/health")
 async def health():
