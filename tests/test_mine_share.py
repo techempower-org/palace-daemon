@@ -1,0 +1,202 @@
+"""scripts/mine_share.py: mine the fleet share's transcripts that never reach this host otherwise (row ebd7f627).
+
+Lane hosts copy ~/.claude/projects into <share>/<host>/<encoded launch dir>/<id>.jsonl. A stub daemon on
+127.0.0.1 records what arrives. Claims:
+  - only a settled top-level <id>.jsonl whose id has no transcript under the local projects dir is posted;
+    probe launches under ~/.cache, subagent transcripts, symlinks and files still being written are not;
+  - each post is one file, convos mode, blocking, with the wing the Stop hook would give that transcript here;
+  - a file mined with rc 0 is not posted again until its size or mtime changes; a failure or a skip is
+    retried next run, and a failure makes the exit 1;
+  - --dry-run posts nothing and records nothing; --max caps the posts per run, oldest first.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_ROOT / "scripts"))
+sys.path.insert(0, str(_ROOT / "clients"))
+
+import hook  # noqa: E402
+import mine_share  # noqa: E402
+
+KEY = "k" + "share" * 4  # built at run time
+OLD = time.time() - 3 * 3600
+
+
+class _Stub(BaseHTTPRequestHandler):
+    def do_POST(self):  # noqa: N802
+        n = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(n))
+        self.server.seen.append(body)
+        status, doc = self.server.answer(body)
+        raw = json.dumps(doc).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *a):
+        pass
+
+
+class TestMineShare(unittest.TestCase):
+    def setUp(self):
+        self.srv = HTTPServer(("127.0.0.1", 0), _Stub)
+        self.srv.seen = []
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "jp"
+        for d in ("raven", "techempower-admin"):
+            (self.home / "Projects" / d).mkdir(parents=True)
+        self.local = self.home / ".claude" / "projects"
+        self.local.mkdir(parents=True)
+        self.share = self.root / "share"
+        self.state = self.root / "state" / "mined.json"
+        env = self.root / "env"
+        env.write_text(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://127.0.0.1:{self.srv.server_port}\n")
+        for p in (patch.dict(os.environ, {"PALACE_DAEMON_ENV_FILE": str(env)}),
+                  patch.object(Path, "home", return_value=self.home)):
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ.pop("NO_PROXY", None)
+        os.environ.pop("no_proxy", None)
+
+    # helpers
+    def enc(self, launch: Path) -> str:
+        return hook._encode_like_claude(str(launch))
+
+    def put(self, host: str, launch: Path, name: str, *, mtime: float = OLD, data: str = '{"type":"user"}\n') -> Path:
+        p = self.share / host / self.enc(launch) / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(data)
+        os.utime(p, (mtime, mtime))
+        return p
+
+    def run_sweep(self, *extra: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["mine_share.py", "--share", str(self.share), "--local", str(self.local), "--state", str(self.state),
+                *extra]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = mine_share.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def posted(self) -> list[str]:
+        return [b["dir"] for b in self.srv.seen]
+
+    # claims
+    def test_posts_only_share_only_settled_top_level_transcripts(self):
+        raven = self.home / "Projects" / "raven"
+        only = self.put("lane-a", raven, "aaaa.jsonl")
+        # the same id synced here already: the hooks mine the local copy
+        self.put("lane-a", raven, "bbbb.jsonl")
+        (self.local / self.enc(raven)).mkdir()
+        (self.local / self.enc(raven) / "bbbb.jsonl").write_text("{}\n")
+        # a probe launch under ~/.cache, a subagent transcript, a symlink, a file still being written
+        self.put("lane-b", self.home / ".cache" / "tmp" / "probe1", "cccc.jsonl")
+        self.put("lane-b", raven, "dddd/subagents/agent-x.jsonl")
+        link = self.share / "lane-b" / self.enc(raven) / "eeee.jsonl"
+        link.symlink_to(only)
+        self.put("lane-c", raven, "ffff.jsonl", mtime=time.time())
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.posted(), [str(only)])
+        self.assertNotIn(KEY, out + err)
+
+    def test_syncthing_conflict_copies_are_not_sessions(self):
+        """Measured 2026-12-10: the 5 files that looked share-only were <id>.sync-conflict-*.jsonl copies of a session
+        mined here; 32 of their 45,754 records were not in the main transcript. Mining them re-files the session."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.sync-conflict-20261124-094934-47EEU5P.jsonl")
+        rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.srv.seen, [])
+
+    def test_body_is_one_file_convos_blocking_with_the_hooks_wing(self):
+        launch = self.home / "Projects" / "techempower-admin" / "scratch"
+        p = self.put("lane-a", launch, "1234.jsonl")
+        rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        want_wing = hook._launch_wing(str(self.local / self.enc(launch) / "1234.jsonl"))
+        self.assertEqual(want_wing, "techempower_admin")
+        self.assertEqual(self.srv.seen, [{"dir": str(p), "mode": "convos", "wing": want_wing}])
+
+    def test_wing_comes_from_the_hooks_path_whatever_local_is(self):
+        """The 2026-12-10 control: --local outside ~/.claude/projects gave every file 'no wing'."""
+        self.put("lane-a", self.home / "Projects" / "raven", "1234.jsonl")
+        elsewhere = self.root / "empty-local"
+        elsewhere.mkdir()
+        rc, _, err = self.run_sweep("--local", str(elsewhere))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([b["wing"] for b in self.srv.seen], ["raven"])
+
+    def test_mined_file_is_not_posted_again_until_it_changes(self):
+        p = self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.seen), 1)
+        self.assertEqual(oct(self.state.stat().st_mode & 0o777), "0o600")
+        p.write_text('{"type":"user"}\n{"type":"assistant"}\n')
+        os.utime(p, (OLD + 60, OLD + 60))
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.seen), 2)
+
+    def test_failure_is_exit_1_and_retried(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.srv.answer = lambda body: (200, {"returncode": 3, "stdout": "", "stderr": "palace lock held"})
+        rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertIn("aaaa", err)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "", "stderr": ""})
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.seen), 2)
+
+    def test_skip_is_retried_and_not_a_failure(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.srv.answer = lambda body: (200, {"skipped": True, "reason": "mining paused"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.seen), 2)
+
+    def test_dry_run_posts_and_records_nothing(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        rc, out, _ = self.run_sweep("--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("aaaa", out)
+        self.assertEqual(self.srv.seen, [])
+        self.assertFalse(self.state.exists())
+
+    def test_max_caps_posts_oldest_first(self):
+        raven = self.home / "Projects" / "raven"
+        newer = self.put("lane-a", raven, "new.jsonl", mtime=OLD + 100)
+        older = self.put("lane-b", raven, "old.jsonl", mtime=OLD)
+        self.assertEqual(self.run_sweep("--max", "1")[0], 0)
+        self.assertEqual(self.posted(), [str(older)])
+        self.assertEqual(self.run_sweep("--max", "1")[0], 0)
+        self.assertEqual(self.posted(), [str(older), str(newer)])
+
+    def test_missing_share_is_a_usage_error_not_a_silent_zero(self):
+        rc, _, err = self.run_sweep("--share", str(self.root / "nope"))
+        self.assertEqual(rc, 2)
+        self.assertIn("nope", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

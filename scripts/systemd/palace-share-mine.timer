@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly: fleet-share transcripts that reach this host no other way, into the palace
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -39,28 +39,37 @@ def _env_file() -> Path:
 
 def post_mine(directory: str, adapter: str) -> tuple[int, dict | None]:
     """(HTTP status, JSON body or None); status 0 = not asked (refused before sending, or unreachable)."""
+    return post_body({"dir": directory, "source": adapter})
+
+
+def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") -> tuple[int, dict | None]:
+    """POST ``body`` to this host's daemon /mine: the key read quietly, loopback only, no proxy, no redirect.
+
+    (HTTP status, JSON body or None); status 0 = not asked (refused before sending, or unreachable).
+    Shared with mine_share.py, which posts {dir, mode, wing} for one transcript.
+    """
     env = _env_file()
     key = read_var(env, "PALACE_API_KEY")
     if not key:
-        print("mine_source: no PALACE_API_KEY in the daemon's env file; not asking", file=sys.stderr)
+        print(f"{who}: no PALACE_API_KEY in the daemon's env file; not asking", file=sys.stderr)
         return 0, None
     base = _daemon_base(read_var(env, "PALACE_DAEMON_URL") or "http://127.0.0.1:8085")
     if base is None:
-        print("mine_source: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", file=sys.stderr)
+        print(f"{who}: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", file=sys.stderr)
         return 0, None
-    data = json.dumps({"dir": directory, "source": adapter}).encode()
+    data = json.dumps(body).encode()
     req = urllib.request.Request(
         base + "/mine", data=data, method="POST",
         headers={"X-API-Key": key, "Content-Type": "application/json"},
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(req, timeout=TIMEOUT_S) as r:
+        with opener.open(req, timeout=timeout) as r:
             status, raw = r.status, r.read(1 << 20)
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read(1 << 16)
     except (urllib.error.URLError, OSError) as exc:
-        print(f"mine_source: daemon unreachable ({type(exc).__name__})", file=sys.stderr)
+        print(f"{who}: daemon unreachable ({type(exc).__name__})", file=sys.stderr)
         return 0, None
     try:
         doc = json.loads(raw)
