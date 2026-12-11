@@ -3010,19 +3010,23 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
 # ── REST convenience endpoints ────────────────────────────────────────────────
 
 def _git_facts() -> dict:
-    """The running tree's commit, read once at import (realm-sigil contract; status.realm.watch sigil-coverage)."""
+    """The running tree's commit, read once at import (realm-sigil contract; status.realm.watch sigil-coverage).
+    Three git calls, 5 s each at most (15 s worst case, once per process; 19 ms measured on the live tree). A call
+    that fails or times out is told apart from one that printed nothing: a status that could not be read counts as
+    dirty, never as clean (xreview r1 on #333)."""
     here = os.path.dirname(os.path.abspath(__file__))
 
-    def git(*args: str) -> str:
+    def git(*args: str) -> str | None:
         try:
             return subprocess.run(["git", "-C", here, *args], capture_output=True, text=True, timeout=5,
                                   check=True).stdout.strip()
         except Exception:
-            return ""
+            return None
     status = git("status", "--porcelain", "--untracked-files=no")
-    return {"hash": git("rev-parse", "--short", "HEAD") or "dev",
+    short = git("rev-parse", "--short", "HEAD")
+    return {"hash": short or "dev",
             "branch": git("rev-parse", "--abbrev-ref", "HEAD") or "unknown",
-            "dirty": bool(status) or not git("rev-parse", "HEAD")}
+            "dirty": status is None or bool(status) or not short}
 
 
 _GIT = _git_facts()
