@@ -851,11 +851,16 @@ async def _spawn_mine(cmd: list[str], extra_env: dict | None = None):
 
 
 def _low_priority(cmd: list[str]) -> list[str]:
-    """Prefix a mine argv with ``ionice -c2 -n7 nice -n 10``.
+    """Prefix a mine argv with ``ionice -c3 nice -n 10``.
 
     Mines are background bookkeeping. On familiar (2026-10-20 22:40) a drain
     mine of a 20k-chunk transcript ran while the NVMe was 80-90% busy, and
-    realm.db on the same disk held a write lock for 16.7 s. Both tools exec
+    realm.db on the same disk held a write lock for 16.7 s. At best-effort
+    ``-c2 -n7`` they still read 30-48 MB/s with io PSI at 50-60% (2026-12-12
+    09:25), so they run in the idle class. Only the mine children: the daemon's
+    own /search and API reads stay best-effort. familiar's mq-deadline honours
+    the class and ages an idle request after ``prio_aging_expire`` (10 s), so a
+    mine is slowed on a busy disk, never starved. Both tools exec
     the command, so the child pid (the one the drainer tracks and terminates)
     stays the mine's. Most of a mine's I/O happens inside postgres, which this
     doesn't reach; it covers the mine's own reads, writes and CPU.
@@ -866,7 +871,7 @@ def _low_priority(cmd: list[str]) -> list[str]:
     prefix: list[str] = []
     ionice = shutil.which("ionice")
     if ionice:
-        prefix += [ionice, "-c2", "-n7"]
+        prefix += [ionice, "-c3"]
     nice = shutil.which("nice")
     if nice:
         prefix += [nice, "-n", "10"]
@@ -1261,13 +1266,28 @@ _deferral_logged_at: dict = {}  # target key -> monotonic time of its last "defe
 _cap_skip_logged_at: dict = {}  # target key -> monotonic time of its last over-cap warning
 
 
-def _mine_min_interval_s() -> float:
-    """``PALACE_MINE_MIN_INTERVAL_S`` (default 1800); 0 turns the debounce off."""
-    raw = os.environ.get("PALACE_MINE_MIN_INTERVAL_S", "1800").strip()
+def _mine_min_interval_s(mode: str = "convos") -> float:
+    """The re-mine debounce for ``mode``, in seconds; 0 turns it off.
+
+    ``convos``: ``PALACE_MINE_MIN_INTERVAL_S`` (default 1800).
+    ``session``: ``PALACE_MINE_SESSION_MIN_INTERVAL_S`` (default 21600, 6 h). Each Stop
+    queues one transcript in both modes, and a session mine re-reads the whole file to
+    rewrite a single manifest drawer (familiar, 2026-12-12: a 479 MB transcript read
+    twice ~40 s apart, about once an hour). No code reads the manifest's ``ended_at`` or
+    ``exchanges`` as liveness (searched 2026-12-12: palace-daemon, memorypalace,
+    plan.realm.watch, realmwatch, dreamteam, lexicon, status, raven, ~/.claude
+    scripts and hooks), so a manifest up to 6 h stale costs nothing; the requeue means
+    it is never dropped.
+    """
+    if mode == "session":
+        name, default = "PALACE_MINE_SESSION_MIN_INTERVAL_S", 21600.0
+    else:
+        name, default = "PALACE_MINE_MIN_INTERVAL_S", 1800.0
+    raw = os.environ.get(name, str(int(default))).strip()
     try:
         return max(0.0, float(raw))
     except ValueError:
-        return 1800.0
+        return default
 
 
 def _drain_recently_mined(directory: str, mode: str, state: dict) -> "float | None":
@@ -1284,7 +1304,7 @@ def _drain_recently_mined(directory: str, mode: str, state: dict) -> "float | No
     """
     if mode not in _TRANSCRIPT_MODES:
         return None
-    interval = _mine_min_interval_s()
+    interval = _mine_min_interval_s(mode)
     if interval <= 0:
         return None
     recorded = state.get(_mined_state_key(directory, mode))

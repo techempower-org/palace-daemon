@@ -95,6 +95,38 @@ class TestDebounce(unittest.IsolatedAsyncioTestCase):
         spawn = await self._drain()
         self.assertEqual(spawn.call_count, 1)
 
+    # familiar, 2026-12-12: each Stop queues one transcript as convos AND as session, and
+    # the session pass re-read the whole 479 MB file ~40 s after convos to rewrite one
+    # manifest drawer. Session mode gets its own, longer interval.
+    async def test_session_mode_waits_its_own_longer_interval(self):
+        self._state(time.time() - 3600, mode="session")  # past 1800, inside 21600
+        spawn = await self._drain(mode="session")
+        spawn.assert_not_called()
+        self.assertEqual(self._queued(), [self.src])
+
+    async def test_session_mode_mines_after_its_interval(self):
+        self._state(time.time() - 21700, mode="session")
+        spawn = await self._drain(mode="session")
+        self.assertEqual(spawn.call_count, 1)
+
+    async def test_session_interval_reads_its_own_env(self):
+        self._state(time.time() - 3600, mode="session")
+        with patch.dict(os.environ, {"PALACE_MINE_SESSION_MIN_INTERVAL_S": "600"}):
+            spawn = await self._drain(mode="session")
+        self.assertEqual(spawn.call_count, 1)
+
+    async def test_session_interval_zero_turns_it_off(self):
+        self._state(time.time() - 60, mode="session")
+        with patch.dict(os.environ, {"PALACE_MINE_SESSION_MIN_INTERVAL_S": "0"}):
+            spawn = await self._drain(mode="session")
+        self.assertEqual(spawn.call_count, 1)
+
+    async def test_convos_keeps_the_short_interval(self):
+        self._state(time.time() - 3600, mode="convos")
+        with patch.dict(os.environ, {"PALACE_MINE_SESSION_MIN_INTERVAL_S": "21600"}):
+            spawn = await self._drain(mode="convos")
+        self.assertEqual(spawn.call_count, 1)
+
     async def test_unchanged_still_skips_before_the_debounce(self):
         self._state(time.time() - 60, unchanged=True)
         spawn = await self._drain()

@@ -1,8 +1,9 @@
-"""Spawned mines run under ``ionice -c2 -n7 nice -n 10`` (main._low_priority).
+"""Spawned mines run under ``ionice -c3 nice -n 10`` (main._low_priority).
 
 familiar, 2026-10-20 22:40: a drain mine of a 20k-chunk transcript ran while
 the NVMe was 80-90% busy, and realm.db on the same disk held a write lock
-for 16.7 s.
+for 16.7 s. familiar, 2026-12-12 09:25: still at -c2 -n7, the transcript mines
+read 30-48 MB/s with io PSI at 50-60%, so they moved to the idle class.
 """
 
 import os
@@ -28,7 +29,7 @@ class TestLowPriorityPrefix(unittest.TestCase):
             out = main._low_priority(["/v/mempalace", "mine", "/t.jsonl"])
         self.assertEqual(
             out,
-            ["/usr/bin/ionice", "-c2", "-n7", "/usr/bin/nice", "-n", "10", "/v/mempalace", "mine", "/t.jsonl"],
+            ["/usr/bin/ionice", "-c3", "/usr/bin/nice", "-n", "10", "/v/mempalace", "mine", "/t.jsonl"],
         )
 
     def test_zero_turns_it_off(self):
@@ -62,7 +63,7 @@ class TestDrainSpawnsAtLowPriority(unittest.IsolatedAsyncioTestCase):
             p.stop()
         self.tmp.cleanup()
 
-    async def test_a_drain_mine_is_spawned_under_ionice_and_nice(self):
+    async def test_a_drain_mine_is_spawned_under_idle_ionice_and_nice(self):
         await main._enqueue_pending_mine({"dir": "/t/a.jsonl", "wing": "w", "mode": "convos"})
 
         async def _spawn(*args, **kwargs):
@@ -76,5 +77,5 @@ class TestDrainSpawnsAtLowPriority(unittest.IsolatedAsyncioTestCase):
         with patch("asyncio.create_subprocess_exec", side_effect=_spawn) as spawn:
             await main._drain_pending_mines()
         argv = list(spawn.call_args.args)
-        self.assertEqual(argv[:6], ["/usr/bin/ionice", "-c2", "-n7", "/usr/bin/nice", "-n", "10"])
-        self.assertEqual(argv[7:9], ["mine", "/t/a.jsonl"])
+        self.assertEqual(argv[:5], ["/usr/bin/ionice", "-c3", "/usr/bin/nice", "-n", "10"])
+        self.assertEqual(argv[6:8], ["mine", "/t/a.jsonl"])
