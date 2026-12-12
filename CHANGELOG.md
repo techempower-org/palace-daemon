@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed — *transcript mines read the disk less: idle I/O class, and session manifests re-mined at most every 6 h*
+
+- Measured on familiar, 2026-12-12 09:25: io PSI was at 50-60% while palace-daemon read 30-48 MB/s. Its own threads read 0 B. The reads came from reaped mine children, each re-reading a whole session jsonl: 479 MB for one, 279 MB for another.
+- **Mine children run at `ionice -c3`** (idle class), not `-c2 -n7`. `nice -n 10` stays. The daemon's own /search and API reads keep best-effort priority. familiar's disks all run mq-deadline with `prio_aging_expire` 10000 ms, which promotes an idle request after that wait. That mitigates starvation but does not bound how long a mine takes, and another scheduler may ignore the class. `PALACE_MINE_LOW_PRIORITY=0` still turns the prefix off.
+- **Session mode has its own re-mine interval.** `PALACE_MINE_SESSION_MIN_INTERVAL_S` defaults to 21600 (6 h); 0 turns it off. A non-numeric, infinite or NaN value falls back to the default, in both settings. Each Stop queues a transcript in both convos and session modes, and the session pass re-read the whole file about 40 s after the convos pass, just to rewrite one manifest drawer. That was half the transcript reads. Convos keeps `PALACE_MINE_MIN_INTERVAL_S` (1800). This throttles session re-mines to at most one per interval. It is not a freshness bound: queue backlog and mine time add to the lag. A deferred entry stays queued. A search on 2026-12-12 found no code that reads a manifest's `ended_at` as liveness.
+
 ### Added — *`palace-share-mine.timer`: transcripts that reach the palace host only through the fleet share*
 
 - `scripts/mine_share.py` walks `<share>/<host>/<encoded launch dir>/<id>.jsonl` (default `/srv/fleet/transcripts`) and posts to `/mine` each settled, top-level transcript whose id has no copy under the palace host's own `~/.claude/projects`.
