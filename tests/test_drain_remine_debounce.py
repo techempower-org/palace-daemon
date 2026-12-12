@@ -14,6 +14,31 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import main
 
 
+class TestIntervalParsing(unittest.TestCase):
+    """A bad value falls back to the mode's default; ``inf`` would defer forever."""
+
+    def test_bad_values_fall_back_to_the_default(self):
+        for mode, name, default in (
+            ("session", "PALACE_MINE_SESSION_MIN_INTERVAL_S", 21600.0),
+            ("convos", "PALACE_MINE_MIN_INTERVAL_S", 1800.0),
+        ):
+            for raw in ("inf", "-inf", "nan", "Infinity", "soon", ""):
+                with self.subTest(mode=mode, raw=raw), patch.dict(os.environ, {name: raw}):
+                    self.assertEqual(main._mine_min_interval_s(mode), default)
+
+    def test_negative_clamps_to_zero_and_plain_numbers_pass(self):
+        with patch.dict(os.environ, {"PALACE_MINE_SESSION_MIN_INTERVAL_S": "-5"}):
+            self.assertEqual(main._mine_min_interval_s("session"), 0.0)
+        with patch.dict(os.environ, {"PALACE_MINE_SESSION_MIN_INTERVAL_S": "7200"}):
+            self.assertEqual(main._mine_min_interval_s("session"), 7200.0)
+
+    def test_unset_gives_the_defaults(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._mine_min_interval_s("session"), 21600.0)
+            self.assertEqual(main._mine_min_interval_s("convos"), 1800.0)
+            self.assertEqual(main._mine_min_interval_s(), 1800.0)
+
+
 class TestDebounce(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -59,6 +84,12 @@ class TestDebounce(unittest.IsolatedAsyncioTestCase):
 
     async def _drain(self, mode="convos"):
         await main._enqueue_pending_mine({"dir": self.src, "wing": "w", "mode": mode})
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn) as spawn:
+            await main._drain_pending_mines()
+        return spawn
+
+    async def _drain_queued(self):
+        """Drain whatever is already queued, enqueueing nothing new."""
         with patch("asyncio.create_subprocess_exec", side_effect=self._spawn) as spawn:
             await main._drain_pending_mines()
         return spawn
@@ -120,6 +151,34 @@ class TestDebounce(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"PALACE_MINE_SESSION_MIN_INTERVAL_S": "0"}):
             spawn = await self._drain(mode="session")
         self.assertEqual(spawn.call_count, 1)
+
+    async def test_a_deferred_session_entry_survives_drains_then_runs_once(self):
+        self._state(time.time() - 3600, mode="session")
+        await main._enqueue_pending_mine({"dir": self.src, "wing": "w", "mode": "session"})
+        for _ in range(3):
+            spawn = await self._drain_queued()
+            spawn.assert_not_called()
+            self.assertEqual(self._queued(), [self.src])  # one entry, not dropped, not grown
+        later = time.time() + 21600
+        with patch.object(main._time, "time", return_value=later):
+            spawn = await self._drain_queued()
+        self.assertEqual(spawn.call_count, 1)
+        args = spawn.call_args.args
+        self.assertEqual(args[args.index("--mode") + 1], "session")
+        self.assertEqual(self._queued(), [])
+
+    async def test_both_settings_apply_at_once_each_to_its_own_mode(self):
+        w = main._source_witness(self.src)
+        rec = {"mtime": w["mtime"], "size": w["size"] + 1, "mined_at": time.time() - 3600}
+        with open(main._mined_state_path(), "w") as f:
+            json.dump({main._mined_state_key(self.src, m): dict(rec) for m in ("convos", "session")}, f)
+        env = {"PALACE_MINE_MIN_INTERVAL_S": "60", "PALACE_MINE_SESSION_MIN_INTERVAL_S": "21600"}
+        with patch.dict(os.environ, env):
+            await main._enqueue_pending_mine({"dir": self.src, "wing": "w", "mode": "session"})
+            spawn = await self._drain()  # also enqueues convos
+        modes = [c.args[c.args.index("--mode") + 1] for c in spawn.call_args_list]
+        self.assertEqual(modes, ["convos"])
+        self.assertEqual(self._queued(), [self.src])  # the session entry, requeued
 
     async def test_convos_keeps_the_short_interval(self):
         self._state(time.time() - 3600, mode="convos")

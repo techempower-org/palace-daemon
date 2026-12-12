@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -858,9 +859,12 @@ def _low_priority(cmd: list[str]) -> list[str]:
     realm.db on the same disk held a write lock for 16.7 s. At best-effort
     ``-c2 -n7`` they still read 30-48 MB/s with io PSI at 50-60% (2026-12-12
     09:25), so they run in the idle class. Only the mine children: the daemon's
-    own /search and API reads stay best-effort. familiar's mq-deadline honours
-    the class and ages an idle request after ``prio_aging_expire`` (10 s), so a
-    mine is slowed on a busy disk, never starved. Both tools exec
+    own /search and API reads stay best-effort. On familiar (kernel 7.0, read
+    2026-12-12) every disk runs mq-deadline, which honours the class and, with
+    ``prio_aging_expire`` = 10000 ms, promotes an idle request that has waited
+    that long, so best-effort traffic cannot hold a mine back indefinitely. That
+    is mitigation, not a completion bound, and another scheduler (none, kyber)
+    may ignore the class. Both tools exec
     the command, so the child pid (the one the drainer tracks and terminates)
     stays the mine's. Most of a mine's I/O happens inside postgres, which this
     doesn't reach; it covers the mine's own reads, writes and CPU.
@@ -1276,8 +1280,10 @@ def _mine_min_interval_s(mode: str = "convos") -> float:
     twice ~40 s apart, about once an hour). No code reads the manifest's ``ended_at`` or
     ``exchanges`` as liveness (searched 2026-12-12: palace-daemon, memorypalace,
     plan.realm.watch, realmwatch, dreamteam, lexicon, status, raven, ~/.claude
-    scripts and hooks), so a manifest up to 6 h stale costs nothing; the requeue means
-    it is never dropped.
+    scripts and hooks). This throttles session re-mines to at most one per interval; it
+    is not a freshness bound (backlog and mine time add to the lag), and a deferred
+    entry stays queued. A non-numeric, infinite or NaN value falls back to the default:
+    ``inf`` would defer a mined transcript forever.
     """
     if mode == "session":
         name, default = "PALACE_MINE_SESSION_MIN_INTERVAL_S", 21600.0
@@ -1285,9 +1291,12 @@ def _mine_min_interval_s(mode: str = "convos") -> float:
         name, default = "PALACE_MINE_MIN_INTERVAL_S", 1800.0
     raw = os.environ.get(name, str(int(default))).strip()
     try:
-        return max(0.0, float(raw))
+        value = float(raw)
     except ValueError:
         return default
+    if not math.isfinite(value):
+        return default
+    return max(0.0, value)
 
 
 def _drain_recently_mined(directory: str, mode: str, state: dict) -> "float | None":
