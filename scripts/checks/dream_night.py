@@ -9,13 +9,16 @@ Reads the published nights (``$DREAM_OUT``: ``YYYY-MM-DD.json``) and the unit's 
 - warn: the unit's state could not be read; its last run did not succeed (Result or exit);
   its last start was skipped by its start condition (ExecCondition) after the newest night;
   the contradictions pass recorded an error; the judge was off on each of the last
-  ``OFF_NIGHTS`` nights; a generated_at in the future
+  ``OFF_NIGHTS`` nights; a generated_at in the future; the night's KG delete sweep was
+  skipped for any reason but its switch being off, or stopped on an error
 - ok otherwise ("no run since boot" is fine when the newest night is fresh)
 
 The miss behind it (2026-11-14): the judge had been off for nights with 60 pairs waiting, and
 nobody saw it until a person asked why the Dreams tab never showed a contradiction. And
 2026-11-16/17: the unit's MemAvailable ExecCondition skipped two 03:30 starts; a skip leaves no
-exit timestamp, so the line read "ok ... no run since boot" until the night went stale.
+exit timestamp, so the line read "ok ... no run since boot" until the night went stale. And
+2026-11-17 to 12-12: every night's sweep skipped with "no MEMPALACE_POSTGRES_DSN" (the unit's
+--key-file did not carry it) while the line read ok, and ~299k orphan deletes waited.
 """
 
 from __future__ import annotations
@@ -98,6 +101,39 @@ def judge_state(con: dict) -> str:
     return f"{_num(con.get('judged', 0))} judged, {_num(con.get('cached', 0))} cached"
 
 
+# The night's KG delete sweep (mempalace kg_delete_queue.sweep_from_env). Its skip reasons are
+# fixed strings; only these are named in the line, anything else is "an unknown reason".
+SWEEP_OFF = "MEMPALACE_KG_DELETETHROUGH is off"
+SWEEP_REASONS = {
+    SWEEP_OFF: "switch off",
+    "no MEMPALACE_POSTGRES_DSN": "no DSN",
+    "no AGE graph": "no AGE graph",
+    "graph probe failed": "graph probe failed",
+    "another sweep is running": "another sweep was running",
+}
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,60}$")
+
+
+def sweep_state(night: dict) -> tuple[str, str | None]:
+    """The night's sweep in words, and a warning or None. A night without the step (before the
+    sweep existed) is ("", None). An error is named by its exception type only, when it is one."""
+    run_ = night.get("run") if isinstance(night, dict) else None
+    steps = run_.get("steps") if isinstance(run_, dict) else None
+    sw = steps.get("kg_delete_sweep") if isinstance(steps, dict) else None
+    if not isinstance(sw, dict):
+        return "", None
+    if "error" in sw:
+        name = str(sw["error"])
+        name = name if _IDENT.match(name) else "an error"
+        return f"sweep error ({name})", f"KG delete sweep error ({name})"
+    if "skipped" in sw:
+        why = SWEEP_REASONS.get(sw["skipped"], "an unknown reason")
+        if sw["skipped"] == SWEEP_OFF:
+            return f"sweep {why}", None
+        return f"sweep skipped ({why})", f"KG delete sweep skipped ({why}) with delete-through on"
+    return f"sweep {_num(sw.get('removed'))} removed, {_num(sw.get('left'))} left", None
+
+
 SKIP_UNTIMED = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
 
 
@@ -166,6 +202,9 @@ def assess(nights: list[dict], unit: dict[str, str], now: dt.datetime) -> str:
         f"{latest.get('day')} published {made:%a %H:%M} ({age_h:.0f} h ago), {exit_part}, "
         f"{n_props} proposals, judge {judge_state(con)}"
     )
+    sweep_words, sweep_warn = sweep_state(latest)
+    if sweep_words:
+        fact += f", {sweep_words}"
     if age_h > STALE_HOURS:
         return line(
             NAME,
@@ -191,13 +230,13 @@ def assess(nights: list[dict], unit: dict[str, str], now: dt.datetime) -> str:
     recent = nights[:OFF_NIGHTS]
     if len(recent) == OFF_NIGHTS and all(_con(n).get("judge") == "off" for n in recent):
         warns.append(f"judge off {OFF_NIGHTS} nights running")
+    hint = "owner palace lane: start the judge or route the pairs to another one"
+    if sweep_warn:
+        if not warns:
+            hint = "owner palace lane: read the night's kg_delete_sweep step and the unit's --key-file"
+        warns.append(sweep_warn)
     if warns:
-        return line(
-            NAME,
-            "warn",
-            fact + "; " + "; ".join(warns),
-            "owner palace lane: start the judge or route the pairs to another one",
-        )
+        return line(NAME, "warn", fact + "; " + "; ".join(warns), hint)
     return line(NAME, "ok", fact)
 
 

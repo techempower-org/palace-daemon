@@ -253,6 +253,48 @@ class PalaceChecks(unittest.TestCase):
             and "judge off 3 nights" in out
         )
 
+    def _swept(self, sweep):
+        night = _night("2026-11-15", 5, GOOD)
+        night["run"]["steps"]["kg_delete_sweep"] = sweep
+        return dream.assess([night], RAN, NOW)
+
+    def test_dream_warns_when_the_sweep_skipped_with_delete_through_on(self):
+        # 11-17 to 12-12: "no MEMPALACE_POSTGRES_DSN" every night while the line read ok.
+        out = self._swept({"skipped": "no MEMPALACE_POSTGRES_DSN"})
+        assert out.startswith("CHECK palace-dream-night warn"), out
+        assert "sweep skipped (no DSN)" in out and "kg_delete_sweep" in out
+        for why in ("no AGE graph", "graph probe failed", "another sweep is running"):
+            assert self._swept({"skipped": why}).startswith(
+                "CHECK palace-dream-night warn"
+            ), why
+        odd = self._swept({"skipped": "postgresql://u:pw@h/db refused"})
+        assert "an unknown reason" in odd and "pw@" not in odd
+
+    def test_dream_sweep_ok_when_it_ran_or_its_switch_is_off(self):
+        ran = self._swept({"batches": 3, "removed": 1490, "left": 297714, "seconds": []})
+        assert ran.startswith("CHECK palace-dream-night ok"), ran
+        assert "sweep 1490 removed, 297714 left" in ran
+        off = self._swept({"skipped": "MEMPALACE_KG_DELETETHROUGH is off"})
+        assert off.startswith("CHECK palace-dream-night ok") and "sweep switch off" in off
+        # a night from before the sweep existed has no step: the line is unchanged
+        assert "sweep" not in dream.assess([_night("2026-11-15", 5, GOOD)], RAN, NOW)
+
+    def test_dream_warns_on_a_sweep_error_named_by_type_only(self):
+        err = self._swept({"error": "UndefinedTable"})
+        assert err.startswith("CHECK palace-dream-night warn") and "(UndefinedTable)" in err
+        text = self._swept({"error": "relation x: password=hunter2"})
+        assert "an error" in text and "hunter2" not in text
+        both = dream.assess(
+            [
+                {
+                    **_night("2026-11-15", 5, {**GOOD, "error": "TimeoutError: x"}),
+                }
+            ],
+            RAN,
+            NOW,
+        )
+        assert "judge error" in both
+
     def test_dream_reads_only_day_files_newest_first(self):
         for day in ("2026-11-13", "2026-11-15", "2026-11-14"):
             (self.tmp / f"{day}.json").write_text(json.dumps({"day": day}))
