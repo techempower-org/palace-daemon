@@ -1496,19 +1496,31 @@ class PalaceSecrets(unittest.TestCase):
 
 
 class _PageConn:
-    """Serves keyset pages of (id, wing, document, metadata, md5, md5, md5) per table; counts page reads."""
+    """Serves keyset pages of (id, wing, document, metadata, md5, md5, md5) per table, bounded or not, and max(id);
+    counts page reads. ``on_page(n, tables)`` runs before each page (to move a clock or add drawers)."""
 
     def __init__(self, tables, on_page=None):
         self.tables, self.pages, self.on_page = tables, 0, on_page
 
     def execute(self, sql, params=None):
-        table = next(t for t in self.tables if f" FROM {t} " in sql)
-        after, limit = params
-        rows = [r for r in self.tables[table] if r[0] > after][:limit]
+        table = next(t for t in self.tables if f" FROM {t}" in sql)
+        ids = sorted(r[0] for r in self.tables[table])
+        if sql.startswith("SELECT max(id)"):
+            return mock.Mock(fetchone=lambda: (ids[-1] if ids else None,))
         self.pages += 1
         if self.on_page:
-            self.on_page(self.pages)
+            self.on_page(self.pages, self.tables)
+        if len(params) == 3:
+            after, hw, limit = params
+        else:
+            (after, limit), hw = params, None
+        rows = sorted((r for r in self.tables[table] if r[0] > after and (hw is None or r[0] <= hw)),
+                      key=lambda r: r[0])[:limit]
         return mock.Mock(fetchall=lambda: rows)
+
+
+def _cycle(date="2026-12-13", redact=True, hw=None):
+    return {"cycle": date, "hw": hw or {t: "zzz" for t in psec.TABLES}, "redact": redact}
 
 
 class PalaceSecretsScanBudget(unittest.TestCase):
@@ -1530,19 +1542,19 @@ class PalaceSecretsScanBudget(unittest.TestCase):
         }
         return _PageConn(tables, on_page)
 
-    def _scan(self, conn, resume=None, stop_at=None, progress=None):
+    def _scan(self, conn, resume=None, stop_at=None, progress=None, bounds=None):
         progress = {} if progress is None else progress
         with mock.patch.object(psec, "PAGE", 2), mock.patch.object(
             psec, "strong_redact", lambda text, passes, ph: (text, collections.Counter())
         ), mock.patch.object(
             psec, "strong_redact_value", lambda v, passes, ph: (v, collections.Counter())
         ):
-            list(psec.scan(conn, None, None, resume, stop_at, progress))
+            list(psec.scan(conn, None, None, resume, stop_at, progress, bounds))
         return progress
 
-    def _budgeted(self, stop_at=15.0):
+    def _budgeted(self, stop_at=15.0, conn=None):
         clock = [0.0]
-        conn = self._conn(on_page=lambda n: clock.__setitem__(0, n * 10.0))
+        conn = conn or self._conn(on_page=lambda n, _t: clock.__setitem__(0, n * 10.0))
         with mock.patch.object(psec.time, "monotonic", lambda: clock[0]):
             return self._scan(conn, stop_at=stop_at)
 
@@ -1565,8 +1577,35 @@ class PalaceSecretsScanBudget(unittest.TestCase):
         progress = self._scan(self._conn(), resume={"table": "mempalace_private_drawers", "after": "p000"})
         self.assertEqual((progress["rows"], progress["complete"]), (2, True))
 
+    def test_a_stop_at_the_start_of_the_private_table_resumes_there(self):
+        # The budget runs out on the empty page that ends the shared table: the stop is the private table's start.
+        clock = [0.0]
+        conn = self._conn(on_page=lambda n, _t: clock.__setitem__(0, 100.0 if n == 4 else 0.0))
+        with mock.patch.object(psec.time, "monotonic", lambda: clock[0]):
+            first = self._scan(conn, stop_at=50.0)
+        self.assertEqual(first["stopped"], {"table": "mempalace_private_drawers", "after": ""})
+        self.assertTrue(psec.save_resume(self.sdir, first["stopped"], _cycle()))
+        resume = psec.load_resume(self.sdir, True)
+        self.assertEqual((resume["table"], resume["after"]), ("mempalace_private_drawers", ""))
+        second = self._scan(self._conn(), resume=resume)
+        self.assertEqual((second["rows"], second["complete"]), (3, True))
+
+    def test_a_cycle_ends_however_fast_drawers_arrive(self):
+        def grow(n, tables):
+            tables["mempalace_drawers"].append((f"d{900 + n:03d}", "w", "new", {}, "a", "b", "c"))
+
+        conn = self._conn(on_page=grow)
+        bounds = psec.high_water(conn)
+        progress = self._scan(conn, bounds=bounds)
+        self.assertTrue(progress["complete"])
+        self.assertEqual(progress["rows"], 8)  # the drawers there when the cycle began
+
+    def test_a_table_empty_when_the_cycle_began_is_skipped(self):
+        progress = self._scan(self._conn(), bounds={"mempalace_drawers": "d004", "mempalace_private_drawers": None})
+        self.assertEqual((progress["rows"], progress["complete"]), (5, True))
+
     def test_a_scan_that_raises_midway_is_not_complete(self):
-        def boom(n):
+        def boom(n, _t):
             if n == 2:
                 raise RuntimeError("connection lost")
 
@@ -1586,29 +1625,63 @@ class PalaceSecretsScanBudget(unittest.TestCase):
 
     def test_the_resume_point_round_trips_with_its_cycle_and_is_dropped_at_the_end(self):
         stop = {"table": "mempalace_drawers", "after": "d003"}
-        self.assertTrue(psec.save_resume(self.sdir, stop, "2026-12-13"))
-        self.assertEqual(psec.load_resume(self.sdir), dict(stop, cycle="2026-12-13"))
-        self.assertTrue(psec.save_resume(self.sdir, None, None))
-        self.assertIsNone(psec.load_resume(self.sdir))
+        self.assertTrue(psec.save_resume(self.sdir, stop, _cycle()))
+        got = psec.load_resume(self.sdir, True)
+        self.assertEqual((got["table"], got["after"], got["cycle"]), ("mempalace_drawers", "d003", "2026-12-13"))
+        self.assertEqual(got["hw"], _cycle()["hw"])
+        self.assertTrue(psec.save_resume(self.sdir, None))
+        self.assertIsNone(psec.load_resume(self.sdir, True))
         self.assertEqual(list(self.sdir.iterdir()), [])
 
+    def test_a_report_only_cycle_starts_over_when_redaction_is_turned_on(self):
+        stop = {"table": "mempalace_drawers", "after": "d003"}
+        psec.save_resume(self.sdir, stop, _cycle(redact=False))
+        self.assertIsNotNone(psec.load_resume(self.sdir, False))
+        self.assertIsNone(psec.load_resume(self.sdir, True))
+
     def test_a_bad_resume_file_starts_from_the_top(self):
-        long_id = "d" * (psec.CURSOR_ID_MAX + 1)
-        for text in ("not json", "[]", '{"table": "other", "after": "x"}', '{"table": "mempalace_drawers"}',
-                     '{"table": "mempalace_drawers", "after": ""}',
-                     json.dumps({"table": "mempalace_drawers", "after": long_id})):
+        good = dict(_cycle(), table="mempalace_drawers", after="d1")
+        bad = [
+            "not json",
+            "[]",
+            json.dumps(dict(good, table="other")),
+            json.dumps({k: v for k, v in good.items() if k != "after"}),
+            json.dumps(dict(good, after="d" * (psec.CURSOR_ID_MAX + 1))),
+            json.dumps({k: v for k, v in good.items() if k != "hw"}),
+            json.dumps(dict(good, hw={"mempalace_drawers": "z"})),
+            json.dumps(dict(good, redact="yes")),
+        ]
+        for text in bad:
             (self.sdir / "cursor.json").write_text(text, encoding="utf-8")
-            self.assertIsNone(psec.load_resume(self.sdir), text[:40])
+            self.assertIsNone(psec.load_resume(self.sdir, True), text[:60])
+        (self.sdir / "cursor.json").write_text(json.dumps(good), encoding="utf-8")
+        self.assertIsNotNone(psec.load_resume(self.sdir, True))
 
     def test_the_cursor_files_follow_no_link(self):
         victim = self.sdir / "victim"
         victim.write_text("keep", encoding="utf-8")
         (self.sdir / "cursor.json").symlink_to(victim)
-        self.assertIsNone(psec.load_resume(self.sdir))  # a link is not read
-        self.assertTrue(psec.save_resume(self.sdir, {"table": "mempalace_drawers", "after": "d1"}, "2026-12-13"))
+        self.assertIsNone(psec.load_resume(self.sdir, True))  # a link is not read
+        self.assertTrue(psec.save_resume(self.sdir, {"table": "mempalace_drawers", "after": "d1"}, _cycle()))
         self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
         self.assertFalse((self.sdir / "cursor.json").is_symlink())
         self.assertEqual(sorted(p.name for p in self.sdir.iterdir()), ["cursor.json", "victim"])
+
+    def test_a_fifo_cursor_is_rejected_without_blocking(self):
+        fifo = self.sdir / "cursor.json"
+        os.mkfifo(fifo)
+        t0 = time.monotonic()
+        self.assertIsNone(psec.load_resume(self.sdir, True))  # no writer: open and read must not wait
+        # A writer that holds it open with a well-formed cursor in the pipe: still not a regular file, not read.
+        r = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        w = os.open(fifo, os.O_WRONLY)
+        try:
+            os.write(w, json.dumps(dict(_cycle(), table="mempalace_drawers", after="d1")).encode())
+            self.assertIsNone(psec.load_resume(self.sdir, True))
+        finally:
+            os.close(w)
+            os.close(r)
+        self.assertLess(time.monotonic() - t0, 1.0)
 
     def test_coverage_says_what_happened(self):
         resume = {"table": "mempalace_drawers", "after": "d0", "cycle": "2026-12-12"}
@@ -1634,6 +1707,7 @@ class PalaceSecretsScanBudget(unittest.TestCase):
 
     def test_terminated_is_not_caught_by_except_exception(self):
         self.assertFalse(issubclass(psec.Terminated, Exception))
+        self.assertFalse(issubclass(psec.CleanupTimeout, Exception))
 
     def test_sigterm_becomes_terminated_once(self):
         old = signal.signal(signal.SIGTERM, psec._on_term)
@@ -1641,13 +1715,14 @@ class PalaceSecretsScanBudget(unittest.TestCase):
         with self.assertRaises(psec.Terminated):
             os.kill(os.getpid(), signal.SIGTERM)
             time.sleep(1)
-        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        self.assertIs(signal.getsignal(signal.SIGTERM), psec._term_seen)
 
     def test_the_unit_leaves_room_after_the_budget_and_a_grace_after_sigterm(self):
         unit = (CHECKS.parent / "systemd" / "palace-check-palace-secrets.service").read_text(encoding="utf-8")
         minutes = int(re.search(r"^TimeoutStartSec=(\d+)min$", unit, re.MULTILINE).group(1))
         self.assertGreaterEqual(minutes * 60 - psec.SCAN_BUDGET_S, 30 * 60)
-        self.assertRegex(unit, r"(?m)^TimeoutStopSec=\d+min$")
+        stop = int(re.search(r"^TimeoutStopSec=(\d+)min$", unit, re.MULTILINE).group(1))
+        self.assertGreaterEqual(stop * 60 - psec.CLEANUP_S, 60)
 
 
 _PSEC_STOP = ("mempalace_drawers", "d003")
@@ -1655,8 +1730,7 @@ _PSEC_STOP = ("mempalace_drawers", "d003")
 
 class PalaceSecretsBody(unittest.TestCase):
     """body() with every outside call stubbed: what the cursor and the line do on a failed redaction, a SIGTERM in
-    the work, and a SIGTERM in the finalization."""
-
+    the work, a SIGTERM in the finalization, and a cleanup that hangs."""
 
     def setUp(self):
         self.state = Path(tempfile.mkdtemp())
@@ -1671,6 +1745,7 @@ class PalaceSecretsBody(unittest.TestCase):
             mock.patch.object(psec, "read_var", lambda *a: "x"),
             mock.patch.object(psec, "strong_passes", lambda: (None, None)),
             mock.patch.object(psec, "probe_start", lambda key, pdir: ({}, None, ("not measured", "stub"))),
+            mock.patch.object(psec, "high_water", lambda conn: {t: "zzz" for t in psec.TABLES}),
             mock.patch.object(psec, "entity_scan", lambda *a: (0, 0, 0, 0)),
             mock.patch.object(psec, "_is_probe_row", lambda row, pdir: False),
             mock.patch.object(psec, "probe_cleanup", lambda *a: self.cleaned.append(1) or 0),
@@ -1684,17 +1759,21 @@ class PalaceSecretsBody(unittest.TestCase):
         stop = dict(zip(("table", "after"), stopped)) if stopped else None
         hit = ("mempalace_drawers", "d001", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
 
-        def fake(conn, passes, ph, resume, stop_at, progress):
+        def fake(conn, passes, ph, resume, stop_at, progress, bounds):
             progress.update(rows=4, stopped=stop, complete=complete)
             yield hit
 
         return fake
 
+    def _seed(self, after="d000"):
+        psec.save_resume(psec.state_dir("scan"), {"table": "mempalace_drawers", "after": after},
+                         _cycle("2026-12-12"))
+
     def _cursor(self):
-        return psec.load_resume(self.state / "scan")
+        return psec.load_resume(self.state / "scan", True)
 
     def test_a_failed_drawer_redaction_keeps_the_last_saved_point(self):
-        psec.save_resume(psec.state_dir("scan"), {"table": "mempalace_drawers", "after": "d000"}, "2026-12-12")
+        self._seed()
         with mock.patch.object(psec, "scan", self._scan_stub()), mock.patch.object(
             psec, "redact_rows", lambda conn, mine, bdir: (0, 1)
         ):
@@ -1713,7 +1792,7 @@ class PalaceSecretsBody(unittest.TestCase):
         self.assertIn("the next run resumes there", self.lines[-1])
 
     def test_a_complete_resumed_run_drops_the_cursor(self):
-        psec.save_resume(psec.state_dir("scan"), {"table": "mempalace_drawers", "after": "d000"}, "2026-12-12")
+        self._seed()
         with mock.patch.object(psec, "scan", self._scan_stub(stopped=None, complete=True)), mock.patch.object(
             psec, "redact_rows", lambda conn, mine, bdir: (1, 0)
         ):
@@ -1730,7 +1809,7 @@ class PalaceSecretsBody(unittest.TestCase):
                 return 0, 1
             return 1, 0
 
-        psec.save_resume(psec.state_dir("scan"), {"table": "mempalace_drawers", "after": "d000"}, "2026-12-12")
+        self._seed()
         with mock.patch.object(psec, "scan", self._scan_stub()), mock.patch.object(psec, "redact_rows", term):
             psec.body()
         self.assertEqual(len(self.lines), 1)
@@ -1739,7 +1818,7 @@ class PalaceSecretsBody(unittest.TestCase):
         self.assertEqual(self._cursor()["after"], "d000")
         self.assertEqual(self.cleaned, [])  # out of time: the next run cleans the probe
 
-    def test_sigterm_during_finalization_is_ignored_and_the_line_is_written(self):
+    def test_sigterm_during_finalization_skips_the_db_cleanup_and_writes_the_line(self):
         real = psec.probe_files_cleanup
 
         def term_then_clean(pdir):
@@ -1753,7 +1832,21 @@ class PalaceSecretsBody(unittest.TestCase):
             psec.body()
         self.assertEqual(len(self.lines), 1)
         self.assertTrue(self.lines[0].startswith("CHECK palace-secrets warn"), self.lines[0])
-        self.assertEqual(self.cleaned, [1])
+        self.assertEqual(self.cleaned, [])
+
+    def test_a_hanging_db_cleanup_is_cut_off_and_the_line_is_written(self):
+        def hang(*a):
+            time.sleep(30)
+            return 0
+
+        t0 = time.monotonic()
+        with mock.patch.object(psec, "scan", self._scan_stub()), mock.patch.object(
+            psec, "redact_rows", lambda conn, mine, bdir: (1, 0)
+        ), mock.patch.object(psec, "probe_cleanup", hang), mock.patch.object(psec, "CLEANUP_S", 1):
+            psec.body()
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("1 probe leftover", self.lines[0])
 
 
 class PalaceSecretsProbeWait(unittest.TestCase):

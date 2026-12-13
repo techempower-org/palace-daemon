@@ -39,6 +39,7 @@ import json
 import os
 import secrets as _secrets
 import signal
+import stat
 import string
 import sys
 import time
@@ -73,6 +74,7 @@ def scan_budget(raw: str | None) -> int:
 
 SCAN_BUDGET_S = scan_budget(os.environ.get("PALACE_SECRETS_SCAN_BUDGET_S"))
 CURSOR_ID_MAX = 1024  # a drawer id longer than this is not one this check wrote
+CLEANUP_S = 90  # the database probe cleanup after the scan; inside the unit's TimeoutStopSec after a SIGTERM
 TABLES = ("mempalace_drawers", "mempalace_private_drawers")
 ROW_MD5 = "md5(coalesce(document, '')), md5(coalesce(metadata::text, '')), md5(coalesce(embedding::text, ''))"
 
@@ -504,27 +506,39 @@ def probe_cleanup(conn, key, pdir: Path, path: Path | None = None) -> int:
 # ---- scan and redact ----
 
 
-def scan(conn, passes, placeholder, resume=None, stop_at=None, progress=None):
+def scan(conn, passes, placeholder, resume=None, stop_at=None, progress=None, bounds=None):
     """Yield (table, id, wing, new_doc, new_meta, kinds, md5s) for every drawer a strong pass would change.
 
     ``resume`` ({"table", "after", ...}, where a run stopped) skips the tables before it and starts that one after
     the id. ``stop_at`` (a ``time.monotonic()`` value) stops the scan at the first page boundary past it.
     ``progress`` (a dict) gets "rows" (drawers read), "stopped" (the resume point when the budget ran out) and
-    "complete" (True only when the last table was read to its end)."""
+    "complete" (True only when the last table was read to its end). ``bounds`` ({table: the highest id when the
+    cycle began, or None for a table that was empty then}) ends each table there, so a cycle is finite however fast
+    drawers arrive: one filed later waits for the next cycle (and the 24 h CHECK palace-secret-drawers sees it)."""
     progress = {} if progress is None else progress
     progress["rows"], progress["stopped"], progress["complete"] = 0, None, False
     start = resume["table"] if resume else None
     tables = TABLES[TABLES.index(start):] if start in TABLES else TABLES
     for table in tables:
         last = resume["after"] if resume and table == start else ""
+        bounded = bounds is not None and table in bounds
+        if bounded and bounds[table] is None:
+            continue  # empty when the cycle began
         while True:  # keyset pages by primary key: short statements, no transaction held for the whole scan
             if stop_at is not None and time.monotonic() >= stop_at:
                 progress["stopped"] = {"table": table, "after": last}
                 return
-            rows = conn.execute(
-                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s ORDER BY id LIMIT %s",
-                (last, PAGE),
-            ).fetchall()
+            if bounded:
+                rows = conn.execute(
+                    f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s AND id <= %s "
+                    "ORDER BY id LIMIT %s",
+                    (last, bounds[table], PAGE),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s ORDER BY id LIMIT %s",
+                    (last, PAGE),
+                ).fetchall()
             if not rows:
                 break
             last = rows[-1][0]
@@ -547,32 +561,53 @@ def _is_probe_row(row, pdir: Path) -> bool:
     return str(meta.get("source_file", "")).startswith(str(pdir) + "/")
 
 
-def load_resume(sdir: Path) -> dict | None:
-    """Where the last run's scan stopped, or None (no file, or one this run cannot use: start from the top). Opened
-    without following a link; the state dir is 0700, so this guards mistakes, not an owner of that dir."""
+def _id_or_none(v) -> bool:
+    return v is None or (isinstance(v, str) and len(v) <= CURSOR_ID_MAX)
+
+
+def high_water(conn) -> dict:
+    """{table: its highest drawer id now, or None when it is empty}: the end of a new cycle."""
+    return {t: conn.execute(f"SELECT max(id) FROM {t}").fetchone()[0] for t in TABLES}
+
+
+def load_resume(sdir: Path, redact_on: bool) -> dict | None:
+    """Where the last run's scan stopped, or None (start a new cycle): no file, one this run cannot use, or one
+    saved in the other mode (a report-only cycle's hits were not redacted, so turning redaction on starts over).
+    Opened without following a link and without blocking, and read only when it is a regular file; the state dir
+    is 0700, so this guards mistakes, not an owner of that dir."""
     try:
-        fd = os.open(sdir / "cursor.json", os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "r", encoding="utf-8") as f:
-            c = json.loads(f.read(4 * CURSOR_ID_MAX))
+        fd = os.open(sdir / "cursor.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        c = json.loads(os.read(fd, 8 * CURSOR_ID_MAX + 1024))
     except (OSError, ValueError):
         return None
+    finally:
+        os.close(fd)
     if not (
         isinstance(c, dict)
         and c.get("table") in TABLES
         and isinstance(c.get("after"), str)
-        and 0 < len(c["after"]) <= CURSOR_ID_MAX
+        and len(c["after"]) <= CURSOR_ID_MAX  # "" is the start of that table
+        and c.get("redact") is redact_on
+        and isinstance(c.get("hw"), dict)
+        and set(c["hw"]) == set(TABLES)
+        and all(_id_or_none(v) for v in c["hw"].values())
     ):
         return None
     cycle = c.get("cycle")
     if not (isinstance(cycle, str) and len(cycle) == 10 and cycle[4] == "-" and cycle[7] == "-"):
         cycle = None
-    return {"table": c["table"], "after": c["after"], "cycle": cycle}
+    return {"table": c["table"], "after": c["after"], "cycle": cycle, "hw": c["hw"], "redact": redact_on}
 
 
-def save_resume(sdir: Path, stopped: dict | None, cycle: str | None) -> bool:
-    """Keep the scan's stop for the next run (table, drawer id, the date its cycle began), or drop it when the scan
-    reached the end. Written to a fresh, exclusively created temp file (no link followed), then renamed. True when
-    the state is on disk."""
+def save_resume(sdir: Path, stopped: dict | None, cycle: dict | None = None) -> bool:
+    """Keep the scan's stop for the next run, with its cycle (the date it began, the high-water marks, the mode),
+    or drop it when the scan reached the end. Written to a fresh, exclusively created temp file (no link
+    followed), then renamed. True when the state is on disk."""
     f = sdir / "cursor.json"
     try:
         if stopped is None:
@@ -582,7 +617,7 @@ def save_resume(sdir: Path, stopped: dict | None, cycle: str | None) -> bool:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as out:
-                json.dump({"table": stopped["table"], "after": stopped["after"], "cycle": cycle}, out)
+                json.dump(dict(cycle or {}, table=stopped["table"], after=stopped["after"]), out)
             os.replace(tmp, f)
         finally:
             with contextlib.suppress(OSError):
@@ -618,9 +653,25 @@ class Terminated(BaseException):
 
 
 def _on_term(signum, frame):
-    # Once: the finalization that follows (cleanup, the line) runs with SIGTERM ignored; SIGKILL still ends it.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # Once: the finalization that follows records a later SIGTERM instead (_term_seen); SIGKILL still ends it.
+    signal.signal(signal.SIGTERM, _term_seen)
+    _TERM[0] = True
     raise Terminated()
+
+
+_TERM = [False]  # a SIGTERM arrived this run
+
+
+def _term_seen(signum, frame):
+    _TERM[0] = True
+
+
+class CleanupTimeout(BaseException):
+    """The database probe cleanup ran past CLEANUP_S."""
+
+
+def _cleanup_alarm(signum, frame):
+    raise CleanupTimeout()
 
 
 def prune_backups(bdir: Path) -> None:
@@ -789,6 +840,7 @@ def body() -> None:
     path = None
     resume = progress = None
     saved = terminated = False
+    _TERM[0] = False
     signal.signal(signal.SIGTERM, _on_term)
     try:
         passes, placeholder = strong_passes()
@@ -798,8 +850,15 @@ def body() -> None:
         conn.execute(
             "SET statement_timeout = '120s'"
         )  # per statement; the scan is many short pages
-        resume, progress = load_resume(sdir), {}
-        found = list(scan(conn, passes, placeholder, resume, time.monotonic() + SCAN_BUDGET_S, progress))
+        resume, progress = load_resume(sdir, redact_on), {}
+        cycle = {
+            "cycle": (resume or {}).get("cycle") or dt.datetime.now(dt.timezone.utc).date().isoformat(),
+            "hw": resume["hw"] if resume else high_water(conn),
+            "redact": redact_on,
+        }
+        found = list(
+            scan(conn, passes, placeholder, resume, time.monotonic() + SCAN_BUDGET_S, progress, cycle["hw"])
+        )
         scanned = progress["rows"]
         for _t, _d, wing, _nd, _nm, kinds, _m in found:
             for kind, k in kinds.items():
@@ -821,35 +880,39 @@ def body() -> None:
         # Only now, and only when every drawer hit was redacted: a run that stops before this point, or leaves a
         # drawer hit in place, keeps the last saved point, so the next run scans that part again and finds it again.
         if not drawers_failed:
-            saved = save_resume(
-                sdir,
-                None if progress["complete"] else progress["stopped"],
-                (resume or {}).get("cycle") or dt.datetime.now(dt.timezone.utc).date().isoformat(),
-            )
+            saved = save_resume(sdir, None if progress["complete"] else progress["stopped"], cycle)
     except Terminated:
         terminated, error = True, "stopped by SIGTERM (the unit timeout?)"
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         error = exc_reason(exc)
     finally:
-        # Finalization runs to the end: a SIGTERM from here on is ignored (systemd's SIGKILL, TimeoutStopSec
-        # after it, still ends the run), so the cleanup below and the line after it are written.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # Finalization raises on nothing: a SIGTERM from here on is only recorded, so the cleanup below and the
+        # line after it are written (systemd's SIGKILL, TimeoutStopSec after it, still ends the run).
+        signal.signal(signal.SIGTERM, _term_seen)
         leftovers = probe_files_cleanup(pdir)  # files first: needs no database
         if conn is not None:
             with contextlib.suppress(
                 Exception
             ):  # a broken connection may not close cleanly
                 conn.close()
-        if terminated:
+        if terminated or _TERM[0]:
             # Out of time: leave the probe's drawers (if any) to the next run's cleanup, which deletes a past run's
             # leftovers in the probe wing; count them as left.
             leftovers += path is not None
         else:
+            # Bounded (CLEANUP_S in all, each statement 30 s), so a SIGTERM during it still leaves time for the line.
+            old_alarm = signal.signal(signal.SIGALRM, _cleanup_alarm)
+            signal.alarm(CLEANUP_S)
             try:  # a fresh connection: the scan's may be the one that broke
-                with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as fresh:
+                with psycopg.connect(
+                    dsn, connect_timeout=20, autocommit=True, options="-c statement_timeout=30000"
+                ) as fresh:
                     leftovers += probe_cleanup(fresh, key, pdir, path)
-            except Exception:  # noqa: BLE001 -- cannot look: count it as left
+            except (Exception, CleanupTimeout):  # noqa: BLE001 -- cannot finish: count it as left
                 leftovers += 1
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, old_alarm)
     emit(
         NAME,
         assess(
