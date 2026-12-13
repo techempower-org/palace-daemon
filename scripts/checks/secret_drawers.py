@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import json
 import os
 import re
 import subprocess
@@ -91,32 +92,166 @@ def new_secrets(
     )
 
 
-def scan_window(
-    rows: Iterable[tuple[str, str, str]], redact, rules_since: dt.datetime | None
-):
+# Metadata is scanned by default: every string anywhere in it (nested lists and maps included), so a
+# field that copies drawer text (aaak_source: the verbatim diary line; entities: names taken from the
+# text) is covered, and so is one a writer adds later. Two fields are exempt, and only while their
+# value has the shape that makes them noise: a content_hash that is 64 hex characters, and a
+# source_file that is an absolute path with no blank (a week of drawers, 2026-12-13: 11,371 paths and
+# 90 hashes match the shape rules by construction). A path that carries a credential is a blind spot
+# this check accepts; any other value in those fields is scanned like the rest.
+_EXEMPT_META = {
+    "content_hash": re.compile(r"[0-9a-f]{64}"),
+    "source_file": re.compile(r"/\S*"),
+}
+# Field names the line may print: fixed here, never taken from the data (a key is the writer's text
+# and can itself be secret-shaped; xreview r1 of #386). A hit anywhere else is "other_metadata".
+_NAMED_META = frozenset({"aaak_source", "entities"})
+# Bounds on one drawer's metadata: levels, nodes visited (any type: a key, a string, a number, a
+# container), and characters of text, in total and in one string (also the most a metadata value may
+# hold to be fetched at all: the query sends a larger one as NULL with a flag). Past any of them the
+# drawer is reported as not fully scanned (UNSCANNED), never taken as clean (xreview r2/r3 of #386).
+_META_DEPTH = 8
+_META_NODES = 20_000
+_META_TEXT_MAX = 1_000_000
+_META_TEXT_TOTAL = 4_000_000
+UNSCANNED = "other_metadata.unscanned"
+TOO_BIG = (
+    object()
+)  # a metadata value the query did not fetch because it is over _META_TEXT_MAX
+
+
+class _Pairs(list):
+    """A JSON object decoded as its (key, value) pairs, every one kept: json.loads keeps only the
+    last of two equal keys, which would drop a value the walk must scan (xreview r3/r4 of #386)."""
+
+
+def _pairs(pairs):
+    return _Pairs(pairs)
+
+
+def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
+    """([(label, text)], complete) for the strings in a drawer's metadata: values and keys, at any
+    depth. ``label`` is the top-level field when it is in ``_NAMED_META``, else "other_metadata" (a
+    key is always "other_metadata"). Metadata given as text is decoded keeping every pair of a repeated
+    key; text that is not JSON is scanned as it is, and JSON nested too deep to decode is UNSCANNED.
+    The walk holds one iterator per level and spends budgets of nodes and characters, so its work and
+    memory are bounded whatever the shape."""
+    if meta is TOO_BIG:
+        return [], False
+    if isinstance(meta, str):
+        if len(meta) > _META_TEXT_MAX:
+            return [], False
+        try:
+            meta = json.loads(meta, object_pairs_hook=_pairs)
+        except RecursionError:
+            # JSON nested too deep to decode: its strings stay escaped ("\uXXXX" can hide a key from
+            # the redactor), so scanning the text would claim coverage it does not have.
+            return [], False
+        except json.JSONDecodeError:
+            return [("other_metadata", meta)], True  # not JSON: the text is the value
+        except ValueError:
+            # valid JSON the decoder refuses (an integer past Python's digit limit, xreview r5):
+            # still escaped, so not scanned as text either
+            return [], False
+    out: list[tuple[str, str]] = []
+    budget = _META_NODES
+    chars = _META_TEXT_TOTAL
+
+    def take(field: str, text: str) -> bool:
+        """Keep one string to scan; False when it is over a character budget."""
+        nonlocal chars
+        chars -= len(text)
+        if len(text) > _META_TEXT_MAX or chars < 0:
+            return False
+        out.append((field, text))
+        return True
+
+    def visit(value, top: str | None, depth: int, stack: list) -> bool:
+        """Take one node; False when the walk must stop (out of a budget or too deep)."""
+        nonlocal budget
+        budget -= 1
+        if budget < 0:
+            return False
+        if isinstance(value, str):
+            return take(top if top in _NAMED_META else "other_metadata", value)
+        elif isinstance(value, (dict, list, tuple)):
+            if depth >= _META_DEPTH:
+                return False
+            is_map = isinstance(value, (dict, _Pairs))
+            it = iter(value.items()) if isinstance(value, dict) else iter(value)
+            stack.append((it, is_map, top, depth + 1))
+        return True
+
+    stack: list = []
+    if not visit(meta, None, 0, stack):
+        return out, False
+    while stack:
+        it, is_map, top, depth = stack[-1]
+        nxt = next(it, _END)
+        if nxt is _END:
+            stack.pop()
+            continue
+        if not is_map:
+            if not visit(nxt, top, depth, stack):
+                return out, False
+            continue
+        key, child = nxt
+        if isinstance(key, str):
+            budget -= 1
+            if budget < 0 or not take("other_metadata", key):
+                return out, False
+        field = key if depth == 1 else top
+        if depth == 1:
+            rule = _EXEMPT_META.get(key)
+            if (
+                rule
+                and isinstance(child, str)
+                and len(child) <= 4096
+                and rule.fullmatch(child)
+            ):
+                continue
+        if not visit(child, field, depth, stack):
+            return out, False
+    return out, True
+
+
+_END = object()
+
+
+def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
-    from (wing, filed_at, document); the hits by (wing, kind). With ``rules_since`` unknown every
-    raw hit counts as current."""
+    from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
+    ``<field>.<kind>`` (field from ``_NAMED_META`` or "other_metadata"), and a metadata walk cut short
+    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
     n = 0
-    for wing, stamp, doc in rows:
+    for row in rows:
+        wing, stamp, doc = row[:3]
         n += 1
+        when = filed(stamp)
+        bucket = older if rules_since and when and when < rules_since else raw
         doc = doc or ""
         unhashed += sum(
             1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
         )
-        cleaned = redact(doc)
-        if cleaned == doc:
-            continue
-        added = collections.Counter(PLACEHOLDER.findall(cleaned)) - collections.Counter(
-            PLACEHOLDER.findall(doc)
-        )
-        when = filed(stamp)
-        bucket = older if rules_since and when and when < rules_since else raw
-        for kind, k in (added or {"unknown": 1}).items():
-            bucket[(wing, kind)] += k
+        texts = [("", doc)]
+        if len(row) > 3 and row[3] is not None:
+            leaves, complete = _meta_leaves(row[3])
+            texts += leaves
+            if not complete:
+                bucket[(wing, UNSCANNED)] += 1
+        for field, text in texts:
+            cleaned = redact(text)
+            if cleaned == text:
+                continue
+            # a change that adds no placeholder is still a change: "unknown", never a miss
+            added = collections.Counter(
+                PLACEHOLDER.findall(cleaned)
+            ) - collections.Counter(PLACEHOLDER.findall(text))
+            for kind, k in (added or {"unknown": 1}).items():
+                bucket[(wing, f"{field}.{kind}" if field else kind)] += k
     return raw, older, unhashed, n
 
 
@@ -137,13 +272,31 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
 
 def assess(new, raw, older, unhashed: int, n: int, since: dt.datetime) -> str:
     window = f"{n} drawers filed since {since:%a %H:%M}"
+    # A metadata walk cut short proves no secret and no skipped redaction: it is its own warning,
+    # never counted as a raw run (xreview r2 of #386).
+    unscanned = collections.Counter()
+    for bucket in (raw, older):
+        for key in [k for k in bucket if k[1] == UNSCANNED]:
+            unscanned[key] += bucket[key]
+    raw = {k: v for k, v in raw.items() if k[1] != UNSCANNED}
+    older = {k: v for k, v in older.items() if k[1] != UNSCANNED}
+    partial = (
+        f"{sum(unscanned.values())} drawer(s) whose metadata was too deep or too large to scan in full: "
+        f"{_by_wing(unscanned)}"
+        if unscanned
+        else ""
+    )
     if raw:
-        return line(
-            NAME,
-            "fail",
-            f"{sum(raw.values())} raw secret-shaped run(s) in {window}: {_by_wing(raw)}",
-            "owner palace lane: redact those drawers in place and find the writer that skipped redaction",
+        fact = (
+            f"{sum(raw.values())} raw secret-shaped run(s) in {window}: {_by_wing(raw)}"
         )
+        nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
+        if (
+            partial
+        ):  # coverage that was incomplete is said even when the line already fails
+            fact += f"; also {partial}"
+            nxt += "; look at the unscanned drawers' metadata"
+        return line(NAME, "fail", fact, nxt)
     warns = []
     if new:
         tally = collections.Counter()
@@ -157,11 +310,21 @@ def assess(new, raw, older, unhashed: int, n: int, since: dt.datetime) -> str:
         warns.append(
             f"{sum(older.values())} run(s) in older drawers match a rule added since: {_by_wing(older)}"
         )
+    if partial:
+        warns.append(partial)
     if warns:
-        nxt = "owner of each wing: rotate what was printed (palace lane names the drawers)"
+        steps = []
+        if (
+            new or older
+        ):  # the wording the line had before unscanned drawers were reported
+            steps.append(
+                "owner of each wing: rotate what was printed (palace lane names the drawers)"
+            )
         if older:
-            nxt += "; palace lane: sweep the older drawers"
-        return line(NAME, "warn", f"{'; '.join(warns)} ({window})", nxt)
+            steps.append("palace lane: sweep the older drawers")
+        if unscanned:
+            steps.append("palace lane: look at those drawers' metadata and its writer")
+        return line(NAME, "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
     return line(
         NAME, "ok", f"0 new secrets, 0 raw in {window}; {unhashed} unhashed redactions"
     )
@@ -238,7 +401,6 @@ def body() -> None:
                 "set statement_timeout = '150s'"
             )  # 4 statements fit the unit's 15 min
             hashed = []
-            window = []
             for table in TABLES:
                 cur = conn.execute(
                     f"select distinct m[1], m[2], wing, metadata->>'filed_at' from (select wing, metadata, "
@@ -246,12 +408,25 @@ def body() -> None:
                     (HASHED_SQL,),
                 )
                 hashed += cur.fetchall()
-                cur = conn.execute(
-                    f"select wing, metadata->>'filed_at', document from {table} where metadata->>'filed_at' >= %s",
-                    (stamp,),
-                )
-                window += [r for r in cur.fetchall() if (filed(r[1]) or now) >= since]
-            raw, older, unhashed, n = scan_window(window, redact, rules_since)
+
+            def window():
+                # Streamed (a server-side cursor), and a metadata value over _META_TEXT_MAX is sent
+                # as NULL with a flag rather than fetched: memory holds a page, not the window.
+                for table in TABLES:
+                    with conn.cursor(name=f"secret_drawers_{table}") as cur:
+                        cur.itersize = 500
+                        cur.execute(
+                            f"select wing, metadata->>'filed_at', document, "
+                            f"case when octet_length(metadata::text) > %s then null else metadata end, "
+                            f"octet_length(metadata::text) > %s "
+                            f"from {table} where metadata->>'filed_at' >= %s",
+                            (_META_TEXT_MAX, _META_TEXT_MAX, stamp),
+                        )
+                        for wing, when, doc, meta, too_big in cur:
+                            if (filed(when) or now) >= since:
+                                yield wing, when, doc, TOO_BIG if too_big else meta
+
+            raw, older, unhashed, n = scan_window(window(), redact, rules_since)
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         emit(
             NAME,
