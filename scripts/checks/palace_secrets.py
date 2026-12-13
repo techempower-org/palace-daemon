@@ -11,8 +11,9 @@ Every write is redacted (mempalace.redact). This check measures both ends of tha
    and each must have been replaced by exactly its own placeholder. Then the probe drawers and file are deleted, in a
    ``finally``, together with any a past run left; leftovers are reported. "miner redaction: ok | FAIL | not measured
    (<why>)": mining paused, or the probe not filed within ``PROBE_WAIT_S``, is not a pass.
-2. **Scan.** Every drawer (shared and private: document, metadata values AND keys) and every graph Entity name is
-   run through the STRONG passes only: the built-in provider shapes (aws, github, openai, litellm, digitalocean,
+2. **Scan.** Today's shard of the drawers (``md5(id)`` first byte mod ``PALACE_SECRETS_SHARDS`` = the UTC day mod
+   SHARDS; shared and private: document, metadata values AND keys), read by id up to ``SCAN_BUDGET_S``, and every
+   graph Entity name are run through the STRONG passes only: the built-in provider shapes (aws, github, openai, litellm, digitalocean,
    jwt, pem, …), configured patterns, and vault needles. The broad shapes (token, hex, quoted, assignment) are not
    judged here: they redact identifiers too often to act on unseen (CHECK palace-secret-drawers counts them).
 3. **Redact** (``PALACE_SECRETS_REDACT=1``): per table, one transaction locks the hit rows (``FOR UPDATE``), checks
@@ -21,10 +22,11 @@ Every write is redacted (mempalace.redact). This check measures both ends of tha
    properties, each by compare-and-set. Backups hold the secret and are pruned after ``BACKUP_DAYS`` days on every
    run. Without the switch the check only reports.
 
-- **fail**: miner redaction FAIL, a hit that could not be redacted, or the scan could not run.
+- **fail**: miner redaction FAIL, a hit that could not be redacted, the scan could not run, or (ExecStopPost
+  ``--stopped``) the service ended with no line from this run.
 - **warn**: hits found (a secret reached the palace: its owner rotates it; wings and kinds are named, never a
-  value), the positive control not measured, or probe leftovers.
-- **ok**: 0 hits, miner redaction ok, nothing left behind.
+  value), the positive control not measured, probe leftovers, or the shard not read to its end (budget).
+- **ok**: 0 hits, today's shard read to its end, miner redaction ok, nothing left behind.
 
 Why (2026-11-16, realmwatch findings #489): nothing measured whether the miner still redacts, and the palace
 held 24 drawers of private-key text no rule caught.
@@ -54,6 +56,34 @@ PROBE_WAIT_S = int(os.environ.get("PALACE_SECRETS_PROBE_WAIT_S", "1200"))
 PROBE_MIN_READS = 2  # probe_wait's stability rule needs two reads; it takes them even when the scan used up PROBE_WAIT_S
 BACKUP_DAYS = 7
 PAGE = 2000
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    """An integer setting: the default when missing or unreadable, clamped to [lo, hi]."""
+    try:
+        n = int(os.environ.get(name, default))
+    except ValueError:
+        n = default
+    return min(max(n, lo), hi)
+
+
+# Each run scans one shard of the drawers: those whose md5(id) first byte, mod SHARDS, is the UTC day number mod
+# SHARDS, with no state kept between runs (Flow 49bccf86: the whole palace in one run outgrew the unit timeout and a
+# killed run wrote no line from 12-11 on). Membership depends on the id alone, so a drawer present for a whole run
+# of its shard is read in that run, once every SHARDS days. A traversal by id, not a snapshot: a drawer filed or
+# changed during the run behind the read position waits for its shard's next turn (the 24 h CHECK
+# palace-secret-drawers reads recent drawers meanwhile).
+SHARDS = _env_int("PALACE_SECRETS_SHARDS", 2, 1, 64)
+# A safety stop, not a schedule: a shard that outgrows it ends at a page boundary as a warn that says so (the rest
+# of that shard waits for its next turn: raise SHARDS). Capped so the unit's TimeoutStartSec keeps 30 min after it.
+SCAN_BUDGET_MAX_S = 5400
+
+
+def scan_budget() -> int:
+    return _env_int("PALACE_SECRETS_SCAN_BUDGET_S", SCAN_BUDGET_MAX_S, 600, SCAN_BUDGET_MAX_S)
+
+
+SCAN_BUDGET_S = scan_budget()
 TABLES = ("mempalace_drawers", "mempalace_private_drawers")
 ROW_MD5 = "md5(coalesce(document, '')), md5(coalesce(metadata::text, '')), md5(coalesce(embedding::text, ''))"
 
@@ -213,8 +243,11 @@ def assess(
     leftovers: int = 0,
     passes=None,
     placeholder=None,
+    coverage: str | None = None,
+    partial: bool = False,
 ) -> str:
-    """hits: {(wing, kind): n} over drawers; miner: (state, detail); redacted/failed count drawers and entities."""
+    """hits: {(wing, kind): n} over drawers; miner: (state, detail); redacted/failed count drawers and entities;
+    coverage: what the scan covered (coverage_text); partial: the scan did not finish its shard this run."""
     mstate, mdetail = miner
     miner_txt = f"miner redaction: {mstate}" + (f" ({mdetail})" if mdetail else "")
     left_txt = f"; {leftovers} probe leftover(s)" if leftovers else ""
@@ -222,7 +255,7 @@ def assess(
         return line(
             NAME,
             "fail",
-            f"scan failed: {error}; {miner_txt}{left_txt}",
+            f"scan failed: {error}; {miner_txt}{left_txt}{'; ' + coverage if coverage else ''}",
             "owner palace lane: fix the check",
         )
     n = sum(hits.values())
@@ -239,7 +272,7 @@ def assess(
     fact = (
         f"{n} hits in drawers{': ' + where if where else ''}, {ent_hits} in entity names; {redacted} redacted"
         f"{', ' + str(failed) + ' NOT redacted' if failed else ''}; {scanned:,} drawers and {entities:,} entities "
-        f"scanned; {miner_txt}{left_txt}"
+        f"scanned; {miner_txt}{left_txt}{'; ' + coverage if coverage else ''}"
     )
     if mstate == "FAIL" or failed:
         return line(
@@ -253,6 +286,13 @@ def assess(
         if not redact_on:
             nxt += "; palace lane: redact (PALACE_SECRETS_REDACT=1)"
         return line(NAME, "warn", fact, nxt)
+    if partial:
+        return line(
+            NAME,
+            "warn",
+            fact,
+            "owner palace lane: the scan did not finish its shard; raise PALACE_SECRETS_SHARDS if it repeats",
+        )
     if mstate != "ok" or leftovers or QUEUE_UNAVAILABLE in (mdetail or ""):
         return line(
             NAME, "warn", fact, "owner palace lane: the miner control did not run clean"
@@ -478,37 +518,114 @@ def probe_cleanup(conn, key, pdir: Path, path: Path | None = None) -> int:
 # ---- scan and redact ----
 
 
-def scan(conn, passes, placeholder):
-    """Yield (table, id, wing, new_doc, new_meta, kinds, md5s) for every drawer a strong pass would change."""
+def today_shard(n: int = SHARDS) -> int:
+    return dt.datetime.now(dt.timezone.utc).date().toordinal() % n
+
+
+def scan(conn, passes, placeholder, shard=None, stop_at=None, progress=None):
+    """Yield (table, id, wing, new_doc, new_meta, kinds, md5s) for every drawer a strong pass would change.
+
+    ``shard`` ((k, n)) reads only the drawers whose md5(id) first byte is k mod n; None reads all. ``stop_at`` (a
+    ``time.monotonic()`` value) stops at the first page boundary past it. ``progress`` (a dict) gets "rows"
+    (drawers read), "stopped" (True when the budget ran out) and "complete" (True only when every table was read
+    to its end)."""
+    progress = {} if progress is None else progress
+    progress.update(rows=0, stopped=False, complete=False)
     for table in TABLES:
         last = ""
         while True:  # keyset pages by primary key: short statements, no transaction held for the whole scan
-            rows = conn.execute(
-                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s ORDER BY id LIMIT %s",
-                (last, PAGE),
-            ).fetchall()
+            if stop_at is not None and time.monotonic() >= stop_at:
+                progress["stopped"] = True
+                return
+            if shard is None:
+                rows = conn.execute(
+                    f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s ORDER BY id LIMIT %s",
+                    (last, PAGE),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s "
+                    "AND mod(get_byte(decode(md5(id), 'hex'), 0), %s) = %s ORDER BY id LIMIT %s",
+                    (last, shard[1], shard[0], PAGE),
+                ).fetchall()
             if not rows:
                 break
             last = rows[-1][0]
+            progress["rows"] += len(rows)
             for did, wing, doc, meta, *md5 in rows:
                 nd, kd = strong_redact(doc or "", passes, placeholder)
                 nm, km = strong_redact_value(meta, passes, placeholder)
                 kinds = kd + km
                 if kinds:
                     yield table, did, wing, nd, nm, kinds, tuple(md5)
+    progress["complete"] = True
 
 
-def _is_probe_row(row, pdir: Path) -> bool:
-    """A scan row (table, id, wing, doc, meta, kinds, md5) whose drawer a probe transcript filed."""
+def _is_probe_row(row, pdir: Path, path: Path | None = None) -> bool:
+    """A scan row (table, id, wing, doc, meta, kinds, md5) the probe cleanup deletes, so it is left to that and not
+    redacted: exactly probe_cleanup's predicate (in PROBE_WING under pdir, or this run's own transcript). Any other
+    row, a private one or one outside the wing that an earlier run left, is redacted like any other."""
     # only the shared table: the probe cleanup deletes there, so a private row is redacted like any other
     if row[0] != "mempalace_drawers":
         return False
     meta = row[4] if isinstance(row[4], dict) else {}
-    return str(meta.get("source_file", "")).startswith(str(pdir) + "/")
+    source = str(meta.get("source_file", ""))
+    return (row[2] == PROBE_WING and source.startswith(str(pdir) + "/")) or (
+        path is not None and source == str(path)
+    )
 
 
-def count_rows(conn) -> int:
-    return sum(conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in TABLES)
+def coverage_text(progress: dict, shard) -> str | None:
+    """What this run's scan covered, in counts only; None for the whole palace read in one run."""
+    rows = f"{progress.get('rows', 0):,} drawers"
+    which = f"shard {shard[0] + 1} of {shard[1]}" if shard else "the whole palace"
+    if progress.get("complete"):
+        return f"{which} read to its end ({rows})" if shard else None
+    if progress.get("stopped"):
+        return (
+            f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {rows} of {which}: the rest of it was "
+            "not read this run (a shard that repeats this needs more shards)"
+        )
+    return f"scan interrupted after {rows} of {which}"
+
+
+def _receipt() -> Path:
+    return state_dir("run") / "line-written"
+
+
+def write_receipt(invocation: str) -> None:
+    """After this invocation's line is written: its systemd $INVOCATION_ID (no other content), for ExecStopPost."""
+    if invocation:
+        with contextlib.suppress(OSError):
+            _receipt().write_text(invocation, encoding="ascii")
+
+
+def stopped_line(invocation: str, result: str, code: str, status: str) -> str | None:
+    """ExecStopPost, after every run: None when this invocation wrote its line (its receipt holds this
+    $INVOCATION_ID), else a fail line in systemd's own words ($SERVICE_RESULT, $EXIT_CODE, $EXIT_STATUS). Outside
+    systemd (no invocation id) only a successful result counts as a written line."""
+    if invocation:
+        try:
+            if _receipt().read_text(encoding="ascii") == invocation:
+                return None
+        except (OSError, ValueError):
+            pass
+    elif result == "success":
+        return None
+    safe = "".join(c for c in f"{result} {code} {status}".strip() if c.isalnum() or c in " -_")[:80]
+    nxt = (
+        "owner palace lane: the run outgrew TimeoutStartSec; lower PALACE_SECRETS_SCAN_BUDGET_S or raise "
+        "PALACE_SECRETS_SHARDS"
+        if result == "timeout"
+        else "owner palace lane: read the unit's journal for why it ended"
+    )
+    return line(
+        NAME,
+        "fail",
+        f"the service ended ({safe or 'no result'}) with no line from this run: scan completion not confirmed; "
+        "the next run's cleanup is attempted on any probe drawers it left",
+        nxt,
+    )
 
 
 def prune_backups(bdir: Path) -> None:
@@ -675,6 +792,8 @@ def body() -> None:
     verdict = ("not measured", "the check stopped first")
     conn = None
     path = None
+    progress: dict = {}
+    shard = (today_shard(), SHARDS) if SHARDS > 1 else None
     try:
         passes, placeholder = strong_passes()
         fakes, path, early = probe_start(key, pdir)
@@ -683,8 +802,8 @@ def body() -> None:
         conn.execute(
             "SET statement_timeout = '120s'"
         )  # per statement; the scan is many short pages
-        found = list(scan(conn, passes, placeholder))
-        scanned = count_rows(conn)
+        found = list(scan(conn, passes, placeholder, shard, time.monotonic() + SCAN_BUDGET_S, progress))
+        scanned = progress["rows"]
         for _t, _d, wing, _nd, _nm, kinds, _m in found:
             for kind, k in kinds.items():
                 hits[(wing, kind)] += k
@@ -697,7 +816,7 @@ def body() -> None:
             conn, passes, placeholder, redact_on, bdir
         )
         # probe rows are deleted in the cleanup below, never redacted
-        mine = [r for r in found if not _is_probe_row(r, pdir)]
+        mine = [r for r in found if not _is_probe_row(r, pdir, path)]
         if redact_on and mine:
             redacted, failed = redact_rows(conn, mine, bdir)
         redacted, failed = redacted + e_done, failed + e_bad
@@ -706,12 +825,12 @@ def body() -> None:
     finally:
         leftovers = probe_files_cleanup(pdir)  # files first: needs no database
         if conn is not None:
-            with contextlib.suppress(
-                Exception
-            ):  # a broken connection may not close cleanly
+            with contextlib.suppress(Exception):  # a broken connection may not close cleanly
                 conn.close()
         try:  # a fresh connection: the scan's may be the one that broke
-            with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as fresh:
+            with psycopg.connect(
+                dsn, connect_timeout=20, autocommit=True, options="-c statement_timeout=30000"
+            ) as fresh:
                 leftovers += probe_cleanup(fresh, key, pdir, path)
         except Exception:  # noqa: BLE001 -- cannot look: count it as left
             leftovers += 1
@@ -730,12 +849,25 @@ def body() -> None:
             leftovers,
             passes,
             placeholder,
+            coverage_text(progress, shard),
+            not progress.get("complete"),
         ),
     )
 
 
-def main() -> int:
-    return run(NAME, body)
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    invocation = os.environ.get("INVOCATION_ID", "")
+    if argv[:1] == ["--stopped"]:  # ExecStopPost: did this invocation write its line?
+        text = stopped_line(
+            invocation, *(os.environ.get(v, "") for v in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
+        )
+        if text:
+            emit(NAME, text)
+        return 0
+    rc = run(NAME, body)  # writes exactly one line: the check's, or its own fail line
+    write_receipt(invocation)
+    return rc
 
 
 if __name__ == "__main__":

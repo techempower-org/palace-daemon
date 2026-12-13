@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import datetime as dt
 import importlib.util
@@ -1491,6 +1492,242 @@ class PalaceSecrets(unittest.TestCase):
                     os.utime(f, (old, old))
             psec.prune_backups(Path(d))
             self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["new.jsonl"])
+
+
+class _PageConn:
+    """Serves keyset pages of (id, wing, document, metadata, md5, md5, md5) per table, whole or one md5 shard; counts
+    page reads. ``on_page(n, tables)`` runs before each page (to move a clock or add drawers)."""
+
+    def __init__(self, tables, on_page=None):
+        self.tables, self.pages, self.on_page = tables, 0, on_page
+
+    @staticmethod
+    def shard_of(did, n):
+        import hashlib
+
+        return hashlib.md5(did.encode()).digest()[0] % n
+
+    def execute(self, sql, params=None):
+        table = next(t for t in self.tables if f" FROM {t} " in sql)
+        self.pages += 1
+        if self.on_page:
+            self.on_page(self.pages, self.tables)
+        if len(params) == 4:
+            after, n, k, limit = params
+            keep = lambda did: self.shard_of(did, n) == k
+        else:
+            (after, limit), keep = params, (lambda did: True)
+        rows = sorted((r for r in self.tables[table] if r[0] > after and keep(r[0])), key=lambda r: r[0])[:limit]
+        return mock.Mock(fetchall=lambda: rows)
+
+
+class PalaceSecretsScanShards(unittest.TestCase):
+    """palace-secrets scans one md5 shard of the drawers a day and stops itself at a budget (Flow 49bccf86: the whole
+    palace in one run outgrew the unit timeout; killed, it wrote no line from 12-12 on)."""
+
+    @staticmethod
+    def _rows(prefix, n):
+        return [(f"{prefix}{i:03d}", "w", "plain text", {}, "a", "b", "c") for i in range(n)]
+
+    def _conn(self, on_page=None, n_shared=40, n_private=12):
+        tables = {
+            "mempalace_drawers": self._rows("d", n_shared),
+            "mempalace_private_drawers": self._rows("p", n_private),
+        }
+        return _PageConn(tables, on_page)
+
+    def _scan(self, conn, shard=None, stop_at=None, progress=None):
+        progress = {} if progress is None else progress
+        seen = []
+
+        def judge(text, passes, ph):
+            return text, collections.Counter()
+
+        with mock.patch.object(psec, "PAGE", 5), mock.patch.object(psec, "strong_redact", judge), mock.patch.object(
+            psec, "strong_redact_value", lambda v, passes, ph: (v, collections.Counter())
+        ):
+            list(psec.scan(conn, None, None, shard, stop_at, progress))
+        return progress, seen
+
+    def test_the_whole_palace_without_a_shard(self):
+        progress, _ = self._scan(self._conn())
+        self.assertEqual(progress, {"rows": 52, "stopped": False, "complete": True})
+
+    def test_the_shards_of_n_days_cover_every_drawer_once(self):
+        for n in (1, 2, 3, 7):
+            total = 0
+            for k in range(n):
+                conn = self._conn()
+                progress, _ = self._scan(conn, (k, n))
+                self.assertTrue(progress["complete"])
+                total += progress["rows"]
+            self.assertEqual(total, 52, n)
+
+    def test_a_shard_is_the_same_drawers_however_drawers_arrive(self):
+        def grow(n, tables):
+            tables["mempalace_drawers"].append((f"d{500 + n:03d}", "w", "new", {}, "a", "b", "c"))
+
+        conn = self._conn()
+        want = {r[0] for r in conn.tables["mempalace_drawers"] if _PageConn.shard_of(r[0], 2) == 0}
+        progress, _ = self._scan(self._conn(on_page=grow), (0, 2))
+        self.assertTrue(progress["complete"])
+        self.assertGreaterEqual(progress["rows"], len(want))  # every member, plus new ones that fall in it
+
+    def test_a_scan_stops_at_a_page_boundary_past_its_budget(self):
+        clock = [0.0]
+        conn = self._conn(on_page=lambda n, _t: clock.__setitem__(0, n * 10.0))
+        with mock.patch.object(psec.time, "monotonic", lambda: clock[0]):
+            progress, _ = self._scan(conn, stop_at=15.0)
+        self.assertEqual(progress, {"rows": 10, "stopped": True, "complete": False})
+
+    def test_a_scan_that_raises_midway_is_not_complete(self):
+        def boom(n, _t):
+            if n == 2:
+                raise RuntimeError("connection lost")
+
+        progress = {}
+        with self.assertRaises(RuntimeError):
+            self._scan(self._conn(on_page=boom), progress=progress)
+        self.assertEqual((progress["complete"], progress["stopped"]), (False, False))
+        self.assertIn("interrupted", psec.coverage_text(progress, (0, 2)))
+
+    def test_the_shard_follows_the_utc_day(self):
+        days = {psec.today_shard(3)}
+        with mock.patch.object(psec.dt, "datetime") as fake:
+            for ordinal in (739000, 739001, 739002):
+                fake.now.return_value.date.return_value.toordinal.return_value = ordinal
+                days.add(psec.today_shard(3))
+        self.assertEqual(days, {0, 1, 2})
+
+    def test_settings_are_clamped(self):
+        for raw, want in ((None, 5400), ("x", 5400), ("0", 600), ("86400", 5400), ("1800", 1800)):
+            with mock.patch.dict(os.environ, {} if raw is None else {"PALACE_SECRETS_SCAN_BUDGET_S": raw}):
+                if raw is None:
+                    os.environ.pop("PALACE_SECRETS_SCAN_BUDGET_S", None)
+                self.assertEqual(psec.scan_budget(), want, raw)
+        for raw, want in (("0", 1), ("1000", 64), ("3", 3), ("x", 2)):
+            with mock.patch.dict(os.environ, {"PALACE_SECRETS_SHARDS": raw}):
+                self.assertEqual(psec._env_int("PALACE_SECRETS_SHARDS", 2, 1, 64), want, raw)
+
+    def test_coverage_says_what_happened(self):
+        done = {"rows": 300, "stopped": False, "complete": True}
+        self.assertIsNone(psec.coverage_text(done, None))
+        self.assertIn("shard 2 of 3", psec.coverage_text(done, (1, 3)))
+        self.assertIn("read to its end (300 drawers)", psec.coverage_text(done, (1, 3)))
+        stopped = {"rows": 1200, "stopped": True, "complete": False}
+        self.assertIn("stopped at its", psec.coverage_text(stopped, (0, 2)))
+        self.assertIn("1,200 drawers", psec.coverage_text(stopped, (0, 2)))
+
+    def test_a_partial_scan_is_a_warn_that_says_so(self):
+        ok = ("ok", "1 probe drawer(s)")
+        cov = psec.coverage_text({"rows": 1200, "stopped": True, "complete": False}, (0, 2))
+        out = psec.assess({}, 0, 0, 1200, 50, 0, ok, True, None, 0, None, None, cov, True)
+        self.assertTrue(out.startswith("CHECK palace-secrets warn"), out)
+        self.assertIn("scan stopped at its", out)
+        whole = psec.assess({}, 0, 0, 1200, 50, 0, ok, True, None, 0, None, None,
+                            psec.coverage_text({"rows": 1200, "stopped": False, "complete": True}, (0, 2)), False)
+        self.assertTrue(whole.startswith("CHECK palace-secrets ok"), whole)
+        self.assertIn("shard 1 of 2", whole)
+
+    def test_only_rows_the_probe_cleanup_deletes_are_left_unredacted(self):
+        pdir, path = Path("/x/palace_probe/probe"), Path("/x/palace_probe/probe/run.jsonl")
+        old = {"source_file": "/x/palace_probe/probe/old.jsonl"}
+        own = {"source_file": str(path)}
+        self.assertTrue(psec._is_probe_row(("mempalace_drawers", "d1", psec.PROBE_WING, "", old, {}, ()), pdir))
+        # an earlier run's transcript filed outside the probe wing: the cleanup never reaches it, so redact it
+        self.assertFalse(psec._is_probe_row(("mempalace_drawers", "d2", "jp", "", old, {}, ()), pdir, path))
+        # this run's own transcript, wherever it was filed: the cleanup deletes it by its exact path
+        self.assertTrue(psec._is_probe_row(("mempalace_drawers", "d3", "jp", "", own, {}, ()), pdir, path))
+
+    def test_the_unit_leaves_room_after_the_budget_and_writes_the_line_of_a_stopped_run(self):
+        unit = (CHECKS.parent / "systemd" / "palace-check-palace-secrets.service").read_text(encoding="utf-8")
+        start = int(re.search(r"^TimeoutStartSec=(\d+)min$", unit, re.MULTILINE).group(1))
+        self.assertGreaterEqual(start * 60 - psec.SCAN_BUDGET_MAX_S, 30 * 60)  # any accepted budget fits
+        execs = re.findall(r"^Exec(Start|StopPost)=(.+)$", unit, re.MULTILINE)
+        self.assertEqual([k for k, _ in execs], ["Start", "StopPost"])
+        self.assertEqual(execs[1][1], execs[0][1] + " --stopped")  # the same interpreter and script
+
+
+class PalaceSecretsBody(unittest.TestCase):
+    """body() with every outside call stubbed, and the ExecStopPost line of a run systemd stopped."""
+
+    def setUp(self):
+        self.state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.state, True)
+        self.lines, self.cleaned = [], []
+        patches = [
+            mock.patch.dict(os.environ, {"PALACE_SECRETS_STATE_DIR": str(self.state), "PALACE_SECRETS_REDACT": "1"}),
+            mock.patch.dict(sys.modules, {"psycopg": mock.MagicMock()}),
+            mock.patch.object(psec, "read_var", lambda *a: "x"),
+            mock.patch.object(psec, "strong_passes", lambda: (None, None)),
+            mock.patch.object(psec, "probe_start", lambda key, pdir: ({}, None, ("not measured", "stub"))),
+            mock.patch.object(psec, "entity_scan", lambda *a: (0, 0, 0, 0)),
+            mock.patch.object(psec, "probe_cleanup", lambda *a: self.cleaned.append(1) or 0),
+            mock.patch.object(psec, "emit", lambda name, text: self.lines.append(text)),
+            mock.patch.object(psec, "redact_rows", lambda conn, mine, bdir: (1, 0)),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def _scan(complete=True, stopped=False):
+        def fake(conn, passes, ph, shard, stop_at, progress):
+            progress.update(rows=4, stopped=stopped, complete=complete)
+            yield ("mempalace_drawers", "d001", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
+
+        return fake
+
+    def test_a_run_reports_its_shard_and_cleans_up(self):
+        with mock.patch.object(psec, "scan", self._scan()), mock.patch.object(psec, "SHARDS", 2):
+            psec.body()
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("read to its end (4 drawers)", self.lines[0])
+        self.assertIn("1 redacted", self.lines[0])
+        self.assertEqual(self.cleaned, [1])
+
+    def test_a_run_stopped_by_its_budget_is_a_warn(self):
+        with mock.patch.object(psec, "scan", self._scan(complete=False, stopped=True)):
+            psec.body()
+        self.assertTrue(self.lines[0].startswith("CHECK palace-secrets warn"), self.lines[0])
+        self.assertIn("stopped at its", self.lines[0])
+
+    def _stopped(self, invocation, result, code="killed", status="TERM"):
+        env = {"INVOCATION_ID": invocation, "SERVICE_RESULT": result, "EXIT_CODE": code, "EXIT_STATUS": status}
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            psec, "run", lambda name, body: self.fail("--stopped ran the check")
+        ):
+            self.assertEqual(psec.main(["--stopped"]), 0)
+
+    def test_a_run_leaves_a_receipt_and_its_stop_post_stays_silent(self):
+        with mock.patch.object(psec, "scan", self._scan()), mock.patch.dict(os.environ, {"INVOCATION_ID": "inv1"}):
+            psec.main([])
+        self.assertEqual(len(self.lines), 1)
+        self.assertEqual((self.state / "run" / "line-written").read_text(encoding="ascii"), "inv1")
+        self._stopped("inv1", "signal")  # even a signal after the line: the line stands
+        self.assertEqual(len(self.lines), 1)
+
+    def test_an_invocation_with_no_receipt_gets_a_fail_line(self):
+        psec.write_receipt("an-earlier-run")
+        for result, advice in (("timeout", "PALACE_SECRETS_SHARDS"), ("signal", "journal"), ("success", "journal")):
+            self.lines.clear()
+            self._stopped("inv2", result)
+            self.assertEqual(len(self.lines), 1, result)
+            self.assertTrue(self.lines[0].startswith("CHECK palace-secrets fail"), self.lines[0])
+            self.assertIn("scan completion not confirmed", self.lines[0])
+            self.assertIn(advice, self.lines[0])
+
+    def test_outside_systemd_only_success_counts_as_a_line(self):
+        self._stopped("", "success", "exited", "0")
+        self.assertEqual(self.lines, [])
+        self._stopped("", "timeout")
+        self.assertEqual(len(self.lines), 1)
+
+    def test_the_stopped_line_carries_only_systemds_words(self):
+        text = psec.stopped_line("", "timeout;rm -rf /", "killed\n", "TERM$(x)")
+        said = re.search(r"service ended \((.*?)\) with", text).group(1)
+        self.assertEqual(said, "timeoutrm -rf killed TERMx")  # letters, digits, space, - and _ only
+        self.assertIn("no result", psec.stopped_line("x", "", "", ""))
 
 
 class PalaceSecretsProbeWait(unittest.TestCase):
