@@ -92,84 +92,91 @@ def new_secrets(
     )
 
 
-# Metadata keys that hold structure, not drawer text: never scanned. Every other string field is, so a
-# field that copies text (aaak_source: the verbatim diary line; entities: names taken from the text)
-# is covered, and so is one added later. source_file paths and content_hash values match the shape
-# rules by construction (a week of drawers, 2026-12-13: 11,371 and 90), which is why they are named.
-STRUCTURED_META = frozenset(
-    {
-        "added_by",
-        "agent",
-        "authored_at",
-        "chunk_index",
-        "chunk_total",
-        "content_date",
-        "content_date_source",
-        "content_hash",
-        "convo_chunker_version",
-        "cwd",
-        "date",
-        "ended_at",
-        "extract_mode",
-        "filed_at",
-        "hall",
-        "id_recipe",
-        "ingest_mode",
-        "normalize_version",
-        "novelty_tag",
-        "parent_drawer_id",
-        "parent_entry_id",
-        "privacy_class",
-        "room",
-        "session_id",
-        "source_dir_ino",
-        "source_file",
-        "source_mtime",
-        "started_at",
-        "topic",
-        "type",
-        "wing",
-    }
-)
+# Metadata is scanned by default: every string anywhere in it (nested lists and maps included), so a
+# field that copies drawer text (aaak_source: the verbatim diary line; entities: names taken from the
+# text) is covered, and so is one a writer adds later. Two fields are exempt, and only while their
+# value has the shape that makes them noise: a content_hash that is 64 hex characters, and a
+# source_file that is an absolute path with no blank (a week of drawers, 2026-12-13: 11,371 paths and
+# 90 hashes match the shape rules by construction). A path that carries a credential is a blind spot
+# this check accepts; any other value in those fields is scanned like the rest.
+_EXEMPT_META = {
+    "content_hash": re.compile(r"[0-9a-f]{64}"),
+    "source_file": re.compile(r"/\S*"),
+}
+# Field names the line may print: fixed here, never taken from the data (a key is the writer's text
+# and can itself be secret-shaped; xreview r1 of #386). A hit anywhere else is "other_metadata".
+_NAMED_META = frozenset({"aaak_source", "entities"})
+_META_DEPTH = 8
+_META_LEAVES = 10_000
 
 
-def _texts(doc: str | None, meta) -> Iterable[tuple[str, str]]:
-    """(field, text) to scan: the document, then each string metadata field that is not structure.
-    A metadata hit is labelled ``<field>.<kind>`` on the line, so the owner knows where to look."""
-    yield "", doc or ""
+def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
+    """([(label, text)], complete) for the strings in a drawer's metadata. ``label`` is a top-level key
+    from ``_NAMED_META`` or "other_metadata". Metadata given as text is decoded; text that is not JSON
+    is scanned as it is. Past ``_META_DEPTH`` levels or ``_META_LEAVES`` strings the walk stops and
+    says so (``complete`` False): an unscanned remainder is reported, never taken as clean."""
     if isinstance(meta, str):
         try:
             meta = json.loads(meta)
         except ValueError:
-            meta = None
-    if isinstance(meta, dict):
-        for key, value in sorted(meta.items()):
-            if isinstance(value, str) and key not in STRUCTURED_META:
-                yield key, value
+            return [("other_metadata", meta)], True
+    out: list[tuple[str, str]] = []
+    complete = True
+    stack = [(meta, None, 0)]
+    while stack:
+        value, top, depth = stack.pop()
+        if isinstance(value, str):
+            if len(out) >= _META_LEAVES:
+                complete = False
+                break
+            out.append((top if top in _NAMED_META else "other_metadata", value))
+        elif isinstance(value, (dict, list, tuple)):
+            if depth >= _META_DEPTH:
+                complete = False
+                continue
+            items = (
+                value.items() if isinstance(value, dict) else ((None, v) for v in value)
+            )
+            for key, child in items:
+                if depth == 0 and isinstance(value, dict):
+                    rule = _EXEMPT_META.get(key)
+                    if rule and isinstance(child, str) and rule.fullmatch(child):
+                        continue
+                    stack.append((child, key, depth + 1))
+                else:
+                    stack.append((child, top, depth + 1))
+    return out, complete
 
 
 def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
-    from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata field's as
-    ``<field>.<kind>``. With ``rules_since`` unknown every raw hit counts as current."""
+    from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
+    ``<field>.<kind>`` (field from ``_NAMED_META`` or "other_metadata"), and a metadata walk cut short
+    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
     n = 0
     for row in rows:
         wing, stamp, doc = row[:3]
-        meta = row[3] if len(row) > 3 else None
         n += 1
         when = filed(stamp)
         bucket = older if rules_since and when and when < rules_since else raw
-        for field, text in _texts(doc, meta):
-            if not field:
-                unhashed += sum(
-                    1 for m in PLACEHOLDER.finditer(text) if "sha256:" not in m.group(0)
-                )
+        doc = doc or ""
+        unhashed += sum(
+            1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
+        )
+        texts = [("", doc)]
+        if len(row) > 3 and row[3] is not None:
+            leaves, complete = _meta_leaves(row[3])
+            texts += leaves
+            if not complete:
+                bucket[(wing, "other_metadata.unscanned")] += 1
+        for field, text in texts:
             cleaned = redact(text)
             if cleaned == text:
                 continue
+            # a change that adds no placeholder is still a change: "unknown", never a miss
             added = collections.Counter(
                 PLACEHOLDER.findall(cleaned)
             ) - collections.Counter(PLACEHOLDER.findall(text))

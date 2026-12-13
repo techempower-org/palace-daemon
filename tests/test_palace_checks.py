@@ -349,25 +349,28 @@ class PalaceChecks(unittest.TestCase):
         assert raw == {("w1", "litellm"): 1} and older == {("w2", "litellm"): 1}
         assert unhashed == 2 and n == 3
 
+
+    # --- secret-drawers: metadata (Flow b91a60ee, 2026-12-13: 94 diary drawers held raw runs in
+    # aaak_source, the verbatim copy of the line, while the document was clean; the check read only
+    # the document). Stub redactors here; the production redactor and body() are below.
+
+    @staticmethod
+    def _stub(doc):
+        return doc.replace("SECRET", "[redacted litellm sha256:00000000]")
+
     def test_a_secret_planted_in_text_copy_metadata_goes_red(self):
-        """Positive control (Flow b91a60ee, 2026-12-13): 94 diary drawers held raw runs in aaak_source,
-        the verbatim copy of the line, while the document was clean; the check read the document only."""
         loaded = dt.datetime(2026, 11, 14, 16, 0, tzinfo=dt.timezone.utc)
-
-        def redact(doc):
-            return doc.replace("SECRET", "[redacted litellm sha256:00000000]")
-
         meta = {
             "aaak_source": "the line with a SECRET in it",
-            "entities": "SECRET;GitHub",
+            "entities": ["GitHub", "SECRET"],  # a list is walked too
             "filed_at": "2026-11-14T17:00:00Z",
         }
         rows = [
             ("w1", "2026-11-14T17:00:00Z", "clean decoded prose", meta),
-            ("w2", "2026-11-14T17:00:00Z", "clean", json.dumps(meta)),  # metadata as JSON text
+            ("w2", "2026-11-14T17:00:00Z", "clean", json.dumps(meta)),  # JSON text
             ("w3", "2026-11-14T15:00:00Z", "clean", meta),  # before the rules loaded
         ]
-        raw, older, _u, n = secrets.scan_window(rows, redact, loaded)
+        raw, older, _u, n = secrets.scan_window(rows, self._stub, loaded)
         assert raw == {
             ("w1", "aaak_source.litellm"): 1,
             ("w1", "entities.litellm"): 1,
@@ -380,23 +383,111 @@ class PalaceChecks(unittest.TestCase):
         assert out.startswith("CHECK palace-secret-drawers fail")
         assert "aaak_source.litellm" in out and "SECRET" not in out
 
-    def test_structured_metadata_is_not_scanned_and_an_unknown_text_field_is(self):
-        def redact(doc):
-            return doc.replace("SECRET", "[redacted hex sha256:00000000]")
+    def test_a_field_name_from_the_data_never_reaches_the_line(self):
+        """xreview r1 of #386: a key is the writer's text and can itself be secret-shaped."""
+        key = "sk-live-" + "Ab3" * 10
+        meta = {key: "a SECRET", "nested": {key: ["deep SECRET"]}}
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", meta)], self._stub, None)[0]
+        assert raw == {("w1", "other_metadata.litellm"): 2}
+        out = secrets.assess([], raw, {}, 0, 1, NOW)
+        assert key not in out and "Ab3Ab3" not in out and "other_metadata.litellm" in out
 
-        meta = {key: "SECRET" for key in secrets.STRUCTURED_META}
-        meta["chunk_index"] = 7  # a number is never text
-        rows = [("w1", "2026-11-14T17:00:00Z", "clean", meta)]
-        assert secrets.scan_window(rows, redact, None)[0] == {}
-        meta["summary_added_later"] = "a SECRET"
-        assert secrets.scan_window(rows, redact, None)[0] == {
-            ("w1", "summary_added_later.hex"): 1
+    def test_a_change_with_no_new_placeholder_is_unknown_not_a_miss(self):
+        def strip(doc):
+            return doc.replace("SECRET", "")
+
+        rows = [("w1", "2026-11-14T17:00:00Z", "clean", {"aaak_source": "x SECRET"})]
+        assert secrets.scan_window(rows, strip, None)[0] == {("w1", "aaak_source.unknown"): 1}
+
+    def test_metadata_that_is_not_json_is_scanned_as_text(self):
+        rows = [("w1", "2026-11-14T17:00:00Z", "clean", "{not json: a SECRET")]
+        assert secrets.scan_window(rows, self._stub, None)[0] == {
+            ("w1", "other_metadata.litellm"): 1
         }
 
-    def test_the_window_query_fetches_metadata_for_the_scan(self):
-        src = (CHECKS / "secret_drawers.py").read_text()
-        body = src[src.index("def body()") :]
-        assert "document, metadata from {table}" in body
+    def test_a_metadata_walk_cut_short_is_reported_never_clean(self):
+        deep = "SECRET"
+        for _ in range(secrets._META_DEPTH + 2):
+            deep = [deep]
+        wide = {"many": ["x"] * (secrets._META_LEAVES + 5)}
+        rows = [
+            ("w1", "2026-11-14T17:00:00Z", "clean", {"deep": deep}),
+            ("w2", "2026-11-14T17:00:00Z", "clean", wide),
+        ]
+        raw = secrets.scan_window(rows, self._stub, None)[0]
+        assert raw == {("w1", "other_metadata.unscanned"): 1, ("w2", "other_metadata.unscanned"): 1}
+
+    def test_only_a_hash_shaped_hash_and_a_path_shaped_path_are_exempt(self):
+        exempt = {
+            "content_hash": "0123456789abcdef" * 4,
+            "source_file": "/home/x/.claude/projects/-home-x-Projects-y/SECRET.jsonl",
+            "topic": "a SECRET topic",  # prose-capable: scanned
+            "chunk_index": 7,  # a number is never text
+        }
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", exempt)], self._stub, None)[0]
+        assert raw == {("w1", "other_metadata.litellm"): 1}
+        odd = {"content_hash": "not a hash SECRET", "source_file": "relative SECRET"}
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", odd)], self._stub, None)[0]
+        assert raw == {("w1", "other_metadata.litellm"): 2}
+
+    def _production_redact(self):
+        try:
+            from mempalace.redact import redact
+        except ImportError:
+            self.skipTest("mempalace not importable")
+        return redact
+
+    def test_the_production_redactor_finds_a_fake_key_in_metadata(self):
+        redact = self._production_redact()
+        fakes = psec.make_fakes()
+        meta = {"aaak_source": f"key {fakes['aws']} here", "entities": f"GitHub;{fakes['github']}"}
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "clean", meta)], redact, None)[0]
+        assert raw == {("w1", "aaak_source.aws"): 1, ("w1", "entities.github"): 1}
+
+    def test_body_reads_metadata_from_the_database_and_fails_on_a_planted_fake(self):
+        """Positive control through body(): a stub psycopg hands back one window row whose metadata holds
+        a fake key; the emitted line fails, names the field, and holds no value."""
+        self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        stamp = dt.datetime.now().isoformat()
+        seen = []
+
+        class Cur:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchall(self):
+                return self.rows
+
+        class Conn:
+            read_only = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=None):
+                seen.append(sql)
+                if "regexp_matches" in sql or "mempalace_private_drawers" in sql:
+                    return Cur([])
+                return Cur([("w1", stamp, "clean", {"aaak_source": f"key {fake} x"})])
+
+        fake_pg = type(sys)("psycopg")
+        fake_pg.connect = lambda *a, **k: Conn()
+        dsn = self.tmp / "env"
+        dsn.write_text("MEMPALACE_POSTGRES_DSN=postgresql://u@h/db\n")
+        with (
+            mock.patch.dict(sys.modules, {"psycopg": fake_pg}),
+            mock.patch.object(secrets, "daemon_start", lambda: None),
+            self.env(PALACE_CHECKS_DIR=str(self.tmp), PALACE_CHECKS_DSN_FILE=str(dsn)),
+        ):
+            out = self.stdout(lambda: secrets.main())
+        assert any("document, metadata from" in s for s in seen)
+        assert out.startswith("CHECK palace-secret-drawers fail"), out
+        assert "aaak_source.aws" in out and fake not in out
+
 
     def test_secret_lines_fail_warn_and_ok_never_print_a_value(self):
         since = NOW
