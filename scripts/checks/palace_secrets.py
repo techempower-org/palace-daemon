@@ -11,8 +11,9 @@ Every write is redacted (mempalace.redact). This check measures both ends of tha
    and each must have been replaced by exactly its own placeholder. Then the probe drawers and file are deleted, in a
    ``finally``, together with any a past run left; leftovers are reported. "miner redaction: ok | FAIL | not measured
    (<why>)": mining paused, or the probe not filed within ``PROBE_WAIT_S``, is not a pass.
-2. **Scan.** Every drawer (shared and private: document, metadata values AND keys) and every graph Entity name is
-   run through the STRONG passes only: the built-in provider shapes (aws, github, openai, litellm, digitalocean,
+2. **Scan.** Today's shard of the drawers (``md5(id)`` first byte mod ``PALACE_SECRETS_SHARDS`` = the UTC day mod
+   SHARDS; shared and private: document, metadata values AND keys), read by id up to ``SCAN_BUDGET_S``, and every
+   graph Entity name are run through the STRONG passes only: the built-in provider shapes (aws, github, openai, litellm, digitalocean,
    jwt, pem, …), configured patterns, and vault needles. The broad shapes (token, hex, quoted, assignment) are not
    judged here: they redact identifiers too often to act on unseen (CHECK palace-secret-drawers counts them).
 3. **Redact** (``PALACE_SECRETS_REDACT=1``): per table, one transaction locks the hit rows (``FOR UPDATE``), checks
@@ -21,10 +22,11 @@ Every write is redacted (mempalace.redact). This check measures both ends of tha
    properties, each by compare-and-set. Backups hold the secret and are pruned after ``BACKUP_DAYS`` days on every
    run. Without the switch the check only reports.
 
-- **fail**: miner redaction FAIL, a hit that could not be redacted, or the scan could not run.
+- **fail**: miner redaction FAIL, a hit that could not be redacted, the scan could not run, or (ExecStopPost
+  ``--stopped``) the service ended with no line from this run.
 - **warn**: hits found (a secret reached the palace: its owner rotates it; wings and kinds are named, never a
-  value), the positive control not measured, or probe leftovers.
-- **ok**: 0 hits, miner redaction ok, nothing left behind.
+  value), the positive control not measured, probe leftovers, or the shard not read to its end (budget).
+- **ok**: 0 hits, today's shard read to its end, miner redaction ok, nothing left behind.
 
 Why (2026-11-16, realmwatch findings #489): nothing measured whether the miner still redacts, and the palace
 held 24 drawers of private-key text no rule caught.
