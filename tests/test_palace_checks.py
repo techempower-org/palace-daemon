@@ -471,20 +471,32 @@ class PalaceChecks(unittest.TestCase):
         raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "clean", meta)], redact, None)[0]
         assert raw == {("w1", "aaak_source.aws"): 1, ("w1", "entities.github"): 1}
 
-    def test_body_reads_metadata_from_the_database_and_fails_on_a_planted_fake(self):
-        """Positive control through body(): a stub psycopg hands back one window row whose metadata holds
-        a fake key; the emitted line fails, names the field, and holds no value."""
-        self._production_redact()
-        fake = psec.make_fakes()["aws"]
-        stamp = dt.datetime.now().isoformat()
+    def _run_body(self, window_rows):
+        """body() through a stub psycopg: the hashed query returns nothing, the streamed window query
+        (a named cursor) returns ``window_rows`` for the shared table. (line, the SQL it was sent)."""
         seen = []
 
         class Cur:
-            def __init__(self, rows):
-                self.rows = rows
+            def __init__(self, rows=()):
+                self.rows = list(rows)
+                self.itersize = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
 
             def fetchall(self):
                 return self.rows
+
+            def execute(self, sql, params=None):
+                seen.append((sql, params))
+                if "mempalace_private_drawers" not in sql:
+                    self.rows = list(window_rows)
+
+            def __iter__(self):
+                return iter(self.rows)
 
         class Conn:
             read_only = False
@@ -496,10 +508,12 @@ class PalaceChecks(unittest.TestCase):
                 return False
 
             def execute(self, sql, params=None):
-                seen.append(sql)
-                if "regexp_matches" in sql or "mempalace_private_drawers" in sql:
-                    return Cur([])
-                return Cur([("w1", stamp, "clean", {"aaak_source": f"key {fake} x"})])
+                seen.append((sql, params))
+                return Cur()
+
+            def cursor(self, name=None):
+                assert name, "the window is streamed through a named (server-side) cursor"
+                return Cur()
 
         fake_pg = type(sys)("psycopg")
         fake_pg.connect = lambda *a, **k: Conn()
@@ -511,9 +525,57 @@ class PalaceChecks(unittest.TestCase):
             self.env(PALACE_CHECKS_DIR=str(self.tmp), PALACE_CHECKS_DSN_FILE=str(dsn)),
         ):
             out = self.stdout(lambda: secrets.main())
-        assert any("document, metadata from" in s for s in seen)
+        return out, seen
+
+    def test_body_reads_metadata_from_the_database_and_fails_on_a_planted_fake(self):
+        """Positive control through body(): one streamed window row whose metadata holds a fake key;
+        the emitted line fails, names the field, and holds no value."""
+        self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        stamp = dt.datetime.now().isoformat()
+        out, seen = self._run_body(
+            [("w1", stamp, "clean", {"aaak_source": f"key {fake} x"}, False)]
+        )
+        window_sql = [s for s, _p in seen if "octet_length(metadata::text)" in s]
+        assert len(window_sql) == 2 and all("then null else metadata end" in s for s in window_sql)
         assert out.startswith("CHECK palace-secret-drawers fail"), out
         assert "aaak_source.aws" in out and fake not in out
+
+    def test_body_reports_metadata_too_large_to_fetch_as_unscanned(self):
+        self._production_redact()
+        stamp = dt.datetime.now().isoformat()
+        out, _seen = self._run_body([("w1", stamp, "clean", None, True)])
+        assert out.startswith("CHECK palace-secret-drawers warn"), out
+        assert "1 drawer(s) whose metadata was too deep or too large" in out
+
+    def test_a_repeated_key_in_json_text_does_not_hide_the_earlier_value(self):
+        """xreview r3 of #386: json.loads keeps the last of two equal keys, so a secret in the first
+        was never scanned; such text is scanned whole instead."""
+        text = '{"x": "a SECRET", "x": "clean"}'
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", text)], self._stub, None)[0]
+        assert raw == {("w1", "other_metadata.litellm"): 1}
+
+    def test_json_text_too_deep_for_the_decoder_is_scanned_not_raised(self):
+        text = "[" * 50_000 + '"SECRET"' + "]" * 50_000
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", text)], self._stub, None)[0]
+        assert raw == {("w1", "other_metadata.litellm"): 1}
+
+    def test_strings_over_the_character_budgets_are_unscanned(self):
+        one = {"aaak_source": "x" * (secrets._META_TEXT_MAX + 1)}
+        many = {"many": ["y" * 900_000] * 6}  # each under the one-string limit, together over the total
+        rows = [
+            ("w1", "2026-11-14T17:00:00Z", "", one),
+            ("w2", "2026-11-14T17:00:00Z", "", many),
+            ("w3", "2026-11-14T17:00:00Z", "", secrets.TOO_BIG),
+        ]
+        raw = secrets.scan_window(rows, self._stub, None)[0]
+        assert raw == {(f"w{i}", secrets.UNSCANNED): 1 for i in range(1, 4)}
+
+    def test_a_failing_line_still_says_what_went_unscanned(self):
+        out = secrets.assess([], {("w1", secrets.UNSCANNED): 1, ("w2", "aws"): 1}, {}, 0, 5, NOW)
+        assert out.startswith("CHECK palace-secret-drawers fail") and "1 raw" in out
+        assert "also 1 drawer(s) whose metadata was too deep or too large" in out
+
 
 
     def test_secret_lines_fail_warn_and_ok_never_print_a_value(self):

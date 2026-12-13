@@ -106,39 +106,70 @@ _EXEMPT_META = {
 # Field names the line may print: fixed here, never taken from the data (a key is the writer's text
 # and can itself be secret-shaped; xreview r1 of #386). A hit anywhere else is "other_metadata".
 _NAMED_META = frozenset({"aaak_source", "entities"})
-# Bounds on one drawer's metadata walk: levels, nodes visited (any type: a key, a string, a number,
-# a container), and the text length decoded as JSON. Past any of them the walk stops and the drawer
-# is reported as not fully scanned (UNSCANNED), never taken as clean (xreview r2 of #386).
+# Bounds on one drawer's metadata: levels, nodes visited (any type: a key, a string, a number, a
+# container), and characters of text, in total and in one string (also the most a metadata value may
+# hold to be fetched at all: the query sends a larger one as NULL with a flag). Past any of them the
+# drawer is reported as not fully scanned (UNSCANNED), never taken as clean (xreview r2/r3 of #386).
 _META_DEPTH = 8
 _META_NODES = 20_000
 _META_TEXT_MAX = 1_000_000
+_META_TEXT_TOTAL = 4_000_000
 UNSCANNED = "other_metadata.unscanned"
+TOO_BIG = (
+    object()
+)  # a metadata value the query did not fetch because it is over _META_TEXT_MAX
+
+
+class _DuplicateKey(ValueError):
+    pass
+
+
+def _pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise _DuplicateKey(key)
+        out[key] = value
+    return out
 
 
 def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
     """([(label, text)], complete) for the strings in a drawer's metadata: values and keys, at any
     depth. ``label`` is the top-level field when it is in ``_NAMED_META``, else "other_metadata" (a
-    key is always "other_metadata"). Metadata given as text is decoded; text that is not JSON is
-    scanned as it is. The walk holds one iterator per level, so its work and memory are bounded by
-    ``_META_DEPTH`` and ``_META_NODES``, not by the width of a container."""
+    key is always "other_metadata"). Metadata given as text is decoded; text that does not decode to
+    a plain object (not JSON, a repeated key whose earlier value decoding would drop, nesting too deep
+    for the decoder) is scanned whole as it is. The walk holds one iterator per level and spends
+    budgets of nodes and characters, so its work and memory are bounded whatever the shape."""
+    if meta is TOO_BIG:
+        return [], False
     if isinstance(meta, str):
         if len(meta) > _META_TEXT_MAX:
             return [], False
         try:
-            meta = json.loads(meta)
-        except ValueError:
+            meta = json.loads(meta, object_pairs_hook=_pairs)
+        except (ValueError, RecursionError):
             return [("other_metadata", meta)], True
     out: list[tuple[str, str]] = []
     budget = _META_NODES
+    chars = _META_TEXT_TOTAL
+
+    def take(field: str, text: str) -> bool:
+        """Keep one string to scan; False when it is over a character budget."""
+        nonlocal chars
+        chars -= len(text)
+        if len(text) > _META_TEXT_MAX or chars < 0:
+            return False
+        out.append((field, text))
+        return True
 
     def visit(value, top: str | None, depth: int, stack: list) -> bool:
-        """Take one node; False when the walk must stop (out of budget or too deep)."""
+        """Take one node; False when the walk must stop (out of a budget or too deep)."""
         nonlocal budget
         budget -= 1
         if budget < 0:
             return False
         if isinstance(value, str):
-            out.append((top if top in _NAMED_META else "other_metadata", value))
+            return take(top if top in _NAMED_META else "other_metadata", value)
         elif isinstance(value, (dict, list, tuple)):
             if depth >= _META_DEPTH:
                 return False
@@ -162,13 +193,17 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
         key, child = nxt
         if isinstance(key, str):
             budget -= 1
-            if budget < 0:
+            if budget < 0 or not take("other_metadata", key):
                 return out, False
-            out.append(("other_metadata", key))
         field = key if depth == 1 else top
         if depth == 1:
             rule = _EXEMPT_META.get(key)
-            if rule and isinstance(child, str) and rule.fullmatch(child):
+            if (
+                rule
+                and isinstance(child, str)
+                and len(child) <= 4096
+                and rule.fullmatch(child)
+            ):
                 continue
         if not visit(child, field, depth, stack):
             return out, False
@@ -240,13 +275,23 @@ def assess(new, raw, older, unhashed: int, n: int, since: dt.datetime) -> str:
             unscanned[key] += bucket[key]
     raw = {k: v for k, v in raw.items() if k[1] != UNSCANNED}
     older = {k: v for k, v in older.items() if k[1] != UNSCANNED}
+    partial = (
+        f"{sum(unscanned.values())} drawer(s) whose metadata was too deep or too large to scan in full: "
+        f"{_by_wing(unscanned)}"
+        if unscanned
+        else ""
+    )
     if raw:
-        return line(
-            NAME,
-            "fail",
-            f"{sum(raw.values())} raw secret-shaped run(s) in {window}: {_by_wing(raw)}",
-            "owner palace lane: redact those drawers in place and find the writer that skipped redaction",
+        fact = (
+            f"{sum(raw.values())} raw secret-shaped run(s) in {window}: {_by_wing(raw)}"
         )
+        nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
+        if (
+            partial
+        ):  # coverage that was incomplete is said even when the line already fails
+            fact += f"; also {partial}"
+            nxt += "; look at the unscanned drawers' metadata"
+        return line(NAME, "fail", fact, nxt)
     warns = []
     if new:
         tally = collections.Counter()
@@ -260,11 +305,8 @@ def assess(new, raw, older, unhashed: int, n: int, since: dt.datetime) -> str:
         warns.append(
             f"{sum(older.values())} run(s) in older drawers match a rule added since: {_by_wing(older)}"
         )
-    if unscanned:
-        warns.append(
-            f"{sum(unscanned.values())} drawer(s) whose metadata was too deep or too large to scan in full: "
-            f"{_by_wing(unscanned)}"
-        )
+    if partial:
+        warns.append(partial)
     if warns:
         steps = []
         if (
@@ -354,7 +396,6 @@ def body() -> None:
                 "set statement_timeout = '150s'"
             )  # 4 statements fit the unit's 15 min
             hashed = []
-            window = []
             for table in TABLES:
                 cur = conn.execute(
                     f"select distinct m[1], m[2], wing, metadata->>'filed_at' from (select wing, metadata, "
@@ -362,12 +403,25 @@ def body() -> None:
                     (HASHED_SQL,),
                 )
                 hashed += cur.fetchall()
-                cur = conn.execute(
-                    f"select wing, metadata->>'filed_at', document, metadata from {table} where metadata->>'filed_at' >= %s",
-                    (stamp,),
-                )
-                window += [r for r in cur.fetchall() if (filed(r[1]) or now) >= since]
-            raw, older, unhashed, n = scan_window(window, redact, rules_since)
+
+            def window():
+                # Streamed (a server-side cursor), and a metadata value over _META_TEXT_MAX is sent
+                # as NULL with a flag rather than fetched: memory holds a page, not the window.
+                for table in TABLES:
+                    with conn.cursor(name=f"secret_drawers_{table}") as cur:
+                        cur.itersize = 500
+                        cur.execute(
+                            f"select wing, metadata->>'filed_at', document, "
+                            f"case when octet_length(metadata::text) > %s then null else metadata end, "
+                            f"octet_length(metadata::text) > %s "
+                            f"from {table} where metadata->>'filed_at' >= %s",
+                            (_META_TEXT_MAX, _META_TEXT_MAX, stamp),
+                        )
+                        for wing, when, doc, meta, too_big in cur:
+                            if (filed(when) or now) >= since:
+                                yield wing, when, doc, TOO_BIG if too_big else meta
+
+            raw, older, unhashed, n = scan_window(window(), redact, rules_since)
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         emit(
             NAME,
