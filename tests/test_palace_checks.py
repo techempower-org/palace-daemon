@@ -550,15 +550,30 @@ class PalaceChecks(unittest.TestCase):
 
     def test_a_repeated_key_in_json_text_does_not_hide_the_earlier_value(self):
         """xreview r3 of #386: json.loads keeps the last of two equal keys, so a secret in the first
-        was never scanned; such text is scanned whole instead."""
-        text = '{"x": "a SECRET", "x": "clean"}'
+        was never scanned; every pair is kept and walked, decoded (r4: the text itself can hide the key
+        behind \\u escapes), the named field included."""
+        text = '{"aaak_source": "a SECRET", "aaak_source": "clean"}'
         raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", text)], self._stub, None)[0]
-        assert raw == {("w1", "other_metadata.litellm"): 1}
+        assert raw == {("w1", "aaak_source.litellm"): 1}
 
-    def test_json_text_too_deep_for_the_decoder_is_scanned_not_raised(self):
-        text = "[" * 50_000 + '"SECRET"' + "]" * 50_000
-        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", text)], self._stub, None)[0]
-        assert raw == {("w1", "other_metadata.litellm"): 1}
+    def test_an_escaped_key_behind_a_repeated_key_is_found_decoded(self):
+        redact = self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        escaped = "".join(f"\\u{ord(c):04x}" for c in fake)
+        text = '{"x":"' + escaped + '","x":"clean"}'
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", text)], redact, None)[0]
+        assert raw == {("w1", "other_metadata.aws"): 1}
+
+    def test_json_text_too_deep_to_decode_is_unscanned_not_raised(self):
+        """r4: such text stays escaped, so scanning it as text could miss a "\\u"-escaped key."""
+        redact = self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        escaped = "".join(f"\\u{ord(c):04x}" for c in fake)
+        for inner in ('"SECRET"', '"' + escaped + '"'):
+            text = "[" * 50_000 + inner + "]" * 50_000
+            for red in (self._stub, redact):
+                raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", text)], red, None)[0]
+                assert raw == {("w1", secrets.UNSCANNED): 1}
 
     def test_strings_over_the_character_budgets_are_unscanned(self):
         one = {"aaak_source": "x" * (secrets._META_TEXT_MAX + 1)}

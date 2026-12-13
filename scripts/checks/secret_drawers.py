@@ -120,26 +120,22 @@ TOO_BIG = (
 )  # a metadata value the query did not fetch because it is over _META_TEXT_MAX
 
 
-class _DuplicateKey(ValueError):
-    pass
+class _Pairs(list):
+    """A JSON object decoded as its (key, value) pairs, every one kept: json.loads keeps only the
+    last of two equal keys, which would drop a value the walk must scan (xreview r3/r4 of #386)."""
 
 
 def _pairs(pairs):
-    out = {}
-    for key, value in pairs:
-        if key in out:
-            raise _DuplicateKey(key)
-        out[key] = value
-    return out
+    return _Pairs(pairs)
 
 
 def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
     """([(label, text)], complete) for the strings in a drawer's metadata: values and keys, at any
     depth. ``label`` is the top-level field when it is in ``_NAMED_META``, else "other_metadata" (a
-    key is always "other_metadata"). Metadata given as text is decoded; text that does not decode to
-    a plain object (not JSON, a repeated key whose earlier value decoding would drop, nesting too deep
-    for the decoder) is scanned whole as it is. The walk holds one iterator per level and spends
-    budgets of nodes and characters, so its work and memory are bounded whatever the shape."""
+    key is always "other_metadata"). Metadata given as text is decoded keeping every pair of a repeated
+    key; text that is not JSON is scanned as it is, and JSON nested too deep to decode is UNSCANNED.
+    The walk holds one iterator per level and spends budgets of nodes and characters, so its work and
+    memory are bounded whatever the shape."""
     if meta is TOO_BIG:
         return [], False
     if isinstance(meta, str):
@@ -147,8 +143,12 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
             return [], False
         try:
             meta = json.loads(meta, object_pairs_hook=_pairs)
-        except (ValueError, RecursionError):
-            return [("other_metadata", meta)], True
+        except RecursionError:
+            # JSON nested too deep to decode: its strings stay escaped ("\uXXXX" can hide a key from
+            # the redactor), so scanning the text would claim coverage it does not have.
+            return [], False
+        except ValueError:
+            return [("other_metadata", meta)], True  # not JSON: the text is the value
     out: list[tuple[str, str]] = []
     budget = _META_NODES
     chars = _META_TEXT_TOTAL
@@ -173,8 +173,9 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
         elif isinstance(value, (dict, list, tuple)):
             if depth >= _META_DEPTH:
                 return False
+            is_map = isinstance(value, (dict, _Pairs))
             it = iter(value.items()) if isinstance(value, dict) else iter(value)
-            stack.append((it, isinstance(value, dict), top, depth + 1))
+            stack.append((it, is_map, top, depth + 1))
         return True
 
     stack: list = []
