@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import datetime as dt
 import importlib.util
@@ -10,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -1491,6 +1493,115 @@ class PalaceSecrets(unittest.TestCase):
                     os.utime(f, (old, old))
             psec.prune_backups(Path(d))
             self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["new.jsonl"])
+
+
+class _PageConn:
+    """Serves keyset pages of (id, wing, document, metadata, md5, md5, md5) per table; counts page reads."""
+
+    def __init__(self, tables, on_page=None):
+        self.tables, self.pages, self.on_page = tables, 0, on_page
+
+    def execute(self, sql, params=None):
+        table = next(t for t in self.tables if f" FROM {t} " in sql)
+        after, limit = params
+        rows = [r for r in self.tables[table] if r[0] > after][:limit]
+        self.pages += 1
+        if self.on_page:
+            self.on_page(self.pages)
+        return mock.Mock(fetchall=lambda: rows)
+
+
+class PalaceSecretsScanBudget(unittest.TestCase):
+    """palace-secrets stops its drawer scan at a budget and resumes there (Flow 49bccf86: killed at the unit timeout
+    from 12-12 on, it wrote no line)."""
+
+    def setUp(self):
+        self.sdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.sdir, True)
+
+    @staticmethod
+    def _rows(prefix, n):
+        return [(f"{prefix}{i:03d}", "w", "plain text", {}, "a", "b", "c") for i in range(n)]
+
+    def _conn(self, on_page=None):
+        tables = {
+            "mempalace_drawers": self._rows("d", 5),
+            "mempalace_private_drawers": self._rows("p", 3),
+        }
+        return _PageConn(tables, on_page)
+
+    def _scan(self, conn, resume=None, stop_at=None):
+        progress = {}
+        with mock.patch.object(psec, "PAGE", 2), mock.patch.object(
+            psec, "strong_redact", lambda text, passes, ph: (text, collections.Counter())
+        ), mock.patch.object(
+            psec, "strong_redact_value", lambda v, passes, ph: (v, collections.Counter())
+        ):
+            list(psec.scan(conn, None, None, resume, stop_at, progress))
+        return progress
+
+    def test_a_scan_with_no_budget_reads_every_drawer_and_stops_nowhere(self):
+        progress = self._scan(self._conn())
+        self.assertEqual(progress, {"rows": 8, "stopped": None})
+
+    def test_a_scan_stops_at_a_page_boundary_past_its_budget(self):
+        clock = [0.0]
+        conn = self._conn(on_page=lambda n: clock.__setitem__(0, n * 10.0))
+        with mock.patch.object(psec.time, "monotonic", lambda: clock[0]):
+            progress = self._scan(conn, stop_at=15.0)
+        self.assertEqual(progress["rows"], 4)
+        self.assertEqual(progress["stopped"], {"table": "mempalace_drawers", "after": "d003"})
+
+    def test_a_resumed_scan_covers_exactly_the_rest(self):
+        clock = [0.0]
+        conn = self._conn(on_page=lambda n: clock.__setitem__(0, n * 10.0))
+        with mock.patch.object(psec.time, "monotonic", lambda: clock[0]):
+            first = self._scan(conn, stop_at=15.0)
+        second = self._scan(self._conn(), resume=first["stopped"])
+        self.assertEqual(first["rows"] + second["rows"], 8)
+        self.assertIsNone(second["stopped"])
+
+    def test_a_resume_in_the_private_table_skips_the_shared_one(self):
+        progress = self._scan(self._conn(), resume={"table": "mempalace_private_drawers", "after": "p000"})
+        self.assertEqual(progress, {"rows": 2, "stopped": None})
+
+    def test_the_resume_point_round_trips_and_is_dropped_at_the_end(self):
+        stop = {"table": "mempalace_drawers", "after": "d003"}
+        psec.save_resume(self.sdir, stop)
+        self.assertEqual(psec.load_resume(self.sdir), stop)
+        psec.save_resume(self.sdir, None)
+        self.assertIsNone(psec.load_resume(self.sdir))
+        self.assertFalse((self.sdir / "cursor.json").exists())
+
+    def test_a_bad_resume_file_starts_from_the_top(self):
+        for text in ("not json", "[]", '{"table": "other", "after": "x"}', '{"table": "mempalace_drawers"}'):
+            (self.sdir / "cursor.json").write_text(text, encoding="utf-8")
+            self.assertIsNone(psec.load_resume(self.sdir), text)
+
+    def test_a_partial_scan_is_a_warn_that_says_so(self):
+        ok = ("ok", "1 probe drawer(s)")
+        cov = psec.coverage_text({"rows": 1200, "stopped": {"table": "t", "after": "x"}}, False)
+        out = psec.assess({}, 0, 0, 1200, 50, 0, ok, True, None, 0, None, None, cov, True)
+        self.assertTrue(out.startswith("CHECK palace-secrets warn"), out)
+        self.assertIn("scan stopped at its", out)
+        self.assertIn("1,200 drawers", out)
+        whole = psec.assess({}, 0, 0, 1200, 50, 0, ok, True, None, 0, None, None, None, False)
+        self.assertTrue(whole.startswith("CHECK palace-secrets ok"), whole)
+        done = psec.coverage_text({"rows": 300, "stopped": None}, True)
+        self.assertIn("a resumed scan reached the end", done)
+
+    def test_sigterm_becomes_an_exception_once(self):
+        old = signal.signal(signal.SIGTERM, psec._on_term)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        with self.assertRaises(psec.Terminated):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+
+    def test_the_unit_timeout_leaves_room_after_the_scan_budget(self):
+        unit = (CHECKS.parent / "systemd" / "palace-check-palace-secrets.service").read_text(encoding="utf-8")
+        minutes = int(re.search(r"^TimeoutStartSec=(\d+)min$", unit, re.MULTILINE).group(1))
+        self.assertGreaterEqual(minutes * 60 - psec.SCAN_BUDGET_S, 30 * 60)
 
 
 class PalaceSecretsProbeWait(unittest.TestCase):

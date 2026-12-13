@@ -38,6 +38,7 @@ import datetime as dt
 import json
 import os
 import secrets as _secrets
+import signal
 import string
 import sys
 import time
@@ -54,6 +55,10 @@ PROBE_WAIT_S = int(os.environ.get("PALACE_SECRETS_PROBE_WAIT_S", "1200"))
 PROBE_MIN_READS = 2  # probe_wait's stability rule needs two reads; it takes them even when the scan used up PROBE_WAIT_S
 BACKUP_DAYS = 7
 PAGE = 2000
+# The drawer scan stops itself at a page boundary after this long and the next run resumes there (Flow 49bccf86:
+# the full scan outgrew the unit timeout and a killed run wrote no line from 12-11 on). The unit timeout leaves
+# room after it for the entity scan, the redaction and the probe cleanup.
+SCAN_BUDGET_S = int(os.environ.get("PALACE_SECRETS_SCAN_BUDGET_S", "5400"))
 TABLES = ("mempalace_drawers", "mempalace_private_drawers")
 ROW_MD5 = "md5(coalesce(document, '')), md5(coalesce(metadata::text, '')), md5(coalesce(embedding::text, ''))"
 
@@ -213,8 +218,11 @@ def assess(
     leftovers: int = 0,
     passes=None,
     placeholder=None,
+    coverage: str | None = None,
+    partial: bool = False,
 ) -> str:
-    """hits: {(wing, kind): n} over drawers; miner: (state, detail); redacted/failed count drawers and entities."""
+    """hits: {(wing, kind): n} over drawers; miner: (state, detail); redacted/failed count drawers and entities;
+    coverage: a partial or resumed scan (coverage_text); partial: the scan stopped before the end."""
     mstate, mdetail = miner
     miner_txt = f"miner redaction: {mstate}" + (f" ({mdetail})" if mdetail else "")
     left_txt = f"; {leftovers} probe leftover(s)" if leftovers else ""
@@ -222,7 +230,7 @@ def assess(
         return line(
             NAME,
             "fail",
-            f"scan failed: {error}; {miner_txt}{left_txt}",
+            f"scan failed: {error}; {miner_txt}{left_txt}{'; ' + coverage if coverage else ''}",
             "owner palace lane: fix the check",
         )
     n = sum(hits.values())
@@ -239,7 +247,7 @@ def assess(
     fact = (
         f"{n} hits in drawers{': ' + where if where else ''}, {ent_hits} in entity names; {redacted} redacted"
         f"{', ' + str(failed) + ' NOT redacted' if failed else ''}; {scanned:,} drawers and {entities:,} entities "
-        f"scanned; {miner_txt}{left_txt}"
+        f"scanned; {miner_txt}{left_txt}{'; ' + coverage if coverage else ''}"
     )
     if mstate == "FAIL" or failed:
         return line(
@@ -253,6 +261,10 @@ def assess(
         if not redact_on:
             nxt += "; palace lane: redact (PALACE_SECRETS_REDACT=1)"
         return line(NAME, "warn", fact, nxt)
+    if partial:
+        return line(
+            NAME, "warn", fact, "owner palace lane: the scan outgrew its budget; it resumes on the next run"
+        )
     if mstate != "ok" or leftovers or QUEUE_UNAVAILABLE in (mdetail or ""):
         return line(
             NAME, "warn", fact, "owner palace lane: the miner control did not run clean"
@@ -478,11 +490,22 @@ def probe_cleanup(conn, key, pdir: Path, path: Path | None = None) -> int:
 # ---- scan and redact ----
 
 
-def scan(conn, passes, placeholder):
-    """Yield (table, id, wing, new_doc, new_meta, kinds, md5s) for every drawer a strong pass would change."""
-    for table in TABLES:
-        last = ""
+def scan(conn, passes, placeholder, resume=None, stop_at=None, progress=None):
+    """Yield (table, id, wing, new_doc, new_meta, kinds, md5s) for every drawer a strong pass would change.
+
+    ``resume`` ({"table", "after"}, where a run stopped) skips the tables before it and starts that one after the
+    id. ``stop_at`` (a ``time.monotonic()`` value) stops the scan at the first page boundary past it. ``progress``
+    (a dict) gets "rows" (drawers read) and "stopped" (the resume point, or None when the scan reached the end)."""
+    progress = {} if progress is None else progress
+    progress["rows"], progress["stopped"] = 0, None
+    start = resume["table"] if resume else None
+    tables = TABLES[TABLES.index(start):] if start in TABLES else TABLES
+    for table in tables:
+        last = resume["after"] if resume and table == start else ""
         while True:  # keyset pages by primary key: short statements, no transaction held for the whole scan
+            if stop_at is not None and time.monotonic() >= stop_at:
+                progress["stopped"] = {"table": table, "after": last}
+                return
             rows = conn.execute(
                 f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s ORDER BY id LIMIT %s",
                 (last, PAGE),
@@ -490,6 +513,7 @@ def scan(conn, passes, placeholder):
             if not rows:
                 break
             last = rows[-1][0]
+            progress["rows"] += len(rows)
             for did, wing, doc, meta, *md5 in rows:
                 nd, kd = strong_redact(doc or "", passes, placeholder)
                 nm, km = strong_redact_value(meta, passes, placeholder)
@@ -507,8 +531,48 @@ def _is_probe_row(row, pdir: Path) -> bool:
     return str(meta.get("source_file", "")).startswith(str(pdir) + "/")
 
 
-def count_rows(conn) -> int:
-    return sum(conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in TABLES)
+def load_resume(sdir: Path) -> dict | None:
+    """Where the last run's scan stopped, or None (no file, or one this run cannot use: start from the top)."""
+    try:
+        c = json.loads((sdir / "cursor.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(c, dict) and c.get("table") in TABLES and isinstance(c.get("after"), str):
+        return {"table": c["table"], "after": c["after"]}
+    return None
+
+
+def save_resume(sdir: Path, stopped: dict | None) -> None:
+    """Keep the scan's stop for the next run (drawer ids only), or drop it when the scan reached the end."""
+    f = sdir / "cursor.json"
+    if stopped is None:
+        f.unlink(missing_ok=True)
+        return
+    tmp = sdir / "cursor.json.tmp"
+    tmp.write_text(json.dumps(stopped), encoding="utf-8")
+    os.replace(tmp, f)
+
+
+def coverage_text(progress: dict, resumed: bool) -> str | None:
+    """A partial or resumed scan, in counts only; None for a whole scan in one run."""
+    if progress.get("stopped"):
+        return (
+            f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {progress.get('rows', 0):,} drawers"
+            f"{' (a resumed run)' if resumed else ''}; the next run resumes there"
+        )
+    if resumed:
+        return f"a resumed scan reached the end ({progress.get('rows', 0):,} drawers this run)"
+    return None
+
+
+class Terminated(Exception):
+    """SIGTERM (the unit timeout): stop and write a line rather than die without one."""
+
+
+def _on_term(signum, frame):
+    # Once: a second SIGTERM must not break the cleanup and the line that follow (systemd's SIGKILL still ends it).
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise Terminated("stopped by SIGTERM (the unit timeout?)")
 
 
 def prune_backups(bdir: Path) -> None:
@@ -666,7 +730,7 @@ def body() -> None:
         )
         return
     redact_on = os.environ.get("PALACE_SECRETS_REDACT") == "1"
-    pdir, bdir = state_dir("probe"), state_dir("backup")
+    pdir, bdir, sdir = state_dir("probe"), state_dir("backup"), state_dir("scan")
     prune_backups(bdir)
     hits = collections.Counter()
     redacted = failed = scanned = ents = ent_hits = leftovers = 0
@@ -675,6 +739,8 @@ def body() -> None:
     verdict = ("not measured", "the check stopped first")
     conn = None
     path = None
+    resume = progress = None
+    signal.signal(signal.SIGTERM, _on_term)
     try:
         passes, placeholder = strong_passes()
         fakes, path, early = probe_start(key, pdir)
@@ -683,8 +749,9 @@ def body() -> None:
         conn.execute(
             "SET statement_timeout = '120s'"
         )  # per statement; the scan is many short pages
-        found = list(scan(conn, passes, placeholder))
-        scanned = count_rows(conn)
+        resume, progress = load_resume(sdir), {}
+        found = list(scan(conn, passes, placeholder, resume, time.monotonic() + SCAN_BUDGET_S, progress))
+        scanned = progress["rows"]
         for _t, _d, wing, _nd, _nm, kinds, _m in found:
             for kind, k in kinds.items():
                 hits[(wing, kind)] += k
@@ -701,6 +768,9 @@ def body() -> None:
         if redact_on and mine:
             redacted, failed = redact_rows(conn, mine, bdir)
         redacted, failed = redacted + e_done, failed + e_bad
+        # Only now: a run that stops before this point scans the same part again next time, so a hit it found
+        # but did not redact is found again.
+        save_resume(sdir, progress["stopped"])
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         error = exc_reason(exc)
     finally:
@@ -730,6 +800,8 @@ def body() -> None:
             leftovers,
             passes,
             placeholder,
+            coverage_text(progress or {}, bool(resume)),
+            bool(progress and progress.get("stopped")),
         ),
     )
 
