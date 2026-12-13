@@ -106,46 +106,76 @@ _EXEMPT_META = {
 # Field names the line may print: fixed here, never taken from the data (a key is the writer's text
 # and can itself be secret-shaped; xreview r1 of #386). A hit anywhere else is "other_metadata".
 _NAMED_META = frozenset({"aaak_source", "entities"})
+# Bounds on one drawer's metadata walk: levels, nodes visited (any type: a key, a string, a number,
+# a container), and the text length decoded as JSON. Past any of them the walk stops and the drawer
+# is reported as not fully scanned (UNSCANNED), never taken as clean (xreview r2 of #386).
 _META_DEPTH = 8
-_META_LEAVES = 10_000
+_META_NODES = 20_000
+_META_TEXT_MAX = 1_000_000
+UNSCANNED = "other_metadata.unscanned"
 
 
 def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
-    """([(label, text)], complete) for the strings in a drawer's metadata. ``label`` is a top-level key
-    from ``_NAMED_META`` or "other_metadata". Metadata given as text is decoded; text that is not JSON
-    is scanned as it is. Past ``_META_DEPTH`` levels or ``_META_LEAVES`` strings the walk stops and
-    says so (``complete`` False): an unscanned remainder is reported, never taken as clean."""
+    """([(label, text)], complete) for the strings in a drawer's metadata: values and keys, at any
+    depth. ``label`` is the top-level field when it is in ``_NAMED_META``, else "other_metadata" (a
+    key is always "other_metadata"). Metadata given as text is decoded; text that is not JSON is
+    scanned as it is. The walk holds one iterator per level, so its work and memory are bounded by
+    ``_META_DEPTH`` and ``_META_NODES``, not by the width of a container."""
     if isinstance(meta, str):
+        if len(meta) > _META_TEXT_MAX:
+            return [], False
         try:
             meta = json.loads(meta)
         except ValueError:
             return [("other_metadata", meta)], True
     out: list[tuple[str, str]] = []
-    complete = True
-    stack = [(meta, None, 0)]
-    while stack:
-        value, top, depth = stack.pop()
+    budget = _META_NODES
+
+    def visit(value, top: str | None, depth: int, stack: list) -> bool:
+        """Take one node; False when the walk must stop (out of budget or too deep)."""
+        nonlocal budget
+        budget -= 1
+        if budget < 0:
+            return False
         if isinstance(value, str):
-            if len(out) >= _META_LEAVES:
-                complete = False
-                break
             out.append((top if top in _NAMED_META else "other_metadata", value))
         elif isinstance(value, (dict, list, tuple)):
             if depth >= _META_DEPTH:
-                complete = False
+                return False
+            it = iter(value.items()) if isinstance(value, dict) else iter(value)
+            stack.append((it, isinstance(value, dict), top, depth + 1))
+        return True
+
+    stack: list = []
+    if not visit(meta, None, 0, stack):
+        return out, False
+    while stack:
+        it, is_map, top, depth = stack[-1]
+        nxt = next(it, _END)
+        if nxt is _END:
+            stack.pop()
+            continue
+        if not is_map:
+            if not visit(nxt, top, depth, stack):
+                return out, False
+            continue
+        key, child = nxt
+        if isinstance(key, str):
+            budget -= 1
+            if budget < 0:
+                return out, False
+            out.append(("other_metadata", key))
+        field = key if depth == 1 else top
+        if depth == 1:
+            rule = _EXEMPT_META.get(key)
+            if rule and isinstance(child, str) and rule.fullmatch(child):
                 continue
-            items = (
-                value.items() if isinstance(value, dict) else ((None, v) for v in value)
-            )
-            for key, child in items:
-                if depth == 0 and isinstance(value, dict):
-                    rule = _EXEMPT_META.get(key)
-                    if rule and isinstance(child, str) and rule.fullmatch(child):
-                        continue
-                    stack.append((child, key, depth + 1))
-                else:
-                    stack.append((child, top, depth + 1))
-    return out, complete
+        if not visit(child, field, depth, stack):
+            return out, False
+    return out, True
+
+
+_END = object()
 
 
 def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
@@ -171,7 +201,7 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
             leaves, complete = _meta_leaves(row[3])
             texts += leaves
             if not complete:
-                bucket[(wing, "other_metadata.unscanned")] += 1
+                bucket[(wing, UNSCANNED)] += 1
         for field, text in texts:
             cleaned = redact(text)
             if cleaned == text:
@@ -202,6 +232,14 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
 
 def assess(new, raw, older, unhashed: int, n: int, since: dt.datetime) -> str:
     window = f"{n} drawers filed since {since:%a %H:%M}"
+    # A metadata walk cut short proves no secret and no skipped redaction: it is its own warning,
+    # never counted as a raw run (xreview r2 of #386).
+    unscanned = collections.Counter()
+    for bucket in (raw, older):
+        for key in [k for k in bucket if k[1] == UNSCANNED]:
+            unscanned[key] += bucket[key]
+    raw = {k: v for k, v in raw.items() if k[1] != UNSCANNED}
+    older = {k: v for k, v in older.items() if k[1] != UNSCANNED}
     if raw:
         return line(
             NAME,
@@ -222,11 +260,24 @@ def assess(new, raw, older, unhashed: int, n: int, since: dt.datetime) -> str:
         warns.append(
             f"{sum(older.values())} run(s) in older drawers match a rule added since: {_by_wing(older)}"
         )
+    if unscanned:
+        warns.append(
+            f"{sum(unscanned.values())} drawer(s) whose metadata was too deep or too large to scan in full: "
+            f"{_by_wing(unscanned)}"
+        )
     if warns:
-        nxt = "owner of each wing: rotate what was printed (palace lane names the drawers)"
+        steps = []
+        if (
+            new or older
+        ):  # the wording the line had before unscanned drawers were reported
+            steps.append(
+                "owner of each wing: rotate what was printed (palace lane names the drawers)"
+            )
         if older:
-            nxt += "; palace lane: sweep the older drawers"
-        return line(NAME, "warn", f"{'; '.join(warns)} ({window})", nxt)
+            steps.append("palace lane: sweep the older drawers")
+        if unscanned:
+            steps.append("palace lane: look at those drawers' metadata and its writer")
+        return line(NAME, "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
     return line(
         NAME, "ok", f"0 new secrets, 0 raw in {window}; {unhashed} unhashed redactions"
     )

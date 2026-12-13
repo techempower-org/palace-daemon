@@ -384,13 +384,21 @@ class PalaceChecks(unittest.TestCase):
         assert "aaak_source.litellm" in out and "SECRET" not in out
 
     def test_a_field_name_from_the_data_never_reaches_the_line(self):
-        """xreview r1 of #386: a key is the writer's text and can itself be secret-shaped."""
-        key = "sk-live-" + "Ab3" * 10
-        meta = {key: "a SECRET", "nested": {key: ["deep SECRET"]}}
+        """xreview r1 and r2 of #386: a key is the writer's text, can itself be secret-shaped, and is
+        scanned (values clean here, so only the keys can go red), but never printed."""
+        key = "sk-live-SECRET" + "Ab3" * 10
+        meta = {key: "clean", "aaak_source": {key: ["clean"]}}
         raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", meta)], self._stub, None)[0]
         assert raw == {("w1", "other_metadata.litellm"): 2}
         out = secrets.assess([], raw, {}, 0, 1, NOW)
         assert key not in out and "Ab3Ab3" not in out and "other_metadata.litellm" in out
+
+    def test_the_production_redactor_finds_a_fake_key_used_as_a_metadata_key(self):
+        redact = self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        for meta in ({fake: "clean"}, {"entities": {"x": {fake: 1}}}):
+            raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", meta)], redact, None)[0]
+            assert raw == {("w1", "other_metadata.aws"): 1}, meta
 
     def test_a_change_with_no_new_placeholder_is_unknown_not_a_miss(self):
         def strip(doc):
@@ -409,13 +417,32 @@ class PalaceChecks(unittest.TestCase):
         deep = "SECRET"
         for _ in range(secrets._META_DEPTH + 2):
             deep = [deep]
-        wide = {"many": ["x"] * (secrets._META_LEAVES + 5)}
         rows = [
             ("w1", "2026-11-14T17:00:00Z", "clean", {"deep": deep}),
-            ("w2", "2026-11-14T17:00:00Z", "clean", wide),
+            ("w2", "2026-11-14T17:00:00Z", "clean", {"many": ["x"] * (secrets._META_NODES + 5)}),
+            # numbers and empty containers spend the budget too (xreview r2 of #386)
+            ("w3", "2026-11-14T17:00:00Z", "clean", {"many": [0] * (secrets._META_NODES + 5)}),
+            ("w4", "2026-11-14T17:00:00Z", "clean", {"many": [[]] * (secrets._META_NODES + 5)}),
+            ("w5", "2026-11-14T17:00:00Z", "clean", "x" * (secrets._META_TEXT_MAX + 1)),
         ]
         raw = secrets.scan_window(rows, self._stub, None)[0]
-        assert raw == {("w1", "other_metadata.unscanned"): 1, ("w2", "other_metadata.unscanned"): 1}
+        assert raw == {(f"w{i}", secrets.UNSCANNED): 1 for i in range(1, 6)}
+
+    def test_a_wide_container_is_walked_with_bounded_work(self):
+        import time
+
+        wide = {"many": list(range(2_000_000))}
+        t0 = time.perf_counter()
+        leaves, complete = secrets._meta_leaves(wide)
+        assert not complete and time.perf_counter() - t0 < 1.0
+
+    def test_an_unscanned_drawer_is_a_warning_of_its_own_not_a_raw_run(self):
+        out = secrets.assess([], {("w1", secrets.UNSCANNED): 2}, {}, 0, 5, NOW)
+        assert out.startswith("CHECK palace-secret-drawers warn")
+        assert "raw secret-shaped" not in out and "skipped redaction" not in out
+        assert "2 drawer(s) whose metadata was too deep or too large" in out
+        both = secrets.assess([], {("w1", secrets.UNSCANNED): 1, ("w2", "aws"): 1}, {}, 0, 5, NOW)
+        assert both.startswith("CHECK palace-secret-drawers fail") and "1 raw" in both
 
     def test_only_a_hash_shaped_hash_and_a_path_shaped_path_are_exempt(self):
         exempt = {
