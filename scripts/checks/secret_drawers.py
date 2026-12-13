@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import json
 import os
 import re
 import subprocess
@@ -91,32 +92,89 @@ def new_secrets(
     )
 
 
-def scan_window(
-    rows: Iterable[tuple[str, str, str]], redact, rules_since: dt.datetime | None
-):
+# Metadata keys that hold structure, not drawer text: never scanned. Every other string field is, so a
+# field that copies text (aaak_source: the verbatim diary line; entities: names taken from the text)
+# is covered, and so is one added later. source_file paths and content_hash values match the shape
+# rules by construction (a week of drawers, 2026-12-13: 11,371 and 90), which is why they are named.
+STRUCTURED_META = frozenset(
+    {
+        "added_by",
+        "agent",
+        "authored_at",
+        "chunk_index",
+        "chunk_total",
+        "content_date",
+        "content_date_source",
+        "content_hash",
+        "convo_chunker_version",
+        "cwd",
+        "date",
+        "ended_at",
+        "extract_mode",
+        "filed_at",
+        "hall",
+        "id_recipe",
+        "ingest_mode",
+        "normalize_version",
+        "novelty_tag",
+        "parent_drawer_id",
+        "parent_entry_id",
+        "privacy_class",
+        "room",
+        "session_id",
+        "source_dir_ino",
+        "source_file",
+        "source_mtime",
+        "started_at",
+        "topic",
+        "type",
+        "wing",
+    }
+)
+
+
+def _texts(doc: str | None, meta) -> Iterable[tuple[str, str]]:
+    """(field, text) to scan: the document, then each string metadata field that is not structure.
+    A metadata hit is labelled ``<field>.<kind>`` on the line, so the owner knows where to look."""
+    yield "", doc or ""
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = None
+    if isinstance(meta, dict):
+        for key, value in sorted(meta.items()):
+            if isinstance(value, str) and key not in STRUCTURED_META:
+                yield key, value
+
+
+def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
-    from (wing, filed_at, document); the hits by (wing, kind). With ``rules_since`` unknown every
-    raw hit counts as current."""
+    from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata field's as
+    ``<field>.<kind>``. With ``rules_since`` unknown every raw hit counts as current."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
     n = 0
-    for wing, stamp, doc in rows:
+    for row in rows:
+        wing, stamp, doc = row[:3]
+        meta = row[3] if len(row) > 3 else None
         n += 1
-        doc = doc or ""
-        unhashed += sum(
-            1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
-        )
-        cleaned = redact(doc)
-        if cleaned == doc:
-            continue
-        added = collections.Counter(PLACEHOLDER.findall(cleaned)) - collections.Counter(
-            PLACEHOLDER.findall(doc)
-        )
         when = filed(stamp)
         bucket = older if rules_since and when and when < rules_since else raw
-        for kind, k in (added or {"unknown": 1}).items():
-            bucket[(wing, kind)] += k
+        for field, text in _texts(doc, meta):
+            if not field:
+                unhashed += sum(
+                    1 for m in PLACEHOLDER.finditer(text) if "sha256:" not in m.group(0)
+                )
+            cleaned = redact(text)
+            if cleaned == text:
+                continue
+            added = collections.Counter(
+                PLACEHOLDER.findall(cleaned)
+            ) - collections.Counter(PLACEHOLDER.findall(text))
+            for kind, k in (added or {"unknown": 1}).items():
+                bucket[(wing, f"{field}.{kind}" if field else kind)] += k
     return raw, older, unhashed, n
 
 
@@ -247,7 +305,7 @@ def body() -> None:
                 )
                 hashed += cur.fetchall()
                 cur = conn.execute(
-                    f"select wing, metadata->>'filed_at', document from {table} where metadata->>'filed_at' >= %s",
+                    f"select wing, metadata->>'filed_at', document, metadata from {table} where metadata->>'filed_at' >= %s",
                     (stamp,),
                 )
                 window += [r for r in cur.fetchall() if (filed(r[1]) or now) >= since]

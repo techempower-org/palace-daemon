@@ -349,6 +349,55 @@ class PalaceChecks(unittest.TestCase):
         assert raw == {("w1", "litellm"): 1} and older == {("w2", "litellm"): 1}
         assert unhashed == 2 and n == 3
 
+    def test_a_secret_planted_in_text_copy_metadata_goes_red(self):
+        """Positive control (Flow b91a60ee, 2026-12-13): 94 diary drawers held raw runs in aaak_source,
+        the verbatim copy of the line, while the document was clean; the check read the document only."""
+        loaded = dt.datetime(2026, 11, 14, 16, 0, tzinfo=dt.timezone.utc)
+
+        def redact(doc):
+            return doc.replace("SECRET", "[redacted litellm sha256:00000000]")
+
+        meta = {
+            "aaak_source": "the line with a SECRET in it",
+            "entities": "SECRET;GitHub",
+            "filed_at": "2026-11-14T17:00:00Z",
+        }
+        rows = [
+            ("w1", "2026-11-14T17:00:00Z", "clean decoded prose", meta),
+            ("w2", "2026-11-14T17:00:00Z", "clean", json.dumps(meta)),  # metadata as JSON text
+            ("w3", "2026-11-14T15:00:00Z", "clean", meta),  # before the rules loaded
+        ]
+        raw, older, _u, n = secrets.scan_window(rows, redact, loaded)
+        assert raw == {
+            ("w1", "aaak_source.litellm"): 1,
+            ("w1", "entities.litellm"): 1,
+            ("w2", "aaak_source.litellm"): 1,
+            ("w2", "entities.litellm"): 1,
+        }
+        assert older == {("w3", "aaak_source.litellm"): 1, ("w3", "entities.litellm"): 1}
+        assert n == 3
+        out = secrets.assess([], raw, older, 0, n, NOW)
+        assert out.startswith("CHECK palace-secret-drawers fail")
+        assert "aaak_source.litellm" in out and "SECRET" not in out
+
+    def test_structured_metadata_is_not_scanned_and_an_unknown_text_field_is(self):
+        def redact(doc):
+            return doc.replace("SECRET", "[redacted hex sha256:00000000]")
+
+        meta = {key: "SECRET" for key in secrets.STRUCTURED_META}
+        meta["chunk_index"] = 7  # a number is never text
+        rows = [("w1", "2026-11-14T17:00:00Z", "clean", meta)]
+        assert secrets.scan_window(rows, redact, None)[0] == {}
+        meta["summary_added_later"] = "a SECRET"
+        assert secrets.scan_window(rows, redact, None)[0] == {
+            ("w1", "summary_added_later.hex"): 1
+        }
+
+    def test_the_window_query_fetches_metadata_for_the_scan(self):
+        src = (CHECKS / "secret_drawers.py").read_text()
+        body = src[src.index("def body()") :]
+        assert "document, metadata from {table}" in body
+
     def test_secret_lines_fail_warn_and_ok_never_print_a_value(self):
         since = NOW
         fail = secrets.assess([], {("w1", "aws"): 2}, {}, 0, 10, since)
