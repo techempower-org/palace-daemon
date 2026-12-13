@@ -58,7 +58,21 @@ PAGE = 2000
 # The drawer scan stops itself at a page boundary after this long and the next run resumes there (Flow 49bccf86:
 # the full scan outgrew the unit timeout and a killed run wrote no line from 12-11 on). The unit timeout leaves
 # room after it for the entity scan, the redaction and the probe cleanup.
-SCAN_BUDGET_S = int(os.environ.get("PALACE_SECRETS_SCAN_BUDGET_S", "5400"))
+SCAN_BUDGET_DEFAULT_S, SCAN_BUDGET_MIN_S = 5400, 600
+
+
+def scan_budget(raw: str | None) -> int:
+    """The scan budget in seconds: the default for a missing or unreadable value, never under the minimum (a zero
+    budget would save the same cursor every run and scan nothing)."""
+    try:
+        n = int(raw) if raw is not None else SCAN_BUDGET_DEFAULT_S
+    except ValueError:
+        n = SCAN_BUDGET_DEFAULT_S
+    return max(n, SCAN_BUDGET_MIN_S)
+
+
+SCAN_BUDGET_S = scan_budget(os.environ.get("PALACE_SECRETS_SCAN_BUDGET_S"))
+CURSOR_ID_MAX = 1024  # a drawer id longer than this is not one this check wrote
 TABLES = ("mempalace_drawers", "mempalace_private_drawers")
 ROW_MD5 = "md5(coalesce(document, '')), md5(coalesce(metadata::text, '')), md5(coalesce(embedding::text, ''))"
 
@@ -222,7 +236,7 @@ def assess(
     partial: bool = False,
 ) -> str:
     """hits: {(wing, kind): n} over drawers; miner: (state, detail); redacted/failed count drawers and entities;
-    coverage: a partial or resumed scan (coverage_text); partial: the scan stopped before the end."""
+    coverage: a partial or resumed scan (coverage_text); partial: the scan did not reach the end this run."""
     mstate, mdetail = miner
     miner_txt = f"miner redaction: {mstate}" + (f" ({mdetail})" if mdetail else "")
     left_txt = f"; {leftovers} probe leftover(s)" if leftovers else ""
@@ -263,7 +277,7 @@ def assess(
         return line(NAME, "warn", fact, nxt)
     if partial:
         return line(
-            NAME, "warn", fact, "owner palace lane: the scan outgrew its budget; it resumes on the next run"
+            NAME, "warn", fact, "owner palace lane: the scan did not reach the end; it resumes on the next run"
         )
     if mstate != "ok" or leftovers or QUEUE_UNAVAILABLE in (mdetail or ""):
         return line(
@@ -493,11 +507,12 @@ def probe_cleanup(conn, key, pdir: Path, path: Path | None = None) -> int:
 def scan(conn, passes, placeholder, resume=None, stop_at=None, progress=None):
     """Yield (table, id, wing, new_doc, new_meta, kinds, md5s) for every drawer a strong pass would change.
 
-    ``resume`` ({"table", "after"}, where a run stopped) skips the tables before it and starts that one after the
-    id. ``stop_at`` (a ``time.monotonic()`` value) stops the scan at the first page boundary past it. ``progress``
-    (a dict) gets "rows" (drawers read) and "stopped" (the resume point, or None when the scan reached the end)."""
+    ``resume`` ({"table", "after", ...}, where a run stopped) skips the tables before it and starts that one after
+    the id. ``stop_at`` (a ``time.monotonic()`` value) stops the scan at the first page boundary past it.
+    ``progress`` (a dict) gets "rows" (drawers read), "stopped" (the resume point when the budget ran out) and
+    "complete" (True only when the last table was read to its end)."""
     progress = {} if progress is None else progress
-    progress["rows"], progress["stopped"] = 0, None
+    progress["rows"], progress["stopped"], progress["complete"] = 0, None, False
     start = resume["table"] if resume else None
     tables = TABLES[TABLES.index(start):] if start in TABLES else TABLES
     for table in tables:
@@ -520,6 +535,7 @@ def scan(conn, passes, placeholder, resume=None, stop_at=None, progress=None):
                 kinds = kd + km
                 if kinds:
                     yield table, did, wing, nd, nm, kinds, tuple(md5)
+    progress["complete"] = True
 
 
 def _is_probe_row(row, pdir: Path) -> bool:
@@ -532,47 +548,79 @@ def _is_probe_row(row, pdir: Path) -> bool:
 
 
 def load_resume(sdir: Path) -> dict | None:
-    """Where the last run's scan stopped, or None (no file, or one this run cannot use: start from the top)."""
+    """Where the last run's scan stopped, or None (no file, or one this run cannot use: start from the top). Opened
+    without following a link; the state dir is 0700, so this guards mistakes, not an owner of that dir."""
     try:
-        c = json.loads((sdir / "cursor.json").read_text(encoding="utf-8"))
+        fd = os.open(sdir / "cursor.json", os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            c = json.loads(f.read(4 * CURSOR_ID_MAX))
     except (OSError, ValueError):
         return None
-    if isinstance(c, dict) and c.get("table") in TABLES and isinstance(c.get("after"), str):
-        return {"table": c["table"], "after": c["after"]}
-    return None
+    if not (
+        isinstance(c, dict)
+        and c.get("table") in TABLES
+        and isinstance(c.get("after"), str)
+        and 0 < len(c["after"]) <= CURSOR_ID_MAX
+    ):
+        return None
+    cycle = c.get("cycle")
+    if not (isinstance(cycle, str) and len(cycle) == 10 and cycle[4] == "-" and cycle[7] == "-"):
+        cycle = None
+    return {"table": c["table"], "after": c["after"], "cycle": cycle}
 
 
-def save_resume(sdir: Path, stopped: dict | None) -> None:
-    """Keep the scan's stop for the next run (drawer ids only), or drop it when the scan reached the end."""
+def save_resume(sdir: Path, stopped: dict | None, cycle: str | None) -> bool:
+    """Keep the scan's stop for the next run (table, drawer id, the date its cycle began), or drop it when the scan
+    reached the end. Written to a fresh, exclusively created temp file (no link followed), then renamed. True when
+    the state is on disk."""
     f = sdir / "cursor.json"
-    if stopped is None:
-        f.unlink(missing_ok=True)
-        return
-    tmp = sdir / "cursor.json.tmp"
-    tmp.write_text(json.dumps(stopped), encoding="utf-8")
-    os.replace(tmp, f)
+    try:
+        if stopped is None:
+            f.unlink(missing_ok=True)
+            return True
+        tmp = sdir / f".cursor-{_secrets.token_hex(8)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump({"table": stopped["table"], "after": stopped["after"], "cycle": cycle}, out)
+            os.replace(tmp, f)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        return True
+    except OSError:
+        return False
 
 
-def coverage_text(progress: dict, resumed: bool) -> str | None:
-    """A partial or resumed scan, in counts only; None for a whole scan in one run."""
-    if progress.get("stopped"):
-        return (
-            f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {progress.get('rows', 0):,} drawers"
-            f"{' (a resumed run)' if resumed else ''}; the next run resumes there"
+def coverage_text(progress: dict, resume: dict | None, saved: bool) -> str | None:
+    """How much of the palace this run's scan covered, in counts and a date only; None for a whole scan in one run.
+    ``saved``: whether this run's stop (or the end of a cycle) reached the cursor file."""
+    rows = f"{progress.get('rows', 0):,} drawers"
+    cycle = (resume or {}).get("cycle")
+    since = f" (cycle started {cycle})" if cycle else ""
+    if progress.get("complete"):
+        if not resume:
+            return None
+        return f"a resumed scan reached the end after {rows} this run{since}" + (
+            "" if saved else "; the end was not saved: the next run resumes from the last saved point"
         )
-    if resumed:
-        return f"a resumed scan reached the end ({progress.get('rows', 0):,} drawers this run)"
-    return None
+    if progress.get("stopped"):
+        head = f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {rows}{since}"
+        if saved:
+            return head + "; the next run resumes there"
+        return head + "; this stop was not saved: the next run repeats from the last saved point"
+    return f"scan interrupted after {rows}{since}; the next run resumes from the last saved point"
 
 
-class Terminated(Exception):
-    """SIGTERM (the unit timeout): stop and write a line rather than die without one."""
+class Terminated(BaseException):
+    """SIGTERM (the unit timeout). A BaseException, so no ``except Exception`` on the way (a redaction batch, the
+    probe wait) swallows it: it reaches body(), which reports it."""
 
 
 def _on_term(signum, frame):
-    # Once: a second SIGTERM must not break the cleanup and the line that follow (systemd's SIGKILL still ends it).
+    # Once: the finalization that follows (cleanup, the line) runs with SIGTERM ignored; SIGKILL still ends it.
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    raise Terminated("stopped by SIGTERM (the unit timeout?)")
+    raise Terminated()
 
 
 def prune_backups(bdir: Path) -> None:
@@ -740,6 +788,7 @@ def body() -> None:
     conn = None
     path = None
     resume = progress = None
+    saved = terminated = False
     signal.signal(signal.SIGTERM, _on_term)
     try:
         passes, placeholder = strong_passes()
@@ -767,24 +816,40 @@ def body() -> None:
         mine = [r for r in found if not _is_probe_row(r, pdir)]
         if redact_on and mine:
             redacted, failed = redact_rows(conn, mine, bdir)
+        drawers_failed = failed
         redacted, failed = redacted + e_done, failed + e_bad
-        # Only now: a run that stops before this point scans the same part again next time, so a hit it found
-        # but did not redact is found again.
-        save_resume(sdir, progress["stopped"])
+        # Only now, and only when every drawer hit was redacted: a run that stops before this point, or leaves a
+        # drawer hit in place, keeps the last saved point, so the next run scans that part again and finds it again.
+        if not drawers_failed:
+            saved = save_resume(
+                sdir,
+                None if progress["complete"] else progress["stopped"],
+                (resume or {}).get("cycle") or dt.date.today().isoformat(),
+            )
+    except Terminated:
+        terminated, error = True, "stopped by SIGTERM (the unit timeout?)"
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         error = exc_reason(exc)
     finally:
+        # Finalization runs to the end: a SIGTERM from here on is ignored (systemd's SIGKILL, TimeoutStopSec
+        # after it, still ends the run), so the cleanup below and the line after it are written.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         leftovers = probe_files_cleanup(pdir)  # files first: needs no database
         if conn is not None:
             with contextlib.suppress(
                 Exception
             ):  # a broken connection may not close cleanly
                 conn.close()
-        try:  # a fresh connection: the scan's may be the one that broke
-            with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as fresh:
-                leftovers += probe_cleanup(fresh, key, pdir, path)
-        except Exception:  # noqa: BLE001 -- cannot look: count it as left
-            leftovers += 1
+        if terminated:
+            # Out of time: leave the probe's drawers (if any) to the next run's cleanup, which deletes a past run's
+            # leftovers in the probe wing; count them as left.
+            leftovers += path is not None
+        else:
+            try:  # a fresh connection: the scan's may be the one that broke
+                with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as fresh:
+                    leftovers += probe_cleanup(fresh, key, pdir, path)
+            except Exception:  # noqa: BLE001 -- cannot look: count it as left
+                leftovers += 1
     emit(
         NAME,
         assess(
@@ -800,8 +865,8 @@ def body() -> None:
             leftovers,
             passes,
             placeholder,
-            coverage_text(progress or {}, bool(resume)),
-            bool(progress and progress.get("stopped")),
+            coverage_text(progress or {}, resume, saved),
+            not (progress and progress.get("complete")),
         ),
     )
 
