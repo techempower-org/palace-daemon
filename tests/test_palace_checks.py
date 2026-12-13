@@ -1692,27 +1692,42 @@ class PalaceSecretsBody(unittest.TestCase):
         self.assertTrue(self.lines[0].startswith("CHECK palace-secrets warn"), self.lines[0])
         self.assertIn("stopped at its", self.lines[0])
 
-    def test_execstoppost_writes_a_fail_line_only_for_a_stopped_run(self):
-        env = {"SERVICE_RESULT": "timeout", "EXIT_CODE": "killed", "EXIT_STATUS": "TERM"}
-        never = mock.patch.object(psec, "run", lambda name, body: self.fail("--stopped ran the check"))
-        never.start()
-        self.addCleanup(never.stop)
-        with mock.patch.dict(os.environ, env):
+    def _stopped(self, invocation, result, code="killed", status="TERM"):
+        env = {"INVOCATION_ID": invocation, "SERVICE_RESULT": result, "EXIT_CODE": code, "EXIT_STATUS": status}
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            psec, "run", lambda name, body: self.fail("--stopped ran the check")
+        ):
             self.assertEqual(psec.main(["--stopped"]), 0)
+
+    def test_a_run_leaves_a_receipt_and_its_stop_post_stays_silent(self):
+        with mock.patch.object(psec, "scan", self._scan()), mock.patch.dict(os.environ, {"INVOCATION_ID": "inv1"}):
+            psec.main([])
         self.assertEqual(len(self.lines), 1)
-        self.assertTrue(self.lines[0].startswith("CHECK palace-secrets fail"), self.lines[0])
-        self.assertIn("timeout killed TERM", self.lines[0])
-        for ok in ({"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"},):
-            with mock.patch.dict(os.environ, ok):
-                psec.main(["--stopped"])
-        self.assertEqual(len(self.lines), 1)  # a run that ended on its own keeps its own line
+        self.assertEqual((self.state / "run" / "line-written").read_text(encoding="ascii"), "inv1")
+        self._stopped("inv1", "signal")  # even a signal after the line: the line stands
+        self.assertEqual(len(self.lines), 1)
+
+    def test_an_invocation_with_no_receipt_gets_a_fail_line(self):
+        psec.write_receipt("an-earlier-run")
+        for result, advice in (("timeout", "PALACE_SECRETS_SHARDS"), ("signal", "journal"), ("success", "journal")):
+            self.lines.clear()
+            self._stopped("inv2", result)
+            self.assertEqual(len(self.lines), 1, result)
+            self.assertTrue(self.lines[0].startswith("CHECK palace-secrets fail"), self.lines[0])
+            self.assertIn("scan completion not confirmed", self.lines[0])
+            self.assertIn(advice, self.lines[0])
+
+    def test_outside_systemd_only_success_counts_as_a_line(self):
+        self._stopped("", "success", "exited", "0")
+        self.assertEqual(self.lines, [])
+        self._stopped("", "timeout")
+        self.assertEqual(len(self.lines), 1)
 
     def test_the_stopped_line_carries_only_systemds_words(self):
-        text = psec.stopped_line("timeout;rm -rf /", "killed\n", "TERM$(x)")
-        said = re.search(r"its line \((.*?)\);", text).group(1)
+        text = psec.stopped_line("", "timeout;rm -rf /", "killed\n", "TERM$(x)")
+        said = re.search(r"service ended \((.*?)\) with", text).group(1)
         self.assertEqual(said, "timeoutrm -rf killed TERMx")  # letters, digits, space, - and _ only
-        self.assertIsNone(psec.stopped_line("success", "exited", "0"))
-        self.assertIn("no result", psec.stopped_line("", "", ""))
+        self.assertIn("no result", psec.stopped_line("x", "", "", ""))
 
 
 class PalaceSecretsProbeWait(unittest.TestCase):

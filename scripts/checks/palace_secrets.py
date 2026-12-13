@@ -581,26 +581,48 @@ def coverage_text(progress: dict, shard) -> str | None:
         return f"{which} read to its end ({rows})" if shard else None
     if progress.get("stopped"):
         return (
-            f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {rows} of {which}: the rest waits for "
-            "its next turn"
+            f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {rows} of {which}: the rest of it was "
+            "not read this run (a shard that repeats this needs more shards)"
         )
     return f"scan interrupted after {rows} of {which}"
 
 
-def stopped_line(result: str, code: str, status: str) -> str | None:
-    """The line for a run systemd stopped before it could write its own (ExecStopPost, after every run), from the
-    unit's $SERVICE_RESULT, $EXIT_CODE and $EXIT_STATUS; None after a run that ended on its own. Counts and systemd's
-    own words only."""
-    if result == "success":
+def _receipt() -> Path:
+    return state_dir("run") / "line-written"
+
+
+def write_receipt(invocation: str) -> None:
+    """After this invocation's line is written: its systemd $INVOCATION_ID (no other content), for ExecStopPost."""
+    if invocation:
+        with contextlib.suppress(OSError):
+            _receipt().write_text(invocation, encoding="ascii")
+
+
+def stopped_line(invocation: str, result: str, code: str, status: str) -> str | None:
+    """ExecStopPost, after every run: None when this invocation wrote its line (its receipt holds this
+    $INVOCATION_ID), else a fail line in systemd's own words ($SERVICE_RESULT, $EXIT_CODE, $EXIT_STATUS). Outside
+    systemd (no invocation id) only a successful result counts as a written line."""
+    if invocation:
+        try:
+            if _receipt().read_text(encoding="ascii") == invocation:
+                return None
+        except (OSError, ValueError):
+            pass
+    elif result == "success":
         return None
     safe = "".join(c for c in f"{result} {code} {status}".strip() if c.isalnum() or c in " -_")[:80]
+    nxt = (
+        "owner palace lane: the run outgrew TimeoutStartSec; lower PALACE_SECRETS_SCAN_BUDGET_S or raise "
+        "PALACE_SECRETS_SHARDS"
+        if result == "timeout"
+        else "owner palace lane: read the unit's journal for why it ended"
+    )
     return line(
         NAME,
         "fail",
-        f"the run was stopped before it wrote its line ({safe or 'no result'}); any probe drawers it left are "
-        "deleted by the next run's cleanup",
-        "owner palace lane: the scan outgrew the unit; lower PALACE_SECRETS_SCAN_BUDGET_S or raise "
-        "PALACE_SECRETS_SHARDS",
+        f"the service ended ({safe or 'no result'}) with no line from this run: scan completion not confirmed; "
+        "the next run's cleanup is attempted on any probe drawers it left",
+        nxt,
     )
 
 
@@ -833,12 +855,17 @@ def body() -> None:
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["--stopped"]:  # ExecStopPost: systemd's word on how the run ended
-        text = stopped_line(*(os.environ.get(v, "") for v in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS")))
+    invocation = os.environ.get("INVOCATION_ID", "")
+    if argv[:1] == ["--stopped"]:  # ExecStopPost: did this invocation write its line?
+        text = stopped_line(
+            invocation, *(os.environ.get(v, "") for v in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
+        )
         if text:
             emit(NAME, text)
         return 0
-    return run(NAME, body)
+    rc = run(NAME, body)  # writes exactly one line: the check's, or its own fail line
+    write_receipt(invocation)
+    return rc
 
 
 if __name__ == "__main__":
