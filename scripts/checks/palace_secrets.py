@@ -12,7 +12,7 @@ Every write is redacted (mempalace.redact). This check measures both ends of tha
    ``finally``, together with any a past run left; leftovers are reported. "miner redaction: ok | FAIL | not measured
    (<why>)": mining paused, or the probe not filed within ``PROBE_WAIT_S``, is not a pass.
 2. **Scan.** Today's shard of the drawers (``md5(id)`` first byte mod ``PALACE_SECRETS_SHARDS`` = the UTC day mod
-   SHARDS; shared and private: document, metadata values AND keys), read by id up to ``SCAN_BUDGET_S``, and every
+   SHARDS; shared, private and closets: document, metadata values AND keys), read by id up to ``SCAN_BUDGET_S``, and every
    graph Entity name are run through the STRONG passes only: the built-in provider shapes (aws, github, openai, litellm, digitalocean,
    jwt, pem, …), configured patterns, and vault needles. The broad shapes (token, hex, quoted, assignment) are not
    judged here: they redact identifiers too often to act on unseen (CHECK palace-secret-drawers counts them).
@@ -84,7 +84,9 @@ def scan_budget() -> int:
 
 
 SCAN_BUDGET_S = scan_budget()
-TABLES = ("mempalace_drawers", "mempalace_private_drawers")
+# Every palace table that stores document text and an embedding. Closets (the search index layer) were left out
+# until 2026-12-13: 1 of 3,246 closet rows held a vault-listed value no check read (Flow 49bccf86).
+TABLES = ("mempalace_drawers", "mempalace_private_drawers", "mempalace_closets")
 ROW_MD5 = "md5(coalesce(document, '')), md5(coalesce(metadata::text, '')), md5(coalesce(embedding::text, ''))"
 
 

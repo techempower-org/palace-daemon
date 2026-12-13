@@ -1529,10 +1529,11 @@ class PalaceSecretsScanShards(unittest.TestCase):
     def _rows(prefix, n):
         return [(f"{prefix}{i:03d}", "w", "plain text", {}, "a", "b", "c") for i in range(n)]
 
-    def _conn(self, on_page=None, n_shared=40, n_private=12):
+    def _conn(self, on_page=None, n_shared=40, n_private=12, n_closets=6):
         tables = {
             "mempalace_drawers": self._rows("d", n_shared),
             "mempalace_private_drawers": self._rows("p", n_private),
+            "mempalace_closets": self._rows("c", n_closets),
         }
         return _PageConn(tables, on_page)
 
@@ -1551,7 +1552,15 @@ class PalaceSecretsScanShards(unittest.TestCase):
 
     def test_the_whole_palace_without_a_shard(self):
         progress, _ = self._scan(self._conn())
-        self.assertEqual(progress, {"rows": 52, "stopped": False, "complete": True})
+        self.assertEqual(progress, {"rows": 58, "stopped": False, "complete": True})
+
+    def test_every_table_with_document_text_is_scanned(self):
+        # closets hold document text and an embedding like drawers; a closet row was the one copy no check read
+        self.assertEqual(
+            set(psec.TABLES), {"mempalace_drawers", "mempalace_private_drawers", "mempalace_closets"}
+        )
+        progress, _ = self._scan(self._conn(n_shared=0, n_private=0, n_closets=6))
+        self.assertEqual((progress["rows"], progress["complete"]), (6, True))
 
     def test_the_shards_of_n_days_cover_every_drawer_once(self):
         for n in (1, 2, 3, 7):
@@ -1561,7 +1570,7 @@ class PalaceSecretsScanShards(unittest.TestCase):
                 progress, _ = self._scan(conn, (k, n))
                 self.assertTrue(progress["complete"])
                 total += progress["rows"]
-            self.assertEqual(total, 52, n)
+            self.assertEqual(total, 58, n)
 
     def test_a_shard_is_the_same_drawers_however_drawers_arrive(self):
         def grow(n, tables):
