@@ -11,7 +11,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import sys
 import tempfile
 import time
@@ -1614,7 +1613,7 @@ class PalaceSecretsScanShards(unittest.TestCase):
         done = {"rows": 300, "stopped": False, "complete": True}
         self.assertIsNone(psec.coverage_text(done, None))
         self.assertIn("shard 2 of 3", psec.coverage_text(done, (1, 3)))
-        self.assertIn("each drawer every 3 days", psec.coverage_text(done, (1, 3)))
+        self.assertIn("read to its end (300 drawers)", psec.coverage_text(done, (1, 3)))
         stopped = {"rows": 1200, "stopped": True, "complete": False}
         self.assertIn("stopped at its", psec.coverage_text(stopped, (0, 2)))
         self.assertIn("1,200 drawers", psec.coverage_text(stopped, (0, 2)))
@@ -1640,41 +1639,22 @@ class PalaceSecretsScanShards(unittest.TestCase):
         # this run's own transcript, wherever it was filed: the cleanup deletes it by its exact path
         self.assertTrue(psec._is_probe_row(("mempalace_drawers", "d3", "jp", "", own, {}, ()), pdir, path))
 
-    def test_terminated_and_cut_pass_through_except_exception(self):
-        self.assertFalse(issubclass(psec.Terminated, Exception))
-        self.assertFalse(issubclass(psec.Cut, Exception))
-
-    def test_the_first_sigterm_raises_and_arms_the_grace_alarm(self):
-        old_t = signal.signal(signal.SIGTERM, psec._on_term)
-        old_a = signal.signal(signal.SIGALRM, signal.SIG_IGN)
-        self.addCleanup(signal.signal, signal.SIGTERM, old_t)
-        self.addCleanup(signal.signal, signal.SIGALRM, old_a)
-        self.addCleanup(signal.alarm, 0)
-        with self.assertRaises(psec.Terminated):
-            os.kill(os.getpid(), signal.SIGTERM)
-            time.sleep(1)
-        self.assertIs(signal.getsignal(signal.SIGTERM), psec._cut)
-        self.assertGreater(signal.alarm(0), 0)
-
-    def test_the_unit_leaves_room_after_the_budget_and_a_grace_after_sigterm(self):
+    def test_the_unit_leaves_room_after_the_budget_and_writes_the_line_of_a_stopped_run(self):
         unit = (CHECKS.parent / "systemd" / "palace-check-palace-secrets.service").read_text(encoding="utf-8")
         start = int(re.search(r"^TimeoutStartSec=(\d+)min$", unit, re.MULTILINE).group(1))
         self.assertGreaterEqual(start * 60 - psec.SCAN_BUDGET_MAX_S, 30 * 60)  # any accepted budget fits
-        stop = int(re.search(r"^TimeoutStopSec=(\d+)min$", unit, re.MULTILINE).group(1))
-        self.assertGreaterEqual(stop * 60 - psec.TERM_GRACE_S, 30)
+        execs = re.findall(r"^Exec(Start|StopPost)=(.+)$", unit, re.MULTILINE)
+        self.assertEqual([k for k, _ in execs], ["Start", "StopPost"])
+        self.assertEqual(execs[1][1], execs[0][1] + " --stopped")  # the same interpreter and script
 
 
 class PalaceSecretsBody(unittest.TestCase):
-    """body() with every outside call stubbed: the line on a SIGTERM in the work, a SIGTERM in the cleanup, and a
-    cleanup that hangs."""
+    """body() with every outside call stubbed, and the ExecStopPost line of a run systemd stopped."""
 
     def setUp(self):
         self.state = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.state, True)
         self.lines, self.cleaned = [], []
-        for sig in (signal.SIGTERM, signal.SIGALRM):
-            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
-        self.addCleanup(signal.alarm, 0)
         patches = [
             mock.patch.dict(os.environ, {"PALACE_SECRETS_STATE_DIR": str(self.state), "PALACE_SECRETS_REDACT": "1"}),
             mock.patch.dict(sys.modules, {"psycopg": mock.MagicMock()}),
@@ -1684,83 +1664,55 @@ class PalaceSecretsBody(unittest.TestCase):
             mock.patch.object(psec, "entity_scan", lambda *a: (0, 0, 0, 0)),
             mock.patch.object(psec, "probe_cleanup", lambda *a: self.cleaned.append(1) or 0),
             mock.patch.object(psec, "emit", lambda name, text: self.lines.append(text)),
-            mock.patch.object(psec, "scan", self._scan_stub),
+            mock.patch.object(psec, "redact_rows", lambda conn, mine, bdir: (1, 0)),
         ]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
 
     @staticmethod
-    def _scan_stub(conn, passes, ph, shard, stop_at, progress):
-        progress.update(rows=4, stopped=False, complete=True)
-        yield ("mempalace_drawers", "d001", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
+    def _scan(complete=True, stopped=False):
+        def fake(conn, passes, ph, shard, stop_at, progress):
+            progress.update(rows=4, stopped=stopped, complete=complete)
+            yield ("mempalace_drawers", "d001", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
 
-    def test_a_clean_run_cleans_up_and_writes_one_line(self):
-        with mock.patch.object(psec, "redact_rows", lambda conn, mine, bdir: (1, 0)):
+        return fake
+
+    def test_a_run_reports_its_shard_and_cleans_up(self):
+        with mock.patch.object(psec, "scan", self._scan()), mock.patch.object(psec, "SHARDS", 2):
             psec.body()
         self.assertEqual(len(self.lines), 1)
+        self.assertIn("read to its end (4 drawers)", self.lines[0])
+        self.assertIn("1 redacted", self.lines[0])
         self.assertEqual(self.cleaned, [1])
-        self.assertEqual(signal.alarm(0), 0)  # no alarm left armed
 
-    def test_sigterm_during_redaction_writes_a_fail_line(self):
-        def term(conn, mine, bdir):
-            try:  # as the real redact_rows: a batch's exception is counted, not raised
-                os.kill(os.getpid(), signal.SIGTERM)
-                time.sleep(1)
-            except Exception:  # noqa: BLE001
-                return 0, 1
-            return 1, 0
-
-        with mock.patch.object(psec, "redact_rows", term):
+    def test_a_run_stopped_by_its_budget_is_a_warn(self):
+        with mock.patch.object(psec, "scan", self._scan(complete=False, stopped=True)):
             psec.body()
+        self.assertTrue(self.lines[0].startswith("CHECK palace-secrets warn"), self.lines[0])
+        self.assertIn("stopped at its", self.lines[0])
+
+    def test_execstoppost_writes_a_fail_line_only_for_a_stopped_run(self):
+        env = {"SERVICE_RESULT": "timeout", "EXIT_CODE": "killed", "EXIT_STATUS": "TERM"}
+        never = mock.patch.object(psec, "run", lambda name, body: self.fail("--stopped ran the check"))
+        never.start()
+        self.addCleanup(never.stop)
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(psec.main(["--stopped"]), 0)
         self.assertEqual(len(self.lines), 1)
         self.assertTrue(self.lines[0].startswith("CHECK palace-secrets fail"), self.lines[0])
-        self.assertIn("SIGTERM", self.lines[0])
-        self.assertEqual(self.cleaned, [])  # out of time: the next run cleans the probe
+        self.assertIn("timeout killed TERM", self.lines[0])
+        for ok in ({"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"},):
+            with mock.patch.dict(os.environ, ok):
+                psec.main(["--stopped"])
+        self.assertEqual(len(self.lines), 1)  # a run that ended on its own keeps its own line
 
-    def test_sigterm_during_the_cleanup_cuts_it_and_writes_the_line(self):
-        def term_in_cleanup(pdir):
-            os.kill(os.getpid(), signal.SIGTERM)
-            time.sleep(1)
-            return 0
-
-        with mock.patch.object(psec, "redact_rows", lambda conn, mine, bdir: (1, 0)), mock.patch.object(
-            psec, "probe_files_cleanup", term_in_cleanup
-        ):
-            psec.body()
-        self.assertEqual(len(self.lines), 1)
-        self.assertIn("1 probe leftover", self.lines[0])
-        self.assertEqual(self.cleaned, [])
-
-    def test_a_hanging_cleanup_is_cut_off_and_the_line_is_written(self):
-        def hang(*a):
-            time.sleep(30)
-            return 0
-
-        t0 = time.monotonic()
-        with mock.patch.object(psec, "redact_rows", lambda conn, mine, bdir: (1, 0)), mock.patch.object(
-            psec, "probe_cleanup", hang
-        ), mock.patch.object(psec, "CLEANUP_S", 1):
-            psec.body()
-        self.assertLess(time.monotonic() - t0, 10)
-        self.assertEqual(len(self.lines), 1)
-        self.assertIn("1 probe leftover", self.lines[0])
-
-    def test_a_hanging_unwind_after_sigterm_is_cut_by_the_grace(self):
-        def term_then_hang(conn, mine, bdir):
-            try:
-                os.kill(os.getpid(), signal.SIGTERM)
-                time.sleep(1)
-            finally:
-                time.sleep(30)  # a rollback that will not finish
-            return 1, 0
-
-        t0 = time.monotonic()
-        with mock.patch.object(psec, "redact_rows", term_then_hang), mock.patch.object(psec, "TERM_GRACE_S", 1):
-            psec.body()
-        self.assertLess(time.monotonic() - t0, 10)
-        self.assertEqual(len(self.lines), 1)
-        self.assertIn("SIGTERM", self.lines[0])
+    def test_the_stopped_line_carries_only_systemds_words(self):
+        text = psec.stopped_line("timeout;rm -rf /", "killed\n", "TERM$(x)")
+        said = re.search(r"its line \((.*?)\);", text).group(1)
+        self.assertEqual(said, "timeoutrm -rf killed TERMx")  # letters, digits, space, - and _ only
+        self.assertIsNone(psec.stopped_line("success", "exited", "0"))
+        self.assertIn("no result", psec.stopped_line("", "", ""))
 
 
 class PalaceSecretsProbeWait(unittest.TestCase):

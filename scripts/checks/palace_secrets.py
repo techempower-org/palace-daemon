@@ -38,7 +38,6 @@ import datetime as dt
 import json
 import os
 import secrets as _secrets
-import signal
 import string
 import sys
 import time
@@ -67,10 +66,11 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 
 
 # Each run scans one shard of the drawers: those whose md5(id) first byte, mod SHARDS, is the UTC day number mod
-# SHARDS. Membership depends on the id alone, so every drawer is scanned once every SHARDS days, however drawers
-# arrive, with no state kept between runs (Flow 49bccf86: the whole palace in one run outgrew the unit timeout and
-# a killed run wrote no line from 12-11 on). A drawer filed since its shard's last turn is covered meanwhile by the
-# 24 h CHECK palace-secret-drawers.
+# SHARDS, with no state kept between runs (Flow 49bccf86: the whole palace in one run outgrew the unit timeout and a
+# killed run wrote no line from 12-11 on). Membership depends on the id alone, so a drawer present for a whole run
+# of its shard is read in that run, once every SHARDS days. A traversal by id, not a snapshot: a drawer filed or
+# changed during the run behind the read position waits for its shard's next turn (the 24 h CHECK
+# palace-secret-drawers reads recent drawers meanwhile).
 SHARDS = _env_int("PALACE_SECRETS_SHARDS", 2, 1, 64)
 # A safety stop, not a schedule: a shard that outgrows it ends at a page boundary as a warn that says so (the rest
 # of that shard waits for its next turn: raise SHARDS). Capped so the unit's TimeoutStartSec keeps 30 min after it.
@@ -82,10 +82,6 @@ def scan_budget() -> int:
 
 
 SCAN_BUDGET_S = scan_budget()
-# After a SIGTERM (the unit timeout), what is left of the run: inside the unit's TimeoutStopSec.
-TERM_GRACE_S = 120
-# The probe cleanup on the normal path.
-CLEANUP_S = 90
 TABLES = ("mempalace_drawers", "mempalace_private_drawers")
 ROW_MD5 = "md5(coalesce(document, '')), md5(coalesce(metadata::text, '')), md5(coalesce(embedding::text, ''))"
 
@@ -582,7 +578,7 @@ def coverage_text(progress: dict, shard) -> str | None:
     rows = f"{progress.get('rows', 0):,} drawers"
     which = f"shard {shard[0] + 1} of {shard[1]}" if shard else "the whole palace"
     if progress.get("complete"):
-        return f"{which} ({rows}; each drawer every {shard[1]} days)" if shard else None
+        return f"{which} read to its end ({rows})" if shard else None
     if progress.get("stopped"):
         return (
             f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {rows} of {which}: the rest waits for "
@@ -591,28 +587,21 @@ def coverage_text(progress: dict, shard) -> str | None:
     return f"scan interrupted after {rows} of {which}"
 
 
-class Terminated(BaseException):
-    """SIGTERM (the unit timeout). A BaseException, so no ``except Exception`` on the way (a redaction batch, the
-    probe wait) swallows it: it reaches body(), which reports it."""
-
-
-class Cut(BaseException):
-    """A time limit or a further SIGTERM cut the cleanup short: count it as left and write the line."""
-
-
-_TERM = [False]  # a SIGTERM arrived this run
-
-
-def _on_term(signum, frame):
-    # The first SIGTERM: what is left of the run (unwinding, cleanup) gets TERM_GRACE_S, then the line.
-    _TERM[0] = True
-    signal.signal(signal.SIGTERM, _cut)
-    signal.alarm(TERM_GRACE_S)
-    raise Terminated()
-
-
-def _cut(signum, frame):
-    raise Cut()
+def stopped_line(result: str, code: str, status: str) -> str | None:
+    """The line for a run systemd stopped before it could write its own (ExecStopPost, after every run), from the
+    unit's $SERVICE_RESULT, $EXIT_CODE and $EXIT_STATUS; None after a run that ended on its own. Counts and systemd's
+    own words only."""
+    if result == "success":
+        return None
+    safe = "".join(c for c in f"{result} {code} {status}".strip() if c.isalnum() or c in " -_")[:80]
+    return line(
+        NAME,
+        "fail",
+        f"the run was stopped before it wrote its line ({safe or 'no result'}); any probe drawers it left are "
+        "deleted by the next run's cleanup",
+        "owner palace lane: the scan outgrew the unit; lower PALACE_SECRETS_SCAN_BUDGET_S or raise "
+        "PALACE_SECRETS_SHARDS",
+    )
 
 
 def prune_backups(bdir: Path) -> None:
@@ -781,9 +770,6 @@ def body() -> None:
     path = None
     progress: dict = {}
     shard = (today_shard(), SHARDS) if SHARDS > 1 else None
-    _TERM[0] = False
-    old_term = signal.signal(signal.SIGTERM, _on_term)
-    old_alarm = signal.signal(signal.SIGALRM, _cut)
     try:
         passes, placeholder = strong_passes()
         fakes, path, early = probe_start(key, pdir)
@@ -810,37 +796,20 @@ def body() -> None:
         if redact_on and mine:
             redacted, failed = redact_rows(conn, mine, bdir)
         redacted, failed = redacted + e_done, failed + e_bad
-    except (Terminated, Cut):
-        error = "stopped by SIGTERM (the unit timeout?)"
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         error = exc_reason(exc)
     finally:
-        # The cleanup is bounded: CLEANUP_S on the normal path, what is left of TERM_GRACE_S after a SIGTERM, and a
-        # (further) SIGTERM cuts it short. Either way it ends in the line below, written with SIGTERM ignored.
-        signal.signal(signal.SIGTERM, _cut)
-        if not _TERM[0]:
-            signal.alarm(CLEANUP_S)
-        try:
-            if conn is not None:
-                with contextlib.suppress(Exception):  # a broken connection may not close cleanly
-                    conn.close()
-            leftovers = probe_files_cleanup(pdir)  # files first: needs no database
-            if _TERM[0]:
-                leftovers += path is not None  # out of time: the next run's cleanup deletes this run's drawers
-            else:
-                try:  # a fresh connection: the scan's may be the one that broke
-                    with psycopg.connect(
-                        dsn, connect_timeout=20, autocommit=True, options="-c statement_timeout=30000"
-                    ) as fresh:
-                        leftovers += probe_cleanup(fresh, key, pdir, path)
-                except Exception:  # noqa: BLE001 -- cannot look: count it as left
-                    leftovers += 1
-        except Cut:
+        leftovers = probe_files_cleanup(pdir)  # files first: needs no database
+        if conn is not None:
+            with contextlib.suppress(Exception):  # a broken connection may not close cleanly
+                conn.close()
+        try:  # a fresh connection: the scan's may be the one that broke
+            with psycopg.connect(
+                dsn, connect_timeout=20, autocommit=True, options="-c statement_timeout=30000"
+            ) as fresh:
+                leftovers += probe_cleanup(fresh, key, pdir, path)
+        except Exception:  # noqa: BLE001 -- cannot look: count it as left
             leftovers += 1
-        finally:
-            signal.alarm(0)
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            signal.signal(signal.SIGALRM, old_alarm)
     emit(
         NAME,
         assess(
@@ -860,10 +829,15 @@ def body() -> None:
             not progress.get("complete"),
         ),
     )
-    signal.signal(signal.SIGTERM, old_term)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--stopped"]:  # ExecStopPost: systemd's word on how the run ended
+        text = stopped_line(*(os.environ.get(v, "") for v in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS")))
+        if text:
+            emit(NAME, text)
+        return 0
     return run(NAME, body)
 
 
