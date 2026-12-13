@@ -824,7 +824,7 @@ def body() -> None:
             saved = save_resume(
                 sdir,
                 None if progress["complete"] else progress["stopped"],
-                (resume or {}).get("cycle") or dt.date.today().isoformat(),
+                (resume or {}).get("cycle") or dt.datetime.now(dt.timezone.utc).date().isoformat(),
             )
     except Terminated:
         terminated, error = True, "stopped by SIGTERM (the unit timeout?)"

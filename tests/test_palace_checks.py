@@ -1650,12 +1650,13 @@ class PalaceSecretsScanBudget(unittest.TestCase):
         self.assertRegex(unit, r"(?m)^TimeoutStopSec=\d+min$")
 
 
+_PSEC_STOP = ("mempalace_drawers", "d003")
+
+
 class PalaceSecretsBody(unittest.TestCase):
     """body() with every outside call stubbed: what the cursor and the line do on a failed redaction, a SIGTERM in
     the work, and a SIGTERM in the finalization."""
 
-    HIT = ("mempalace_drawers", "d001", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
-    STOP = {"table": "mempalace_drawers", "after": "d003"}
 
     def setUp(self):
         self.state = Path(tempfile.mkdtemp())
@@ -1679,10 +1680,13 @@ class PalaceSecretsBody(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def _scan_stub(self, stopped=STOP, complete=False):
+    def _scan_stub(self, stopped=_PSEC_STOP, complete=False):
+        stop = dict(zip(("table", "after"), stopped)) if stopped else None
+        hit = ("mempalace_drawers", "d001", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
+
         def fake(conn, passes, ph, resume, stop_at, progress):
-            progress.update(rows=4, stopped=stopped, complete=complete)
-            yield self.HIT
+            progress.update(rows=4, stopped=stop, complete=complete)
+            yield hit
 
         return fake
 
