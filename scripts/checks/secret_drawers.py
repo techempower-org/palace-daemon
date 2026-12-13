@@ -147,8 +147,12 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
             # JSON nested too deep to decode: its strings stay escaped ("\uXXXX" can hide a key from
             # the redactor), so scanning the text would claim coverage it does not have.
             return [], False
-        except ValueError:
+        except json.JSONDecodeError:
             return [("other_metadata", meta)], True  # not JSON: the text is the value
+        except ValueError:
+            # valid JSON the decoder refuses (an integer past Python's digit limit, xreview r5):
+            # still escaped, so not scanned as text either
+            return [], False
     out: list[tuple[str, str]] = []
     budget = _META_NODES
     chars = _META_TEXT_TOTAL

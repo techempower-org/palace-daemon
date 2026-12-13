@@ -564,6 +564,19 @@ class PalaceChecks(unittest.TestCase):
         raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", text)], redact, None)[0]
         assert raw == {("w1", "other_metadata.aws"): 1}
 
+    def test_valid_json_the_decoder_refuses_is_unscanned_not_scanned_as_text(self):
+        """xreview r5 of #386: a 5,000-digit integer makes json.loads raise a plain ValueError; the
+        text beside it may hold a \\u-escaped key, so it is unscanned, not passed as text."""
+        redact = self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        escaped = "".join(f"\\u{ord(c):04x}" for c in fake)
+        text = '{"n": ' + "9" * 5000 + ', "x": "' + escaped + '"}'
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", text)], redact, None)[0]
+        assert raw == {("w1", secrets.UNSCANNED): 1}
+        bad = "{not json: " + fake
+        raw = secrets.scan_window([("w2", "2026-11-14T17:00:00Z", "", bad)], redact, None)[0]
+        assert raw == {("w2", "other_metadata.aws"): 1}
+
     def test_json_text_too_deep_to_decode_is_unscanned_not_raised(self):
         """r4: such text stays escaped, so scanning it as text could miss a "\\u"-escaped key."""
         redact = self._production_redact()
