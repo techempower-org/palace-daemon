@@ -1299,6 +1299,42 @@ class PalaceSecrets(unittest.TestCase):
         doc = "drawer_jp_general_0123456789abcdef01234567|topic line\ndrawer_jp_general_89abcdef0123456789abcdef|more"
         self.assertEqual(psec.strong_redact(doc, passes, ph)[0], doc)
 
+    def test_linked_rows_in_other_shards_are_redacted_in_the_same_run(self):
+        # r2 on #388: a closet and its drawers sit in different md5 shards; the redaction of one side's
+        # source_file pulls in every row sharing that raw source_file, so the link stays equal
+        passes, ph = self._passes()
+        aws = psec.make_fakes()["aws"]
+        source = f"/home/x/notes-{aws}.md"
+        closet = ("c1", "w", "pointer line", {"source_file": source, "drawer_count": 2}, "a", "b", "c")
+        drawers = [(f"d{i}", "w", "plain text", {"source_file": source}, "a", "b", "c") for i in range(2)]
+        other = ("d9", "w", "plain text", {"source_file": "/home/x/other.md"}, "a", "b", "c")
+
+        class Conn:
+            def __init__(self):
+                self.queries = []
+
+            def execute(self, sql, params=None):
+                self.queries.append(sql)
+                table = next(t for t in psec.TABLES if f" FROM {t} " in sql)
+                rows = {"mempalace_closets": [closet], "mempalace_drawers": drawers + [other]}.get(table, [])
+                want = set(params[0])
+                return mock.Mock(fetchall=lambda: [r for r in rows if r[3].get("source_file") in want])
+
+        links = set()
+        hit = psec._judge("mempalace_closets", closet, passes, ph, links)  # today's shard held only the closet
+        self.assertEqual(links, {source})
+        extra = psec.linked_rows(Conn(), [hit], links, passes, ph)
+        self.assertEqual(sorted((r[0], r[1]) for r in extra), [("mempalace_drawers", "d0"), ("mempalace_drawers", "d1")])
+        sources = {r[4]["source_file"] for r in [hit] + extra}
+        self.assertEqual(len(sources), 1)  # one placeholder on both sides: the link holds
+        self.assertNotIn(aws, next(iter(sources)))
+
+    def test_no_link_query_when_no_source_file_changed(self):
+        passes, ph = self._passes()
+        conn = mock.Mock()
+        self.assertEqual(psec.linked_rows(conn, [], set(), passes, ph), [])
+        conn.execute.assert_not_called()
+
     def test_a_redacted_key_never_overwrites_another(self):
         passes, ph = self._passes()
         aws = psec.make_fakes()["aws"]
@@ -1580,9 +1616,10 @@ class PalaceSecretsScanShards(unittest.TestCase):
         progress, _ = self._scan(self._conn(n_shared=0, n_private=0, n_closets=6))
         self.assertEqual((progress["rows"], progress["complete"]), (6, True))
 
-    def test_the_small_tables_come_before_the_drawers(self):
-        # a budget stop can only cut the drawers' tail, never starve closets or private drawers
-        self.assertEqual(psec.TABLES[-1], "mempalace_drawers")
+    def test_the_tables_run_smallest_first(self):
+        # closets first, then private drawers, then drawers: a priority for the small tables (a budget stop can
+        # still fall inside one)
+        self.assertEqual(psec.TABLES, ("mempalace_closets", "mempalace_private_drawers", "mempalace_drawers"))
 
     def test_the_shards_of_n_days_cover_every_drawer_once(self):
         for n in (1, 2, 3, 7):
@@ -1609,7 +1646,8 @@ class PalaceSecretsScanShards(unittest.TestCase):
         conn = self._conn(on_page=lambda n, _t: clock.__setitem__(0, n * 10.0))
         with mock.patch.object(psec.time, "monotonic", lambda: clock[0]):
             progress, _ = self._scan(conn, stop_at=15.0)
-        self.assertEqual(progress, {"rows": 6, "stopped": True, "complete": False})  # closets (5+1), then the stop
+        # the budget stops at a page boundary inside the second table: no table is promised completion
+        self.assertEqual(progress, {"rows": 6, "stopped": True, "complete": False})
 
     def test_a_scan_that_raises_midway_is_not_complete(self):
         def boom(n, _t):
@@ -1710,7 +1748,7 @@ class PalaceSecretsBody(unittest.TestCase):
 
     @staticmethod
     def _scan(complete=True, stopped=False):
-        def fake(conn, passes, ph, shard, stop_at, progress):
+        def fake(conn, passes, ph, shard, stop_at, progress, links=None):
             progress.update(rows=4, stopped=stopped, complete=complete)
             yield ("mempalace_drawers", "d001", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
 
@@ -1723,6 +1761,32 @@ class PalaceSecretsBody(unittest.TestCase):
         self.assertIn("read to its end (4 drawers)", self.lines[0])
         self.assertIn("1 redacted", self.lines[0])
         self.assertEqual(self.cleaned, [1])
+
+    def test_linked_rows_join_the_same_redaction(self):
+        source = "/home/x/notes.md"
+
+        def scan_with_link(conn, passes, ph, shard, stop_at, progress, links=None):
+            progress.update(rows=1, stopped=False, complete=True)
+            links.add(source)
+            yield ("mempalace_closets", "c1", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
+
+        partner = ("mempalace_drawers", "d1", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
+        asked, redacted = [], []
+
+        def linked(conn, found, links, passes, ph):
+            asked.append(set(links))
+            return [partner]
+
+        def redact(conn, mine, bdir):
+            redacted.extend((r[0], r[1]) for r in mine)
+            return len(mine), 0
+
+        with mock.patch.object(psec, "scan", scan_with_link), mock.patch.object(
+            psec, "linked_rows", linked
+        ), mock.patch.object(psec, "redact_rows", redact):
+            psec.body()
+        self.assertEqual(asked, [{source}])
+        self.assertEqual(redacted, [("mempalace_closets", "c1"), ("mempalace_drawers", "d1")])
 
     def test_a_run_stopped_by_its_budget_is_a_warn(self):
         with mock.patch.object(psec, "scan", self._scan(complete=False, stopped=True)):
