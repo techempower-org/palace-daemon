@@ -1281,6 +1281,24 @@ class PalaceSecrets(unittest.TestCase):
         self.assertEqual(out["n"], 3)
         self.assertEqual(dict(kinds), {"github": 1, "aws": 1})
 
+    def test_a_closet_and_its_drawer_stay_linked_after_redaction(self):
+        passes, ph = self._passes()
+        aws = psec.make_fakes()["aws"]
+        source = f"/home/x/notes-{aws}.md"  # a secret in the path both rows point at
+        drawer_meta = {"source_file": source, "chunk_index": 0}
+        closet_meta = {"source_file": source, "drawer_count": 3, "filed_at": "2026-12-13T10:00:00",
+                       "normalize_version": 2, "entities": "Ada;Babbage"}
+        d, dk = psec.strong_redact_value(drawer_meta, passes, ph)
+        c, ck = psec.strong_redact_value(closet_meta, passes, ph)
+        self.assertNotIn(aws, json.dumps(c))
+        self.assertEqual(c["source_file"], d["source_file"])  # the boost key still matches the drawer
+        self.assertEqual({k: v for k, v in c.items() if k != "source_file"},
+                         {k: v for k, v in closet_meta.items() if k != "source_file"})
+        self.assertEqual((dict(dk), dict(ck)), ({"aws": 1}, {"aws": 1}))
+        # pointer lines: the drawer ids in a closet document are not touched
+        doc = "drawer_jp_general_0123456789abcdef01234567|topic line\ndrawer_jp_general_89abcdef0123456789abcdef|more"
+        self.assertEqual(psec.strong_redact(doc, passes, ph)[0], doc)
+
     def test_a_redacted_key_never_overwrites_another(self):
         passes, ph = self._passes()
         aws = psec.make_fakes()["aws"]
@@ -1562,6 +1580,10 @@ class PalaceSecretsScanShards(unittest.TestCase):
         progress, _ = self._scan(self._conn(n_shared=0, n_private=0, n_closets=6))
         self.assertEqual((progress["rows"], progress["complete"]), (6, True))
 
+    def test_the_small_tables_come_before_the_drawers(self):
+        # a budget stop can only cut the drawers' tail, never starve closets or private drawers
+        self.assertEqual(psec.TABLES[-1], "mempalace_drawers")
+
     def test_the_shards_of_n_days_cover_every_drawer_once(self):
         for n in (1, 2, 3, 7):
             total = 0
@@ -1587,7 +1609,7 @@ class PalaceSecretsScanShards(unittest.TestCase):
         conn = self._conn(on_page=lambda n, _t: clock.__setitem__(0, n * 10.0))
         with mock.patch.object(psec.time, "monotonic", lambda: clock[0]):
             progress, _ = self._scan(conn, stop_at=15.0)
-        self.assertEqual(progress, {"rows": 10, "stopped": True, "complete": False})
+        self.assertEqual(progress, {"rows": 6, "stopped": True, "complete": False})  # closets (5+1), then the stop
 
     def test_a_scan_that_raises_midway_is_not_complete(self):
         def boom(n, _t):
@@ -1637,6 +1659,13 @@ class PalaceSecretsScanShards(unittest.TestCase):
                             psec.coverage_text({"rows": 1200, "stopped": False, "complete": True}, (0, 2)), False)
         self.assertTrue(whole.startswith("CHECK palace-secrets ok"), whole)
         self.assertIn("shard 1 of 2", whole)
+
+    def test_a_closet_is_never_left_to_the_probe_cleanup(self):
+        # the cleanup deletes shared drawers only, so a closet in the probe wing under the probe dir is redacted
+        pdir, path = Path("/x/palace_probe/probe"), Path("/x/palace_probe/probe/run.jsonl")
+        meta = {"source_file": str(path)}
+        closet = ("mempalace_closets", "c1", psec.PROBE_WING, "", meta, {}, ())
+        self.assertFalse(psec._is_probe_row(closet, pdir, path))
 
     def test_only_rows_the_probe_cleanup_deletes_are_left_unredacted(self):
         pdir, path = Path("/x/palace_probe/probe"), Path("/x/palace_probe/probe/run.jsonl")

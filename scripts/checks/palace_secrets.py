@@ -85,8 +85,12 @@ def scan_budget() -> int:
 
 SCAN_BUDGET_S = scan_budget()
 # Every palace table that stores document text and an embedding. Closets (the search index layer) were left out
-# until 2026-12-13: 1 of 3,246 closet rows held a vault-listed value no check read (Flow 49bccf86).
-TABLES = ("mempalace_drawers", "mempalace_private_drawers", "mempalace_closets")
+# until 2026-12-13: 1 of 3,246 closet rows held a vault-listed value no check read (Flow 49bccf86). Closets are
+# written and queried through the same embedder as drawers (backends/postgres.py _embed, on write and on query),
+# so redact_rows re-embeds them as they were written; they point at drawers by metadata.source_file and drawer ids
+# in their pointer lines, and strong redaction is deterministic per value, so a redacted link stays equal on both
+# sides. Smallest tables first: a run that reaches its budget stops in the drawers, never before closets.
+TABLES = ("mempalace_closets", "mempalace_private_drawers", "mempalace_drawers")
 ROW_MD5 = "md5(coalesce(document, '')), md5(coalesce(metadata::text, '')), md5(coalesce(embedding::text, ''))"
 
 
