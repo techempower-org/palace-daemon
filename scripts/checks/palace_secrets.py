@@ -39,7 +39,6 @@ import json
 import os
 import secrets as _secrets
 import signal
-import stat
 import string
 import sys
 import time
@@ -56,25 +55,37 @@ PROBE_WAIT_S = int(os.environ.get("PALACE_SECRETS_PROBE_WAIT_S", "1200"))
 PROBE_MIN_READS = 2  # probe_wait's stability rule needs two reads; it takes them even when the scan used up PROBE_WAIT_S
 BACKUP_DAYS = 7
 PAGE = 2000
-# The drawer scan stops itself at a page boundary after this long and the next run resumes there (Flow 49bccf86:
-# the full scan outgrew the unit timeout and a killed run wrote no line from 12-11 on). The unit timeout leaves
-# room after it for the entity scan, the redaction and the probe cleanup.
-SCAN_BUDGET_DEFAULT_S, SCAN_BUDGET_MIN_S = 5400, 600
 
 
-def scan_budget(raw: str | None) -> int:
-    """The scan budget in seconds: the default for a missing or unreadable value, never under the minimum (a zero
-    budget would save the same cursor every run and scan nothing)."""
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    """An integer setting: the default when missing or unreadable, clamped to [lo, hi]."""
     try:
-        n = int(raw) if raw is not None else SCAN_BUDGET_DEFAULT_S
+        n = int(os.environ.get(name, default))
     except ValueError:
-        n = SCAN_BUDGET_DEFAULT_S
-    return max(n, SCAN_BUDGET_MIN_S)
+        n = default
+    return min(max(n, lo), hi)
 
 
-SCAN_BUDGET_S = scan_budget(os.environ.get("PALACE_SECRETS_SCAN_BUDGET_S"))
-CURSOR_ID_MAX = 1024  # a drawer id longer than this is not one this check wrote
-CLEANUP_S = 90  # the database probe cleanup after the scan; inside the unit's TimeoutStopSec after a SIGTERM
+# Each run scans one shard of the drawers: those whose md5(id) first byte, mod SHARDS, is the UTC day number mod
+# SHARDS. Membership depends on the id alone, so every drawer is scanned once every SHARDS days, however drawers
+# arrive, with no state kept between runs (Flow 49bccf86: the whole palace in one run outgrew the unit timeout and
+# a killed run wrote no line from 12-11 on). A drawer filed since its shard's last turn is covered meanwhile by the
+# 24 h CHECK palace-secret-drawers.
+SHARDS = _env_int("PALACE_SECRETS_SHARDS", 2, 1, 64)
+# A safety stop, not a schedule: a shard that outgrows it ends at a page boundary as a warn that says so (the rest
+# of that shard waits for its next turn: raise SHARDS). Capped so the unit's TimeoutStartSec keeps 30 min after it.
+SCAN_BUDGET_MAX_S = 5400
+
+
+def scan_budget() -> int:
+    return _env_int("PALACE_SECRETS_SCAN_BUDGET_S", SCAN_BUDGET_MAX_S, 600, SCAN_BUDGET_MAX_S)
+
+
+SCAN_BUDGET_S = scan_budget()
+# After a SIGTERM (the unit timeout), what is left of the run: inside the unit's TimeoutStopSec.
+TERM_GRACE_S = 120
+# The probe cleanup on the normal path.
+CLEANUP_S = 90
 TABLES = ("mempalace_drawers", "mempalace_private_drawers")
 ROW_MD5 = "md5(coalesce(document, '')), md5(coalesce(metadata::text, '')), md5(coalesce(embedding::text, ''))"
 
@@ -238,7 +249,7 @@ def assess(
     partial: bool = False,
 ) -> str:
     """hits: {(wing, kind): n} over drawers; miner: (state, detail); redacted/failed count drawers and entities;
-    coverage: a partial or resumed scan (coverage_text); partial: the scan did not reach the end this run."""
+    coverage: what the scan covered (coverage_text); partial: the scan did not finish its shard this run."""
     mstate, mdetail = miner
     miner_txt = f"miner redaction: {mstate}" + (f" ({mdetail})" if mdetail else "")
     left_txt = f"; {leftovers} probe leftover(s)" if leftovers else ""
@@ -279,7 +290,10 @@ def assess(
         return line(NAME, "warn", fact, nxt)
     if partial:
         return line(
-            NAME, "warn", fact, "owner palace lane: the scan did not reach the end; it resumes on the next run"
+            NAME,
+            "warn",
+            fact,
+            "owner palace lane: the scan did not finish its shard; raise PALACE_SECRETS_SHARDS if it repeats",
         )
     if mstate != "ok" or leftovers or QUEUE_UNAVAILABLE in (mdetail or ""):
         return line(
@@ -506,38 +520,35 @@ def probe_cleanup(conn, key, pdir: Path, path: Path | None = None) -> int:
 # ---- scan and redact ----
 
 
-def scan(conn, passes, placeholder, resume=None, stop_at=None, progress=None, bounds=None):
+def today_shard(n: int = SHARDS) -> int:
+    return dt.datetime.now(dt.timezone.utc).date().toordinal() % n
+
+
+def scan(conn, passes, placeholder, shard=None, stop_at=None, progress=None):
     """Yield (table, id, wing, new_doc, new_meta, kinds, md5s) for every drawer a strong pass would change.
 
-    ``resume`` ({"table", "after", ...}, where a run stopped) skips the tables before it and starts that one after
-    the id. ``stop_at`` (a ``time.monotonic()`` value) stops the scan at the first page boundary past it.
-    ``progress`` (a dict) gets "rows" (drawers read), "stopped" (the resume point when the budget ran out) and
-    "complete" (True only when the last table was read to its end). ``bounds`` ({table: the highest id when the
-    cycle began, or None for a table that was empty then}) ends each table there, so a cycle is finite however fast
-    drawers arrive: one filed later waits for the next cycle (and the 24 h CHECK palace-secret-drawers sees it)."""
+    ``shard`` ((k, n)) reads only the drawers whose md5(id) first byte is k mod n; None reads all. ``stop_at`` (a
+    ``time.monotonic()`` value) stops at the first page boundary past it. ``progress`` (a dict) gets "rows"
+    (drawers read), "stopped" (True when the budget ran out) and "complete" (True only when every table was read
+    to its end)."""
     progress = {} if progress is None else progress
-    progress["rows"], progress["stopped"], progress["complete"] = 0, None, False
-    start = resume["table"] if resume else None
-    tables = TABLES[TABLES.index(start):] if start in TABLES else TABLES
-    for table in tables:
-        last = resume["after"] if resume and table == start else ""
-        bounded = bounds is not None and table in bounds
-        if bounded and bounds[table] is None:
-            continue  # empty when the cycle began
+    progress.update(rows=0, stopped=False, complete=False)
+    for table in TABLES:
+        last = ""
         while True:  # keyset pages by primary key: short statements, no transaction held for the whole scan
             if stop_at is not None and time.monotonic() >= stop_at:
-                progress["stopped"] = {"table": table, "after": last}
+                progress["stopped"] = True
                 return
-            if bounded:
-                rows = conn.execute(
-                    f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s AND id <= %s "
-                    "ORDER BY id LIMIT %s",
-                    (last, bounds[table], PAGE),
-                ).fetchall()
-            else:
+            if shard is None:
                 rows = conn.execute(
                     f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s ORDER BY id LIMIT %s",
                     (last, PAGE),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s "
+                    "AND mod(get_byte(decode(md5(id), 'hex'), 0), %s) = %s ORDER BY id LIMIT %s",
+                    (last, shard[1], shard[0], PAGE),
                 ).fetchall()
             if not rows:
                 break
@@ -552,99 +563,32 @@ def scan(conn, passes, placeholder, resume=None, stop_at=None, progress=None, bo
     progress["complete"] = True
 
 
-def _is_probe_row(row, pdir: Path) -> bool:
-    """A scan row (table, id, wing, doc, meta, kinds, md5) whose drawer a probe transcript filed."""
+def _is_probe_row(row, pdir: Path, path: Path | None = None) -> bool:
+    """A scan row (table, id, wing, doc, meta, kinds, md5) the probe cleanup deletes, so it is left to that and not
+    redacted: exactly probe_cleanup's predicate (in PROBE_WING under pdir, or this run's own transcript). Any other
+    row, a private one or one outside the wing that an earlier run left, is redacted like any other."""
     # only the shared table: the probe cleanup deletes there, so a private row is redacted like any other
     if row[0] != "mempalace_drawers":
         return False
     meta = row[4] if isinstance(row[4], dict) else {}
-    return str(meta.get("source_file", "")).startswith(str(pdir) + "/")
+    source = str(meta.get("source_file", ""))
+    return (row[2] == PROBE_WING and source.startswith(str(pdir) + "/")) or (
+        path is not None and source == str(path)
+    )
 
 
-def _id_or_none(v) -> bool:
-    return v is None or (isinstance(v, str) and len(v) <= CURSOR_ID_MAX)
-
-
-def high_water(conn) -> dict:
-    """{table: its highest drawer id now, or None when it is empty}: the end of a new cycle."""
-    return {t: conn.execute(f"SELECT max(id) FROM {t}").fetchone()[0] for t in TABLES}
-
-
-def load_resume(sdir: Path, redact_on: bool) -> dict | None:
-    """Where the last run's scan stopped, or None (start a new cycle): no file, one this run cannot use, or one
-    saved in the other mode (a report-only cycle's hits were not redacted, so turning redaction on starts over).
-    Opened without following a link and without blocking, and read only when it is a regular file; the state dir
-    is 0700, so this guards mistakes, not an owner of that dir."""
-    try:
-        fd = os.open(sdir / "cursor.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        c = json.loads(os.read(fd, 8 * CURSOR_ID_MAX + 1024))
-    except (OSError, ValueError):
-        return None
-    finally:
-        os.close(fd)
-    if not (
-        isinstance(c, dict)
-        and c.get("table") in TABLES
-        and isinstance(c.get("after"), str)
-        and len(c["after"]) <= CURSOR_ID_MAX  # "" is the start of that table
-        and c.get("redact") is redact_on
-        and isinstance(c.get("hw"), dict)
-        and set(c["hw"]) == set(TABLES)
-        and all(_id_or_none(v) for v in c["hw"].values())
-    ):
-        return None
-    cycle = c.get("cycle")
-    if not (isinstance(cycle, str) and len(cycle) == 10 and cycle[4] == "-" and cycle[7] == "-"):
-        cycle = None
-    return {"table": c["table"], "after": c["after"], "cycle": cycle, "hw": c["hw"], "redact": redact_on}
-
-
-def save_resume(sdir: Path, stopped: dict | None, cycle: dict | None = None) -> bool:
-    """Keep the scan's stop for the next run, with its cycle (the date it began, the high-water marks, the mode),
-    or drop it when the scan reached the end. Written to a fresh, exclusively created temp file (no link
-    followed), then renamed. True when the state is on disk."""
-    f = sdir / "cursor.json"
-    try:
-        if stopped is None:
-            f.unlink(missing_ok=True)
-            return True
-        tmp = sdir / f".cursor-{_secrets.token_hex(8)}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as out:
-                json.dump(dict(cycle or {}, table=stopped["table"], after=stopped["after"]), out)
-            os.replace(tmp, f)
-        finally:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-        return True
-    except OSError:
-        return False
-
-
-def coverage_text(progress: dict, resume: dict | None, saved: bool) -> str | None:
-    """How much of the palace this run's scan covered, in counts and a date only; None for a whole scan in one run.
-    ``saved``: whether this run's stop (or the end of a cycle) reached the cursor file."""
+def coverage_text(progress: dict, shard) -> str | None:
+    """What this run's scan covered, in counts only; None for the whole palace read in one run."""
     rows = f"{progress.get('rows', 0):,} drawers"
-    cycle = (resume or {}).get("cycle")
-    since = f" (cycle started {cycle})" if cycle else ""
+    which = f"shard {shard[0] + 1} of {shard[1]}" if shard else "the whole palace"
     if progress.get("complete"):
-        if not resume:
-            return None
-        return f"a resumed scan reached the end after {rows} this run{since}" + (
-            "" if saved else "; the end was not saved: the next run resumes from the last saved point"
-        )
+        return f"{which} ({rows}; each drawer every {shard[1]} days)" if shard else None
     if progress.get("stopped"):
-        head = f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {rows}{since}"
-        if saved:
-            return head + "; the next run resumes there"
-        return head + "; this stop was not saved: the next run repeats from the last saved point"
-    return f"scan interrupted after {rows}{since}; the next run resumes from the last saved point"
+        return (
+            f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {rows} of {which}: the rest waits for "
+            "its next turn"
+        )
+    return f"scan interrupted after {rows} of {which}"
 
 
 class Terminated(BaseException):
@@ -652,26 +596,23 @@ class Terminated(BaseException):
     probe wait) swallows it: it reaches body(), which reports it."""
 
 
-def _on_term(signum, frame):
-    # Once: the finalization that follows records a later SIGTERM instead (_term_seen); SIGKILL still ends it.
-    signal.signal(signal.SIGTERM, _term_seen)
-    _TERM[0] = True
-    raise Terminated()
+class Cut(BaseException):
+    """A time limit or a further SIGTERM cut the cleanup short: count it as left and write the line."""
 
 
 _TERM = [False]  # a SIGTERM arrived this run
 
 
-def _term_seen(signum, frame):
+def _on_term(signum, frame):
+    # The first SIGTERM: what is left of the run (unwinding, cleanup) gets TERM_GRACE_S, then the line.
     _TERM[0] = True
+    signal.signal(signal.SIGTERM, _cut)
+    signal.alarm(TERM_GRACE_S)
+    raise Terminated()
 
 
-class CleanupTimeout(BaseException):
-    """The database probe cleanup ran past CLEANUP_S."""
-
-
-def _cleanup_alarm(signum, frame):
-    raise CleanupTimeout()
+def _cut(signum, frame):
+    raise Cut()
 
 
 def prune_backups(bdir: Path) -> None:
@@ -829,7 +770,7 @@ def body() -> None:
         )
         return
     redact_on = os.environ.get("PALACE_SECRETS_REDACT") == "1"
-    pdir, bdir, sdir = state_dir("probe"), state_dir("backup"), state_dir("scan")
+    pdir, bdir = state_dir("probe"), state_dir("backup")
     prune_backups(bdir)
     hits = collections.Counter()
     redacted = failed = scanned = ents = ent_hits = leftovers = 0
@@ -838,10 +779,11 @@ def body() -> None:
     verdict = ("not measured", "the check stopped first")
     conn = None
     path = None
-    resume = progress = None
-    saved = terminated = False
+    progress: dict = {}
+    shard = (today_shard(), SHARDS) if SHARDS > 1 else None
     _TERM[0] = False
-    signal.signal(signal.SIGTERM, _on_term)
+    old_term = signal.signal(signal.SIGTERM, _on_term)
+    old_alarm = signal.signal(signal.SIGALRM, _cut)
     try:
         passes, placeholder = strong_passes()
         fakes, path, early = probe_start(key, pdir)
@@ -850,15 +792,7 @@ def body() -> None:
         conn.execute(
             "SET statement_timeout = '120s'"
         )  # per statement; the scan is many short pages
-        resume, progress = load_resume(sdir, redact_on), {}
-        cycle = {
-            "cycle": (resume or {}).get("cycle") or dt.datetime.now(dt.timezone.utc).date().isoformat(),
-            "hw": resume["hw"] if resume else high_water(conn),
-            "redact": redact_on,
-        }
-        found = list(
-            scan(conn, passes, placeholder, resume, time.monotonic() + SCAN_BUDGET_S, progress, cycle["hw"])
-        )
+        found = list(scan(conn, passes, placeholder, shard, time.monotonic() + SCAN_BUDGET_S, progress))
         scanned = progress["rows"]
         for _t, _d, wing, _nd, _nm, kinds, _m in found:
             for kind, k in kinds.items():
@@ -872,47 +806,41 @@ def body() -> None:
             conn, passes, placeholder, redact_on, bdir
         )
         # probe rows are deleted in the cleanup below, never redacted
-        mine = [r for r in found if not _is_probe_row(r, pdir)]
+        mine = [r for r in found if not _is_probe_row(r, pdir, path)]
         if redact_on and mine:
             redacted, failed = redact_rows(conn, mine, bdir)
-        drawers_failed = failed
         redacted, failed = redacted + e_done, failed + e_bad
-        # Only now, and only when every drawer hit was redacted: a run that stops before this point, or leaves a
-        # drawer hit in place, keeps the last saved point, so the next run scans that part again and finds it again.
-        if not drawers_failed:
-            saved = save_resume(sdir, None if progress["complete"] else progress["stopped"], cycle)
-    except Terminated:
-        terminated, error = True, "stopped by SIGTERM (the unit timeout?)"
+    except (Terminated, Cut):
+        error = "stopped by SIGTERM (the unit timeout?)"
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         error = exc_reason(exc)
     finally:
-        # Finalization raises on nothing: a SIGTERM from here on is only recorded, so the cleanup below and the
-        # line after it are written (systemd's SIGKILL, TimeoutStopSec after it, still ends the run).
-        signal.signal(signal.SIGTERM, _term_seen)
-        leftovers = probe_files_cleanup(pdir)  # files first: needs no database
-        if conn is not None:
-            with contextlib.suppress(
-                Exception
-            ):  # a broken connection may not close cleanly
-                conn.close()
-        if terminated or _TERM[0]:
-            # Out of time: leave the probe's drawers (if any) to the next run's cleanup, which deletes a past run's
-            # leftovers in the probe wing; count them as left.
-            leftovers += path is not None
-        else:
-            # Bounded (CLEANUP_S in all, each statement 30 s), so a SIGTERM during it still leaves time for the line.
-            old_alarm = signal.signal(signal.SIGALRM, _cleanup_alarm)
+        # The cleanup is bounded: CLEANUP_S on the normal path, what is left of TERM_GRACE_S after a SIGTERM, and a
+        # (further) SIGTERM cuts it short. Either way it ends in the line below, written with SIGTERM ignored.
+        signal.signal(signal.SIGTERM, _cut)
+        if not _TERM[0]:
             signal.alarm(CLEANUP_S)
-            try:  # a fresh connection: the scan's may be the one that broke
-                with psycopg.connect(
-                    dsn, connect_timeout=20, autocommit=True, options="-c statement_timeout=30000"
-                ) as fresh:
-                    leftovers += probe_cleanup(fresh, key, pdir, path)
-            except (Exception, CleanupTimeout):  # noqa: BLE001 -- cannot finish: count it as left
-                leftovers += 1
-            finally:
-                signal.alarm(0)
-                signal.signal(signal.SIGALRM, old_alarm)
+        try:
+            if conn is not None:
+                with contextlib.suppress(Exception):  # a broken connection may not close cleanly
+                    conn.close()
+            leftovers = probe_files_cleanup(pdir)  # files first: needs no database
+            if _TERM[0]:
+                leftovers += path is not None  # out of time: the next run's cleanup deletes this run's drawers
+            else:
+                try:  # a fresh connection: the scan's may be the one that broke
+                    with psycopg.connect(
+                        dsn, connect_timeout=20, autocommit=True, options="-c statement_timeout=30000"
+                    ) as fresh:
+                        leftovers += probe_cleanup(fresh, key, pdir, path)
+                except Exception:  # noqa: BLE001 -- cannot look: count it as left
+                    leftovers += 1
+        except Cut:
+            leftovers += 1
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGALRM, old_alarm)
     emit(
         NAME,
         assess(
@@ -928,10 +856,11 @@ def body() -> None:
             leftovers,
             passes,
             placeholder,
-            coverage_text(progress or {}, resume, saved),
-            not (progress and progress.get("complete")),
+            coverage_text(progress, shard),
+            not progress.get("complete"),
         ),
     )
+    signal.signal(signal.SIGTERM, old_term)
 
 
 def main() -> int:
