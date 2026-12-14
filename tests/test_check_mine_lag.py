@@ -24,7 +24,9 @@ ml = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ml)
 
 SHAPE = r"^CHECK palace-mine-lag (ok|warn|fail) · .+ · .+$"
-NOW = dt.datetime(2026, 12, 14, 13, 0)
+UTC = dt.timezone.utc
+NOW = dt.datetime(2026, 12, 14, 21, 0, tzinfo=UTC)
+HOME = str(Path.home()).replace("/", "-")
 
 
 def _write(path: Path, first_ts: str | None = "2026-12-14T08:00:00Z", size: int = 200, age_h: float = 1.0):
@@ -39,12 +41,31 @@ def _write(path: Path, first_ts: str | None = "2026-12-14T08:00:00Z", size: int 
     return str(path)
 
 
+@contextlib.contextmanager
+def _tz(name):
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = name
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+
+
 class Recent(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
 
     def tearDown(self):
+        os.chmod(self.root, 0o700)
+        for d in self.root.iterdir():
+            if d.is_dir() and not d.is_symlink():
+                os.chmod(d, 0o700)
         self.tmp.cleanup()
 
     def test_only_session_files_one_level_deep_in_the_window(self):
@@ -56,14 +77,27 @@ class Recent(unittest.TestCase):
         (self.root / "-p-b").mkdir()
         os.symlink(keep, self.root / "-p-b" / "link.jsonl")  # a symlink is not followed
         os.symlink(self.root / "-p-a", self.root / "-p-linkdir")  # nor a symlinked project dir
-        got = ml.recent_transcripts(self.root, time.time(), 24)
+        got, unreadable = ml.recent_transcripts(self.root, time.time(), 24)
         self.assertEqual(set(got), {keep})
         self.assertEqual(got[keep], os.path.getsize(keep))
+        self.assertEqual(unreadable, 0)
 
-    def test_window_is_honoured(self):
+    def test_window_is_honoured_and_inclusive(self):
         p = _write(self.root / "-p-a" / "s.jsonl", age_h=30)
-        self.assertEqual(ml.recent_transcripts(self.root, time.time(), 24), {})
-        self.assertEqual(set(ml.recent_transcripts(self.root, time.time(), 48)), {p})
+        now = time.time()
+        self.assertEqual(ml.recent_transcripts(self.root, now, 24)[0], {})
+        self.assertEqual(set(ml.recent_transcripts(self.root, now, 48)[0]), {p})
+        exact = os.stat(p).st_mtime + 24 * 3600
+        self.assertEqual(set(ml.recent_transcripts(self.root, exact, 24)[0]), {p})
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any directory")
+    def test_an_unreadable_project_is_counted_not_dropped(self):
+        _write(self.root / "-p-ok" / "s.jsonl")
+        _write(self.root / "-p-locked" / "s.jsonl")
+        os.chmod(self.root / "-p-locked", 0)
+        got, unreadable = ml.recent_transcripts(self.root, time.time(), 24)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(unreadable, 1)
 
     def test_missing_root_raises_never_zero(self):
         with self.assertRaises(OSError):
@@ -71,58 +105,97 @@ class Recent(unittest.TestCase):
 
     def test_first_timestamp_skips_lines_without_one_and_parses_offsets(self):
         p = _write(self.root / "-p" / "s.jsonl", first_ts="2026-12-14T08:00:00Z")
-        want = dt.datetime(2026, 12, 14, 8, 0, tzinfo=dt.timezone.utc).astimezone().replace(tzinfo=None)
-        self.assertEqual(ml.first_timestamp(p), want)
+        self.assertEqual(ml.first_timestamp(p), dt.datetime(2026, 12, 14, 8, tzinfo=UTC))
         q = _write(self.root / "-p" / "none.jsonl", first_ts=None)
         self.assertIsNone(ml.first_timestamp(q))
         self.assertIsNone(ml.first_timestamp(str(self.root / "-p" / "absent.jsonl")))
 
+    def test_first_timestamp_does_not_follow_a_symlink(self):
+        real = _write(self.root / "-p" / "real.jsonl")
+        os.symlink(real, self.root / "-p" / "swapped.jsonl")
+        self.assertIsNone(ml.first_timestamp(str(self.root / "-p" / "swapped.jsonl")))
 
-class Parse(unittest.TestCase):
-    def test_naive_is_local_and_aware_is_converted(self):
-        self.assertEqual(ml.local_naive("2026-12-14T08:00:00.123456"), dt.datetime(2026, 12, 14, 8, 0, 0, 123456))
-        aware = ml.local_naive("2026-12-14T16:00:00+00:00")
-        self.assertEqual(aware, dt.datetime(2026, 12, 14, 16, tzinfo=dt.timezone.utc).astimezone().replace(tzinfo=None))
-        self.assertIsNone(ml.local_naive("not a time"))
+
+class Times(unittest.TestCase):
+    def test_offsets_compare_as_instants(self):
+        # text order says the first is later; as instants it is 13 h earlier (xreview r1, finding 1)
+        a = ml.instant("2026-12-13T12:00:00+14:00")
+        b = ml.instant("2026-12-12T23:00:00-12:00")
+        self.assertGreater("2026-12-13T12:00:00+14:00", "2026-12-12T23:00:00-12:00")
+        self.assertLess(a, b)
+        self.assertEqual(b - a, dt.timedelta(hours=13))
+
+    def test_naive_is_local_time_and_dst_does_not_skew_elapsed(self):
+        with _tz("America/Los_Angeles"):
+            before = ml.instant("2026-03-08T01:30:00")  # PST, the night clocks spring forward at 02:00
+            after = ml.instant("2026-03-08T03:30:00")  # PDT
+            self.assertEqual(after - before, dt.timedelta(hours=1))  # one real hour, not two
+            self.assertEqual(before.utcoffset(), dt.timedelta(hours=-8))
+
+    def test_unparseable_is_none(self):
+        self.assertIsNone(ml.instant("not a time"))
+        self.assertIsNone(ml.instant(None))
+
+    def test_strict_shapes(self):
+        naive, aware = re.compile(ml.NAIVE_RX), re.compile(ml.AWARE_RX)
+        for ok in ("2026-12-14T08:00:00", "2026-12-14T08:00:00.123456"):
+            self.assertTrue(naive.match(ok), ok)
+            self.assertFalse(aware.match(ok), ok)
+        for ok in ("2026-12-14T08:00:00Z", "2026-12-14T08:00:00.5+00:00", "2026-12-14T08:00:00-0800"):
+            self.assertTrue(aware.match(ok), ok)
+            self.assertFalse(naive.match(ok), ok)
+        for bad in ("9999-zz", "2026-12-14 08:00:00", "2026-12-14T08:00", "2026-12-14T08:00:00junk", ""):
+            self.assertFalse(naive.match(bad) or aware.match(bad), bad)
+
+    def test_sql_maximises_offset_values_as_instants(self):
+        self.assertIn("max((metadata->>'filed_at')::timestamptz) FILTER (WHERE metadata->>'filed_at' ~ %(aware)s)",
+                      ml.SQL)
+        self.assertIn("max(metadata->>'filed_at') FILTER (WHERE metadata->>'filed_at' ~ %(naive)s)", ml.SQL)
 
     def test_newest_takes_the_later_of_the_two_forms(self):
-        later_aware = (NOW + dt.timedelta(hours=1)).astimezone(dt.timezone.utc).isoformat()
-
         class Conn:
             def execute(self, sql, params):
                 self.params = params
                 return types.SimpleNamespace(fetchall=lambda: [
-                    ("/a.jsonl", "2026-12-14T12:00:00", later_aware),
+                    ("/a.jsonl", "2026-12-14T12:00:00", NOW + dt.timedelta(hours=1)),
                     ("/b.jsonl", "2026-12-10T12:00:00", None),
                     ("/c.jsonl", None, None),
                 ])
 
         conn = Conn()
-        got = ml.newest_drawers(conn, ["/a.jsonl", "/b.jsonl", "/c.jsonl"])
+        with _tz("UTC"):
+            got = ml.newest_drawers(conn, ["/a.jsonl", "/b.jsonl", "/c.jsonl"])
+            self.assertEqual(got["/b.jsonl"], dt.datetime(2026, 12, 10, 12, tzinfo=UTC))
         self.assertEqual(got["/a.jsonl"], NOW + dt.timedelta(hours=1))
-        self.assertEqual(got["/b.jsonl"], dt.datetime(2026, 12, 10, 12))
         self.assertNotIn("/c.jsonl", got)
-        self.assertEqual(conn.params["paths"], ["/a.jsonl", "/b.jsonl", "/c.jsonl"])
+        self.assertEqual(conn.params["naive"], ml.NAIVE_RX)
+        self.assertEqual(conn.params["aware"], ml.AWARE_RX)
 
 
 class Assess(unittest.TestCase):
-    P = "/h/.claude/projects/-home-jp-Projects-raven/135bb02c-98cb-45a2-87e8-77ef384bc01e.jsonl"
-    Q = "/h/.claude/projects/-home-jp-Projects-dreamteam/88cd5146-535b.jsonl"
-    N = "/h/.claude/projects/-home-jp/new-session.jsonl"
+    P = f"/r/{HOME}-Projects-raven/135bb02c-98cb-45a2-87e8-77ef384bc01e.jsonl"
+    Q = f"/r/{HOME}-Projects-dreamteam/88cd5146-535b.jsonl"
+    N = f"/r/{HOME}/new-session.jsonl"
 
-    def a(self, recent, newest, first=None):
-        return ml.assess(recent, newest, first or {}, NOW, 24, 2)
+    def a(self, recent, newest, first=None, unreadable=0):
+        return ml.assess(recent, newest, first or {}, NOW, 24, 2, unreadable)
 
-    def test_a_stale_transcript_is_named_with_age_and_size(self):
+    def test_a_stale_transcript_is_named_by_project_with_age_and_size(self):
         state, fact = self.a({self.P: 266 * 2**20, self.Q: 10}, {self.P: NOW - dt.timedelta(days=16.1),
                                                                    self.Q: NOW - dt.timedelta(hours=3)})
         self.assertEqual(state, "warn")
-        self.assertIn("1 lagging over 2 d: -home-jp-Projects-raven/135bb02c (16.1 d, 266 MiB)", fact)
+        self.assertIn("1 lagging over 2 d: raven/135bb02c (16.1 d, 266 MiB)", fact)
         self.assertIn("1 mined within 2 d", fact)
+        self.assertNotIn(HOME, fact)
 
-    def test_boundary_is_strictly_over_lag_days(self):
-        self.assertEqual(self.a({self.P: 1}, {self.P: NOW - dt.timedelta(days=2)})[0], "ok")
-        self.assertEqual(self.a({self.P: 1}, {self.P: NOW - dt.timedelta(days=2, seconds=1)})[0], "warn")
+    def test_boundary_is_strictly_over_lag_days_for_drawers_and_first_messages(self):
+        two = dt.timedelta(days=2)
+        self.assertEqual(self.a({self.P: 1}, {self.P: NOW - two})[0], "ok")
+        self.assertEqual(self.a({self.P: 1}, {self.P: NOW - two - dt.timedelta(seconds=1)})[0], "warn")
+        fresh = {self.Q: NOW}
+        self.assertEqual(self.a({self.N: 1, self.Q: 1}, fresh, {self.N: NOW - two})[0], "ok")
+        self.assertEqual(self.a({self.N: 1, self.Q: 1}, fresh, {self.N: NOW - two - dt.timedelta(seconds=1)})[0],
+                         "warn")
 
     def test_never_mined_lags_only_once_its_session_is_older_than_lag_days(self):
         recent = {self.N: 500, self.Q: 10}
@@ -132,12 +205,24 @@ class Assess(unittest.TestCase):
         self.assertIn("1 new and not mined yet", young[1])
         old = self.a(recent, fresh, {self.N: NOW - dt.timedelta(days=3)})
         self.assertEqual(old[0], "warn")
-        self.assertIn("-home-jp/new-sess (no drawer, started 3.0 d ago", old[1])
+        self.assertIn("home/new-sess (no drawer, started 3.0 d ago", old[1])
 
-    def test_no_drawer_and_no_timestamp_is_unknown_not_lagging(self):
+    def test_no_drawer_and_no_timestamp_is_incomplete_never_ok(self):
         state, fact = self.a({self.N: 500, self.Q: 10}, {self.Q: NOW}, {self.N: None})
-        self.assertEqual(state, "ok")
-        self.assertIn("1 with no drawer and no timestamp", fact)
+        self.assertEqual(state, "warn")
+        self.assertIn("incomplete: 1 with no drawer and no timestamp", fact)
+
+    def test_unreadable_inputs_are_incomplete_never_ok(self):
+        state, fact = self.a({self.Q: 10}, {self.Q: NOW}, unreadable=2)
+        self.assertEqual(state, "warn")
+        self.assertIn("incomplete: 2 project dirs or transcripts unreadable", fact)
+        self.assertEqual(self.a({}, {}, unreadable=1)[0], "warn")
+
+    def test_a_future_timestamp_is_incomplete_not_fresh(self):
+        state, fact = self.a({self.P: 1, self.Q: 1}, {self.P: NOW + dt.timedelta(hours=3), self.Q: NOW})
+        self.assertEqual(state, "warn")
+        self.assertIn("1 with a timestamp in the future", fact)
+        self.assertEqual(self.a({self.P: 1}, {self.P: NOW + dt.timedelta(minutes=5)})[0], "ok")  # within skew
 
     def test_nothing_written_is_blind(self):
         self.assertEqual(self.a({}, {}), ("warn", "0 session transcripts written in the last 24 h (blind?)"))
@@ -167,7 +252,7 @@ class Assess(unittest.TestCase):
 class Body(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name) / "projects"
+        self.root = Path(self.tmp.name) / "projects-secret-token-xyz"
         self.out = Path(self.tmp.name) / "checks"
         self.env_file = Path(self.tmp.name) / "env"
         self.env_file.write_text("MEMPALACE_POSTGRES_DSN=postgresql://fake@127.0.0.1:1/none\n")
@@ -211,16 +296,17 @@ class Body(unittest.TestCase):
         text = buf.getvalue().strip()
         self.assertRegex(text, SHAPE)
         self.assertEqual((self.out / "palace-mine-lag.line").read_text().strip(), text)
+        self.assertNotIn("secret-token", text)
         return text, captured
 
     def test_end_to_end_warn_names_the_stale_transcript(self):
-        stale = _write(self.root / "-home-jp-Projects-raven" / "135bb02c-aaaa.jsonl")
-        fresh = _write(self.root / "-home-jp-Projects-dreamteam" / "88cd5146-bbbb.jsonl")
+        stale = _write(self.root / f"{HOME}-Projects-raven" / "135bb02c-aaaa.jsonl")
+        fresh = _write(self.root / f"{HOME}-Projects-dreamteam" / "88cd5146-bbbb.jsonl")
         old = (dt.datetime.now() - dt.timedelta(days=16)).isoformat()
-        new = (dt.datetime.now() - dt.timedelta(hours=1)).isoformat()
-        text, cap = self._run(rows=[(stale, old, None), (fresh, new, None)])
+        new = dt.datetime.now(UTC) - dt.timedelta(hours=1)
+        text, cap = self._run(rows=[(stale, old, None), (fresh, None, new)])
         self.assertIn("CHECK palace-mine-lag warn", text)
-        self.assertIn("-home-jp-Projects-raven/135bb02c (16.0 d", text)
+        self.assertIn("raven/135bb02c (16.0 d", text)
         self.assertEqual(set(cap["paths"]), {stale, fresh})
 
     def test_end_to_end_ok(self):
@@ -234,9 +320,9 @@ class Body(unittest.TestCase):
         self.assertIn("CHECK palace-mine-lag fail · the palace database could not be read (ConnectionError)", text)
         self.assertNotIn("refused", text)
 
-    def test_unlistable_root_is_a_fail_line(self):
+    def test_unlistable_root_is_a_fail_line_without_the_path(self):
         text, _ = self._run()  # root never created
-        self.assertIn("fail · the transcript root", text)
+        self.assertIn("fail · the transcript root could not be listed (FileNotFoundError)", text)
 
     def test_missing_dsn_is_a_fail_line(self):
         self.env_file.write_text("OTHER=1\n")
