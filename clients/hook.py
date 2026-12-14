@@ -15,7 +15,7 @@ Usage:
     python3 hook.py --hook session-start --harness codex
 
 Settings: ~/.mempalace/hook_settings.json
-    daemon_url        (default: http://localhost:8085)
+    daemon_url        (default: $PALACE_DAEMON_URL, else http://localhost:8085)
     silent_save       (default: true)  — pass through after diary save; false = block for manual save
     desktop_toast     (default: false) — fire notify-send on save triggers
     force_on_stop     (default: true)  — save at session end even with few exchanges (≥FORCE_MIN_INTERVAL s between saves)
@@ -259,6 +259,23 @@ def _load_hook_settings() -> dict:
         return json.loads(HOOK_SETTINGS_PATH.read_text())
     except Exception:
         return {}
+
+
+DEFAULT_DAEMON_URL = "http://localhost:8085"
+
+
+def _daemon_url(settings: dict) -> str:
+    """The daemon URL: hook_settings.json's daemon_url, else PALACE_DAEMON_URL, else localhost.
+
+    The env fallback exists because Claude Code's settings.json sets PALACE_DAEMON_URL on every host, while
+    hook_settings.json is per host and was never written on the lane hosts (serialhub, gpu0, gpu1): every save
+    there went to localhost, was refused, and sat in the replay journal from 2026-11-17 to 12-14 (Flow 8db8cf5c).
+    """
+    url = settings.get("daemon_url") if isinstance(settings, dict) else None
+    if isinstance(url, str) and url.strip():
+        return url.strip().rstrip("/")
+    env = os.environ.get("PALACE_DAEMON_URL", "").strip().rstrip("/")
+    return env or DEFAULT_DAEMON_URL
 
 
 def _load_auto_wake() -> dict:
@@ -1851,7 +1868,7 @@ def _handle_compact_resume(data: dict, parsed: dict, harness: str) -> None:
     minimal nudge whenever the daemon is unreachable or returns nothing.
     """
     settings = _load_hook_settings()
-    daemon_url = settings.get("daemon_url", "http://localhost:8085")
+    daemon_url = _daemon_url(settings)
     session_id = parsed["session_id"]
     wing = _project_wing(data, parsed["transcript_path"])
 
@@ -1933,7 +1950,7 @@ def hook_session_start(data: dict, harness: str):
     # Read is non-fatal: if the daemon is unreachable, fail silent rather
     # than block session startup with a transient error.
     settings = _load_hook_settings()
-    daemon_url = settings.get("daemon_url", "http://localhost:8085")
+    daemon_url = _daemon_url(settings)
     wing = _project_wing(data, transcript_path)
 
     # Best-effort: replay any transcript ingests that were journaled while
@@ -2069,7 +2086,7 @@ def hook_stop(data: dict, harness: str):
         pass
     _write_last_save_ts(session_id)
 
-    daemon_url = settings.get("daemon_url", "http://localhost:8085")
+    daemon_url = _daemon_url(settings)
     silent = settings.get("silent_save", True)
     toast = settings.get("desktop_toast", False)
 
@@ -2191,7 +2208,7 @@ def hook_precompact(data: dict, harness: str):
     _log(f"PRE-COMPACT triggered for session {session_id}")
 
     settings = _load_hook_settings()
-    daemon_url = settings.get("daemon_url", "http://localhost:8085")
+    daemon_url = _daemon_url(settings)
     toast = settings.get("desktop_toast", False)
 
     # Phase 1D refactor: precompact is also miner-only now. The transcript
@@ -2284,7 +2301,7 @@ def hook_postcompact(data: dict, harness: str):
     )
 
     settings = _load_hook_settings()
-    daemon_url = settings.get("daemon_url", "http://localhost:8085")
+    daemon_url = _daemon_url(settings)
     toast = settings.get("desktop_toast", False)
     wing = _project_wing(data, transcript_path)
 
