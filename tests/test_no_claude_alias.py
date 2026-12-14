@@ -10,9 +10,9 @@ What it scans: every regular file in the repository, whatever its name or suffix
 extensionless scripts are in), except these, each named with its reason:
   - root `tests/` (fixtures name models on purpose);
   - root `docs/`: prose and captured eval data. `test_excluded_dirs_hold_no_code` holds that every file there is
-    `.md` or `.json`, not executable and without a shebang. It does not trace whether something reads a docs file
+    `.md` or `.json`, a regular file (no links, FIFOs or sockets), not executable and without a shebang. It does not trace whether something reads a docs file
     at run time;
-  - root `scratch/`: never committed, so no review sees it. The same test holds that git tracks nothing there;
+  - root `scratch/`: never committed, so no review sees it. The same test holds that git tracks nothing there, and fails when git cannot answer;
   - at any depth: VCS, cache and dependency trees (`.git`, `__pycache__`, venvs, `node_modules`, tool caches);
   - symlinks, to files or to directories: not followed. A link to a file inside the repo is scanned at its target's
     own path; a link that leaves the repo is not palace code;
@@ -36,6 +36,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -180,15 +181,30 @@ class NoClaudeAlias(unittest.TestCase):
                 ],
             )
 
+    def test_documented_constants(self):
+        """The docstring's numbers, as literals, so a changed constant cannot carry its own fixtures along."""
+        self.assertEqual(MAX_BYTES, 4194304)  # 4 MiB
+        self.assertEqual(NUL_WINDOW, 8192)  # 8 KiB
+
+    def test_default_size_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            line = b'M = "claude-sonnet"\n'
+            plant(root, "at_cap.py", line + b"#" * (4194304 - len(line)))
+            plant(root, "over_cap.py", line + b"#" * (4194305 - len(line)))
+            got = offenders(root)
+            self.assertIn("at_cap.py:1:model-id", got)
+            self.assertFalse(any(g.startswith("over_cap") for g in got), got)
+
     def test_boundaries(self):
-        """The size cutoff, the NUL window, symlinks and unreadable paths behave as the docstring says."""
+        """The NUL window, an overridden cap, and symlinks behave as the docstring says."""
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as outside:
             root = Path(d)
             line = b'M = "claude-sonnet"\n'
-            plant(root, "at_cap.py", line + b"#" * (64 - len(line)))  # exactly 64 bytes: scanned
-            plant(root, "over_cap.py", line + b"#" * (65 - len(line)))  # 65 bytes: skipped
-            plant(root, "nul_last_in_window.txt", b"#" * (NUL_WINDOW - 1) + b"\0" + line)  # binary: skipped
-            plant(root, "nul_after_window.txt", b"#" * NUL_WINDOW + b"\0\n" + line)  # text: scanned
+            plant(root, "at_cap.py", line + b"#" * (64 - len(line)))
+            plant(root, "over_cap.py", line + b"#" * (65 - len(line)))
+            plant(root, "nul_last_in_window.txt", b"#" * 8191 + b"\0" + line)  # NUL at byte 8192: binary
+            plant(root, "nul_after_window.txt", b"#" * 8192 + b"\0\n" + line)  # NUL at byte 8193: text
             ext = plant(Path(outside), "ext.py", line.decode())
             os.symlink(ext, root / "link_out.py")  # a file link that leaves the repo: not followed
             os.symlink(Path(outside), root / "dirlink")  # a directory link: not walked
@@ -203,40 +219,120 @@ class NoClaudeAlias(unittest.TestCase):
             capped = sorted(offenders(root, max_bytes=64))
             self.assertIn("at_cap.py:1:model-id", capped)
             self.assertFalse(any(g.startswith("over_cap") for g in capped), capped)
-            if os.geteuid() != 0:  # root reads through a 000 mode, so the control would be blind
-                locked = plant(root, "locked.py", "x = 1\n")
-                locked_dir = root / "locked_dir"
-                locked_dir.mkdir()
-                plant(root, "locked_dir/m.py", line.decode())
-                locked.chmod(0)
-                locked_dir.chmod(0)
-                try:
-                    got = offenders(root)
-                finally:
-                    locked.chmod(0o600)
-                    locked_dir.chmod(0o700)
-                self.assertIn("locked.py:0:unreadable", got)
-                self.assertIn("locked_dir:0:unreadable", got)
+
+    def test_unreadable_paths_are_offenders(self):
+        """Injected failures (deterministic, also as root): a file it cannot read, stat or list is reported."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            plant(root, "unread.py", "x = 1\n")
+            plant(root, "unstat.py", "x = 1\n")
+            plant(root, "unlisted/m.py", 'M = "claude-sonnet"\n')
+            real_walk, real_read, real_lstat = os.walk, Path.read_bytes, Path.lstat
+
+            def walk(top, onerror=None, **kw):
+                for dirpath, dirnames, filenames in real_walk(top, onerror=onerror, **kw):
+                    if "unlisted" in dirnames:
+                        dirnames.remove("unlisted")
+                        onerror(PermissionError(13, "Permission denied", str(Path(top) / "unlisted")))
+                    yield dirpath, dirnames, filenames
+
+            def read_bytes(self):
+                if self.name == "unread.py":
+                    raise PermissionError(13, "Permission denied", str(self))
+                return real_read(self)
+
+            def lstat(self):
+                if self.name == "unstat.py":
+                    raise PermissionError(13, "Permission denied", str(self))
+                return real_lstat(self)
+
+            with (
+                mock.patch("os.walk", walk),
+                mock.patch.object(Path, "read_bytes", read_bytes),
+                mock.patch.object(Path, "lstat", lstat),
+            ):
+                got = sorted(offenders(root))
+            self.assertEqual(got, ["unlisted:0:unreadable", "unread.py:0:unreadable", "unstat.py:0:unreadable"])
+
+    def test_unreadable_paths_real_permissions(self):
+        """Supplementary integration control with real modes; root reads through mode 000, so it cannot run there."""
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses mode 000; test_unreadable_paths_are_offenders covers this deterministically")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            locked = plant(root, "locked.py", "x = 1\n")
+            plant(root, "locked_dir/m.py", 'M = "claude-sonnet"\n')
+            locked.chmod(0)
+            (root / "locked_dir").chmod(0)
+            try:
+                got = offenders(root)
+            finally:
+                locked.chmod(0o600)
+                (root / "locked_dir").chmod(0o700)
+            self.assertIn("locked.py:0:unreadable", got)
+            self.assertIn("locked_dir:0:unreadable", got)
 
     def test_excluded_dirs_hold_no_code(self):
-        """docs/ holds only non-executable .md/.json without a shebang; git tracks nothing under scratch/."""
-        docs = ROOT / "docs"
-        for p in sorted(docs.rglob("*")) if docs.is_dir() else ():
-            if not p.is_file():
+        """docs/ holds only directories and regular non-executable .md/.json files without a shebang (no links,
+        FIFOs or sockets); git tracks nothing under scratch/. Fails closed when git cannot answer."""
+        for bad in docs_violations(ROOT / "docs", ROOT):
+            with self.subTest(path=bad):
+                self.fail(bad)
+        res = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--", "scratch"], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"git ls-files failed, so scratch/ is unverified: {res.stderr.strip()}")
+        self.assertEqual(res.stdout.split(), [], "a committed file under scratch/, which the lint skips")
+
+    def test_docs_check_sees_each_kind(self):
+        """Positive control for docs_violations: each bad entry kind is named, a clean tree has none."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            docs = root / "docs"
+            plant(root, "docs/ok.md", "# fine\n")
+            plant(root, "docs/evals/ok.json", "{}\n")
+            self.assertEqual(docs_violations(docs, root), [])
+            plant(root, "docs/job.py", "print(1)\n")
+            plant(root, "docs/run.md", "#!/bin/sh\n")
+            (plant(root, "docs/exec.md", "# x\n")).chmod(0o755)
+            os.symlink(root / "docs/ok.md", docs / "link.md")
+            os.symlink(root / "missing", docs / "dangling.md")
+            os.symlink(root, docs / "dirlink")
+            os.mkfifo(docs / "pipe.md")
+            got = docs_violations(docs, root)
+            for name in ("job.py", "run.md", "exec.md", "link.md", "dangling.md", "dirlink", "pipe.md"):
+                with self.subTest(name=name):
+                    self.assertTrue(any(g.startswith(f"docs/{name}:") for g in got), got)
+
+
+def docs_violations(docs: Path, root: Path) -> list[str]:
+    """Every entry under docs/ that is not a directory or a regular, non-executable .md/.json file without a shebang."""
+    out: list[str] = []
+    if not docs.exists():
+        return out
+
+    def onerror(exc: OSError) -> None:
+        out.append(f"{exc.filename}: unreadable")
+
+    for dirpath, dirnames, filenames in os.walk(docs, onerror=onerror):
+        for name in sorted(dirnames + filenames):
+            p = Path(dirpath) / name
+            rel = p.relative_to(root)
+            st = os.lstat(p)
+            if stat.S_ISDIR(st.st_mode):
                 continue
-            rel = str(p.relative_to(ROOT))
-            with self.subTest(path=rel):
-                self.assertIn(p.suffix, DOCS_SUFFIXES, "a non-docs file under docs/, which the lint skips")
-                self.assertFalse(p.lstat().st_mode & 0o111, "an executable under docs/")
-                with p.open("rb") as fh:
-                    self.assertNotEqual(fh.read(2), b"#!", "a script under docs/")
-        try:
-            tracked = subprocess.run(
-                ["git", "-C", str(ROOT), "ls-files", "--", "scratch"], capture_output=True, text=True, check=True
-            ).stdout.split()
-        except (OSError, subprocess.CalledProcessError) as exc:
-            self.skipTest(f"git unavailable here: {exc}")
-        self.assertEqual(tracked, [], "a committed file under scratch/, which the lint skips")
+            if stat.S_ISLNK(st.st_mode):
+                out.append(f"{rel}: a symlink")
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                out.append(f"{rel}: not a regular file")
+                continue
+            if p.suffix not in DOCS_SUFFIXES:
+                out.append(f"{rel}: suffix {p.suffix or '(none)'}")
+            if st.st_mode & 0o111:
+                out.append(f"{rel}: executable")
+            with open(p, "rb") as fh:
+                if fh.read(2) == b"#!":
+                    out.append(f"{rel}: a shebang")
+    return out
 
 
 if __name__ == "__main__":
