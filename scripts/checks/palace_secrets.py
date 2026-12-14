@@ -12,7 +12,7 @@ Every write is redacted (mempalace.redact). This check measures both ends of tha
    ``finally``, together with any a past run left; leftovers are reported. "miner redaction: ok | FAIL | not measured
    (<why>)": mining paused, or the probe not filed within ``PROBE_WAIT_S``, is not a pass.
 2. **Scan.** Today's shard of the drawers (``md5(id)`` first byte mod ``PALACE_SECRETS_SHARDS`` = the UTC day mod
-   SHARDS; shared and private: document, metadata values AND keys), read by id up to ``SCAN_BUDGET_S``, and every
+   SHARDS; shared, private and closets: document, metadata values AND keys), read by id up to ``SCAN_BUDGET_S``, and every
    graph Entity name are run through the STRONG passes only: the built-in provider shapes (aws, github, openai, litellm, digitalocean,
    jwt, pem, …), configured patterns, and vault needles. The broad shapes (token, hex, quoted, assignment) are not
    judged here: they redact identifiers too often to act on unseen (CHECK palace-secret-drawers counts them).
@@ -84,7 +84,19 @@ def scan_budget() -> int:
 
 
 SCAN_BUDGET_S = scan_budget()
-TABLES = ("mempalace_drawers", "mempalace_private_drawers")
+# Every palace table that stores document text and an embedding. Closets (the search index layer) were left out
+# until 2026-12-13: 1 of 3,246 closet rows held a vault-listed value no check read (Flow 49bccf86). Closets are
+# written and queried through the same embedder as drawers (backends/postgres.py _embed, on write and on query),
+# so redact_rows re-embeds them as they were written. They point at drawers by metadata.source_file (and drawer ids
+# in their pointer lines): when a row's source_file is redacted, the rows of any table sharing that raw source_file
+# are redacted in the same run (linked_rows), whatever their shard, within the same budget and at most LINK_ROWS_MAX
+# rows (more is reported, and left to their own shards); strong redaction is deterministic per value, so the link
+# stays equal. Each table is its own transaction, not one across tables: a side whose compare-and-set fails keeps the
+# raw value, and a later completed scan of its own shard redacts it to the same placeholder. Smallest tables first,
+# so closets are read before the budget can run out (a priority, not a guarantee: a budget stop can still fall
+# inside them).
+TABLES = ("mempalace_closets", "mempalace_private_drawers", "mempalace_drawers")
+LINK_ROWS_MAX = 5000
 ROW_MD5 = "md5(coalesce(document, '')), md5(coalesce(metadata::text, '')), md5(coalesce(embedding::text, ''))"
 
 
@@ -522,7 +534,7 @@ def today_shard(n: int = SHARDS) -> int:
     return dt.datetime.now(dt.timezone.utc).date().toordinal() % n
 
 
-def scan(conn, passes, placeholder, shard=None, stop_at=None, progress=None):
+def scan(conn, passes, placeholder, shard=None, stop_at=None, progress=None, links=None):
     """Yield (table, id, wing, new_doc, new_meta, kinds, md5s) for every drawer a strong pass would change.
 
     ``shard`` ((k, n)) reads only the drawers whose md5(id) first byte is k mod n; None reads all. ``stop_at`` (a
@@ -552,13 +564,64 @@ def scan(conn, passes, placeholder, shard=None, stop_at=None, progress=None):
                 break
             last = rows[-1][0]
             progress["rows"] += len(rows)
-            for did, wing, doc, meta, *md5 in rows:
-                nd, kd = strong_redact(doc or "", passes, placeholder)
-                nm, km = strong_redact_value(meta, passes, placeholder)
-                kinds = kd + km
-                if kinds:
-                    yield table, did, wing, nd, nm, kinds, tuple(md5)
+            for row in rows:
+                hit = _judge(table, row, passes, placeholder, links)
+                if hit:
+                    yield hit
     progress["complete"] = True
+
+
+def _source(meta) -> str | None:
+    v = meta.get("source_file") if isinstance(meta, dict) else None
+    return v if isinstance(v, str) else None
+
+
+def _judge(table, row, passes, placeholder, links=None):
+    """A scan row (table, id, wing, new_doc, new_meta, kinds, md5s) when a strong pass would change it, else None.
+    ``links`` (a set) gets the row's raw source_file when the pass changes it."""
+    did, wing, doc, meta, *md5 = row
+    nd, kd = strong_redact(doc or "", passes, placeholder)
+    nm, km = strong_redact_value(meta, passes, placeholder)
+    kinds = kd + km
+    if not kinds:
+        return None
+    if links is not None and _source(meta) is not None and _source(meta) != _source(nm):
+        links.add(_source(meta))
+    return table, did, wing, nd, nm, kinds, tuple(md5)
+
+
+def linked_rows(conn, found, links, passes, placeholder, stop_at=None, progress=None) -> list:
+    """Rows of any table, not yet in ``found``, whose raw source_file is one a strong pass changed (``links``):
+    closets and drawers link by source_file, so both sides are redacted in the same run, whatever their shards. Read
+    in keyset pages within ``stop_at`` and at most LINK_ROWS_MAX rows; when either ends it early,
+    progress["links_deferred"] is set (the rest are redacted by their own shards' scans)."""
+    progress = {} if progress is None else progress
+    progress["links_deferred"] = False
+    if not links:
+        return []
+    seen = {(r[0], r[1]) for r in found}
+    out, read = [], 0
+    for table in TABLES:
+        last = ""
+        while True:
+            if read >= LINK_ROWS_MAX or (stop_at is not None and time.monotonic() >= stop_at):
+                progress["links_deferred"] = True
+                return out
+            rows = conn.execute(
+                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} "
+                "WHERE metadata->>'source_file' = ANY(%s) AND id > %s ORDER BY id LIMIT %s",
+                (sorted(links), last, min(PAGE, LINK_ROWS_MAX - read)),
+            ).fetchall()
+            if not rows:
+                break
+            last = rows[-1][0]
+            read += len(rows)
+            for row in rows:
+                if (table, row[0]) not in seen:
+                    hit = _judge(table, row, passes, placeholder)
+                    if hit:
+                        out.append(hit)
+    return out
 
 
 def _is_probe_row(row, pdir: Path, path: Path | None = None) -> bool:
@@ -579,8 +642,13 @@ def coverage_text(progress: dict, shard) -> str | None:
     """What this run's scan covered, in counts only; None for the whole palace read in one run."""
     rows = f"{progress.get('rows', 0):,} drawers"
     which = f"shard {shard[0] + 1} of {shard[1]}" if shard else "the whole palace"
+    deferred = (
+        "; linked rows past the budget or cap were left to their own shards"
+        if progress.get("links_deferred")
+        else ""
+    )
     if progress.get("complete"):
-        return f"{which} read to its end ({rows})" if shard else None
+        return (f"{which} read to its end ({rows}){deferred}" if shard else (deferred.lstrip("; ") or None))
     if progress.get("stopped"):
         return (
             f"scan stopped at its {SCAN_BUDGET_S // 60} min budget after {rows} of {which}: the rest of it was "
@@ -802,7 +870,10 @@ def body() -> None:
         conn.execute(
             "SET statement_timeout = '120s'"
         )  # per statement; the scan is many short pages
-        found = list(scan(conn, passes, placeholder, shard, time.monotonic() + SCAN_BUDGET_S, progress))
+        links: set = set()
+        stop_at = time.monotonic() + SCAN_BUDGET_S
+        found = list(scan(conn, passes, placeholder, shard, stop_at, progress, links))
+        found += linked_rows(conn, found, links, passes, placeholder, stop_at, progress)
         scanned = progress["rows"]
         for _t, _d, wing, _nd, _nm, kinds, _m in found:
             for kind, k in kinds.items():
@@ -850,7 +921,7 @@ def body() -> None:
             passes,
             placeholder,
             coverage_text(progress, shard),
-            not progress.get("complete"),
+            not progress.get("complete") or bool(progress.get("links_deferred")),
         ),
     )
 
