@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import re
+import socket
 import stat
 import subprocess
 import tempfile
@@ -278,9 +279,21 @@ class NoClaudeAlias(unittest.TestCase):
         for bad in docs_violations(ROOT / "docs", ROOT):
             with self.subTest(path=bad):
                 self.fail(bad)
-        res = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--", "scratch"], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 0, f"git ls-files failed, so scratch/ is unverified: {res.stderr.strip()}")
-        self.assertEqual(res.stdout.split(), [], "a committed file under scratch/, which the lint skips")
+        self.assertEqual(scratch_problems(ROOT), [], "scratch/ must hold nothing git tracks")
+
+    def test_scratch_check_fails_closed(self):
+        """A git that fails, or cannot start, is a problem, not a pass; a tracked file is named."""
+        fail = subprocess.CompletedProcess(["git"], 128, stdout="", stderr="fatal: not a git repository")
+        with mock.patch("subprocess.run", return_value=fail):
+            self.assertTrue(scratch_problems(ROOT))
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError(2, "No such file", "git")):
+            self.assertTrue(scratch_problems(ROOT))
+        tracked = subprocess.CompletedProcess(["git"], 0, stdout="scratch/notes.md\n", stderr="")
+        with mock.patch("subprocess.run", return_value=tracked):
+            self.assertEqual(scratch_problems(ROOT), ["tracked: scratch/notes.md"])
+        clean = subprocess.CompletedProcess(["git"], 0, stdout="", stderr="")
+        with mock.patch("subprocess.run", return_value=clean):
+            self.assertEqual(scratch_problems(ROOT), [])
 
     def test_docs_check_sees_each_kind(self):
         """Positive control for docs_violations: each bad entry kind is named, a clean tree has none."""
@@ -297,17 +310,59 @@ class NoClaudeAlias(unittest.TestCase):
             os.symlink(root / "missing", docs / "dangling.md")
             os.symlink(root, docs / "dirlink")
             os.mkfifo(docs / "pipe.md")
-            got = docs_violations(docs, root)
-            for name in ("job.py", "run.md", "exec.md", "link.md", "dangling.md", "dirlink", "pipe.md"):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(str(docs / "sock.md"))
+                got = docs_violations(docs, root)
+            finally:
+                sock.close()
+            for name in ("job.py", "run.md", "exec.md", "link.md", "dangling.md", "dirlink", "pipe.md", "sock.md"):
                 with self.subTest(name=name):
                     self.assertTrue(any(g.startswith(f"docs/{name}:") for g in got), got)
+
+    def test_docs_check_root_kinds(self):
+        """The docs root itself must be a real directory: a link to one, a dangling link, a file or a FIFO is named."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertEqual(docs_violations(root / "docs", root), [])  # absent: nothing excluded
+            real = root / "elsewhere"
+            real.mkdir()
+            makers = (
+                ("dir-link", lambda p: os.symlink(real, p)),
+                ("dangling-link", lambda p: os.symlink(root / "missing", p)),
+                ("file", lambda p: p.write_text("x\n")),
+                ("fifo", os.mkfifo),
+            )
+            for kind, make in makers:
+                p = root / "docs"
+                make(p)
+                try:
+                    with self.subTest(kind=kind):
+                        self.assertEqual(docs_violations(p, root), ["docs: not a real directory"])
+                finally:
+                    p.unlink()
+
+
+def scratch_problems(root: Path) -> list[str]:
+    """Why scratch/ cannot be left out of the lint: git failing or absent, or files git tracks there."""
+    try:
+        res = subprocess.run(["git", "-C", str(root), "ls-files", "--", "scratch"], capture_output=True, text=True)
+    except OSError as exc:
+        return [f"git could not run: {exc}"]
+    if res.returncode != 0:
+        return [f"git ls-files failed ({res.returncode}): {res.stderr.strip()}"]
+    return [f"tracked: {p}" for p in res.stdout.split()]
 
 
 def docs_violations(docs: Path, root: Path) -> list[str]:
     """Every entry under docs/ that is not a directory or a regular, non-executable .md/.json file without a shebang."""
     out: list[str] = []
-    if not docs.exists():
-        return out
+    try:
+        root_st = os.lstat(docs)
+    except FileNotFoundError:
+        return out  # no docs/ at all: nothing is excluded
+    if not stat.S_ISDIR(root_st.st_mode):  # a link (dangling or not), file, FIFO or socket named docs
+        return [f"{docs.relative_to(root)}: not a real directory"]
 
     def onerror(exc: OSError) -> None:
         out.append(f"{exc.filename}: unreadable")
