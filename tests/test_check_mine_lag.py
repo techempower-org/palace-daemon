@@ -1,0 +1,402 @@
+"""CHECK palace-mine-lag (scripts/checks/mine_lag.py), judged from fictional transcripts and a fake database."""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import importlib.util
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+CHECKS = Path(__file__).resolve().parent.parent / "scripts" / "checks"
+sys.path.insert(0, str(CHECKS))
+_spec = importlib.util.spec_from_file_location("check_mine_lag", CHECKS / "mine_lag.py")
+ml = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ml)
+
+SHAPE = r"^CHECK palace-mine-lag (ok|warn|fail) · .+ · .+$"
+UTC = dt.timezone.utc
+NOW = dt.datetime(2026, 12, 14, 21, 0, tzinfo=UTC)
+HOME = str(Path.home()).replace("/", "-")
+
+
+def _write(path: Path, first_ts: str | None = "2026-12-14T08:00:00Z", size: int = 200, age_h: float = 1.0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps({"type": "summary"})]
+    if first_ts:
+        lines.append(json.dumps({"type": "user", "timestamp": first_ts}))
+    text = "\n".join(lines) + "\n"
+    path.write_text(text + "x" * max(0, size - len(text)))
+    t = time.time() - age_h * 3600
+    os.utime(path, (t, t))
+    return str(path)
+
+
+@contextlib.contextmanager
+def _tz(name):
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = name
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+
+
+class Recent(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        for d in [self.root, *self.root.iterdir()]:
+            if d.is_dir() and not d.is_symlink():
+                os.chmod(d, 0o700)
+                for f in d.iterdir():
+                    if f.is_file() and not f.is_symlink():
+                        os.chmod(f, 0o600)
+        self.tmp.cleanup()
+
+    def scan(self, now=None, window_h=24):
+        return ml.recent_transcripts(self.root, now or time.time(), window_h)
+
+    def test_only_session_files_one_level_deep_in_the_window(self):
+        keep = _write(self.root / "-p-a" / "s1.jsonl")
+        _write(self.root / "-p-a" / "old.jsonl", age_h=30)
+        _write(self.root / "-p-a" / "tiny.jsonl", size=10)
+        _write(self.root / "-p-a" / "s1" / "subagents" / "agent-x.jsonl")  # deeper: a subagent, not a session
+        _write(self.root / "-p-a" / "notes.txt")
+        (self.root / "-p-b").mkdir()
+        os.symlink(keep, self.root / "-p-b" / "link.jsonl")  # a symlinked file is not followed
+        os.symlink(self.root / "-p-a", self.root / "-p-linkdir")  # nor a symlinked project dir
+        (self.root / "loose.jsonl").write_text("x" * 200)  # a file at the root is not a project
+        got, unreadable = self.scan()
+        self.assertEqual(set(got), {keep})
+        self.assertEqual(got[keep], (os.path.getsize(keep), dt.datetime(2026, 12, 14, 8, tzinfo=UTC)))
+        self.assertEqual(unreadable, 0)
+
+    def test_window_is_honoured_and_inclusive(self):
+        p = _write(self.root / "-p-a" / "s.jsonl", age_h=30)
+        now = time.time()
+        self.assertEqual(self.scan(now)[0], {})
+        self.assertEqual(set(self.scan(now, 48)[0]), {p})
+        exact = os.stat(p).st_mtime + 24 * 3600
+        self.assertEqual(set(self.scan(exact)[0]), {p})
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads anything")
+    def test_an_unreadable_project_or_transcript_is_counted_not_dropped(self):
+        _write(self.root / "-p-ok" / "s.jsonl")
+        _write(self.root / "-p-locked" / "s.jsonl")
+        os.chmod(self.root / "-p-locked", 0)
+        locked = _write(self.root / "-p-ok" / "locked.jsonl")
+        os.chmod(locked, 0)
+        got, unreadable = self.scan()
+        self.assertEqual(len(got), 1)
+        self.assertEqual(unreadable, 2)
+
+    def test_a_project_swapped_for_a_symlink_after_listing_is_not_followed(self):
+        _write(self.root / "-p-a" / "s.jsonl")
+        elsewhere = self.root.parent / (self.root.name + "-elsewhere")
+        real_scandir = os.scandir
+        calls = []
+
+        def swapping_scandir(target):
+            it = real_scandir(target)
+            if not calls:  # after root is listed, before the project is opened
+                calls.append(1)
+                listed = list(it)
+                os.rename(self.root / "-p-a", elsewhere)
+                os.symlink(elsewhere, self.root / "-p-a")
+                return contextlib.nullcontext(listed)
+            return it
+
+        try:
+            with mock.patch.object(ml.os, "scandir", swapping_scandir):
+                got, unreadable = self.scan()
+        finally:
+            os.unlink(self.root / "-p-a")
+            os.rename(elsewhere, self.root / "-p-a")
+        self.assertEqual(got, {})
+        self.assertEqual(unreadable, 0)
+
+    def test_a_transcript_swapped_for_a_symlink_after_listing_is_not_followed(self):
+        _write(self.root / "-p-a" / "s.jsonl")
+        decoy = _write(self.root / "-p-b" / "decoy.jsonl")
+        real_scandir = os.scandir
+        swapped = []
+
+        def swapping_scandir(target):
+            with real_scandir(target) as it:
+                listed = list(it)
+            if not swapped and any(e.name == "s.jsonl" for e in listed):  # listed, not yet opened
+                swapped.append(1)
+                os.unlink(self.root / "-p-a" / "s.jsonl")
+                os.symlink(decoy, self.root / "-p-a" / "s.jsonl")
+            return contextlib.nullcontext(listed)
+
+        with mock.patch.object(ml.os, "scandir", swapping_scandir):
+            got, unreadable = self.scan()
+        self.assertTrue(swapped)
+        self.assertEqual(set(got), {decoy})
+        self.assertEqual(unreadable, 0)
+
+    def test_missing_root_raises_never_zero(self):
+        with self.assertRaises(OSError):
+            ml.recent_transcripts(self.root / "absent", time.time(), 24)
+
+    def test_first_timestamp_skips_lines_without_one_and_parses_offsets(self):
+        head = b'{"type": "summary"}\nnot json\n{"timestamp": "2026-12-14T08:00:00Z"}\n'
+        self.assertEqual(ml.first_timestamp(head), dt.datetime(2026, 12, 14, 8, tzinfo=UTC))
+        self.assertIsNone(ml.first_timestamp(b'{"type": "summary"}\n{"timestamp": "garbage"}\n'))
+        self.assertIsNone(ml.first_timestamp(b""))
+
+
+class Times(unittest.TestCase):
+    def test_offsets_compare_as_instants(self):
+        # text order says the first is later; as instants it is 13 h earlier (xreview r1, finding 1)
+        a = ml.instant("2026-12-13T12:00:00+14:00")
+        b = ml.instant("2026-12-12T23:00:00-12:00")
+        self.assertGreater("2026-12-13T12:00:00+14:00", "2026-12-12T23:00:00-12:00")
+        self.assertLess(a, b)
+        self.assertEqual(b - a, dt.timedelta(hours=13))
+
+    def test_naive_is_local_time_and_dst_does_not_skew_elapsed(self):
+        with _tz("America/Los_Angeles"):
+            before = ml.instant("2026-03-08T01:30:00")  # PST, the night clocks spring forward at 02:00
+            after = ml.instant("2026-03-08T03:30:00")  # PDT
+            self.assertEqual(after - before, dt.timedelta(hours=1))  # one real hour, not two
+            self.assertEqual(before.utcoffset(), dt.timedelta(hours=-8))
+
+    def test_unparseable_is_none(self):
+        self.assertIsNone(ml.instant("not a time"))
+        self.assertIsNone(ml.instant(None))
+
+    def test_strict_shapes(self):
+        naive, aware = re.compile(ml.NAIVE_RX), re.compile(ml.AWARE_RX)
+        for ok in ("2026-12-14T08:00:00", "2026-12-14T08:00:00.123456"):
+            self.assertTrue(naive.match(ok), ok)
+            self.assertFalse(aware.match(ok), ok)
+        for ok in ("2026-12-14T08:00:00Z", "2026-12-14T08:00:00.5+00:00", "2026-12-14T08:00:00-0800"):
+            self.assertTrue(aware.match(ok), ok)
+            self.assertFalse(naive.match(ok), ok)
+        for bad in ("9999-zz", "2026-12-14 08:00:00", "2026-12-14T08:00", "2026-12-14T08:00:00junk", ""):
+            self.assertFalse(naive.match(bad) or aware.match(bad), bad)
+
+    def test_sql_maximises_offset_values_as_instants(self):
+        self.assertIn("max((metadata->>'filed_at')::timestamptz) FILTER (WHERE metadata->>'filed_at' ~ %(aware)s)",
+                      ml.SQL)
+        self.assertIn("max(metadata->>'filed_at') FILTER (WHERE metadata->>'filed_at' ~ %(naive)s)", ml.SQL)
+
+    def test_newest_takes_the_later_of_the_two_forms(self):
+        class Conn:
+            def execute(self, sql, params):
+                self.params = params
+                return types.SimpleNamespace(fetchall=lambda: [
+                    ("/a.jsonl", "2026-12-14T12:00:00", NOW + dt.timedelta(hours=1)),
+                    ("/b.jsonl", "2026-12-10T12:00:00", None),
+                    ("/c.jsonl", None, None),
+                ])
+
+        conn = Conn()
+        with _tz("UTC"):
+            got = ml.newest_drawers(conn, ["/a.jsonl", "/b.jsonl", "/c.jsonl"])
+            self.assertEqual(got["/b.jsonl"], dt.datetime(2026, 12, 10, 12, tzinfo=UTC))
+        self.assertEqual(got["/a.jsonl"], NOW + dt.timedelta(hours=1))
+        self.assertNotIn("/c.jsonl", got)
+        self.assertEqual(conn.params["naive"], ml.NAIVE_RX)
+        self.assertEqual(conn.params["aware"], ml.AWARE_RX)
+
+
+class Assess(unittest.TestCase):
+    P = f"/r/{HOME}-Projects-raven/135bb02c-98cb-45a2-87e8-77ef384bc01e.jsonl"
+    Q = f"/r/{HOME}-Projects-dreamteam/88cd5146-535b.jsonl"
+    N = f"/r/{HOME}/new-session.jsonl"
+
+    def a(self, recent, newest, first=None, unreadable=0):
+        return ml.assess(recent, newest, first or {}, NOW, 24, 2, unreadable)
+
+    def test_a_stale_transcript_is_named_by_project_with_age_and_size(self):
+        state, fact = self.a({self.P: 266 * 2**20, self.Q: 10}, {self.P: NOW - dt.timedelta(days=16.1),
+                                                                   self.Q: NOW - dt.timedelta(hours=3)})
+        self.assertEqual(state, "warn")
+        self.assertIn("1 lagging over 2 d: raven/135bb02c (16.1 d, 266 MiB)", fact)
+        self.assertIn("1 mined within 2 d", fact)
+        self.assertNotIn(HOME, fact)
+
+    def test_boundary_is_strictly_over_lag_days_for_drawers_and_first_messages(self):
+        two = dt.timedelta(days=2)
+        self.assertEqual(self.a({self.P: 1}, {self.P: NOW - two})[0], "ok")
+        self.assertEqual(self.a({self.P: 1}, {self.P: NOW - two - dt.timedelta(seconds=1)})[0], "warn")
+        fresh = {self.Q: NOW}
+        self.assertEqual(self.a({self.N: 1, self.Q: 1}, fresh, {self.N: NOW - two})[0], "ok")
+        self.assertEqual(self.a({self.N: 1, self.Q: 1}, fresh, {self.N: NOW - two - dt.timedelta(seconds=1)})[0],
+                         "warn")
+
+    def test_never_mined_lags_only_once_its_session_is_older_than_lag_days(self):
+        recent = {self.N: 500, self.Q: 10}
+        fresh = {self.Q: NOW}
+        young = self.a(recent, fresh, {self.N: NOW - dt.timedelta(hours=5)})
+        self.assertEqual(young[0], "ok")
+        self.assertIn("1 new and not mined yet", young[1])
+        old = self.a(recent, fresh, {self.N: NOW - dt.timedelta(days=3)})
+        self.assertEqual(old[0], "warn")
+        self.assertIn("home/new-sess (no drawer, started 3.0 d ago", old[1])
+
+    def test_no_drawer_and_no_timestamp_is_incomplete_never_ok(self):
+        state, fact = self.a({self.N: 500, self.Q: 10}, {self.Q: NOW}, {self.N: None})
+        self.assertEqual(state, "warn")
+        self.assertIn("incomplete: 1 with no drawer and no timestamp", fact)
+
+    def test_unreadable_inputs_are_incomplete_never_ok(self):
+        state, fact = self.a({self.Q: 10}, {self.Q: NOW}, unreadable=2)
+        self.assertEqual(state, "warn")
+        self.assertIn("incomplete: 2 project dirs or transcripts unreadable", fact)
+        self.assertEqual(self.a({}, {}, unreadable=1)[0], "warn")
+
+    def test_a_future_timestamp_is_incomplete_not_fresh(self):
+        state, fact = self.a({self.P: 1, self.Q: 1}, {self.P: NOW + dt.timedelta(hours=3), self.Q: NOW})
+        self.assertEqual(state, "warn")
+        self.assertIn("1 with a timestamp in the future", fact)
+        self.assertEqual(self.a({self.P: 1}, {self.P: NOW + dt.timedelta(minutes=5)})[0], "ok")  # within skew
+
+    def test_nothing_written_is_blind(self):
+        self.assertEqual(self.a({}, {}), ("warn", "0 session transcripts written in the last 24 h (blind?)"))
+
+    def test_no_fresh_drawer_anywhere_is_blind_even_with_nothing_lagging(self):
+        state, fact = self.a({self.N: 500}, {}, {self.N: NOW - dt.timedelta(hours=1)})
+        self.assertEqual(state, "warn")
+        self.assertIn("blind?", fact)
+
+    def test_names_are_capped_and_the_rest_counted(self):
+        recent = {f"/r/-p{i}/s{i:08d}.jsonl": 1 for i in range(9)}
+        newest = {p: NOW - dt.timedelta(days=5) for p in recent}
+        state, fact = self.a(recent, newest)
+        self.assertEqual(state, "warn")
+        self.assertIn("9 lagging", fact)
+        self.assertIn("+3 more", fact)
+        self.assertEqual(fact.count(" d, 0 MiB)"), ml.NAMED_MAX)
+
+    def test_odd_path_characters_are_labelled(self):
+        p = "/r/-p;rm -rf/s$(x).jsonl"
+        _, fact = self.a({p: 1}, {p: NOW - dt.timedelta(days=9)})
+        self.assertIn("-p?rm?-rf/s??x? (9.0 d", fact)
+        self.assertNotIn("$(", fact)
+        self.assertNotIn("rm -rf", fact)
+
+
+class Body(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "projects-secret-token-xyz"
+        self.out = Path(self.tmp.name) / "checks"
+        self.env_file = Path(self.tmp.name) / "env"
+        self.env_file.write_text("MEMPALACE_POSTGRES_DSN=postgresql://fake@127.0.0.1:1/none\n")
+        self.patches = [
+            mock.patch.dict(os.environ, {"PALACE_MINE_LAG_ROOT": str(self.root), "PALACE_CHECKS_DIR": str(self.out)}),
+            mock.patch.object(ml, "ENV_FILE", self.env_file),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def _run(self, rows=None, raise_exc=None):
+        captured = {}
+
+        class Conn:
+            read_only = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params):
+                captured["paths"] = params["paths"]
+                return types.SimpleNamespace(fetchall=lambda: rows or [])
+
+        def connect(dsn, **kw):
+            if raise_exc:
+                raise raise_exc
+            return Conn()
+
+        fake = types.SimpleNamespace(connect=connect)
+        buf = io.StringIO()
+        with mock.patch.dict(sys.modules, {"psycopg": fake}), contextlib.redirect_stdout(buf):
+            self.assertEqual(ml.run(ml.NAME, ml.body), 0)
+        text = buf.getvalue().strip()
+        self.assertRegex(text, SHAPE)
+        self.assertEqual((self.out / "palace-mine-lag.line").read_text().strip(), text)
+        self.assertNotIn("secret-token", text)
+        return text, captured
+
+    def test_end_to_end_warn_names_the_stale_transcript(self):
+        stale = _write(self.root / f"{HOME}-Projects-raven" / "135bb02c-aaaa.jsonl")
+        fresh = _write(self.root / f"{HOME}-Projects-dreamteam" / "88cd5146-bbbb.jsonl")
+        old = (dt.datetime.now() - dt.timedelta(days=16)).isoformat()
+        new = dt.datetime.now(UTC) - dt.timedelta(hours=1)
+        text, cap = self._run(rows=[(stale, old, None), (fresh, None, new)])
+        self.assertIn("CHECK palace-mine-lag warn", text)
+        self.assertIn("raven/135bb02c (16.0 d", text)
+        self.assertEqual(set(cap["paths"]), {stale, fresh})
+
+    def test_end_to_end_ok(self):
+        p = _write(self.root / "-p" / "s.jsonl")
+        text, _ = self._run(rows=[(p, dt.datetime.now().isoformat(), None)])
+        self.assertIn("CHECK palace-mine-lag ok · 1 session transcripts", text)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads anything")
+    def test_an_unreadable_transcript_with_a_fresh_drawer_is_never_ok(self):
+        ok = _write(self.root / "-p" / "ok.jsonl")
+        locked = _write(self.root / "-p" / "locked.jsonl")
+        os.chmod(locked, 0)
+        now = dt.datetime.now().isoformat()
+        try:
+            text, cap = self._run(rows=[(ok, now, None), (locked, now, None)])
+        finally:
+            os.chmod(locked, 0o600)
+        self.assertIn("CHECK palace-mine-lag warn", text)
+        self.assertIn("incomplete: 1 project dirs or transcripts unreadable", text)
+        self.assertEqual(cap["paths"], [ok])
+
+    def test_database_failure_is_a_fail_line_never_ok(self):
+        _write(self.root / "-p" / "s.jsonl")
+        text, _ = self._run(raise_exc=ConnectionError("refused"))
+        self.assertIn("CHECK palace-mine-lag fail · the palace database could not be read (ConnectionError)", text)
+        self.assertNotIn("refused", text)
+
+    def test_unlistable_root_is_a_fail_line_without_the_path(self):
+        text, _ = self._run()  # root never created
+        self.assertIn("fail · the transcript root could not be listed (FileNotFoundError)", text)
+
+    def test_missing_dsn_is_a_fail_line(self):
+        self.env_file.write_text("OTHER=1\n")
+        self.root.mkdir()
+        text, _ = self._run()
+        self.assertIn("fail · no MEMPALACE_POSTGRES_DSN", text)
+
+    def test_invalid_settings_are_a_fail_line(self):
+        with mock.patch.dict(os.environ, {"PALACE_MINE_LAG_DAYS": "0"}):
+            text, _ = self._run()
+        self.assertIn("fail · invalid PALACE_MINE_LAG_* settings", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
