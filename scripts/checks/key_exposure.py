@@ -7,25 +7,29 @@ hashes, and (mempalace#698) mine checkpoints that can hold transcript text. Its 
 is read; nothing said whether a sync or backup set took the directory with it (Sen 2026-12-12 19:00, Flow d9beede7).
 
 What is read, every run:
-- Syncthing's LIVE folders, from its REST API on this host (``/rest/config/folders``; the API key is read from its
-  config.xml into memory and sent only to that local address). Not the config file's ``<folder>`` elements: its
-  ``<defaults>`` template holds a folder with path ``~`` that is not a folder at all.
-- the realm-offsite include lists of both of this host's sets: the user run's ``hosts/<host>.include`` beside
-  ``~/.local/lib/realm-offsite/realm-offsite-backup``, and the root run's ``hosts/<host>-root.include`` under
-  ``/usr/local/lib/realm-offsite-root``. A ``sqlite <path>`` line counts as its path.
+- Syncthing's LIVE folders, from its REST API on this host (``/rest/config/folders``). Not the config file's
+  ``<folder>`` elements: its ``<defaults>`` template holds a folder with path ``~`` that is not a folder at all. The
+  API key is read from config.xml into memory and sent only to a NUMERIC loopback GUI address, with no proxy and no
+  redirect followed (a redirect would carry the key header elsewhere).
+- the realm-offsite include lists of both of this host's sets, read with realm-offsite-backup's own grammar: the user
+  set ``hosts/<host>.include`` beside ``~/.local/lib/realm-offsite/realm-offsite-backup`` (a leading ``~`` is the
+  user's home), and the root set ``hosts/<host>-root.include`` under ``/usr/local/lib/realm-offsite-root`` (absolute
+  paths only, as the backup enforces). ``sqlite <path>`` and ``sqlite? <path>`` declare their path.
 
 A folder or include entry exposes the directory when the directory is that path, inside it, or contains it (an entry
-naming one file inside ~/.mempalace exposes that file). Paths are compared after ``~`` expansion and realpath. An
-exclude list or ``.stignore`` is NOT credited: a sync or backup set that reaches the directory is red even if a pattern
-should keep it out, because the patterns are easy to break and the set is not.
+naming one file inside ~/.mempalace exposes that file). Paths are resolved strictly: the nearest existing ancestor
+through ``realpath(strict=True)``, the rest appended. A form the source would read differently than this check does
+(relative, ``~user``, ``~`` in the root set), a path that cannot be resolved (a component the check may not search, a
+symlink loop) or a list that cannot be read or decoded is blind, never guessed. An exclude list or ``.stignore`` is
+NOT credited: a set that reaches the directory is red even if a pattern should keep it out.
 
-Positive control (the row's): every run also judges a synthetic include list naming ``~/.mempalace``; if the matcher
-does not call that an exposure, the line is a fail, not an ok.
+Positive control (the row's): every run writes temporary include lists naming ``~/.mempalace`` and a file inside it,
+reads them back through the same parser and judges them; both must come out exposed, or the line is a fail.
 
-- **fail**: the directory is exposed (named: Syncthing folder ids, offsite sets), or the check cannot see (Syncthing
-  API unreadable, an include list missing or unreadable, the control not seen).
-- **ok**: ``~/.mempalace in 0 of N Syncthing folders and 0 of M offsite include entries (sets …); control seen``.
-Paths of folders and sets are named; no file content and no key ever reaches the line.
+- **fail**: the directory is exposed (named: Syncthing folder ids, the offsite set "user" or "root"), the check
+  cannot see (a source unreadable, an unsupported or unresolvable entry, the control not seen), or any error.
+- **ok**: ``~/.mempalace in 0 of N Syncthing folders and M offsite include entries (sets root, user); control seen``.
+Folder ids and the fixed set labels only: no host name, no path from a list, no file content and no key in the line.
 """
 
 from __future__ import annotations
@@ -55,36 +59,75 @@ class Blind(Exception):
     """The check cannot see one of its sources; the message names which (never any content)."""
 
 
-def resolve(p: str | Path) -> str:
+def resolve(p: str | Path, tilde: bool = True) -> str:
+    """The canonical path, resolved strictly. Only an absolute path, or (where the source expands it) "~" or "~/...",
+    is accepted; anything else, or a path that cannot be resolved, is Blind: an unresolved name compared as text could
+    read "ok" for a path the real reader reaches. A path that does not exist yet resolves through its nearest existing
+    ancestor."""
     s = str(p)
-    if s == "~" or s.startswith("~/"):
+    if tilde and (s == "~" or s.startswith("~/")):
         s = str(HOME) + s[1:]
-    return os.path.realpath(s)
+    if not s.startswith("/"):
+        raise Blind("an entry is neither absolute nor a supported ~ form")
+    head, rest = s, []
+    try:
+        # lstat, not os.path.lexists: lexists reads "permission denied" as "absent", and walking up past a directory
+        # the check may not search would compare an unresolved name as text. Only "not there" walks up.
+        while True:
+            try:
+                os.lstat(head)
+                break
+            except FileNotFoundError:
+                head, tail = os.path.split(head)
+                rest.append(tail)
+        real = os.path.realpath(head, strict=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise Blind(
+            f"a declared path cannot be resolved ({type(exc).__name__})"
+        ) from None
+    return os.path.join(real, *reversed(rest)) if rest else real
 
 
-def exposes(entry: str | Path, target: str | Path) -> bool:
+def exposes(entry: str | Path, target: str | Path, tilde: bool = True) -> bool:
     """The entry is the target, an ancestor of it, or a path inside it."""
-    e, t = resolve(entry), resolve(target)
+    e, t = resolve(entry, tilde), resolve(target)
     return (
         e == t or t.startswith(e.rstrip("/") + "/") or e.startswith(t.rstrip("/") + "/")
     )
 
 
-def include_entries(path: Path) -> list[str]:
-    """The paths an include list declares: blank and # lines skipped, ``sqlite <path>`` (or ``sqlite? <path>``) is its
-    path. A missing or unreadable list is Blind."""
+def include_entries(
+    path: Path, set_label: str = "the", absolute_only: bool = False
+) -> list[str]:
+    """The paths an include list declares, with realm-offsite-backup's grammar: a line that is empty or whitespace, or
+    starts with "#", is skipped; ``sqlite <path>`` / ``sqlite? <path>`` declares that path; any other line is a tree.
+    A tree or path must be absolute, or (the user set only) "~" or "~/..."; any other form is Blind, never guessed.
+    A missing, unreadable or undecodable list is Blind."""
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise Blind(f"include list {path} unreadable ({type(exc).__name__})") from None
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Blind(
+            f"the {set_label} set's include list is unreadable ({type(exc).__name__})"
+        ) from None
     out = []
     for raw in text.splitlines():
-        s = raw.strip()
-        if not s or s.startswith("#"):
+        if not raw.strip() or raw.startswith("#"):
             continue
-        m = re.match(r"^sqlite\??\s+(.+)$", s)
-        out.append(m.group(1).strip() if m else s)
+        m = re.match(r"^(sqlite\??)[ \t]+(.+)$", raw)
+        entry = m.group(2) if m else raw
+        if absolute_only and not entry.startswith("/"):
+            raise Blind(f"the {set_label} set lists an entry that is not absolute")
+        if not (entry == "~" or entry.startswith(("/", "~/"))):
+            raise Blind(
+                f"the {set_label} set lists an entry in a form this check does not read"
+            )
+        out.append(entry)
     return out
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Blind("the Syncthing API answered with a redirect; not followed")
 
 
 def syncthing_folders(
@@ -92,56 +135,59 @@ def syncthing_folders(
 ) -> list[tuple[str, str]]:
     """(id, path) of every live folder, from the local REST API. Blind when the config or the API can't be read."""
     try:
-        xml = config.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise Blind(f"Syncthing config unreadable ({type(exc).__name__})") from None
+        xml = config.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Blind(
+            f"the Syncthing config is unreadable ({type(exc).__name__})"
+        ) from None
     key = re.search(r"<apikey>([^<]+)</apikey>", xml)
     gui = re.search(r"<gui\b[^>]*>(.*?)</gui>", xml, re.DOTALL)
     addr = re.search(r"<address>([^<]+)</address>", gui.group(1)) if gui else None
     tls = bool(gui and re.search(r'<gui\b[^>]*\btls="true"', xml))
     if not key or not addr:
-        raise Blind("Syncthing config names no API key or GUI address")
+        raise Blind("the Syncthing config names no API key or GUI address")
     host = addr.group(1).strip()
-    if not re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}", host):
+    # a numeric loopback address only: "localhost" is a name a resolver could send elsewhere
+    if not re.fullmatch(r"(127\.0\.0\.1|\[::1\]):\d{1,5}", host):
         raise Blind(
-            "Syncthing GUI is not on a loopback address; the key is not sent elsewhere"
+            "the Syncthing GUI is not on a numeric loopback address; the key is not sent"
         )
     url = f"{'https' if tls else 'http'}://{host}/rest/config/folders"
     req = urllib.request.Request(url, headers={"X-API-Key": key.group(1)})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as r:
             data = json.loads(r.read(4 << 20))
+    except Blind:
+        raise
     except (OSError, ValueError) as exc:
-        raise Blind(f"Syncthing API unreadable ({type(exc).__name__})") from None
+        raise Blind(f"the Syncthing API is unreadable ({type(exc).__name__})") from None
     if not isinstance(data, list) or not all(
         isinstance(f, dict) and isinstance(f.get("path"), str) for f in data
     ):
-        raise Blind("Syncthing API answered without a folder list")
+        raise Blind("the Syncthing API answered without a folder list")
     return [(str(f.get("id", "?")), f["path"]) for f in data]
 
 
-def offsite_sets(host: str) -> list[tuple[str, Path]]:
+def offsite_sets(host: str) -> list[tuple[str, Path, bool]]:
+    """(label, list, absolute_only) of this host's two sets. The labels are fixed, so no host name reaches the line."""
     return [
-        (host, USER_OFFSITE / f"{host}.include"),
-        (f"{host}-root", ROOT_OFFSITE / f"{host}-root.include"),
+        ("user", USER_OFFSITE / f"{host}.include", False),
+        ("root", ROOT_OFFSITE / f"{host}-root.include", True),
     ]
 
 
 def control_seen(target: Path = TARGET, where: Path | None = None) -> bool:
     """The row's positive control, through the same path the real lists take: a temporary include list naming the
-    directory (as ``~/.mempalace``) and one naming a file inside it are written, read back by include_entries and
-    judged; both must come out exposed. Any error is "not seen"."""
+    directory (as ``~/...`` when it is under the home) and one naming a file inside it are written, read back by
+    include_entries and judged; both must come out exposed. Any error is "not seen"."""
     try:
         d = where or checks_dir()
         d.mkdir(parents=True, exist_ok=True)
-        tilde = (
-            "~/" + os.path.relpath(resolve(target), resolve(HOME))
-            if resolve(target).startswith(resolve(HOME) + "/")
-            else str(target)
-        )
+        t, h = resolve(target), resolve(HOME)
+        named = "~/" + os.path.relpath(t, h) if t.startswith(h + "/") else t
         seen = []
-        for body in (f"# control\n{tilde}\n", f"sqlite {resolve(target)}/control.db\n"):
+        for body in (f"# control\n{named}\n", f"sqlite {t}/control.db\n"):
             with tempfile.NamedTemporaryFile(
                 "w",
                 dir=d,
@@ -151,10 +197,10 @@ def control_seen(target: Path = TARGET, where: Path | None = None) -> bool:
             ) as f:
                 f.write(body)
                 f.flush()
-                entries = include_entries(Path(f.name))
+                entries = include_entries(Path(f.name), "control")
             seen.append(judge_sets([], {"control": entries}, target)[0] == "fail")
         return all(seen)
-    except (OSError, Blind):
+    except (OSError, ValueError, Blind):
         return False
 
 
@@ -177,12 +223,21 @@ def judge(
 def judge_sets(
     folders: list[tuple[str, str]], sets: dict[str, list[str]], target: Path = TARGET
 ) -> tuple[str, str]:
+    """A set labelled "root" is read as the backup reads it: no ~ expansion (include_entries already refused one)."""
     hit_folders = [fid for fid, p in folders if exposes(p, target)]
     hit_sets = sorted(
-        {name for name, entries in sets.items() for e in entries if exposes(e, target)}
+        {
+            name
+            for name, entries in sets.items()
+            for e in entries
+            if exposes(e, target, tilde=(name != "root"))
+        }
     )
     n_entries = sum(len(v) for v in sets.values())
-    where = f"{len(folders)} Syncthing folders and {n_entries} offsite include entries (sets {', '.join(sorted(sets))})"
+    where = (
+        f"{len(folders)} Syncthing folders and {n_entries} offsite include entries "
+        f"(sets {', '.join(label(s) for s in sorted(sets))})"
+    )
     if hit_folders or hit_sets:
         parts = []
         if hit_folders:
@@ -199,15 +254,20 @@ def judge_sets(
 
 
 def main() -> int:
-    host = socket.gethostname().split(".")[0]
+    from time import strftime
+
     try:
+        host = socket.gethostname().split(".")[0]
         folders = syncthing_folders()
-        sets = {name: include_entries(path) for name, path in offsite_sets(host)}
+        sets = {
+            name: include_entries(path, name, absolute_only)
+            for name, path, absolute_only in offsite_sets(host)
+        }
         state, fact = judge(folders, sets, TARGET)
     except Blind as exc:
         state, fact = "fail", f"cannot see: {exc}"
-    from time import strftime
-
+    except Exception as exc:  # noqa: BLE001 -- never leave an old ok standing: any surprise is a fail line, named by its class only
+        state, fact = "fail", f"check error ({type(exc).__name__})"
     emit(NAME, line(NAME, state, f"{fact} at {strftime('%H:%M')}", NEXT))
     return 0
 

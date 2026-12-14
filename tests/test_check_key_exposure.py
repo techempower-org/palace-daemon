@@ -199,17 +199,126 @@ class Main(Base):
         inc = self.tmp / "h.include"
         inc.write_text("~/srv\n")
         self.assertIn(
-            "CHECK palace-key-exposure ok · ", self.run_main([], [("h", inc)])
+            "CHECK palace-key-exposure ok · ", self.run_main([], [("user", inc, False)])
         )
         inc.write_text("~/srv\n~\n")
-        out = self.run_main([], [("h", inc)])
+        out = self.run_main([], [("user", inc, False)])
         self.assertTrue(out.startswith("CHECK palace-key-exposure fail · "), out)
-        self.assertIn("offsite set(s) h", out)
+        self.assertIn("offsite set(s) user", out)
 
     def test_an_unreadable_list_fails_blind(self):
-        out = self.run_main([], [("h", self.tmp / "missing.include")])
-        self.assertIn("fail · cannot see: include list", out)
+        out = self.run_main([], [("user", self.tmp / "missing.include", False)])
+        self.assertIn(
+            "fail · cannot see: the user set's include list is unreadable", out
+        )
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoundOne(Base):
+    """xreview #389 r1: redirects, path forms, strict resolution, decode errors, no host name in the line."""
+
+    def test_a_redirect_is_not_followed_and_the_key_goes_nowhere(self):
+        hits = []
+
+        class Away(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.headers.get("X-API-Key"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"[]")
+
+            def log_message(self, *a):
+                pass
+
+        away = http.server.HTTPServer(("127.0.0.1", 0), Away)
+        threading.Thread(target=away.serve_forever, daemon=True).start()
+        self.addCleanup(away.shutdown)
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://127.0.0.1:{away.server_address[1]}/elsewhere"
+                )
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        with self.assertRaises(ke.Blind) as cm:
+            ke.syncthing_folders(
+                Syncthing.config(self, f"127.0.0.1:{srv.server_address[1]}")
+            )
+        self.assertIn("redirect", str(cm.exception))
+        self.assertEqual(hits, [])
+
+    def test_localhost_by_name_is_refused(self):
+        with self.assertRaises(ke.Blind):
+            ke.syncthing_folders(Syncthing.config(self, "localhost:8384"))
+
+    def test_unsupported_entry_forms_are_blind(self):
+        f = self.tmp / "u.include"
+        for bad in ("relative/path", "~other/x", "./x", "sqlite db.sqlite"):
+            f.write_text(f"/etc\n{bad}\n")
+            with self.assertRaises(ke.Blind, msg=bad):
+                ke.include_entries(f, "user")
+        f.write_text("/etc\n~/srv\n")
+        with self.assertRaises(ke.Blind):
+            ke.include_entries(f, "root", absolute_only=True)
+
+    def test_an_undecodable_list_is_blind(self):
+        f = self.tmp / "b.include"
+        f.write_bytes(b"/etc\n\xff\xfe\n")
+        with self.assertRaises(ke.Blind):
+            ke.include_entries(f, "user")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can search any directory")
+    def test_a_path_through_a_directory_it_may_not_search_is_blind(self):
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        (locked / "link").symlink_to(self.target)
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        with self.assertRaises(ke.Blind):
+            ke.exposes(str(locked / "link"), self.target)
+
+    def test_a_symlink_loop_is_blind(self):
+        a, b = self.tmp / "a", self.tmp / "b"
+        a.symlink_to(b)
+        b.symlink_to(a)
+        with self.assertRaises(ke.Blind):
+            ke.exposes(str(a / "x"), self.target)
+
+    def test_a_path_not_yet_there_inside_the_dir_is_exposure(self):
+        self.assertTrue(ke.exposes("~/.mempalace/mine_checkpoints/new.gz", self.target))
+
+    def test_the_line_names_fixed_set_labels_never_the_host(self):
+        inc = self.tmp / "h.include"
+        inc.write_text("/etc\n")
+        root = self.tmp / "r.include"
+        root.write_text("/etc\n")
+        out = Main.run_main(self, [], [("user", inc, False), ("root", root, True)])
+        self.assertIn("(sets root, user)", out)
+        self.assertNotIn(__import__("socket").gethostname().split(".")[0], out)
+
+    def test_an_unexpected_error_replaces_an_old_ok_with_a_fail(self):
+        lines = self.tmp / "lines"
+        lines.mkdir()
+        (lines / "palace-key-exposure.line").write_text(
+            "CHECK palace-key-exposure ok · old\n"
+        )
+        with (
+            mock.patch.object(ke, "syncthing_folders", side_effect=UnicodeError("x")),
+            mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(lines)}),
+        ):
+            ke.main()
+        self.assertIn(
+            "fail · check error (UnicodeError)",
+            (lines / "palace-key-exposure.line").read_text(),
+        )
