@@ -1317,8 +1317,9 @@ class PalaceSecrets(unittest.TestCase):
                 self.queries.append(sql)
                 table = next(t for t in psec.TABLES if f" FROM {t} " in sql)
                 rows = {"mempalace_closets": [closet], "mempalace_drawers": drawers + [other]}.get(table, [])
-                want = set(params[0])
-                return mock.Mock(fetchall=lambda: [r for r in rows if r[3].get("source_file") in want])
+                want, after, limit = set(params[0]), params[1], params[2]
+                hits = [r for r in rows if r[3].get("source_file") in want and r[0] > after][:limit]
+                return mock.Mock(fetchall=lambda: hits)
 
         links = set()
         hit = psec._judge("mempalace_closets", closet, passes, ph, links)  # today's shard held only the closet
@@ -1328,6 +1329,47 @@ class PalaceSecrets(unittest.TestCase):
         sources = {r[4]["source_file"] for r in [hit] + extra}
         self.assertEqual(len(sources), 1)  # one placeholder on both sides: the link holds
         self.assertNotIn(aws, next(iter(sources)))
+
+    def test_a_large_link_group_is_capped_and_reported(self):
+        # r3 on #388: one secret-bearing source_file must not pull an unbounded group past the budget
+        passes, ph = self._passes()
+        aws = psec.make_fakes()["aws"]
+        source = f"/home/x/notes-{aws}.md"
+        many = [(f"d{i:05d}", "w", "plain", {"source_file": source}, "a", "b", "c") for i in range(60)]
+
+        class Conn:
+            def execute(self, sql, params=None):
+                table = next(t for t in psec.TABLES if f" FROM {t} " in sql)
+                rows = many if table == "mempalace_drawers" else []
+                after, limit = params[1], params[2]
+                got = [r for r in rows if r[0] > after][:limit]
+                return mock.Mock(fetchall=lambda: got)
+
+        progress = {}
+        with mock.patch.object(psec, "LINK_ROWS_MAX", 25), mock.patch.object(psec, "PAGE", 10):
+            out = psec.linked_rows(Conn(), [], {source}, passes, ph, None, progress)
+        self.assertEqual(len(out), 25)
+        self.assertTrue(progress["links_deferred"])
+        text = psec.coverage_text({"rows": 4, "stopped": False, "complete": True, "links_deferred": True}, (0, 2))
+        self.assertIn("left to their own shards", text)
+        progress = {}
+        out = psec.linked_rows(Conn(), [], {source}, passes, ph, time.monotonic() - 1, progress)
+        self.assertEqual((out, progress["links_deferred"]), ([], True))  # past the budget: nothing pulled in
+
+    def test_a_side_left_raw_converges_on_its_own_shard_scan(self):
+        # r3 on #388: if the drawer's compare-and-set failed while its closet committed, the drawer's own shard
+        # scan later redacts it to the same placeholder, so the link is equal again
+        passes, ph = self._passes()
+        aws = psec.make_fakes()["aws"]
+        source = f"/home/x/notes-{aws}.md"
+        closet_new = psec._judge(
+            "mempalace_closets", ("c1", "w", "x", {"source_file": source}, "a", "b", "c"), passes, ph
+        )[4]
+        drawer_hit = psec._judge(
+            "mempalace_drawers", ("d1", "w", "x", {"source_file": source}, "a", "b", "c"), passes, ph
+        )
+        self.assertEqual(drawer_hit[4]["source_file"], closet_new["source_file"])
+        self.assertNotIn(aws, closet_new["source_file"])
 
     def test_no_link_query_when_no_source_file_changed(self):
         passes, ph = self._passes()
@@ -1773,7 +1815,7 @@ class PalaceSecretsBody(unittest.TestCase):
         partner = ("mempalace_drawers", "d1", "w", "x", {}, collections.Counter({"aws": 1}), ("a", "b", "c"))
         asked, redacted = [], []
 
-        def linked(conn, found, links, passes, ph):
+        def linked(conn, found, links, passes, ph, stop_at=None, progress=None):
             asked.append(set(links))
             return [partner]
 
