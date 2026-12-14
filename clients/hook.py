@@ -272,8 +272,9 @@ def _daemon_url(settings: dict) -> str:
     there went to localhost, was refused, and sat in the replay journal from 2026-11-17 to 12-14 (Flow 8db8cf5c).
     """
     url = settings.get("daemon_url") if isinstance(settings, dict) else None
-    if isinstance(url, str) and url.strip():
-        return url.strip().rstrip("/")
+    url = url.strip().rstrip("/") if isinstance(url, str) else ""
+    if url:
+        return url
     env = os.environ.get("PALACE_DAEMON_URL", "").strip().rstrip("/")
     return env or DEFAULT_DAEMON_URL
 

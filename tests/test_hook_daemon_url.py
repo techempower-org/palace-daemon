@@ -38,7 +38,7 @@ class TestDaemonUrl(unittest.TestCase):
         self.assertEqual(self._url({}, "http://env:8085"), "http://env:8085")
 
     def test_env_used_when_file_url_blank_or_not_a_string(self):
-        for bad in ("", "   ", None, 8085, ["http://x"]):
+        for bad in ("", "   ", "/", " // ", None, 8085, ["http://x"]):
             with self.subTest(bad=bad):
                 self.assertEqual(self._url({"daemon_url": bad}, "http://env:8085"), "http://env:8085")
 
