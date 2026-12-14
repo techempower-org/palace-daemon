@@ -9,8 +9,10 @@ transcripts.
 
 What it measures, and what it does not. It lists the session transcripts
 ``~/.claude/projects/<project>/<session>.jsonl`` (one level deep; regular files of at least 100 bytes, since a
-shorter file holds no exchange; symlinks are not followed, and a file is opened with O_NOFOLLOW) modified in the
-last ``WINDOW_H`` hours, and asks postgres for each one's newest drawer: the latest ``filed_at`` among drawers
+shorter file holds no exchange) modified in the last ``WINDOW_H`` hours. It walks by descriptor: each project dir
+and each transcript is opened relative to its parent's descriptor with O_NOFOLLOW, so a symlink at either level
+is never followed, even one swapped in after listing; every listed transcript is opened and its head read. It then
+asks postgres for each one's newest drawer: the latest ``filed_at`` among drawers
 whose ``source_file`` is that path. The convo miner stamps ``filed_at`` with the mining time, so this is the
 last mine that added a drawer. It is an activity heuristic with a ``LAG_DAYS`` grace, not a watermark: a
 transcript mined yesterday reads fresh until its newest drawer is ``LAG_DAYS`` old even if mining broke since,
@@ -40,6 +42,7 @@ the plan side reads the line's age (FOR-AGENTS §24).
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import json
 import os
 import stat
@@ -89,47 +92,71 @@ def instant(value) -> dt.datetime | None:
     return value if value.tzinfo else value.astimezone()  # naive: local time, with that date's DST rule
 
 
-def recent_transcripts(root: Path, now: float, window_h: float) -> tuple[dict[str, int], int]:
-    """``({path: size}, unreadable)`` for ``root/<project>/<session>.jsonl`` modified in the window. Raises OSError
-    when root itself cannot be listed (a fail, never a zero); a project dir or entry that cannot be read is
-    counted in ``unreadable`` (a warn, never silently dropped)."""
-    out: dict[str, int] = {}
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+_NOT_FOLLOWED = (errno.ELOOP, errno.ENOTDIR)  # O_NOFOLLOW met a symlink, or O_DIRECTORY a non-directory
+
+
+def recent_transcripts(root: Path, now: float, window_h: float
+                       ) -> tuple[dict[str, tuple[int, dt.datetime | None]], int]:
+    """``({path: (size, first_timestamp)}, unreadable)`` for ``root/<project>/<session>.jsonl`` modified in the
+    window, every one opened and read.
+
+    Traversal is by descriptor: each project dir is opened relative to root's descriptor with O_DIRECTORY |
+    O_NOFOLLOW, and each transcript relative to its project's descriptor with O_NOFOLLOW, so the open is the
+    symlink test (nothing is checked first and opened later). An entry that is a symlink, or not a directory or
+    regular file, at open time is skipped: not followed, and not a session. Raises OSError when root itself
+    cannot be opened or listed (a fail, never a zero); any other failure to open, list, stat or read a project
+    dir or a ``.jsonl`` is counted in ``unreadable`` (a warn, never dropped). Size and mtime come from fstat of
+    the open file."""
+    out: dict[str, tuple[int, dt.datetime | None]] = {}
     unreadable = 0
-    with os.scandir(root) as it:
-        projects = list(it)
-    for proj in projects:
-        try:
-            if not proj.is_dir(follow_symlinks=False):
-                continue
-            with os.scandir(proj.path) as it:
-                entries = list(it)
-        except OSError:
-            unreadable += 1
-            continue
-        for e in entries:
-            if not e.name.endswith(".jsonl"):
+    rfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        with os.scandir(rfd) as it:
+            projects = [e.name for e in it]
+        for pname in projects:
+            try:
+                pfd = os.open(pname, _DIR_FLAGS, dir_fd=rfd)
+            except OSError as exc:
+                if exc.errno not in _NOT_FOLLOWED:
+                    unreadable += 1
                 continue
             try:
-                st = e.stat(follow_symlinks=False)
-            except OSError:
-                unreadable += 1
-                continue
-            if stat.S_ISREG(st.st_mode) and st.st_size >= 100 and now - st.st_mtime <= window_h * 3600:
-                out[e.path] = st.st_size
+                try:
+                    with os.scandir(pfd) as it:
+                        names = [e.name for e in it if e.name.endswith(".jsonl")]
+                except OSError:
+                    unreadable += 1
+                    continue
+                for name in names:
+                    try:
+                        ffd = os.open(name, _FILE_FLAGS, dir_fd=pfd)
+                    except OSError as exc:
+                        if exc.errno not in _NOT_FOLLOWED:
+                            unreadable += 1
+                        continue
+                    try:
+                        st = os.fstat(ffd)
+                        if not (stat.S_ISREG(st.st_mode) and st.st_size >= 100
+                                and now - st.st_mtime <= window_h * 3600):
+                            continue
+                        head = os.read(ffd, HEAD_BYTES)
+                    except OSError:
+                        unreadable += 1
+                        continue
+                    finally:
+                        os.close(ffd)
+                    out[os.path.join(str(root), pname, name)] = (st.st_size, first_timestamp(head))
+            finally:
+                os.close(pfd)
+    finally:
+        os.close(rfd)
     return out, unreadable
 
 
-def first_timestamp(path: str) -> dt.datetime | None:
-    """The first parseable ``timestamp`` in the transcript's first ``HEAD_BYTES`` (opened without following a
-    symlink); None when there is none or the file cannot be read."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "rb") as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                return None
-            head = f.read(HEAD_BYTES)
-    except OSError:
-        return None
+def first_timestamp(head: bytes) -> dt.datetime | None:
+    """The first parseable ``timestamp`` in a transcript's first bytes; None when there is none."""
     for raw in head.split(b"\n"):
         try:
             obj = json.loads(raw)
@@ -217,10 +244,11 @@ def body() -> None:
         emit(NAME, line(NAME, "fail", "invalid PALACE_MINE_LAG_* settings", NEXT))
         return
     try:
-        recent, unreadable = recent_transcripts(root, time.time(), window_h)
+        found, unreadable = recent_transcripts(root, time.time(), window_h)
     except OSError as exc:
         emit(NAME, line(NAME, "fail", f"the transcript root could not be listed ({type(exc).__name__})", NEXT))
         return
+    recent = {p: size for p, (size, _) in found.items()}
     dsn = read_var(ENV_FILE, "MEMPALACE_POSTGRES_DSN")
     if not dsn:
         emit(NAME, line(NAME, "fail", "no MEMPALACE_POSTGRES_DSN in the daemon env file", NEXT))
@@ -234,7 +262,7 @@ def body() -> None:
     except Exception as exc:  # noqa: BLE001 -- any database failure is a fail line
         emit(NAME, line(NAME, "fail", f"the palace database could not be read ({type(exc).__name__})", NEXT))
         return
-    first = {p: first_timestamp(p) for p in recent if p not in newest}
+    first = {p: t for p, (_, t) in found.items()}
     now = dt.datetime.now(dt.timezone.utc)
     state, fact = assess(recent, newest, first, now, window_h, lag_days, unreadable)
     emit(NAME, line(NAME, state, fact, NEXT))

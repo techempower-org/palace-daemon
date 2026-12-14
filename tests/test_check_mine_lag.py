@@ -62,11 +62,16 @@ class Recent(unittest.TestCase):
         self.root = Path(self.tmp.name)
 
     def tearDown(self):
-        os.chmod(self.root, 0o700)
-        for d in self.root.iterdir():
+        for d in [self.root, *self.root.iterdir()]:
             if d.is_dir() and not d.is_symlink():
                 os.chmod(d, 0o700)
+                for f in d.iterdir():
+                    if f.is_file() and not f.is_symlink():
+                        os.chmod(f, 0o600)
         self.tmp.cleanup()
+
+    def scan(self, now=None, window_h=24):
+        return ml.recent_transcripts(self.root, now or time.time(), window_h)
 
     def test_only_session_files_one_level_deep_in_the_window(self):
         keep = _write(self.root / "-p-a" / "s1.jsonl")
@@ -75,45 +80,88 @@ class Recent(unittest.TestCase):
         _write(self.root / "-p-a" / "s1" / "subagents" / "agent-x.jsonl")  # deeper: a subagent, not a session
         _write(self.root / "-p-a" / "notes.txt")
         (self.root / "-p-b").mkdir()
-        os.symlink(keep, self.root / "-p-b" / "link.jsonl")  # a symlink is not followed
+        os.symlink(keep, self.root / "-p-b" / "link.jsonl")  # a symlinked file is not followed
         os.symlink(self.root / "-p-a", self.root / "-p-linkdir")  # nor a symlinked project dir
-        got, unreadable = ml.recent_transcripts(self.root, time.time(), 24)
+        (self.root / "loose.jsonl").write_text("x" * 200)  # a file at the root is not a project
+        got, unreadable = self.scan()
         self.assertEqual(set(got), {keep})
-        self.assertEqual(got[keep], os.path.getsize(keep))
+        self.assertEqual(got[keep], (os.path.getsize(keep), dt.datetime(2026, 12, 14, 8, tzinfo=UTC)))
         self.assertEqual(unreadable, 0)
 
     def test_window_is_honoured_and_inclusive(self):
         p = _write(self.root / "-p-a" / "s.jsonl", age_h=30)
         now = time.time()
-        self.assertEqual(ml.recent_transcripts(self.root, now, 24)[0], {})
-        self.assertEqual(set(ml.recent_transcripts(self.root, now, 48)[0]), {p})
+        self.assertEqual(self.scan(now)[0], {})
+        self.assertEqual(set(self.scan(now, 48)[0]), {p})
         exact = os.stat(p).st_mtime + 24 * 3600
-        self.assertEqual(set(ml.recent_transcripts(self.root, exact, 24)[0]), {p})
+        self.assertEqual(set(self.scan(exact)[0]), {p})
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads any directory")
-    def test_an_unreadable_project_is_counted_not_dropped(self):
+    @unittest.skipIf(os.geteuid() == 0, "root reads anything")
+    def test_an_unreadable_project_or_transcript_is_counted_not_dropped(self):
         _write(self.root / "-p-ok" / "s.jsonl")
         _write(self.root / "-p-locked" / "s.jsonl")
         os.chmod(self.root / "-p-locked", 0)
-        got, unreadable = ml.recent_transcripts(self.root, time.time(), 24)
+        locked = _write(self.root / "-p-ok" / "locked.jsonl")
+        os.chmod(locked, 0)
+        got, unreadable = self.scan()
         self.assertEqual(len(got), 1)
-        self.assertEqual(unreadable, 1)
+        self.assertEqual(unreadable, 2)
+
+    def test_a_project_swapped_for_a_symlink_after_listing_is_not_followed(self):
+        _write(self.root / "-p-a" / "s.jsonl")
+        elsewhere = self.root.parent / (self.root.name + "-elsewhere")
+        real_scandir = os.scandir
+        calls = []
+
+        def swapping_scandir(target):
+            it = real_scandir(target)
+            if not calls:  # after root is listed, before the project is opened
+                calls.append(1)
+                listed = list(it)
+                os.rename(self.root / "-p-a", elsewhere)
+                os.symlink(elsewhere, self.root / "-p-a")
+                return contextlib.nullcontext(listed)
+            return it
+
+        try:
+            with mock.patch.object(ml.os, "scandir", swapping_scandir):
+                got, unreadable = self.scan()
+        finally:
+            os.unlink(self.root / "-p-a")
+            os.rename(elsewhere, self.root / "-p-a")
+        self.assertEqual(got, {})
+        self.assertEqual(unreadable, 0)
+
+    def test_a_transcript_swapped_for_a_symlink_after_listing_is_not_followed(self):
+        _write(self.root / "-p-a" / "s.jsonl")
+        decoy = _write(self.root / "-p-b" / "decoy.jsonl")
+        real_scandir = os.scandir
+        swapped = []
+
+        def swapping_scandir(target):
+            with real_scandir(target) as it:
+                listed = list(it)
+            if not swapped and any(e.name == "s.jsonl" for e in listed):  # listed, not yet opened
+                swapped.append(1)
+                os.unlink(self.root / "-p-a" / "s.jsonl")
+                os.symlink(decoy, self.root / "-p-a" / "s.jsonl")
+            return contextlib.nullcontext(listed)
+
+        with mock.patch.object(ml.os, "scandir", swapping_scandir):
+            got, unreadable = self.scan()
+        self.assertTrue(swapped)
+        self.assertEqual(set(got), {decoy})
+        self.assertEqual(unreadable, 0)
 
     def test_missing_root_raises_never_zero(self):
         with self.assertRaises(OSError):
             ml.recent_transcripts(self.root / "absent", time.time(), 24)
 
     def test_first_timestamp_skips_lines_without_one_and_parses_offsets(self):
-        p = _write(self.root / "-p" / "s.jsonl", first_ts="2026-12-14T08:00:00Z")
-        self.assertEqual(ml.first_timestamp(p), dt.datetime(2026, 12, 14, 8, tzinfo=UTC))
-        q = _write(self.root / "-p" / "none.jsonl", first_ts=None)
-        self.assertIsNone(ml.first_timestamp(q))
-        self.assertIsNone(ml.first_timestamp(str(self.root / "-p" / "absent.jsonl")))
-
-    def test_first_timestamp_does_not_follow_a_symlink(self):
-        real = _write(self.root / "-p" / "real.jsonl")
-        os.symlink(real, self.root / "-p" / "swapped.jsonl")
-        self.assertIsNone(ml.first_timestamp(str(self.root / "-p" / "swapped.jsonl")))
+        head = b'{"type": "summary"}\nnot json\n{"timestamp": "2026-12-14T08:00:00Z"}\n'
+        self.assertEqual(ml.first_timestamp(head), dt.datetime(2026, 12, 14, 8, tzinfo=UTC))
+        self.assertIsNone(ml.first_timestamp(b'{"type": "summary"}\n{"timestamp": "garbage"}\n'))
+        self.assertIsNone(ml.first_timestamp(b""))
 
 
 class Times(unittest.TestCase):
@@ -313,6 +361,20 @@ class Body(unittest.TestCase):
         p = _write(self.root / "-p" / "s.jsonl")
         text, _ = self._run(rows=[(p, dt.datetime.now().isoformat(), None)])
         self.assertIn("CHECK palace-mine-lag ok · 1 session transcripts", text)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads anything")
+    def test_an_unreadable_transcript_with_a_fresh_drawer_is_never_ok(self):
+        ok = _write(self.root / "-p" / "ok.jsonl")
+        locked = _write(self.root / "-p" / "locked.jsonl")
+        os.chmod(locked, 0)
+        now = dt.datetime.now().isoformat()
+        try:
+            text, cap = self._run(rows=[(ok, now, None), (locked, now, None)])
+        finally:
+            os.chmod(locked, 0o600)
+        self.assertIn("CHECK palace-mine-lag warn", text)
+        self.assertIn("incomplete: 1 project dirs or transcripts unreadable", text)
+        self.assertEqual(cap["paths"], [ok])
 
     def test_database_failure_is_a_fail_line_never_ok(self):
         _write(self.root / "-p" / "s.jsonl")
