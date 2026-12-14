@@ -322,3 +322,81 @@ class RoundOne(Base):
             "fail · check error (UnicodeError)",
             (lines / "palace-key-exposure.line").read_text(),
         )
+
+
+class RoundTwo(Base):
+    """xreview #389 r2: records end at \\n only; a run that does not finish leaves a fail; a dripping API is cut."""
+
+    def test_a_vertical_tab_in_a_path_is_blind_not_two_entries(self):
+        safe = self.tmp / "ke-safe\v"
+        safe.mkdir()
+        (safe / "etc").symlink_to(self.target)
+        inc = self.tmp / "v.include"
+        inc.write_bytes(f"{self.tmp}/ke-safe\v/etc\n".encode())
+        out = Main.run_main(self, [], [("user", inc, False)])
+        self.assertIn(
+            "fail · cannot see: the user set lists a line with a control character", out
+        )
+
+    def run_stopped(self, result):
+        lines = self.tmp / "lines"
+        lines.mkdir(exist_ok=True)
+        (lines / "palace-key-exposure.line").write_text(
+            "CHECK palace-key-exposure ok · old\n"
+        )
+        env = {"PALACE_CHECKS_DIR": str(lines), "SERVICE_RESULT": result}
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(sys, "argv", ["key_exposure.py", "--stopped"]),
+        ):
+            ke.main()
+        return (lines / "palace-key-exposure.line").read_text()
+
+    def test_a_timed_out_run_replaces_an_old_ok_with_a_fail(self):
+        for result in ("timeout", "signal", "exit-code"):
+            out = self.run_stopped(result)
+            self.assertIn(
+                f"fail · the run did not finish (SERVICE_RESULT={result})", out
+            )
+
+    def test_a_successful_run_keeps_its_own_line(self):
+        self.assertEqual(
+            self.run_stopped("success"), "CHECK palace-key-exposure ok · old\n"
+        )
+
+    def test_the_unit_runs_the_fallback(self):
+        unit = (
+            CHECKS.parent / "systemd" / "palace-check-key-exposure.service"
+        ).read_text()
+        self.assertIn("ExecStopPost=", unit)
+        self.assertIn("key_exposure.py --stopped", unit)
+
+    def test_a_dripping_api_is_cut_at_its_deadline(self):
+        import time as _t
+
+        class Drip(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    for _ in range(40):
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        _t.sleep(0.1)
+                    self.wfile.write(b"[]")
+                except OSError:
+                    pass
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Drip)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        t0 = _t.monotonic()
+        with self.assertRaises(ke.Blind) as cm:
+            ke.syncthing_folders(
+                Syncthing.config(self, f"127.0.0.1:{srv.server_address[1]}"), timeout=1
+            )
+        self.assertIn("deadline", str(cm.exception))
+        self.assertLess(_t.monotonic() - t0, 3)

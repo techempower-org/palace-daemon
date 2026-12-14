@@ -6,6 +6,8 @@ Documentation=file://%h/Projects/palace-daemon/docs/CHECKS.md
 Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/share/palace-daemon/venv/bin/python %h/Projects/palace-daemon/scripts/checks/key_exposure.py
+# a run that does not end in success (timeout, signal) leaves a fail line, never the last ok (xreview #389 r2)
+ExecStopPost=%h/.local/share/palace-daemon/venv/bin/python %h/Projects/palace-daemon/scripts/checks/key_exposure.py --stopped
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=2min

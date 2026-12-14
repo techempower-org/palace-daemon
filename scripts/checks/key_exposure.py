@@ -40,6 +40,7 @@ import re
 import socket
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -110,7 +111,11 @@ def include_entries(
             f"the {set_label} set's include list is unreadable ({type(exc).__name__})"
         ) from None
     out = []
-    for raw in text.splitlines():
+    # records end at "\n" only, as bash's mapfile reads them (str.splitlines also splits at \v, \f, \x1c... which a
+    # file name may hold: xreview #389 r2); a line holding any other control character is blind, never reinterpreted
+    for raw in text.split("\n"):
+        if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", raw):
+            raise Blind(f"the {set_label} set lists a line with a control character")
         if not raw.strip() or raw.startswith("#"):
             continue
         m = re.match(r"^(sqlite\??)[ \t]+(.+)$", raw)
@@ -156,8 +161,18 @@ def syncthing_folders(
     req = urllib.request.Request(url, headers={"X-API-Key": key.group(1)})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
+        # the socket timeout bounds each read, not the whole answer: a server dripping bytes is cut at the deadline
+        deadline = time.monotonic() + timeout
+        body = b""
         with opener.open(req, timeout=timeout) as r:
-            data = json.loads(r.read(4 << 20))
+            while len(body) <= 4 << 20:
+                if time.monotonic() > deadline:
+                    raise Blind("the Syncthing API did not answer within its deadline")
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
+                body += chunk
+        data = json.loads(body)
     except Blind:
         raise
     except (OSError, ValueError) as exc:
@@ -253,9 +268,23 @@ def judge_sets(
     return "ok", f"~/.mempalace in 0 of {where}"
 
 
-def main() -> int:
-    from time import strftime
+def stopped() -> int:
+    """ExecStopPost (xreview #389 r2): systemd runs this after every run with SERVICE_RESULT set. When the run did not
+    end in success (a timeout, a signal, a crash before its line), the line becomes a fail, so an old ok never stands;
+    after a successful run the run's own line is left as it is."""
+    result = (
+        re.sub(r"[^a-z-]", "", os.environ.get("SERVICE_RESULT", ""))[:32] or "unknown"
+    )
+    if result == "success":
+        return 0
+    fact = f"the run did not finish (SERVICE_RESULT={result}); the last line is not current at {time.strftime('%H:%M')}"
+    emit(NAME, line(NAME, "fail", fact, NEXT))
+    return 0
 
+
+def main() -> int:
+    if sys.argv[1:] == ["--stopped"]:
+        return stopped()
     try:
         host = socket.gethostname().split(".")[0]
         folders = syncthing_folders()
@@ -268,7 +297,7 @@ def main() -> int:
         state, fact = "fail", f"cannot see: {exc}"
     except Exception as exc:  # noqa: BLE001 -- never leave an old ok standing: any surprise is a fail line, named by its class only
         state, fact = "fail", f"check error ({type(exc).__name__})"
-    emit(NAME, line(NAME, state, f"{fact} at {strftime('%H:%M')}", NEXT))
+    emit(NAME, line(NAME, state, f"{fact} at {time.strftime('%H:%M')}", NEXT))
     return 0
 
 
