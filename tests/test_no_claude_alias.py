@@ -3,8 +3,15 @@
 The promotional Anthropic credit expired on 2026-12-06; palace LLM work goes to local or Nebius models (the forge
 brief-summary / dream-judge chains). This is a REVIEW-TIME LINT, not runtime enforcement: it fails when a file in the
 repository spells a Claude model id or a Claude provider route, so a new caller is refused at review instead of failing
-(or spending) at run time. The runtime refusal is the forge gateway's: its LiteLLM serves no claude-* alias, and the
-two former credit keys were blocked on 2026-12-13 (Flow 6f670ffb).
+(or spending) at run time. The runtime refusal is the forge gateway's: the two former credit keys were blocked on
+2026-12-13 (Flow 6f670ffb).
+
+Reopened on purpose, 2026-12-14 (Flow 7971a925; Sen 13:55 and 13:56, JP "we should use them"): a new $500 Console
+credit (to 2027-01-06) pays for palace jobs reached ONLY through the gateway's claude-isolated aliases
+`claude-palace-haiku`, `claude-palace-sonnet` and `claude-palace-opus` (one model each, federation only, a hard
+budget). Those names pass this lint (`claude-` is followed by `palace`, not a family, version or digit), and that is
+the point: palace code may name a gateway alias, never a Claude model id or a provider route, so the model, the
+credential and the budget stay the gateway's. `test_gateway_aliases_pass` holds that split.
 
 What it scans: every regular file in the repository, whatever its name or suffix (so `.env`, `.env.production` and
 extensionless scripts are in), except these, each named with its reason:
@@ -113,6 +120,17 @@ def plant(root: Path, rel: str, text: str | bytes) -> Path:
 class NoClaudeAlias(unittest.TestCase):
     def test_no_file_names_a_claude_model(self):
         self.assertEqual(offenders(), [], "palace code must not name a Claude model or provider route")
+
+    def test_gateway_aliases_pass(self):
+        """The palace reaches Claude only by the gateway's claude-palace-* aliases (Flow 7971a925): those pass, and
+        the models behind them, named directly, are still refused."""
+        for line in ('MODEL = "claude-palace-haiku"', "model: claude-palace-sonnet",
+                     "alias='claude-palace-opus'", 'f"claude-palace-{size}"'):
+            with self.subTest(line=line):
+                self.assertEqual(line_hits(line), [])
+        for line in ('MODEL = "claude-haiku-5-5"', "model: anthropic/claude-sonnet-5-5", "alias='claude-opus-5-5'"):
+            with self.subTest(line=line):
+                self.assertIn("model-id", line_hits(line))
 
     def test_matcher_table(self):
         hit = {
