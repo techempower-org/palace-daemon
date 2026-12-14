@@ -1,0 +1,18 @@
+[Unit]
+Description=palace lane check: is ~/.mempalace (vault-hash key and list) inside a Syncthing folder or an offsite include set
+Documentation=file://%h/Projects/palace-daemon/docs/CHECKS.md
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/palace-daemon/venv/bin/python %h/Projects/palace-daemon/scripts/checks/key_exposure.py
+# a run that does not end in success (timeout, signal) leaves a fail line, never the last ok (xreview #389 r2)
+ExecStopPost=%h/.local/share/palace-daemon/venv/bin/python %h/Projects/palace-daemon/scripts/checks/key_exposure.py --stopped
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2min
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+# Reads Syncthing's local REST API (its key from config.xml, sent only to a loopback GUI address) and the two
+# realm-offsite include lists; writes only its line (and its control's temporary lists) under ~/.local/state/checks.
