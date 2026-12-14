@@ -268,7 +268,7 @@ def _daemon_url(settings: dict) -> str:
     """The daemon URL: hook_settings.json's daemon_url, else PALACE_DAEMON_URL, else localhost.
 
     The env fallback exists because Claude Code's settings.json sets PALACE_DAEMON_URL on every host, while
-    hook_settings.json is per host and was never written on the lane hosts (serialhub, gpu0, gpu1): every save
+    hook_settings.json is per host and was never written on the three lane hosts: every save
     there went to localhost, was refused, and sat in the replay journal from 2026-11-17 to 12-14 (Flow 8db8cf5c).
     """
     url = settings.get("daemon_url") if isinstance(settings, dict) else None

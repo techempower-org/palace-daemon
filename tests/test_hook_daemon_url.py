@@ -1,6 +1,6 @@
 """clients/hook.py resolves the daemon URL from hook_settings.json, else PALACE_DAEMON_URL, else localhost.
 
-Flow 8db8cf5c (2026-12-14): hook_settings.json is per host and was never written on serialhub, gpu0 and gpu1, so
+Flow 8db8cf5c (2026-12-14): hook_settings.json is per host and was never written on the three lane hosts, so
 every save there went to http://localhost:8085, was refused, and waited in the replay journal from 11-17 on, while
 Claude Code's settings.json set PALACE_DAEMON_URL on every host. These tests lock in the env fallback.
 
