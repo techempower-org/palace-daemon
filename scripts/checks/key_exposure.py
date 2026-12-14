@@ -40,6 +40,7 @@ import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -160,23 +161,35 @@ def syncthing_folders(
     url = f"{'https' if tls else 'http'}://{host}/rest/config/folders"
     req = urllib.request.Request(url, headers={"X-API-Key": key.group(1)})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    # One total deadline over the whole exchange (connect, headers, framing, body): the fetch runs in a daemon thread
+    # and is abandoned when the deadline passes; a socket timeout alone bounds each read, not the sum (xreview #389
+    # r2, r3). An abandoned thread dies with this short-lived process.
+    box: dict = {}
+
+    def fetch() -> None:
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                box["body"] = r.read((4 << 20) + 1)
+        except BaseException as exc:  # noqa: BLE001 -- carried to the caller as Blind below
+            box["exc"] = exc
+
+    worker = threading.Thread(target=fetch, name="syncthing-api", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise Blind("the Syncthing API did not answer within its deadline")
+    exc = box.get("exc")
+    if isinstance(exc, Blind):
+        raise exc
+    if exc is not None:
+        raise Blind(f"the Syncthing API is unreadable ({type(exc).__name__})")
+    body = box.get("body", b"")
+    if len(body) > 4 << 20:
+        raise Blind("the Syncthing API answer is over 4 MiB")
     try:
-        # the socket timeout bounds each read, not the whole answer: a server dripping bytes is cut at the deadline
-        deadline = time.monotonic() + timeout
-        body = b""
-        with opener.open(req, timeout=timeout) as r:
-            while len(body) <= 4 << 20:
-                if time.monotonic() > deadline:
-                    raise Blind("the Syncthing API did not answer within its deadline")
-                chunk = r.read1(65536)
-                if not chunk:
-                    break
-                body += chunk
         data = json.loads(body)
-    except Blind:
-        raise
-    except (OSError, ValueError) as exc:
-        raise Blind(f"the Syncthing API is unreadable ({type(exc).__name__})") from None
+    except ValueError as e:
+        raise Blind(f"the Syncthing API is unreadable ({type(e).__name__})") from None
     if not isinstance(data, list) or not all(
         isinstance(f, dict) and isinstance(f.get("path"), str) for f in data
     ):

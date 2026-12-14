@@ -400,3 +400,40 @@ class RoundTwo(Base):
             )
         self.assertIn("deadline", str(cm.exception))
         self.assertLess(_t.monotonic() - t0, 3)
+
+
+class RoundThree(Base):
+    """xreview #389 r3: the deadline covers the headers too, not just the body."""
+
+    def test_dripping_headers_are_cut_at_the_deadline(self):
+        import socket as _s
+        import time as _t
+
+        lsn = _s.socket()
+        lsn.bind(("127.0.0.1", 0))
+        lsn.listen(1)
+        stop = threading.Event()
+
+        def drip():
+            conn, _ = lsn.accept()
+            conn.recv(4096)
+            try:
+                conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                while not stop.is_set():
+                    conn.sendall(b"X-Drip: a\r\n")
+                    _t.sleep(0.1)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        threading.Thread(target=drip, daemon=True).start()
+        self.addCleanup(stop.set)
+        self.addCleanup(lsn.close)
+        t0 = _t.monotonic()
+        with self.assertRaises(ke.Blind) as cm:
+            ke.syncthing_folders(
+                Syncthing.config(self, f"127.0.0.1:{lsn.getsockname()[1]}"), timeout=1
+            )
+        self.assertIn("deadline", str(cm.exception))
+        self.assertLess(_t.monotonic() - t0, 2.5)
