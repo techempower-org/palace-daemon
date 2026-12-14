@@ -213,10 +213,6 @@ class Main(Base):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RoundOne(Base):
     """xreview #389 r1: redirects, path forms, strict resolution, decode errors, no host name in the line."""
 
@@ -437,3 +433,7 @@ class RoundThree(Base):
             )
         self.assertIn("deadline", str(cm.exception))
         self.assertLess(_t.monotonic() - t0, 2.5)
+
+
+if __name__ == "__main__":
+    unittest.main()
