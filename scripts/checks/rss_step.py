@@ -9,21 +9,32 @@ daemon's MainPID (``systemctl show``) and that process's ``VmRSS`` + ``VmSwap`` 
 and compares them with the previous sample, kept beside the line as ``.palace-rss-step.sample``.
 
 Memory is RSS plus swap: above MemoryHigh the kernel pushes the daemon's pages to swap, so RSS alone
-can FALL while the process keeps growing (11-04: RSS 5.13 GB with 3.14 GB more in swap).
+can FALL while the process keeps growing (11-04: RSS 5.13 GB with 3.14 GB more in swap). It is the
+process's RSS + VmSwap, not full cgroup accounting (VmSwap leaves out swapped shmem).
+
+Which process: a sample names it by boot id, pid and the pid's start time (``/proc/<pid>/stat`` field 22),
+so a restart that reuses the pid is a restart, not a step. MainPID and the start time are read before and
+after the memory read; a change in between is retried once, then fails (the check could not read THE
+daemon). Ages use the boot-scoped CLOCK_BOOTTIME, so a wall-clock jump neither hides a step nor ends a
+held one early; a sample from another boot is no baseline. Wall time is kept only for the line.
 
 - **fail**: the daemon grew by ``PALACE_RSS_STEP_GIB`` (default 2) or more since a sample from the same
-  pid at most ``WINDOW_S`` old; or no daemon process could be read (MainPID 0, /proc unreadable).
-- **warn**: RSS + swap at or above ``PALACE_RSS_WARN_GIB`` (default 4; MemoryHigh is 5G), or a step
-  seen by the same pid in the last ``HOLD_S`` (so the step outlives the next sample's line).
-- **ok**: neither. The line says when the daemon restarted since the last sample.
+  process at most ``WINDOW_S`` old; or the daemon could not be read (MainPID 0, /proc unreadable, VmRSS or
+  VmSwap missing, or it changed under the read twice).
+- **warn**: RSS + swap at or above ``PALACE_RSS_WARN_GIB`` (default 4; MemoryHigh is 5G); a step seen by
+  the same process in the last ``HOLD_S``; or the sample could not be saved (the next run has no baseline).
+- **ok**: none of these. The line says when the daemon restarted since the last sample, and when the
+  previous sample was unusable (missing fields, another boot, corrupt), which only means no baseline.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -36,18 +47,29 @@ WINDOW_S = 15 * 60        # an older sample (a missed run, a suspend) is not a s
 HOLD_S = 6 * 3600         # how long a seen step keeps the line at warn
 OWNER = "owner palace lane"
 GIB = 1024 * 1024         # kB per GiB (/proc reports kB)
+PROC = Path("/proc")
 
 
 def gib_env(name: str, default: float) -> float:
+    """A positive, finite GiB threshold from the environment, else the default (inf would disable it)."""
     try:
         value = float(os.environ.get(name, default))
     except (TypeError, ValueError):
         return default
-    return value if value > 0 else default
+    return value if math.isfinite(value) and value > 0 else default
 
 
 def sample_file() -> Path:
     return checks_dir() / f".{NAME}.sample"
+
+
+def boot_id(proc: Path = PROC) -> str:
+    return (proc / "sys" / "kernel" / "random" / "boot_id").read_text().strip()
+
+
+def uptime_clock() -> float:
+    """Seconds on a boot-scoped clock that counts suspend and never jumps with the wall clock."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def main_pid(unit: str = UNIT) -> int:
@@ -61,8 +83,19 @@ def main_pid(unit: str = UNIT) -> int:
     return 0
 
 
-def read_status(pid: int, proc: Path = Path("/proc")) -> dict | None:
-    """{rss_kb, swap_kb} of the process, or None when it can't be read."""
+def start_time(pid: int, proc: Path = PROC) -> int | None:
+    """The pid's start time in clock ticks since boot (/proc/<pid>/stat field 22), or None."""
+    if pid <= 0:
+        return None
+    try:
+        stat = (proc / str(pid) / "stat").read_text()
+        return int(stat[stat.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def read_status(pid: int, proc: Path = PROC) -> dict | None:
+    """{rss_kb, swap_kb} of the process, or None when either can't be read (both are this check's measure)."""
     if pid <= 0:
         return None
     try:
@@ -77,9 +110,57 @@ def read_status(pid: int, proc: Path = Path("/proc")) -> dict | None:
                 got[key] = int(rest.split()[0])
             except (IndexError, ValueError):
                 return None
-    if "VmRSS" not in got:
-        return None  # a zombie: nothing resident to measure
-    return {"rss_kb": got["VmRSS"], "swap_kb": got.get("VmSwap", 0)}
+    if "VmRSS" not in got or "VmSwap" not in got:
+        return None  # a zombie, or a kernel without VmSwap: not this check's measure
+    return {"rss_kb": got["VmRSS"], "swap_kb": got["VmSwap"]}
+
+
+def collect(pid_of=None, proc: Path = PROC, tries: int = 2) -> tuple[dict | None, str]:
+    """The daemon's identity and memory, read so that both belong to one process: (sample, why-not)."""
+    pid_of = pid_of or main_pid  # looked up at call time, so the module's main_pid is the one used
+    why = "MainPID 0, or /proc unreadable"
+    for _ in range(tries):
+        pid = pid_of()
+        before = start_time(pid, proc)
+        status = read_status(pid, proc) if before is not None else None
+        after = start_time(pid, proc)
+        pid2 = pid_of()
+        if before is None or status is None:
+            why = "MainPID 0, /proc unreadable, or VmRSS/VmSwap missing"
+            continue
+        if after != before or pid2 != pid:
+            why = "the daemon changed while it was read"
+            continue
+        return {"pid": pid, "start": before, **status}, ""
+    return None, why
+
+
+def _is_count(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _is_time(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+
+def valid_sample(s) -> bool:
+    """A baseline only if every field the judge reads is there and sane; anything else is no baseline."""
+    if not isinstance(s, dict):
+        return False
+    if not (isinstance(s.get("boot"), str) and s["boot"]):
+        return False
+    if not (_is_count(s.get("pid")) and s["pid"] > 0 and _is_count(s.get("start"))):
+        return False
+    if not (_is_count(s.get("rss_kb")) and _is_count(s.get("swap_kb"))):
+        return False
+    if not (_is_time(s.get("mono")) and _is_time(s.get("at"))):
+        return False
+    step = s.get("step")
+    if step is not None and not (
+        isinstance(step, dict) and _is_count(step.get("kb")) and _is_time(step.get("mono")) and _is_time(step.get("at"))
+    ):
+        return False
+    return True
 
 
 def _gib(kb: int) -> str:
@@ -90,35 +171,40 @@ def _clock(epoch: float) -> str:
     return time.strftime("%H:%M", time.localtime(epoch))
 
 
-def judge(prev: dict | None, cur: dict | None, now: float,
-          step_gib: float, warn_gib: float) -> tuple[str, str, str, dict | None]:
-    """(state, fact, next, sample to keep). ``cur`` carries pid, rss_kb, swap_kb; None = unreadable."""
+def judge(prev, cur: dict | None, boot: str, mono: float, now: float,
+          step_gib: float, warn_gib: float, why: str = "") -> tuple[str, str, str, dict | None]:
+    """(state, fact, next, sample to keep). ``cur`` carries pid, start, rss_kb, swap_kb; None = unreadable."""
     if cur is None:
-        return ("fail", f"no {UNIT} process to measure (MainPID 0, or /proc unreadable)",
+        return ("fail", f"could not read {UNIT}: {why or 'no process'}",
                 f"{OWNER}: is the daemon running? (systemctl status {UNIT})", None)
     total = cur["rss_kb"] + cur["swap_kb"]
-    keep = {"pid": cur["pid"], "rss_kb": cur["rss_kb"], "swap_kb": cur["swap_kb"], "at": now}
+    keep = {"boot": boot, "pid": cur["pid"], "start": cur["start"], "rss_kb": cur["rss_kb"],
+            "swap_kb": cur["swap_kb"], "mono": mono, "at": now}
     facts = [f"daemon RSS {_gib(cur['rss_kb'])} GiB + swap {_gib(cur['swap_kb'])} GiB"]
     state = "ok"
-    if not prev:
+    if prev is None:
         facts.append("first sample")
-    elif prev.get("pid") != cur["pid"]:
+    elif not valid_sample(prev):
+        facts.append("the previous sample is unusable: no baseline")
+    elif prev["boot"] != boot:
+        facts.append("first sample since a reboot")
+    elif (prev["pid"], prev["start"]) != (cur["pid"], cur["start"]):
         facts.append("restarted since the last sample")
     else:
-        age = now - float(prev.get("at", 0))
-        delta = total - (int(prev.get("rss_kb", 0)) + int(prev.get("swap_kb", 0)))
+        age = mono - prev["mono"]
+        delta = total - (prev["rss_kb"] + prev["swap_kb"])
         if 0 < age <= WINDOW_S:
             facts.append(f"{'+' if delta >= 0 else '-'}{_gib(abs(delta))} GiB in {age / 60:.0f} min")
             if delta >= step_gib * GIB:
                 state = "fail"
-                keep["step"] = {"kb": delta, "at": now}
+                keep["step"] = {"kb": delta, "mono": mono, "at": now}
         else:
             facts.append("no sample in the last 15 min to compare")
-        # A step seen earlier by this same process stays on the line for HOLD_S.
+        # A step seen earlier by this same process stays on the line for HOLD_S (boot clock).
         held = prev.get("step")
-        if "step" not in keep and isinstance(held, dict) and 0 <= now - float(held.get("at", 0)) <= HOLD_S:
+        if "step" not in keep and held is not None and 0 <= mono - held["mono"] <= HOLD_S:
             keep["step"] = held
-            facts.append(f"stepped +{_gib(int(held.get('kb', 0)))} GiB at {_clock(float(held['at']))}")
+            facts.append(f"stepped +{_gib(held['kb'])} GiB at {_clock(held['at'])}")
             state = "warn"
     if total >= warn_gib * GIB:
         facts.append(f"at or above {warn_gib:g} GiB")
@@ -132,36 +218,53 @@ def judge(prev: dict | None, cur: dict | None, now: float,
     return state, "; ".join(facts), nxt, keep
 
 
-def load_prev() -> dict | None:
+def load_prev():
+    """The previous sample as parsed JSON (validated by the judge), or None when there is none."""
     try:
-        data = json.loads(sample_file().read_text())
-    except (OSError, ValueError):
+        return json.loads(sample_file().read_text())
+    except FileNotFoundError:
         return None
-    return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return {}  # present but unreadable: the judge reports it as unusable
 
 
-def save(sample: dict | None) -> None:
+def save(sample: dict | None) -> str:
+    """Write the sample atomically through a private, uniquely named temp file. '' or the error class."""
     if sample is None:
-        return
+        return ""
     path = sample_file()
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(sample))
+        fd, tmp = tempfile.mkstemp(prefix=f".{NAME}.", suffix=".tmp", dir=path.parent)  # O_EXCL, 0600
+        with os.fdopen(fd, "w") as f:
+            json.dump(sample, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
+        tmp = None
+        return ""
     except OSError as exc:
-        print(f"{NAME}: sample not saved: {type(exc).__name__}", file=sys.stderr)
+        return type(exc).__name__
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def body() -> None:
-    pid = main_pid()
-    status = read_status(pid)
-    cur = {"pid": pid, **status} if status else None
+    cur, why = collect()
     state, fact, nxt, keep = judge(
-        load_prev(), cur, time.time(),
-        gib_env("PALACE_RSS_STEP_GIB", 2.0), gib_env("PALACE_RSS_WARN_GIB", 4.0),
+        load_prev(), cur, boot_id(), uptime_clock(), time.time(),
+        gib_env("PALACE_RSS_STEP_GIB", 2.0), gib_env("PALACE_RSS_WARN_GIB", 4.0), why,
     )
-    save(keep)
+    err = save(keep)
+    if err:
+        fact += f"; the sample was not saved ({err}): the next run has no baseline"
+        if state == "ok":
+            state, nxt = "warn", f"{OWNER}: fix {sample_file().parent} (the sample could not be written)"
     emit(NAME, line(NAME, state, fact, nxt))
 
 

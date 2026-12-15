@@ -2838,92 +2838,245 @@ class RssStep(unittest.TestCase):
 
     GB = rss.GIB
     WATCH_LINE = re.compile(r"CHECK (\S+) (ok|warn|fail) · (.*?) · (.*)", re.S)
+    MONO = 100_000.0  # boot-clock seconds: room for a step HOLD_S back
+    WALL = 1_797_000_000.0
 
-    def cur(self, rss_gb, swap_gb=0.0, pid=100):
-        return {"pid": pid, "rss_kb": int(rss_gb * self.GB), "swap_kb": int(swap_gb * self.GB)}
+    def cur(self, rss_gb, swap_gb=0.0, pid=100, start=500):
+        return {"pid": pid, "start": start, "rss_kb": int(rss_gb * self.GB), "swap_kb": int(swap_gb * self.GB)}
 
-    def prev(self, rss_gb, at, swap_gb=0.0, pid=100, **extra):
-        return {**self.cur(rss_gb, swap_gb, pid), "at": at, **extra}
+    def prev(self, rss_gb, ago, swap_gb=0.0, pid=100, start=500, boot="B", **extra):
+        return {**self.cur(rss_gb, swap_gb, pid, start), "boot": boot,
+                "mono": self.MONO - ago, "at": self.WALL - ago, **extra}
 
-    def judge(self, prev, cur, now=10_000.0):
-        return rss.judge(prev, cur, now, 2.0, 4.0)
+    def held(self, gb, ago):
+        return {"kb": int(gb * self.GB), "mono": self.MONO - ago, "at": self.WALL - ago}
+
+    def judge(self, prev, cur, mono=None, boot="B", why=""):
+        return rss.judge(prev, cur, boot, self.MONO if mono is None else mono, self.WALL, 2.0, 4.0, why)
+
+    # ── the judge ──────────────────────────────────────────────────────
 
     def test_the_11_04_step_fails(self):
-        # 12:13 1.19 GB -> 12:18 5.38 GB, same pid
-        state, fact, nxt, keep = self.judge(self.prev(1.19, 10_000.0 - 300), self.cur(5.38))
+        # 12:13 1.19 GB -> 12:18 5.38 GB, same process
+        state, fact, nxt, keep = self.judge(self.prev(1.19, 300), self.cur(5.38))
         self.assertEqual(state, "fail", fact)
         self.assertIn("+4.19 GiB in 5 min", fact)
         self.assertIn("#323", nxt)
-        self.assertIn("step", keep)
+        self.assertEqual(keep["step"]["mono"], self.MONO)
 
     def test_a_small_rise_is_ok(self):
-        state, fact, _, keep = self.judge(self.prev(1.0, 10_000.0 - 300), self.cur(1.3))
+        state, fact, _, keep = self.judge(self.prev(1.0, 300), self.cur(1.3))
         self.assertEqual(state, "ok", fact)
         self.assertNotIn("step", keep)
 
+    def test_the_step_boundary_is_inclusive(self):
+        self.assertEqual(self.judge(self.prev(1.0, 300), self.cur(3.0))[0], "fail")
+        below = dict(self.cur(1.0), rss_kb=int(3.0 * self.GB) - 1)
+        self.assertEqual(self.judge(self.prev(1.0, 300), below)[0], "ok")
+
+    def test_the_warn_boundary_is_inclusive(self):
+        self.assertEqual(self.judge(self.prev(3.9, 300), self.cur(4.0))[0], "warn")
+        below = dict(self.cur(3.9), rss_kb=int(4.0 * self.GB) - 1)
+        self.assertEqual(self.judge(self.prev(3.9, 300), below)[0], "ok")
+
     def test_swap_counts_so_reclaim_does_not_hide_growth(self):
         # RSS fell (pushed to swap under MemoryHigh) but the process grew by 2.5 GiB
-        state, fact, _, _ = self.judge(self.prev(3.0, 10_000.0 - 300), self.cur(2.5, swap_gb=3.0))
+        state, fact, _, _ = self.judge(self.prev(3.0, 300), self.cur(2.5, swap_gb=3.0))
         self.assertEqual(state, "fail", fact)
 
     def test_a_restart_is_not_a_step(self):
-        state, fact, _, _ = self.judge(self.prev(0.1, 10_000.0 - 300, pid=1), self.cur(3.0, pid=2))
+        state, fact, _, _ = self.judge(self.prev(0.1, 300, pid=1), self.cur(3.0, pid=2))
         self.assertEqual(state, "ok", fact)
         self.assertIn("restarted since the last sample", fact)
 
-    def test_an_old_sample_is_not_a_baseline(self):
-        state, fact, _, _ = self.judge(self.prev(0.1, 10_000.0 - 3600), self.cur(3.0))
+    def test_a_restart_that_reuses_the_pid_is_a_restart(self):
+        state, fact, _, keep = self.judge(
+            self.prev(0.1, 300, start=500, step=self.held(4.0, 600)), self.cur(3.0, start=900))
+        self.assertEqual(state, "ok", fact)
+        self.assertIn("restarted since the last sample", fact)
+        self.assertNotIn("step", keep, "a held step belongs to the old process")
+
+    def test_a_sample_from_another_boot_is_no_baseline(self):
+        state, fact, _, _ = self.judge(self.prev(0.1, 300, boot="OLD"), self.cur(3.0), boot="NEW")
+        self.assertEqual(state, "ok", fact)
+        self.assertIn("since a reboot", fact)
+
+    def test_the_window_boundary(self):
+        self.assertEqual(self.judge(self.prev(0.1, rss.WINDOW_S), self.cur(3.0))[0], "fail")
+        state, fact, _, _ = self.judge(self.prev(0.1, rss.WINDOW_S + 1), self.cur(3.0))
         self.assertEqual(state, "ok", fact)
         self.assertIn("no sample in the last 15 min", fact)
 
-    def test_a_seen_step_holds_the_line_at_warn_then_expires(self):
-        held = {"kb": int(4.2 * self.GB), "at": 10_000.0 - 600}
-        state, fact, _, keep = self.judge(self.prev(3.0, 10_000.0 - 300, step=held), self.cur(3.1))
+    def test_the_clock_is_the_boot_clock_not_the_wall(self):
+        # The wall clock jumped back an hour; the boot clock says 5 min: still a step.
+        p = self.prev(0.1, 300)
+        p["at"] = self.WALL + 3600
+        self.assertEqual(self.judge(p, self.cur(3.0))[0], "fail")
+        # A held step 1 h old on the boot clock holds, whatever the wall says.
+        p = self.prev(3.0, 300, step=dict(self.held(4.0, 3600), at=self.WALL + 7 * 3600))
+        self.assertEqual(self.judge(p, self.cur(3.1))[0], "warn")
+
+    def test_a_seen_step_holds_the_line_at_warn_then_expires_on_the_boundary(self):
+        held = self.held(4.2, 600)
+        state, fact, _, keep = self.judge(self.prev(3.0, 300, step=held), self.cur(3.1))
         self.assertEqual(state, "warn", fact)
         self.assertIn("stepped +4.20 GiB", fact)
         self.assertEqual(keep["step"], held)
-        old = {"kb": held["kb"], "at": 10_000.0 - rss.HOLD_S - 1}
-        state, _, _, keep = self.judge(self.prev(3.0, 10_000.0 - 300, step=old), self.cur(3.1))
+        edge = self.held(4.2, rss.HOLD_S)
+        self.assertEqual(self.judge(self.prev(3.0, 300, step=edge), self.cur(3.1))[0], "warn")
+        old = self.held(4.2, rss.HOLD_S + 1)
+        state, _, _, keep = self.judge(self.prev(3.0, 300, step=old), self.cur(3.1))
         self.assertEqual(state, "ok")
         self.assertNotIn("step", keep)
 
     def test_a_restart_drops_a_held_step(self):
-        held = {"kb": int(4.2 * self.GB), "at": 10_000.0 - 600}
-        state, _, _, keep = self.judge(self.prev(5.0, 10_000.0 - 300, pid=1, step=held), self.cur(0.2, pid=2))
+        state, _, _, keep = self.judge(self.prev(5.0, 300, pid=1, step=self.held(4.2, 600)), self.cur(0.2, pid=2))
         self.assertEqual(state, "ok")
         self.assertNotIn("step", keep)
 
     def test_high_memory_without_a_step_warns(self):
-        state, fact, _, _ = self.judge(self.prev(5.0, 10_000.0 - 300, swap_gb=3.0), self.cur(5.1, swap_gb=3.0))
+        state, fact, _, _ = self.judge(self.prev(5.0, 300, swap_gb=3.0), self.cur(5.1, swap_gb=3.0))
         self.assertEqual(state, "warn", fact)
         self.assertIn("at or above 4 GiB", fact)
 
-    def test_no_process_fails_and_keeps_no_sample(self):
-        state, _, _, keep = self.judge(self.prev(1.0, 9_700.0), None)
+    def test_no_process_fails_names_why_and_keeps_no_sample(self):
+        state, fact, _, keep = self.judge(self.prev(1.0, 300), None, why="the daemon changed while it was read")
         self.assertEqual(state, "fail")
+        self.assertIn("changed while it was read", fact)
         self.assertIsNone(keep)
 
-    def test_read_status_parses_proc_and_refuses_a_zombie(self):
+    def test_a_malformed_sample_is_no_baseline_and_never_raises(self):
+        good = self.prev(1.0, 300, step=self.held(3.0, 600))
+        breaks = [
+            {}, [], "x", {"pid": 100, "at": "bad"},
+            {k: v for k, v in good.items() if k != "rss_kb"},
+            {k: v for k, v in good.items() if k != "start"},
+            {k: v for k, v in good.items() if k != "boot"},
+            {k: v for k, v in good.items() if k != "mono"},
+            dict(good, rss_kb=-1), dict(good, swap_kb=1.5), dict(good, pid=True), dict(good, pid=0),
+            dict(good, mono=float("nan")), dict(good, at=float("inf")), dict(good, mono="1"),
+            dict(good, step={"kb": 1}), dict(good, step={"kb": "x", "mono": 1.0, "at": 1.0}),
+            dict(good, step=[1]), dict(good, boot=""),
+        ]
+        for bad in breaks:
+            state, fact, _, keep = self.judge(bad, self.cur(5.0))
+            self.assertIn("unusable", fact, bad)
+            self.assertEqual(state, "warn", bad)  # 5 GiB still warns on its own; no step invented
+            self.assertNotIn("step", keep, bad)
+        self.assertTrue(rss.valid_sample(good))
+
+    # ── reading the process ────────────────────────────────────────────
+
+    def _proc(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
-        (tmp / "7").mkdir()
-        (tmp / "7" / "status").write_text("Name:\tpython\nVmRSS:\t  1234 kB\nVmSwap:\t  56 kB\n")
-        self.assertEqual(rss.read_status(7, tmp), {"rss_kb": 1234, "swap_kb": 56})
-        (tmp / "8").mkdir()
-        (tmp / "8" / "status").write_text("Name:\tpython\nState:\tZ (zombie)\n")
-        self.assertIsNone(rss.read_status(8, tmp))
-        self.assertIsNone(rss.read_status(9, tmp))
-        self.assertIsNone(rss.read_status(0, tmp))
+        return tmp
+
+    def _put(self, proc, pid, status, start=500):
+        (proc / str(pid)).mkdir(exist_ok=True)
+        (proc / str(pid) / "status").write_text(status)
+        fields = ["S"] + ["0"] * 18 + [str(start)] + ["0"] * 30
+        (proc / str(pid) / "stat").write_text(f"{pid} (python3 (x)) " + " ".join(fields) + "\n")
+
+    def test_read_status_needs_both_fields(self):
+        proc = self._proc()
+        self._put(proc, 7, "Name:\tpython\nVmRSS:\t  1234 kB\nVmSwap:\t  56 kB\n")
+        self.assertEqual(rss.read_status(7, proc), {"rss_kb": 1234, "swap_kb": 56})
+        self._put(proc, 8, "Name:\tpython\nState:\tZ (zombie)\n")
+        self.assertIsNone(rss.read_status(8, proc))
+        self._put(proc, 10, "Name:\tpython\nVmRSS:\t  1234 kB\n")
+        self.assertIsNone(rss.read_status(10, proc), "no VmSwap is not a zero-swap reading")
+        self._put(proc, 11, "VmRSS:\t  1234 kB\nVmSwap:\t  x kB\n")
+        self.assertIsNone(rss.read_status(11, proc))
+        self.assertIsNone(rss.read_status(9, proc))
+        self.assertIsNone(rss.read_status(0, proc))
+
+    def test_start_time_reads_field_22_past_a_paren_in_the_name(self):
+        proc = self._proc()
+        self._put(proc, 7, "VmRSS:\t1 kB\nVmSwap:\t0 kB\n", start=4242)
+        self.assertEqual(rss.start_time(7, proc), 4242)
+        self.assertIsNone(rss.start_time(9, proc))
+
+    def test_collect_reads_one_process(self):
+        proc = self._proc()
+        self._put(proc, 7, "VmRSS:\t100 kB\nVmSwap:\t5 kB\n", start=11)
+        cur, why = rss.collect(lambda: 7, proc)
+        self.assertEqual((cur, why), ({"pid": 7, "start": 11, "rss_kb": 100, "swap_kb": 5}, ""))
+
+    def test_collect_fails_when_the_daemon_changes_under_the_read(self):
+        proc = self._proc()
+        self._put(proc, 7, "VmRSS:\t100 kB\nVmSwap:\t5 kB\n", start=11)
+        pids = iter([7, 8, 7, 8])  # MainPID moves between the two reads, twice
+        cur, why = rss.collect(lambda: next(pids), proc)
+        self.assertIsNone(cur)
+        self.assertIn("changed while it was read", why)
+
+    def test_collect_uses_the_modules_main_pid_by_default(self):
+        """The default is looked up at call time, so the unit's MainPID (or a patch of it) is what is read."""
+        me = os.getpid()
+        with mock.patch.object(rss, "main_pid", return_value=me):
+            cur, why = rss.collect()
+        self.assertEqual(why, "")
+        self.assertEqual(cur["pid"], me)
+        self.assertGreater(cur["rss_kb"], 0)
+
+    def test_collect_retries_once(self):
+        proc = self._proc()
+        self._put(proc, 7, "VmRSS:\t100 kB\nVmSwap:\t5 kB\n", start=11)
+        pids = iter([7, 8, 7, 7])
+        cur, _ = rss.collect(lambda: next(pids), proc)
+        self.assertEqual(cur["pid"], 7)
+
+    # ── the sample file ────────────────────────────────────────────────
+
+    def test_save_writes_a_private_file_and_leaves_no_temp(self):
+        tmp = self._proc()
+        with mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}), mock.patch("os.umask", return_value=0):
+            os.umask(0o022)
+            self.assertEqual(rss.save({"a": 1}), "")
+        f = tmp / ".palace-rss-step.sample"
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(f.read_text()), {"a": 1})
+        self.assertEqual([p.name for p in tmp.iterdir()], [f.name], "no temp file left")
+
+    def test_save_never_follows_a_planted_temp_name(self):
+        tmp = self._proc()
+        target = tmp / "victim"
+        target.write_text("keep")
+        os.symlink(target, tmp / ".palace-rss-step.sample.tmp")  # the old fixed temp name
+        with mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
+            self.assertEqual(rss.save({"a": 1}), "")
+        self.assertEqual(target.read_text(), "keep")
+
+    def test_a_failed_save_turns_ok_into_warn_and_says_so(self):
+        tmp = self._proc()
+        with mock.patch.object(rss, "collect", return_value=(self.cur(1.0), "")), \
+             mock.patch.object(rss, "boot_id", return_value="B"), \
+             mock.patch.object(rss, "save", return_value="PermissionError"), \
+             mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rss.body()
+        text = (tmp / "palace-rss-step.line").read_text()
+        self.assertIn(" warn · ", text)
+        self.assertIn("not saved (PermissionError)", text)
+
+    def test_an_unreadable_sample_file_reads_as_unusable(self):
+        tmp = self._proc()
+        (tmp / ".palace-rss-step.sample").write_text("{not json")
+        with mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
+            self.assertEqual(rss.load_prev(), {})
+            (tmp / ".palace-rss-step.sample").unlink()
+            self.assertIsNone(rss.load_prev())
+
+    # ── end to end ─────────────────────────────────────────────────────
 
     def test_body_keeps_the_sample_and_the_second_run_sees_the_step(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        readings = iter([{"rss_kb": int(1.2 * self.GB), "swap_kb": 0},
-                         {"rss_kb": int(5.4 * self.GB), "swap_kb": 0}])
-        clock = iter([1_000.0, 1_300.0])
-        with mock.patch.object(rss, "main_pid", return_value=42), \
-             mock.patch.object(rss, "read_status", side_effect=lambda pid: next(readings)), \
-             mock.patch.object(rss.time, "time", side_effect=lambda: next(clock)), \
+        tmp = self._proc()
+        readings = iter([(self.cur(1.2, pid=42), ""), (self.cur(5.4, pid=42), "")])
+        mono = iter([1_000.0, 1_300.0])
+        with mock.patch.object(rss, "collect", side_effect=lambda: next(readings)), \
+             mock.patch.object(rss, "boot_id", return_value="B"), \
+             mock.patch.object(rss, "uptime_clock", side_effect=lambda: next(mono)), \
              mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
             lines = []
             for _ in range(2):
@@ -2937,10 +3090,20 @@ class RssStep(unittest.TestCase):
         self.assertEqual(m.group(1, 2), ("palace-rss-step", "fail"))
         self.assertTrue((tmp / ".palace-rss-step.sample").is_file())
 
+    def test_a_discovery_error_replaces_an_ok_line_with_a_fail(self):
+        tmp = self._proc()
+        (tmp / "palace-rss-step.line").write_text("CHECK palace-rss-step ok · old · owner palace lane\n")
+        err = rss.subprocess.CalledProcessError(1, ["systemctl"])
+        with mock.patch.object(rss, "main_pid", side_effect=err), \
+             mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rss.run(rss.NAME, rss.body), 0)
+        self.assertIn(" fail · ", (tmp / "palace-rss-step.line").read_text())
+
     def test_bad_thresholds_fall_back_to_the_defaults(self):
-        for bad in ("x", "0", "-3"):
+        for bad in ("x", "0", "-3", "inf", "-inf", "nan"):
             with mock.patch.dict(os.environ, {"PALACE_RSS_STEP_GIB": bad}):
-                self.assertEqual(rss.gib_env("PALACE_RSS_STEP_GIB", 2.0), 2.0)
+                self.assertEqual(rss.gib_env("PALACE_RSS_STEP_GIB", 2.0), 2.0, bad)
 
 class GsAuthHostOffline(unittest.TestCase):
     """A desktop that is asleep or powered off is a warn ("asleep or off"), not a fail: the service
