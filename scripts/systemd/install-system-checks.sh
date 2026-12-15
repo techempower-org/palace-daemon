@@ -35,9 +35,11 @@
 #         never read as "stopped" or "not enabled", it fails the step;
 #      b. enable --now the system timer and confirm it is enabled and active;
 #      c. the real unit's first run (as install-checks.sh does for a user check): start it, wait for it to end (up to
-#         PALACE_INSTALL_RUN_CAP_S, 7500 s: palace-secrets runs about 45 min), and require Result=success, a receipt
-#         (<unit>.receipt, written by checklib) naming the unit's InvocationID, and the line newer than the start and
-#         not dated in the future;
+#         PALACE_INSTALL_RUN_CAP_S, 7500 s: palace-secrets runs about 45 min), and require Result=success, exactly one
+#         "CHECK <name>" line in the journal for that unit and InvocationID (journald's fields: the unit cannot set
+#         them), and the line file equal to it, read without following a link, newer than the start and not dated in
+#         the future. This proves the real unit ran and wrote that line; it is no defence against a hostile checks
+#         owner, which owns the line dir;
 #      d. only then remove the user unit, timer and wants link, and reload the user manager.
 #      Rollback (a failed step, an exit, a signal): disable --now the system timer and confirm it disabled and
 #      inactive; stop the system service and wait for it to be inactive or failed (if it will not, say so); then
@@ -246,6 +248,11 @@ for u in "${proven[@]}"; do
   grep -qxF "FragmentPath=$dest/$u" <<<"$show" || die "systemd does not load $u from $dest; the timers stay off"
   grep -qx "DropInPaths=" <<<"$show" || die "$u has drop-ins ($(sed -n 's/^DropInPaths=//p' <<<"$show")); the timers stay off"
   grep -qx "NeedDaemonReload=no" <<<"$show" || die "$u needs a daemon-reload; the timers stay off"
+  case "$u" in
+    palace-check-*.service)   # the first-run proof reads the line from the journal
+      out="$(systemctl show "$u" -p StandardOutput --value)"
+      case "$out" in journal|journal+console) ;; *) die "$u logs stdout to '$out', not the journal; the timers stay off" ;; esac ;;
+  esac
 done
 if [ "$vault" = 1 ]; then
   # the helper the unit runs: root's, not writable by anyone else, and the reviewed script
@@ -320,12 +327,15 @@ rollback() {
   fi
 }
 
-# The real unit, run once in its sandbox: Result=success, and its line bound to this invocation: checklib writes
-# <unit>.receipt = "<$INVOCATION_ID> <line>" after saving the line, keyed by the unit (the backup and its integrity run
-# write one line), and the receipt must name the unit's InvocationID as systemd reports it after the run. The line
-# must also be newer than the start and not dated in the future. --no-block and a poll, so a signal is handled within
-# 5 s (and the trap stops the run); InactiveEnterTimestamp changes when the run ends, also when this start joined a
-# run the timer had just begun.
+# The real unit, run once in its sandbox: Result=success, and its line bound to this invocation by the journal.
+# checklib.emit prints the line to stdout, which a system unit sends to the journal; journald (root) tags each entry
+# with _SYSTEMD_UNIT and _SYSTEMD_INVOCATION_ID, which the unit cannot set. The journal of this unit and invocation
+# must hold exactly one line "CHECK <name> ...", and the line file (read without following a symlink) must equal it
+# byte for byte, be newer than the start and not be dated in the future. Each unit's entries are its own, so the
+# backup and its integrity run, which write one line file, cannot prove each other. What this proves: the real unit
+# ran and wrote that line. It is no defence against a hostile checks owner, which owns the line dir anyway.
+# --no-block and a poll, so a signal is handled within 5 s (and the trap stops the run); InactiveEnterTimestamp changes
+# when the run ends, also when this start joined a run the timer had just begun.
 prove_run() {
   local n="$1" svc="palace-check-$1.service" line ref before show s res ie waited=0
   line="$checks/$(line_of "$n")"
@@ -349,12 +359,23 @@ prove_run() {
     sleep 5; waited=$((waited + 5))
   done
   [ "$res" = success ] || die "$n: the first run ended with Result=$res: journalctl -u $svc"
-  local inv receipt now
+  local inv now name got want k=0
+  name="$(line_of "$n")"; name="${name%.line}"
   inv="$(systemctl show "$svc" -p InvocationID --value)" || die "$n: systemd did not answer for $svc"
   [[ "$inv" =~ ^[0-9a-f]{32}$ ]] || die "$n: systemd gave no invocation id for the first run"
-  receipt="$checks/$svc.receipt"
-  [ "$(cat -- "$receipt" 2>/dev/null)" = "$inv $(line_of "$n")" ] \
-    || die "$n: the first run left no receipt for invocation $inv in $checks (its line is not proven to be this run's)"
+  journalctl --sync >/dev/null 2>&1 || true
+  while :; do   # journald may take a moment to store the last stdout line
+    want="$(journalctl -o cat --no-pager "_SYSTEMD_UNIT=$svc" "_SYSTEMD_INVOCATION_ID=$inv" 2>/dev/null | grep "^CHECK $name " || true)"
+    [ -z "$want" ] && [ "$k" -lt 3 ] || break
+    sleep 2; k=$((k + 1))
+  done
+  [ -n "$want" ] || die "$n: the journal holds no CHECK $name line for invocation $inv"
+  [ "$(grep -c '' <<<"$want")" = 1 ] || die "$n: the journal holds more than one CHECK $name line for invocation $inv"
+  [ ! -L "$line" ] && [ -f "$line" ] || die "$n: $line is not a regular file (a symlink?)"
+  printf '%s\n' "$want" > "$work/want-$n"
+  got="$work/got-$n"
+  dd if="$line" of="$got" iflag=nofollow status=none 2>/dev/null || die "$n: $line could not be read without following a link"
+  cmp -s "$got" "$work/want-$n" || die "$n: $line is not the line invocation $inv logged"
   [ "$line" -nt "$ref" ] || die "$n: the first run wrote no new $(line_of "$n") in $checks"
   now="$(date +%s)"
   [ "$(stat -c %Y -- "$line")" -le "$now" ] || die "$n: $(line_of "$n") is dated in the future"

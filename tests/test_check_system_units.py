@@ -254,45 +254,22 @@ class VaultFiles(unittest.TestCase):
         self.assertEqual(self.run_script(Path(tempfile.gettempdir()) / "no-such-runtime-dir-xyz").returncode, 0)
 
 
-class CheckReceipt(unittest.TestCase):
-    """checklib writes <unit>.receipt = "<$INVOCATION_ID> <line>" after the line, under a palace-check unit only."""
+class CheckOutput(unittest.TestCase):
+    """The installer's first-run proof reads the line from the journal (xreview #394 r4): stdout must go there."""
 
-    def setUp(self):
-        sys.path.insert(0, str(CHECKS))
-        import checklib
+    def test_no_check_unit_sends_its_output_elsewhere(self):
+        for f in [*SYS.glob("palace-check-*.service"), *SYS.glob("palace-check-*.service.in")]:
+            p = props(f)
+            with self.subTest(unit=f.name):
+                self.assertIsNone(p.get("StandardOutput"))  # the default: the journal
+                self.assertNotIn("null", p.get("StandardError", []))
 
-        self.cl = checklib
-        self.out = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.out, True)
-        self.inv = "0123456789abcdef0123456789abcdef"
-
-    def test_its_own_unit_comes_from_its_cgroup(self):
-        own = self.cl.own_unit
-        self.assertEqual(own("0::/system.slice/palace-check-palace-backup-integrity.service\n"),
-                         "palace-check-palace-backup-integrity.service")
-        self.assertEqual(own("0::/user.slice/user-1000.slice/user@1000.service/app.slice/palace-check-gs-auth.service"),
-                         "palace-check-gs-auth.service")
-        self.assertIsNone(own("0::/user.slice/user-1000.slice/session-2.scope\n"))
-        self.assertIsNone(own("0::/system.slice/palace-daemon.service\n"))
-
-    def test_the_receipt_names_the_invocation_and_the_line(self):
-        with unittest.mock.patch.dict(os.environ, {"INVOCATION_ID": self.inv}):
-            self.cl.write_receipt(self.out, "palace-backup", "0::/system.slice/palace-check-palace-backup-integrity.service")
-        self.assertEqual((self.out / "palace-check-palace-backup-integrity.service.receipt").read_text(),
-                         f"{self.inv} palace-backup.line\n")
-        self.assertEqual([p.name for p in self.out.iterdir()], ["palace-check-palace-backup-integrity.service.receipt"])
-
-    def test_no_receipt_outside_a_palace_check_unit(self):
-        for env, cg in (({}, "0::/system.slice/palace-check-unit-drift.service"),
-                        ({"INVOCATION_ID": "not-an-id"}, "0::/system.slice/palace-check-unit-drift.service"),
-                        ({"INVOCATION_ID": self.inv}, "0::/user.slice/session-2.scope")):
-            with self.subTest(env=env, cg=cg), unittest.mock.patch.dict(os.environ, env, clear=True):
-                self.cl.write_receipt(self.out, "palace-unit-drift", cg)
-                self.assertEqual(list(self.out.iterdir()), [])
-
-    def test_emit_writes_the_receipt_after_the_line(self):
+    def test_the_line_is_printed_as_it_is_saved(self):
+        # emit saves text + "\n" and prints text: the journal entry equals the file without its newline
         src = (CHECKS / "checklib.py").read_text(encoding="utf-8")
-        self.assertLess(src.index('os.replace(tmp, out / f"{name}.line")'), src.index("write_receipt(out, name)"))
+        self.assertIn('f.write(text + "\\n")', src)
+        self.assertIn("print(text, flush=True)", src)
+        self.assertNotIn("receipt", src)
 
 
 class UserUnits(unittest.TestCase):
@@ -385,6 +362,13 @@ STUBS = {
     "chown": 'echo "chown $*" >> "$STUB_LOG"',
     "sha256sum": 'echo "0000000000000000  $1"',
     "sleep": "exit 0",
+    # journalctl -o cat --no-pager _SYSTEMD_UNIT=U _SYSTEMD_INVOCATION_ID=I: the stub run's stdout for that run only
+    "journalctl": """
+        echo "journalctl $*" >> "$STUB_LOG"
+        u=""; i=""
+        for a; do case "$a" in _SYSTEMD_UNIT=*) u="${a#*=}" ;; _SYSTEMD_INVOCATION_ID=*) i="${a#*=}" ;; esac; done
+        [ -n "$u" ] && [ -n "$i" ] && cat "$STUB_DIR/state/journal.$u.$i" 2>/dev/null
+        exit 0""",
     # the installed helper's owner, mode and content (STUB_HELPER_STAT=bad, STUB_HELPER_CMP=1); every other path is real
     "stat": """
         for a; do case "$a" in
@@ -438,6 +422,8 @@ STUBS = {
               echo "FragmentPath=/etc/systemd/system/$u"
               if [ -n "${STUB_DROPIN:-}" ] && [ "$u" = "$STUB_DROPIN_UNIT" ]; then echo "DropInPaths=$STUB_DROPIN"; else echo "DropInPaths="; fi
               echo "NeedDaemonReload=no"
+            elif grep -q -- "-p StandardOutput" <<<"$ORIG"; then
+              if [ "${STUB_STDOUT_UNIT:-}" = "$u" ]; then echo "$STUB_STDOUT"; else echo journal; fi
             elif grep -q -- "-p InvocationID" <<<"$ORIG"; then
               cat "$st/sys.$u.inv" 2>/dev/null || echo
             elif grep -q -- "--value" <<<"$ORIG"; then
@@ -483,24 +469,29 @@ STUBS = {
             fi
             set -- "$2" $(get "$2"); put "$1" "$2 inactive" ;;
           start)
-            # a run of the real unit: STUB_RUN (ok | fail | noline | dep | hang | noreceipt | wronginv | future |
-            # stale) for STUB_RUN_UNIT, or every unit; a run leaves its invocation id and, as checklib does, a receipt
+            # a run of the real unit: STUB_RUN (ok | fail | noline | nojournal | mismatch | twolines | symlink |
+            # future | stale | dep | hang) for STUB_RUN_UNIT, or every unit. As checklib does, a run saves its line and
+            # prints it: the stub's journal ($st/journal.<unit>.<invocation>) gets the same text
             [ "$2" = --no-block ] && shift
             u="$2"; mode=ok
             if [ -z "${STUB_RUN_UNIT:-}" ] || [ "$STUB_RUN_UNIT" = "$u" ]; then mode="${STUB_RUN:-ok}"; fi
             set -- $(cat "$st/sys.$u.run" 2>/dev/null || echo "0 success"); ie=$(( $1 + 1 ))
             line="$STUB_HOME/.local/state/checks/$(lineof "$u")"
-            rcpt="$STUB_HOME/.local/state/checks/$u.receipt"
-            inv="$(printf '%032x' "$ie")"
+            name="$(lineof "$u")"; name="${name%.line}"
+            inv="$(printf '%032x' "$ie")"; jr="$st/journal.$u.$inv"
+            text="CHECK $name ok · stub run $ie · owner palace lane"
             case "$mode" in hang|dep) ;; *) echo "$inv" > "$st/sys.$u.inv" ;; esac
             case "$mode" in
-              ok) : > "$line.new" && mv "$line.new" "$line"; echo "$inv $(lineof "$u")" > "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
-              noreceipt) : > "$line"; rm -f "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
-              wronginv) : > "$line"; echo "ffffffffffffffffffffffffffffffff $(lineof "$u")" > "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
-              future) : > "$line"; touch -d "@$(( $(date +%s) + 3600 ))" "$line"; echo "$inv $(lineof "$u")" > "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
-              stale) echo "$inv $(lineof "$u")" > "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
-              fail) : > "$line"; echo "$ie exit-code" > "$st/sys.$u.run" ;;
-              noline) echo "$ie success" > "$st/sys.$u.run" ;;
+              ok|future) printf '%s\n' "$text" > "$line.new" && mv "$line.new" "$line"; printf 'starting\n%s\n' "$text" > "$jr"
+                [ "$mode" = future ] && touch -d "@$(( $(date +%s) + 3600 ))" "$line"
+                echo "$ie success" > "$st/sys.$u.run" ;;
+              nojournal) printf '%s\n' "$text" > "$line"; echo "$ie success" > "$st/sys.$u.run" ;;
+              mismatch) printf '%s\n' "$text" > "$line"; printf '%s\n' "${text/ok/warn}" > "$jr"; echo "$ie success" > "$st/sys.$u.run" ;;
+              twolines) printf '%s\n' "$text" > "$line"; printf '%s\n%s\n' "$text" "$text" > "$jr"; echo "$ie success" > "$st/sys.$u.run" ;;
+              symlink) printf '%s\n' "$text" > "$line.real"; ln -sfn "$line.real" "$line"; printf '%s\n' "$text" > "$jr"; echo "$ie success" > "$st/sys.$u.run" ;;
+              stale) cat "$line" > "$jr"; echo "$ie success" > "$st/sys.$u.run" ;;
+              fail) printf '%s\n' "$text" > "$line"; printf '%s\n' "$text" > "$jr"; echo "$ie exit-code" > "$st/sys.$u.run" ;;
+              noline) printf '%s\n' "$text" > "$jr"; echo "$ie success" > "$st/sys.$u.run" ;;
               hang) : > "$st/sys.$u.job"; put "$u" "static activating" ;;
               dep) ;;
             esac ;;
@@ -593,6 +584,7 @@ class InstallerRun(unittest.TestCase):
 
     def reset(self):
         shutil.rmtree(self.tmp / "state", ignore_errors=True)
+        shutil.rmtree(self.home / ".local/state/checks", ignore_errors=True)
         self.log.write_text("")
 
     def state(self, scope, unit):
@@ -645,8 +637,12 @@ class InstallerRun(unittest.TestCase):
         self.assertTrue(any(x.endswith("/etc/systemd/system/palace-vault-files.service") for x in log))
         self.assertTrue(any(x.startswith("install -o root -g root -m 0755 ") and
                             x.endswith(" /usr/local/libexec/palace-checks/palace-vault-files.sh") for x in log))
-        for n in MIGRATED:
-            self.assertTrue((self.home / f".local/state/checks/palace-check-{n}.service.receipt").exists(), n)
+        for n in MIGRATED:  # the proof reads root's journal for exactly that unit and invocation; nothing is written
+            self.assertTrue(any(x.startswith("journalctl -o cat --no-pager _SYSTEMD_UNIT=palace-check-" + n + ".service "
+                                             "_SYSTEMD_INVOCATION_ID=") for x in log), n)
+        self.assertEqual(sorted(p.name for p in (self.home / ".local/state/checks").iterdir()),
+                         sorted({"palace-backup.line", "palace-secrets.line", "palace-secret-drawers.line",
+                                 "palace-unit-drift.line"}))
         reload_ = log.index("systemctl daemon-reload")
         shows = [i for i, x in enumerate(log) if x.startswith("systemctl show palace-") and "FragmentPath" in x]
         self.assertEqual(len(shows), 2 * len(MIGRATED) + 1)  # the service and timer of each, and palace-vault-files
@@ -898,7 +894,7 @@ class InstallerRun(unittest.TestCase):
     # --- the real unit's first run
 
     def test_a_first_run_that_fails_rolls_the_check_back(self):
-        for mode, msg in (("fail", "ended with Result=exit-code"), ("noline", "left no receipt for invocation"),
+        for mode, msg in (("fail", "ended with Result=exit-code"), ("noline", "is not a regular file"),
                           ("dep", "never started"), ("hang", "did not end within 0s")):
             with self.subTest(mode=mode):
                 self.reset()
@@ -912,7 +908,7 @@ class InstallerRun(unittest.TestCase):
         line = self.home / ".local/state/checks/palace-unit-drift.line"
         line.parent.mkdir(parents=True)
         line.write_text("CHECK palace-unit-drift ok · old\n")
-        r = self.run_installer("unit-drift", STUB_RUN="stale")  # its receipt, but the line is the old one
+        r = self.run_installer("unit-drift", STUB_RUN="stale")  # the journal holds the old text, the file is not rewritten
         self.assertEqual(r.returncode, 1)
         self.assertIn("wrote no new", r.stderr)
 
@@ -964,10 +960,13 @@ class InstallerRun(unittest.TestCase):
         self.assertIn("unit-drift: rolled back to no timer: it had no user timer to restore", r.stderr)
         self.assertEqual(self.timers_enabled("unit-drift"), (False, False))
 
-    # --- the first run bound to its invocation
+    # --- the first run bound to its invocation, by root's journal
 
-    def test_a_first_run_without_its_own_receipt_is_not_proof(self):
-        for mode, msg in (("noreceipt", "left no receipt for invocation"), ("wronginv", "left no receipt for invocation"),
+    def test_a_line_the_journal_does_not_hold_for_that_run_is_not_proof(self):
+        for mode, msg in (("nojournal", "the journal holds no CHECK palace-unit-drift line for invocation"),
+                          ("mismatch", "is not the line invocation"),
+                          ("twolines", "more than one CHECK palace-unit-drift line"),
+                          ("symlink", "is not a regular file (a symlink?)"),
                           ("future", "is dated in the future")):
             with self.subTest(mode=mode):
                 self.reset()
@@ -985,13 +984,21 @@ class InstallerRun(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("dated in the future", r.stderr)
 
-    def test_the_two_backup_checks_each_need_their_own_receipt(self):
-        r = self.run_installer("palace-backup", "palace-backup-integrity", STUB_RUN="noreceipt",
+    def test_the_two_backup_checks_cannot_prove_each_other(self):
+        # one line file, two units: the integrity run's own journal entry is required, not the backup's
+        r = self.run_installer("palace-backup", "palace-backup-integrity", STUB_RUN="nojournal",
                                STUB_RUN_UNIT="palace-check-palace-backup-integrity.service")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("palace-backup-integrity: the first run left no receipt", r.stderr)  # palace-backup's line is no proof
+        self.assertIn("palace-backup-integrity: the journal holds no CHECK palace-backup line", r.stderr)
         self.assertEqual(self.timers_enabled("palace-backup"), (True, False))
         self.assert_rolled_back("palace-backup-integrity")
+
+    def test_a_check_whose_stdout_does_not_reach_the_journal_keeps_the_timers_off(self):
+        r = self.run_installer("unit-drift", STUB_STDOUT_UNIT="palace-check-unit-drift.service", STUB_STDOUT="null")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("logs stdout to 'null', not the journal", r.stderr)
+        self.assertNotIn("systemctl enable --now palace-check-unit-drift.timer", self.lines())
+        self.assert_exactly_one("unit-drift")
 
     # --- the installed helper
 

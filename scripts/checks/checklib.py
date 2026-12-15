@@ -61,50 +61,12 @@ def emit(name: str, text: str) -> None:
                 f.write(text + "\n")
             os.chmod(tmp, 0o644)
             os.replace(tmp, out / f"{name}.line")
-            write_receipt(out, name)
         finally:
             os.close(dfd)
     except OSError as exc:
         text += f" [line not saved: {type(exc).__name__}]"
     try:
         print(text, flush=True)
-    except OSError:
-        pass
-
-
-_UNIT = re.compile(r"/(palace-check-[a-z0-9-]+\.service)$")
-_INVOCATION = re.compile(r"^[0-9a-f]{32}$")
-
-
-def own_unit(cgroup: str) -> str | None:
-    """The palace-check unit this process runs in, from its /proc/self/cgroup text (systemd puts every unit in a
-    cgroup of its own name), else None."""
-    for row in cgroup.splitlines():
-        m = _UNIT.search(row.strip())
-        if m:
-            return m.group(1)
-    return None
-
-
-def write_receipt(out: Path, name: str, cgroup: str | None = None) -> None:
-    """After the line is saved under a palace-check unit: ``<unit>.receipt`` = ``<$INVOCATION_ID> <name>.line``, so
-    the installer can bind the line to the run it started (xreview #394 r3.5): a line alone could be left from
-    another run, or by the other check that writes the same line (the backup and its integrity run). Keyed by the
-    unit, not the line. Only under systemd, in a palace-check unit; called with the dir lock held."""
-    inv = os.environ.get("INVOCATION_ID", "")
-    if not _INVOCATION.match(inv):
-        return
-    try:
-        unit = own_unit(cgroup if cgroup is not None else Path("/proc/self/cgroup").read_text(encoding="utf-8"))
-    except OSError:
-        return
-    if unit is None:
-        return
-    tmp = out / f"{unit}.receipt.tmp"
-    try:  # the line is saved: a receipt that cannot be written only means no proof for the installer
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(f"{inv} {name}.line\n")
-        os.replace(tmp, out / f"{unit}.receipt")
     except OSError:
         pass
 
