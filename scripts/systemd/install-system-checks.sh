@@ -360,7 +360,7 @@ prove_run() {
     sleep 5; waited=$((waited + 5))
   done
   [ "$res" = success ] || die "$n: the first run ended with Result=$res: journalctl -u $svc"
-  local inv now name got want all k c prev
+  local inv now name got want all fin k c prev
   name="$(line_of "$n")"; name="${name%.line}"
   inv="$(systemctl show "$svc" -p InvocationID --value)" || die "$n: systemd did not answer for $svc"
   [[ "$inv" =~ ^[0-9a-f]{32}$ ]] || die "$n: systemd gave no invocation id for the first run"
@@ -369,15 +369,22 @@ prove_run() {
   # "Deactivated successfully" (7ad2d189...)): the unit's processes are gone by then. Then a stability window: the
   # count of CHECK lines must be the same in two reads at least 2 s apart (within 30 s). journald ingests a unit's
   # stdout stream on its own schedule, so this is a stability window, not a proof that the stream reached its end.
+  # Each query's output counts only after journalctl exited 0 (no match is an empty reply and 0; a read error is
+  # nonzero, whatever it printed first). --sync stays best-effort; grep -c exits 1 on zero matches.
   k=0
-  until journalctl --sync >/dev/null 2>&1; [ -n "$(journalctl -o cat --no-pager _PID=1 "UNIT=$svc" "INVOCATION_ID=$inv" \
-          MESSAGE_ID=39f53479d3a045ac8e11786248231fbf MESSAGE_ID=7ad2d189f7e94e70a38c781354912448 2>/dev/null)" ]; do
+  while :; do
+    journalctl --sync >/dev/null 2>&1 || true
+    fin="$(journalctl -o cat --no-pager _PID=1 "UNIT=$svc" "INVOCATION_ID=$inv" \
+          MESSAGE_ID=39f53479d3a045ac8e11786248231fbf MESSAGE_ID=7ad2d189f7e94e70a38c781354912448)" \
+      || die "$n: journalctl failed reading the end of invocation $inv"
+    [ -z "$fin" ] || break
     [ "$k" -lt 30 ] || die "$n: systemd logged no end of invocation $inv within 30s"
     sleep 1; k=$((k + 1))
   done
   prev=-1; k=0
   while :; do
-    all="$(journalctl -o cat --no-pager "_SYSTEMD_UNIT=$svc" "_SYSTEMD_INVOCATION_ID=$inv" 2>/dev/null || true)"
+    all="$(journalctl -o cat --no-pager "_SYSTEMD_UNIT=$svc" "_SYSTEMD_INVOCATION_ID=$inv")" \
+      || die "$n: journalctl failed reading the CHECK $name lines of invocation $inv"
     c="$(grep -c "^CHECK $name " <<<"$all" || true)"
     [ "$c" != "$prev" ] || break
     [ "$k" -lt 30 ] || die "$n: the count of CHECK $name lines for invocation $inv did not settle within 30s"

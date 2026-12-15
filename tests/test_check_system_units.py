@@ -364,7 +364,8 @@ STUBS = {
     "sleep": "exit 0",
     # journalctl: _PID=1 UNIT=U INVOCATION_ID=I MESSAGE_ID=...: PID 1's end of that run, once it ended;
     # _SYSTEMD_UNIT=U _SYSTEMD_INVOCATION_ID=I: that run's stdout. A "late" run shows one CHECK line on the first read and
-    # two after; a "growing" one a line more on every read
+    # two after; a "growing" one a line more on every read. STUB_JOURNAL_FAIL=end|read: that query prints its entries and
+    # then exits 1, as a journal read error would
     "journalctl": """
         echo "journalctl $*" >> "$STUB_LOG"
         st="$STUB_DIR/state"; u=""; i=""; mu=""; mi=""
@@ -373,6 +374,7 @@ STUBS = {
           UNIT=*) mu="${a#*=}" ;; INVOCATION_ID=*) mi="${a#*=}" ;; esac; done
         if [ -n "$mu" ] && [ -n "$mi" ]; then
           [ -f "$st/end.$mu.$mi" ] && echo "Finished $mu - palace lane check"
+          [ "${STUB_JOURNAL_FAIL:-}" = end ] && exit 1
           exit 0
         fi
         [ -n "$u" ] && [ -n "$i" ] || exit 0
@@ -380,6 +382,7 @@ STUBS = {
         cat "$st/journal.$u.$i" 2>/dev/null
         if [ -f "$st/late.$u.$i" ] && [ "$r" -ge 2 ]; then echo "CHECK $(cat "$st/late.$u.$i") warn · late"; fi
         if [ -f "$st/growing.$u.$i" ]; then for k in $(seq 1 "$r"); do echo "CHECK $(cat "$st/growing.$u.$i") warn · $k"; done; fi
+        [ "${STUB_JOURNAL_FAIL:-}" = read ] && exit 1
         exit 0""",
     # the installed helper's owner, mode and content (STUB_HELPER_STAT=bad, STUB_HELPER_CMP=1); every other path is real
     "stat": """
@@ -565,12 +568,8 @@ class InstallerRun(unittest.TestCase):
             (self.home / d).mkdir(parents=True)
         self.env_file = self.home / ".config/palace-checks/env"
         self.env_file.write_text(f"DREAM_OUT=/x\nPALACE_CHECKS_DIR={self.home}/.local/state/checks\n")
-        # user-unit copies left by install-checks.sh: the five, and one check that stays a user unit
         self.user = self.home / ".config/systemd/user"
-        for n in (*MIGRATED, "gs-auth"):
-            (self.user / f"palace-check-{n}.service").write_text("x\n")
-            (self.user / f"palace-check-{n}.timer").write_text("x\n")
-            (self.user / "timers.target.wants" / f"palace-check-{n}.timer").symlink_to(self.user / f"palace-check-{n}.timer")
+        self.user_copies()
         self.log = self.tmp / "log"
         self.log.write_text("")
 
@@ -596,10 +595,22 @@ class InstallerRun(unittest.TestCase):
     def idx(self, line):
         return self.lines().index(line)
 
+    def user_copies(self):
+        """The user-unit copies install-checks.sh leaves: the five, and one check that stays a user unit."""
+        for n in (*MIGRATED, "gs-auth"):
+            (self.user / f"palace-check-{n}.service").write_text("x\n")
+            (self.user / f"palace-check-{n}.timer").write_text("x\n")
+            w = self.user / "timers.target.wants" / f"palace-check-{n}.timer"
+            if not w.is_symlink():
+                w.symlink_to(self.user / f"palace-check-{n}.timer")
+
     def reset(self):
+        """Between subtests: no stub state, no line dir, an empty log and every user copy back (a subtest whose install
+        wrongly succeeded removed them, and must not fail the next one)."""
         shutil.rmtree(self.tmp / "state", ignore_errors=True)
         shutil.rmtree(self.home / ".local/state/checks", ignore_errors=True)
         self.log.write_text("")
+        self.user_copies()
 
     def state(self, scope, unit):
         f = self.tmp / "state" / f"{scope}.{unit}"
@@ -1008,6 +1019,19 @@ class InstallerRun(unittest.TestCase):
         self.assertIn("systemd logged no end of invocation", r.stderr)
         self.assertFalse(any("_SYSTEMD_UNIT=" in x for x in self.lines()))  # never counted before the end
         self.assert_rolled_back("unit-drift")
+
+    def test_a_journal_query_that_fails_is_not_read(self):
+        # journalctl prints the matching entries and then exits 1: neither an end nor a count (xreview #394 r6)
+        for where, msg in (("end", "journalctl failed reading the end of invocation"),
+                           ("read", "journalctl failed reading the CHECK palace-unit-drift lines of invocation")):
+            with self.subTest(where=where):
+                self.reset()
+                r = self.run_installer("unit-drift", STUB_JOURNAL_FAIL=where)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(msg, r.stderr)
+                self.assert_rolled_back("unit-drift")
+                if where == "end":
+                    self.assertFalse(any("_SYSTEMD_UNIT=" in x for x in self.lines()))
 
     def test_the_count_is_read_twice_after_the_end(self):
         r = self.run_installer("unit-drift")
