@@ -102,6 +102,21 @@ class TestSearchHybridBudget(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["degraded"], "bm25-fast")
         self.assertIn("-32003", out["warnings"][0])
 
+    async def test_tool_timeout_degrades(self):
+        async def call(_env, **_kw):
+            return {"jsonrpc": "2.0", "id": 1,
+                    "error": {"code": -32001, "message": "tool timed out"}}
+        out, _ = await self._run({"query": "pjsip", "budget_ms": 2000}, call)
+        self.assertEqual(out["degraded"], "bm25-fast")
+        self.assertIn("-32001", out["warnings"][0])
+
+    async def test_an_abandoned_calls_exception_is_retrieved(self):
+        import search_routes
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_exception(RuntimeError("abandoned"))
+        search_routes._retrieve_abandoned(fut)
+        self.assertFalse(fut._log_traceback, "asyncio would log: exception was never retrieved")
+
     async def test_busy_refusal_without_budget_is_unchanged(self):
         busy = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32003, "message": "daemon busy"}}
 
@@ -282,6 +297,17 @@ class TestBudgetedCallsRespectReadConcurrency(unittest.IsolatedAsyncioTestCase):
         # was spent on an answer with no reader.
         self.assertEqual(calls, [])
         self.assertEqual(main._tool_inflight, 0)
+
+    async def test_the_real_worker_stamps_compute_time(self):
+        def handle_request(_req):
+            time.sleep(0.1)
+            return _HYBRID_OK
+
+        with patch.object(main._mp, "handle_request", handle_request):
+            out = await main.search_hybrid(SearchHybridBody(query="pjsip"), x_api_key="k")
+            await self._drain()
+        self.assertGreaterEqual(out["timings_ms"]["compute"], 90)
+        self.assertLess(out["timings_ms"]["queue"], 90)
 
 
 if __name__ == "__main__":
