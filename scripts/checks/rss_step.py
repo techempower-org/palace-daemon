@@ -75,10 +75,13 @@ def uptime_clock() -> float:
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
+SYSTEMCTL_TIMEOUT_S = 5     # per systemctl call; collect() makes at most 2 per try, 2 tries
+
+
 def main_pid(unit: str = UNIT) -> int:
     out = subprocess.run(
         ["systemctl", "show", unit, "-p", "MainPID"],
-        capture_output=True, text=True, timeout=30, check=True,
+        capture_output=True, text=True, timeout=SYSTEMCTL_TIMEOUT_S, check=True,
     ).stdout
     for ln in out.splitlines():
         if ln.startswith("MainPID="):
@@ -119,13 +122,17 @@ def read_status(pid: int, proc: Path = PROC) -> dict | None:
 
 
 def collect(pid_of=None, proc: Path = PROC, tries: int = 2) -> tuple[dict | None, str]:
-    """The daemon's identity and memory, read so that both belong to one process: (sample, why-not)."""
+    """The daemon's identity and memory, read so that both belong to one process: (sample, why-not).
+    The sample carries the boot-clock and wall-clock seconds of its memory read (mono, at)."""
     pid_of = pid_of or main_pid  # looked up at call time, so the module's main_pid is the one used
     why = "MainPID 0, or /proc unreadable"
     for _ in range(tries):
         pid = pid_of()
         before = start_time(pid, proc)
         status = read_status(pid, proc) if before is not None else None
+        # The clocks belong to the memory read, not to the start of a collection that may have waited
+        # on systemctl: a step is judged over the time between two READINGS.
+        mono, at = uptime_clock(), time.time()
         after = start_time(pid, proc)
         pid2 = pid_of()
         if before is None or status is None:
@@ -134,7 +141,7 @@ def collect(pid_of=None, proc: Path = PROC, tries: int = 2) -> tuple[dict | None
         if after != before or pid2 != pid:
             why = "the daemon changed while it was read"
             continue
-        return {"pid": pid, "start": before, **status}, ""
+        return {"pid": pid, "start": before, **status, "mono": mono, "at": at}, ""
     return None, why
 
 
@@ -240,8 +247,8 @@ def load_prev():
         return json.loads(sample_file().read_text())
     except FileNotFoundError:
         return None
-    except (OSError, ValueError):
-        return {}  # present but unreadable: the judge reports it as unusable
+    except (OSError, ValueError, RecursionError):
+        return {}  # present but unreadable (deeply nested JSON raises RecursionError): reported as unusable
 
 
 def save(sample: dict | None) -> str:
@@ -270,7 +277,7 @@ def save(sample: dict | None) -> str:
                 pass
 
 
-LOCK_WAIT_S = 40.0        # under the unit's TimeoutStartSec (1 min); systemd never overlaps the timer's runs
+LOCK_WAIT_S = 20.0        # with collect()'s worst case (4 x SYSTEMCTL_TIMEOUT_S) inside the unit's 1 min TimeoutStartSec
 
 
 def _lock(path: Path, wait_s: float = LOCK_WAIT_S):
@@ -297,10 +304,10 @@ def body() -> None:
         print(f"{NAME}: another run holds the lock; this one wrote nothing", file=sys.stderr)
         return
     try:
-        mono = uptime_clock()
         cur, why = collect()
+        mono, now = (cur["mono"], cur["at"]) if cur else (uptime_clock(), time.time())
         state, fact, nxt, keep = judge(
-            load_prev(), cur, boot_id(), mono, time.time(),
+            load_prev(), cur, boot_id(), mono, now,
             gib_env("PALACE_RSS_STEP_GIB", 2.0), gib_env("PALACE_RSS_WARN_GIB", 4.0), why,
         )
         err = save(keep)

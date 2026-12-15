@@ -3000,8 +3000,35 @@ class RssStep(unittest.TestCase):
     def test_collect_reads_one_process(self):
         proc = self._proc()
         self._put(proc, 7, "VmRSS:\t100 kB\nVmSwap:\t5 kB\n", start=11)
-        cur, why = rss.collect(lambda: 7, proc)
-        self.assertEqual((cur, why), ({"pid": 7, "start": 11, "rss_kb": 100, "swap_kb": 5}, ""))
+        with mock.patch.object(rss, "uptime_clock", return_value=321.0), mock.patch.object(rss.time, "time", return_value=1.7e9):
+            cur, why = rss.collect(lambda: 7, proc)
+        self.assertEqual((cur, why), ({"pid": 7, "start": 11, "rss_kb": 100, "swap_kb": 5, "mono": 321.0, "at": 1.7e9}, ""))
+
+    def test_collect_stamps_the_memory_read_not_the_start_of_a_slow_collection(self):
+        """Each systemctl call may take seconds: the sample's clocks are those of its memory read."""
+        proc = self._proc()
+        self._put(proc, 7, "VmRSS:\t100 kB\nVmSwap:\t5 kB\n", start=11)
+        clock = [890.0]
+
+        def slow_pid():
+            clock[0] += 30.0  # a slow systemctl
+            return 7
+
+        with mock.patch.object(rss, "uptime_clock", side_effect=lambda: clock[0]), \
+             mock.patch.object(rss.time, "time", side_effect=lambda: 1.7e9 + clock[0]):
+            cur, _ = rss.collect(slow_pid, proc)
+        self.assertEqual((cur["mono"], cur["at"]), (920.0, 1.7e9 + 920.0), "after the first lookup, before the second")
+        self.assertEqual(clock[0], 950.0)
+
+    def test_body_judges_over_the_time_between_readings(self):
+        """Previous reading at boot second 0; this collection starts at 890 but reads memory at 950:
+        the readings are more than 15 min apart, so a 3 GiB rise is no step."""
+        tmp = self._proc()
+        (tmp / ".palace-rss-step.sample").write_text(json.dumps(
+            {"boot": "B", "pid": 100, "start": 500, "rss_kb": self.GB, "swap_kb": 0, "mono": 0.0, "at": 1.7e9}))
+        text, _ = self._run_body(tmp, self.cur(4.0), 950.0, started=890.0)
+        self.assertIn("no sample in the last 15 min", text)
+        self.assertNotIn(" fail · ", text)
 
     def test_collect_fails_when_the_daemon_changes_under_the_read(self):
         proc = self._proc()
@@ -3050,7 +3077,7 @@ class RssStep(unittest.TestCase):
 
     def test_a_failed_save_turns_ok_into_warn_and_says_so(self):
         tmp = self._proc()
-        with mock.patch.object(rss, "collect", return_value=(self.cur(1.0), "")), \
+        with mock.patch.object(rss, "collect", return_value=(dict(self.cur(1.0), mono=1_000.0, at=1.7e9), "")), \
              mock.patch.object(rss, "boot_id", return_value="B"), \
              mock.patch.object(rss, "save", return_value="PermissionError"), \
              mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
@@ -3065,18 +3092,26 @@ class RssStep(unittest.TestCase):
         (tmp / ".palace-rss-step.sample").write_text("{not json")
         with mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
             self.assertEqual(rss.load_prev(), {})
+            (tmp / ".palace-rss-step.sample").write_text("[" * 200_000 + "]" * 200_000)  # RecursionError in json
+            self.assertEqual(rss.load_prev(), {})
+            text, _ = self._run_body(tmp, self.cur(1.0), 1_000.0)
+            self.assertIn("the previous sample is unusable: no baseline", text)
             (tmp / ".palace-rss-step.sample").unlink()
             self.assertIsNone(rss.load_prev())
+
+    def test_the_worst_case_run_fits_the_units_timeout(self):
+        unit = (Path(__file__).resolve().parents[1] / "scripts/systemd/palace-check-rss-step.service").read_text()
+        self.assertIn("TimeoutStartSec=1min\n", unit)
+        self.assertLess(rss.LOCK_WAIT_S + 4 * rss.SYSTEMCTL_TIMEOUT_S, 60 - 10, "lock wait + 2 tries x 2 systemctl")
 
     # ── end to end ─────────────────────────────────────────────────────
 
     def test_body_keeps_the_sample_and_the_second_run_sees_the_step(self):
         tmp = self._proc()
-        readings = iter([(self.cur(1.2, pid=42), ""), (self.cur(5.4, pid=42), "")])
-        mono = iter([1_000.0, 1_300.0])
+        readings = iter([(dict(self.cur(1.2, pid=42), mono=1_000.0, at=1.7e9), ""),
+                         (dict(self.cur(5.4, pid=42), mono=1_300.0, at=1.7e9 + 300), "")])
         with mock.patch.object(rss, "collect", side_effect=lambda: next(readings)), \
              mock.patch.object(rss, "boot_id", return_value="B"), \
-             mock.patch.object(rss, "uptime_clock", side_effect=lambda: next(mono)), \
              mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
             lines = []
             for _ in range(2):
@@ -3110,10 +3145,11 @@ class RssStep(unittest.TestCase):
             self.assertNotIn("step", keep)
         self.assertEqual(rss._clock(1e300), "?")
 
-    def _run_body(self, tmp, cur, mono):
-        with mock.patch.object(rss, "collect", return_value=(cur, "")), \
+    def _run_body(self, tmp, cur, mono, started=None):
+        """One body() whose collect read memory at boot second ``mono`` (and began at ``started``)."""
+        with mock.patch.object(rss, "collect", return_value=(dict(cur, mono=mono, at=1.7e9 + mono), "")), \
              mock.patch.object(rss, "boot_id", return_value="B"), \
-             mock.patch.object(rss, "uptime_clock", return_value=mono), \
+             mock.patch.object(rss, "uptime_clock", return_value=mono if started is None else started), \
              mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
             err = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
