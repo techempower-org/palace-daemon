@@ -263,6 +263,55 @@ class LastMine(unittest.TestCase):
         self.end_mine("pass")
         self.assertEqual(main._ACTIVE_MINE_STATE, {})
 
+    def test_zero_drawers_is_reported_as_zero(self):
+        self.assertEqual(self.end_mine("pass", '{"phase": "done", "drawers_filed": 0}')["drawers_added"], 0)
+
+    def test_the_count_the_mine_itself_writes_is_the_one_recorded(self):
+        """The child writes its phase file while it runs, as a real mine does; the record reads its LAST write."""
+        path = main._new_mine_phase_file()
+        self.addCleanup(main._drop_mine_phase_file, path)
+        code = (
+            "import json, sys, time\n"
+            "p = sys.argv[1]\n"
+            "for phase, n in (('file', 2), ('hallways', 5), ('done', 5)):\n"
+            "    open(p, 'w').write(json.dumps({'phase': phase, 'since': time.time(), 'drawers_filed': n}))\n"
+            "    time.sleep(0.05)\n"
+        )
+
+        async def go():
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", code, path,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            return await main._communicate_with_heartbeat(proc, "/t/child.jsonl", path)
+
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_HEARTBEAT_S": "5"}):
+            asyncio.run(go())
+        last = dict(main._LAST_MINE_STATE)
+        self.assertEqual((last["source"], last["phase"], last["drawers_added"]), ("/t/child.jsonl", "done", 5))
+
+    def test_a_cancelled_wrapper_keeps_the_previous_record(self):
+        self.end_mine("pass", '{"phase": "done", "drawers_filed": 7}')
+        before = dict(main._LAST_MINE_STATE)
+
+        async def go():
+            proc = await _spawn("import time; time.sleep(30)")
+            task = asyncio.ensure_future(main._communicate_with_heartbeat(proc, "/t/cancelled.jsonl"))
+            await asyncio.sleep(0.3)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                proc.kill()
+                await proc.wait()
+
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_HEARTBEAT_S": "5"}):
+            asyncio.run(go())
+        self.assertEqual(main._LAST_MINE_STATE, before, "a cancelled mine must not overwrite the last one that ended")
+        self.assertEqual(main._ACTIVE_MINE_STATE, {}, "the live state still clears")
+
 
 if __name__ == "__main__":
     unittest.main()

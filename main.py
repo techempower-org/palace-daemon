@@ -1385,12 +1385,14 @@ _DRAIN_BOUNDARY_STATE = {
 #     (normalize, chunk, file, hallways ...), not just that it is. A mempalace
 #     too old to write the file leaves it absent and the beat says "phase ?".
 _ACTIVE_MINE_STATE: dict = {}
-# The last drain mine that ENDED, whatever its exit code (mempalace#618: the
-# Hearth memory card's "last mine"). Set by _communicate_with_heartbeat when the
-# mine's communicate() returns, from the same target and phase file the beat
-# reads. `drawers_added` is the mine's own last phase record's `drawers_filed`
-# (the convos miner writes it at `done`); None when the mine wrote no such
-# record. In memory only: None until the first mine ends after a restart.
+# The last drain mine whose communicate() RETURNED, whatever its exit code
+# (mempalace#618: the Hearth memory card's "last mine"). Set by
+# _communicate_with_heartbeat at that point, from the same target and phase file
+# the beat reads. A wrapper that is cancelled, or a communicate() that raises,
+# writes nothing: the previous record stays. `drawers_added` is the mine's own
+# last phase record's `drawers_filed` (the convos miner writes it at `done`);
+# None when the mine wrote no such record. In memory only: None until the first
+# mine ends after a restart.
 _LAST_MINE_STATE: dict = {}
 _MINE_PHASE_ENV = "MEMPALACE_MINE_PHASE_FILE"
 
