@@ -198,7 +198,11 @@ class BoundedToolPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main._args_hash({"a": 1, "b": 2}), main._args_hash({"b": 2, "a": 1}))
 
     async def _drain_loop(self):
-        """Return once every callback already scheduled on this loop has run (call_soon is FIFO)."""
+        """Return once the callbacks queued on this loop BEFORE this call have run (call_soon is FIFO).
+
+        Not a general idle barrier: callbacks or tasks those callbacks spawn may still be pending. It is
+        enough here because the delivered callback queues the slot release directly.
+        """
         loop = asyncio.get_running_loop()
         marker = loop.create_future()
         loop.call_soon(marker.set_result, None)
@@ -232,11 +236,14 @@ class BoundedToolPoolTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(fut.delivered)
             self.assertEqual(main._tool_inflight, 1, "a late callback must not double-release")
         finally:
-            # Never leave a held callback or its loop-side work behind for the next test.
-            for f in executor.futures:
-                f.deliver()
-            await self._drain_loop()
-            main._tool_inflight = saved
+            # Never leave a held callback or its loop-side work behind for the next test,
+            # and restore the counter even if that cleanup itself raises.
+            try:
+                for f in executor.futures:
+                    f.deliver()
+                await self._drain_loop()
+            finally:
+                main._tool_inflight = saved
 
     async def test_a_timed_out_call_keeps_its_slot_until_the_thread_finishes(self):
         """The mechanism of the outage, pinned.
