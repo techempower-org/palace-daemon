@@ -35,9 +35,10 @@
 #         never read as "stopped" or "not enabled", it fails the step;
 #      b. enable --now the system timer and confirm it is enabled and active;
 #      c. the real unit's first run (as install-checks.sh does for a user check): start it, wait for it to end (up to
-#         PALACE_INSTALL_RUN_CAP_S, 7500 s: palace-secrets runs about 45 min), and require Result=success, exactly one
-#         "CHECK <name>" line in the journal for that unit and InvocationID (journald's fields: the unit cannot set
-#         them), and the line file equal to it, read without following a link, newer than the start and not dated in
+#         PALACE_INSTALL_RUN_CAP_S, 7500 s: palace-secrets runs about 45 min), and require Result=success; then wait
+#         for PID 1's end-of-run message for that invocation and a CHECK-line count stable over 2 s (a stability
+#         window, not a proof of the stream's end), and require exactly one "CHECK <name>" line in the journal for
+#         that unit and InvocationID (journald's fields: the unit cannot set them), and the line file equal to it, read without following a link, newer than the start and not dated in
 #         the future. This proves the real unit ran and wrote that line; it is no defence against a hostile checks
 #         owner, which owns the line dir;
 #      d. only then remove the user unit, timer and wants link, and reload the user manager.
@@ -359,18 +360,32 @@ prove_run() {
     sleep 5; waited=$((waited + 5))
   done
   [ "$res" = success ] || die "$n: the first run ended with Result=$res: journalctl -u $svc"
-  local inv now name got want k=0
+  local inv now name got want all k c prev
   name="$(line_of "$n")"; name="${name%.line}"
   inv="$(systemctl show "$svc" -p InvocationID --value)" || die "$n: systemd did not answer for $svc"
   [[ "$inv" =~ ^[0-9a-f]{32}$ ]] || die "$n: systemd gave no invocation id for the first run"
-  journalctl --sync >/dev/null 2>&1 || true
-  while :; do   # journald may take a moment to store the last stdout line
-    want="$(journalctl -o cat --no-pager "_SYSTEMD_UNIT=$svc" "_SYSTEMD_INVOCATION_ID=$inv" 2>/dev/null | grep "^CHECK $name " || true)"
-    [ -z "$want" ] && [ "$k" -lt 3 ] || break
-    sleep 2; k=$((k + 1))
+  # First the run's end as PID 1 logged it (its own fields UNIT= and INVOCATION_ID=, which only the manager sets on its
+  # messages; on systemd 259 a oneshot's start job logs "Finished" (MESSAGE_ID 39f53479...) and the unit
+  # "Deactivated successfully" (7ad2d189...)): the unit's processes are gone by then. Then a stability window: the
+  # count of CHECK lines must be the same in two reads at least 2 s apart (within 30 s). journald ingests a unit's
+  # stdout stream on its own schedule, so this is a stability window, not a proof that the stream reached its end.
+  k=0
+  until journalctl --sync >/dev/null 2>&1; [ -n "$(journalctl -o cat --no-pager _PID=1 "UNIT=$svc" "INVOCATION_ID=$inv" \
+          MESSAGE_ID=39f53479d3a045ac8e11786248231fbf MESSAGE_ID=7ad2d189f7e94e70a38c781354912448 2>/dev/null)" ]; do
+    [ "$k" -lt 30 ] || die "$n: systemd logged no end of invocation $inv within 30s"
+    sleep 1; k=$((k + 1))
   done
-  [ -n "$want" ] || die "$n: the journal holds no CHECK $name line for invocation $inv"
-  [ "$(grep -c '' <<<"$want")" = 1 ] || die "$n: the journal holds more than one CHECK $name line for invocation $inv"
+  prev=-1; k=0
+  while :; do
+    all="$(journalctl -o cat --no-pager "_SYSTEMD_UNIT=$svc" "_SYSTEMD_INVOCATION_ID=$inv" 2>/dev/null || true)"
+    c="$(grep -c "^CHECK $name " <<<"$all" || true)"
+    [ "$c" != "$prev" ] || break
+    [ "$k" -lt 30 ] || die "$n: the count of CHECK $name lines for invocation $inv did not settle within 30s"
+    prev="$c"; sleep 2; k=$((k + 2))
+  done
+  [ "$c" != 0 ] || die "$n: the journal holds no CHECK $name line for invocation $inv"
+  [ "$c" = 1 ] || die "$n: the journal holds more than one CHECK $name line for invocation $inv"
+  want="$(grep "^CHECK $name " <<<"$all")"
   [ ! -L "$line" ] && [ -f "$line" ] || die "$n: $line is not a regular file (a symlink?)"
   printf '%s\n' "$want" > "$work/want-$n"
   got="$work/got-$n"

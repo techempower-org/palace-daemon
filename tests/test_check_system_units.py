@@ -362,12 +362,24 @@ STUBS = {
     "chown": 'echo "chown $*" >> "$STUB_LOG"',
     "sha256sum": 'echo "0000000000000000  $1"',
     "sleep": "exit 0",
-    # journalctl -o cat --no-pager _SYSTEMD_UNIT=U _SYSTEMD_INVOCATION_ID=I: the stub run's stdout for that run only
+    # journalctl: _PID=1 UNIT=U INVOCATION_ID=I MESSAGE_ID=...: PID 1's end of that run, once it ended;
+    # _SYSTEMD_UNIT=U _SYSTEMD_INVOCATION_ID=I: that run's stdout. A "late" run shows one CHECK line on the first read and
+    # two after; a "growing" one a line more on every read
     "journalctl": """
         echo "journalctl $*" >> "$STUB_LOG"
-        u=""; i=""
-        for a; do case "$a" in _SYSTEMD_UNIT=*) u="${a#*=}" ;; _SYSTEMD_INVOCATION_ID=*) i="${a#*=}" ;; esac; done
-        [ -n "$u" ] && [ -n "$i" ] && cat "$STUB_DIR/state/journal.$u.$i" 2>/dev/null
+        st="$STUB_DIR/state"; u=""; i=""; mu=""; mi=""
+        for a; do case "$a" in
+          _SYSTEMD_UNIT=*) u="${a#*=}" ;; _SYSTEMD_INVOCATION_ID=*) i="${a#*=}" ;;
+          UNIT=*) mu="${a#*=}" ;; INVOCATION_ID=*) mi="${a#*=}" ;; esac; done
+        if [ -n "$mu" ] && [ -n "$mi" ]; then
+          [ -f "$st/end.$mu.$mi" ] && echo "Finished $mu - palace lane check"
+          exit 0
+        fi
+        [ -n "$u" ] && [ -n "$i" ] || exit 0
+        r=$(( $(cat "$st/reads.$u.$i" 2>/dev/null || echo 0) + 1 )); echo "$r" > "$st/reads.$u.$i"
+        cat "$st/journal.$u.$i" 2>/dev/null
+        if [ -f "$st/late.$u.$i" ] && [ "$r" -ge 2 ]; then echo "CHECK $(cat "$st/late.$u.$i") warn · late"; fi
+        if [ -f "$st/growing.$u.$i" ]; then for k in $(seq 1 "$r"); do echo "CHECK $(cat "$st/growing.$u.$i") warn · $k"; done; fi
         exit 0""",
     # the installed helper's owner, mode and content (STUB_HELPER_STAT=bad, STUB_HELPER_CMP=1); every other path is real
     "stat": """
@@ -470,7 +482,7 @@ STUBS = {
             set -- "$2" $(get "$2"); put "$1" "$2 inactive" ;;
           start)
             # a run of the real unit: STUB_RUN (ok | fail | noline | nojournal | mismatch | twolines | symlink |
-            # future | stale | dep | hang) for STUB_RUN_UNIT, or every unit. As checklib does, a run saves its line and
+            # future | stale | late | growing | noend | dep | hang) for STUB_RUN_UNIT, or every unit. As checklib does, a run saves its line and
             # prints it: the stub's journal ($st/journal.<unit>.<invocation>) gets the same text
             [ "$2" = --no-block ] && shift
             u="$2"; mode=ok
@@ -481,8 +493,10 @@ STUBS = {
             inv="$(printf '%032x' "$ie")"; jr="$st/journal.$u.$inv"
             text="CHECK $name ok · stub run $ie · owner palace lane"
             case "$mode" in hang|dep) ;; *) echo "$inv" > "$st/sys.$u.inv" ;; esac
+            case "$mode" in hang|dep|noend) ;; *) : > "$st/end.$u.$inv" ;; esac
+            case "$mode" in late) echo "$name" > "$st/late.$u.$inv" ;; growing) echo "$name" > "$st/growing.$u.$inv" ;; esac
             case "$mode" in
-              ok|future) printf '%s\n' "$text" > "$line.new" && mv "$line.new" "$line"; printf 'starting\n%s\n' "$text" > "$jr"
+              ok|future|late|growing|noend) printf '%s\n' "$text" > "$line.new" && mv "$line.new" "$line"; printf 'starting\n%s\n' "$text" > "$jr"
                 [ "$mode" = future ] && touch -d "@$(( $(date +%s) + 3600 ))" "$line"
                 echo "$ie success" > "$st/sys.$u.run" ;;
               nojournal) printf '%s\n' "$text" > "$line"; echo "$ie success" > "$st/sys.$u.run" ;;
@@ -974,6 +988,38 @@ class InstallerRun(unittest.TestCase):
                 self.assertEqual(r.returncode, 1)
                 self.assertIn(msg, r.stderr)
                 self.assert_rolled_back("unit-drift")
+
+    def test_a_check_line_that_arrives_late_is_counted(self):
+        # the first read finds one CHECK line, the next two: the install must refuse (xreview #394 r5)
+        r = self.run_installer("unit-drift", STUB_RUN="late")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("more than one CHECK palace-unit-drift line", r.stderr)
+        self.assert_rolled_back("unit-drift")
+
+    def test_a_count_that_never_settles_is_refused(self):
+        r = self.run_installer("unit-drift", STUB_RUN="growing")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("did not settle within 30s", r.stderr)
+        self.assert_rolled_back("unit-drift")
+
+    def test_the_lines_are_counted_only_after_pid_1_logged_the_end(self):
+        r = self.run_installer("unit-drift", STUB_RUN="noend")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("systemd logged no end of invocation", r.stderr)
+        self.assertFalse(any("_SYSTEMD_UNIT=" in x for x in self.lines()))  # never counted before the end
+        self.assert_rolled_back("unit-drift")
+
+    def test_the_count_is_read_twice_after_the_end(self):
+        r = self.run_installer("unit-drift")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.lines()
+        end = [i for i, x in enumerate(log) if x.startswith("journalctl -o cat --no-pager _PID=1 UNIT=palace-check-unit-drift.service ")]
+        reads = [i for i, x in enumerate(log) if x.startswith("journalctl -o cat --no-pager _SYSTEMD_UNIT=palace-check-unit-drift.service ")]
+        self.assertTrue(end)
+        self.assertIn("MESSAGE_ID=39f53479d3a045ac8e11786248231fbf MESSAGE_ID=7ad2d189f7e94e70a38c781354912448", log[end[0]])
+        self.assertGreaterEqual(len(reads), 2)
+        self.assertLess(max(end), min(reads))
+        self.assertIn("sleep 2", INSTALLER.read_text(encoding="utf-8"))
 
     def test_a_future_dated_old_line_is_not_a_new_one(self):
         line = self.home / ".local/state/checks/palace-unit-drift.line"
