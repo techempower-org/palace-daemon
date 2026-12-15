@@ -223,6 +223,71 @@ class DrainBody(_StateDir):
         self.assertFalse(aside.exists())
         self.assertEqual([e["transcript_path"] for e in self.entries(hook.PENDING_DIR / "2026-12-13.jsonl")], [t])
 
+    def test_a_day_with_an_unresolved_aside_is_not_taken(self):
+        # xreview #395 r2.1: the aside holds A and cannot go back; the day file holds B; taking the day would replace A.
+        hook.PENDING_DIR.mkdir(parents=True)
+        a, b = self.transcript("a"), self.transcript("b")
+        aside = hook.PENDING_DIR / ("2026-12-14.jsonl" + hook.DRAINING_SUFFIX)
+        aside.write_text(json.dumps({"transcript_path": a, "ts": "2026-12-14T01:00:00"}) + "\n")
+        day = self.journal([{"transcript_path": b, "wing": "w", "session_id": "s", "ts": "2026-12-14T02:00:00"}])
+        with patch.object(hook, "_give_back", return_value=False), \
+                patch.object(hook, "_daemon_healthy", return_value=True), \
+                patch.object(hook, "_ingest_transcript_via_daemon", return_value=True) as ing:
+            hook._drain_locked("http://d", 10, None)
+        ing.assert_not_called()
+        self.assertEqual([e["transcript_path"] for e in self.entries(aside)], [a])
+        self.assertEqual([e["transcript_path"] for e in self.entries(day)], [b])
+
+    def test_a_failed_give_back_keeps_the_aside(self):
+        hook.PENDING_DIR.mkdir(parents=True)
+        aside = hook.PENDING_DIR / ("2026-12-14.jsonl" + hook.DRAINING_SUFFIX)
+        aside.write_text('{"transcript_path": "/x"}\n')
+        with patch.object(hook, "_append_journal_lines", side_effect=OSError("ro")):
+            self.assertFalse(hook._give_back(hook.PENDING_DIR / "2026-12-14.jsonl", aside, [{"transcript_path": "/x"}]))
+        self.assertTrue(aside.exists())
+
+    def test_nothing_to_drain_is_not_the_daemon_answering(self):
+        # xreview #395 r2.3: an empty aside recovered to nothing leaves no files; that must not stamp a cooldown.
+        hook.PENDING_DIR.mkdir(parents=True)
+        (hook.PENDING_DIR / ("2026-12-14.jsonl" + hook.DRAINING_SUFFIX)).write_text("")
+        with patch.object(hook, "_daemon_healthy") as health:
+            self.assertIsNone(hook._drain_locked("http://d", 10, None))
+        health.assert_not_called()
+        self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0))
+        self.assertFalse(self.marker().exists())
+
+    def test_one_transcript_on_two_days_is_mined_once(self):
+        t = self.transcript("twice")
+        self.journal([{"transcript_path": t, "wing": "w", "session_id": "s", "ts": "2026-12-13T01:00:00"}], "2026-12-13")
+        self.journal([{"transcript_path": t, "wing": "w", "session_id": "s", "ts": "2026-12-14T01:00:00"}], "2026-12-14")
+        with patch.object(hook, "_daemon_healthy", return_value=True), \
+                patch.object(hook, "_ingest_transcript_via_daemon", return_value=True) as ing:
+            hook._drain_locked("http://d", 10, None)
+        self.assertEqual(ing.call_count, 1)
+        self.assertEqual(list(hook.PENDING_DIR.glob("*.jsonl")), [])
+
+    def test_session_start_drain_has_a_budget(self):
+        with patch.object(hook, "_drain_locked") as d:
+            hook._drain_pending_journal("http://d")
+        deadline = d.call_args[0][2]
+        self.assertIsNotNone(deadline)
+        self.assertLessEqual(deadline - time.monotonic(), hook.SESSION_START_DRAIN_BUDGET_S + 1)
+
+    def test_the_writer_waits_a_bounded_time_then_appends(self):
+        # xreview #395 r2.6: a stuck drain never holds a save's journal write forever.
+        hook.PENDING_DIR.mkdir(parents=True)
+        fd = os.open(hook.PENDING_DIR / hook.JOURNAL_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            with patch.object(hook, "JOURNAL_LOCK_WAIT_S", 0.2), patch.object(hook, "_log") as log:
+                t0 = time.monotonic()
+                hook._journal_failed_ingest("/tmp/x.jsonl", "w", "s")
+                self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertTrue(any("without it" in str(c) for c in log.call_args_list))
+            self.assertEqual(sum(len(self.entries(p)) for p in hook.PENDING_DIR.glob("*.jsonl")), 1)
+        finally:
+            os.close(fd)
+
     def test_the_writer_holds_the_journal_lock(self):
         hook.PENDING_DIR.mkdir(parents=True)
         fd = os.open(hook.PENDING_DIR / hook.JOURNAL_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
@@ -236,9 +301,10 @@ class DrainBody(_StateDir):
                 os.close(fd)  # release so the blocking writer can proceed
                 return super().__enter__()
 
-        with patch.object(hook, "_Flock", Probe):
+        with patch.object(hook, "_Flock", Probe), patch.object(hook, "_log") as log:
             hook._journal_failed_ingest("/tmp/x.jsonl", "w", "s")
         self.assertEqual(seen, [(hook.JOURNAL_LOCK_NAME, True)])
+        self.assertFalse(any("without it" in str(c) for c in log.call_args_list))  # it took the lock
 
 
 class CallSites(unittest.TestCase):

@@ -516,6 +516,8 @@ JOURNAL_LOCK_NAME = ".journal.lock"   # in PENDING_DIR: every append and every d
 DRAIN_EVERY_S = 900          # at most one opportunistic journal drain per host every 15 min
 DRAIN_MAX_ENTRIES = 10       # and at most this many replays per opportunistic drain (each is a /mine post)
 DRAIN_BUDGET_S = 120.0       # and no new replay starts after this many seconds
+SESSION_START_DRAIN_BUDGET_S = 20.0   # session start's drain is inline: a short budget (xreview #395 r2.4)
+JOURNAL_LOCK_WAIT_S = 10.0   # a writer waits at most this long for the journal lock (r2.6)
 DRAIN_MARKER_NAME = "journal_drain_last"   # under STATE_DIR, resolved per call (tests move STATE_DIR)
 DRAIN_LOCK_NAME = "journal_drain.lock"
 DRAINING_SUFFIX = ".draining"
@@ -525,20 +527,36 @@ _DETACHED = False
 
 
 class _Flock:
-    """An flock on a file under a directory, as a context manager. ``ok`` says whether it was taken."""
+    """An flock on a file under a directory, as a context manager. ``ok`` says whether it was taken.
 
-    def __init__(self, path: Path, blocking: bool):
-        self.path, self.blocking, self.fd, self.ok = path, blocking, None, False
+    ``blocking``: wait for it; with ``wait_s`` set, wait at most that long (polled), else give up (ok False)."""
+
+    def __init__(self, path: Path, blocking: bool, wait_s: float | None = None):
+        self.path, self.blocking, self.wait_s, self.fd, self.ok = path, blocking, wait_s, None, False
 
     def __enter__(self):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-            fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.blocking else fcntl.LOCK_NB))
-            self.ok = True
         except OSError:
-            self.ok = False
-        return self
+            return self
+        if self.blocking and self.wait_s is None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX)
+                self.ok = True
+            except OSError:
+                pass
+            return self
+        end = time.monotonic() + (self.wait_s or 0.0) if self.blocking else 0.0
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.ok = True
+                return self
+            except OSError:
+                if not self.blocking or time.monotonic() >= end:
+                    return self
+                time.sleep(0.05)
 
     def __exit__(self, *exc):
         if self.fd is not None:
@@ -580,9 +598,10 @@ def _journal_failed_ingest(transcript_path: str, wing: str, session_id: str) -> 
             "ts": datetime.now().isoformat(timespec="seconds"),
         }
         day = datetime.now().strftime("%Y-%m-%d")
-        with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True) as lk:
+        with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True, wait_s=JOURNAL_LOCK_WAIT_S) as lk:
             if not lk.ok:
-                raise OSError("journal lock unavailable")
+                # A save is never held hostage by a stuck drain: append anyway and say so (xreview #395 r2.6).
+                _log("Journal lock not taken in time; appending without it")
             _append_journal_lines(PENDING_DIR / f"{day}.jsonl", [line_obj])
         _log(f"Journaled failed ingest for replay: {Path(str(transcript_path)).name} wing={wing}")
     except OSError as e:
@@ -595,6 +614,11 @@ def _take_journal_file(path: Path):
     aside = path.with_name(path.name + DRAINING_SUFFIX)
     with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True) as lk:
         if not lk.ok or not path.is_file():
+            return None
+        if aside.exists():
+            # An earlier drain's entries are still aside (a give-back failed): taking this file now would replace
+            # them. Leave the day alone until they are back (xreview #395 r2.1).
+            _log(f"Journal drain skipped {path.name}: its earlier aside copy is still there")
             return None
         try:
             raw = path.read_text(encoding="utf-8")
@@ -612,17 +636,28 @@ def _take_journal_file(path: Path):
     return objs, aside
 
 
-def _give_back(path: Path, aside: Path, remaining: list) -> None:
+def _give_back(path: Path, aside: Path, remaining: list) -> bool:
     """Under the journal lock, append what is left to the day file (beside anything appended meanwhile) and drop the
-    aside copy. A crash before this leaves the aside file, which the next drain gives back first."""
+    aside copy. Returns False when the entries could not be appended: the aside file then stays, and no drain takes
+    that day's file again until it is given back. A crash before this leaves the aside file, which the next drain
+    gives back first.
+
+    At least once, not exactly once (xreview #395 r2.2): a crash between the append and the unlink, or after a
+    replay but before the give-back, replays an entry again. That is safe because a replay is a mine of the
+    transcript file as it is now, and the miner is idempotent (deterministic drawer ids; only new or changed chunks
+    are written)."""
     with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True) as lk:
         if not lk.ok:
-            return  # the aside file stays; the next drain recovers it
+            return False
         try:
             _append_journal_lines(path, remaining)
+        except OSError:
+            return False
+        try:
             aside.unlink(missing_ok=True)
         except OSError:
             pass
+        return True
 
 
 def _recover_aside_files() -> None:
@@ -630,26 +665,35 @@ def _recover_aside_files() -> None:
     for aside in sorted(PENDING_DIR.glob("*.jsonl" + DRAINING_SUFFIX)):
         day_file = aside.with_name(aside.name[: -len(DRAINING_SUFFIX)])
         try:
-            objs = [json.loads(ln) for ln in aside.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        except (OSError, json.JSONDecodeError):
+            objs = []
+            for ln in aside.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    try:
+                        objs.append(json.loads(ln))
+                    except json.JSONDecodeError:
+                        continue  # a torn line; the rest still go back
+        except OSError:
+            _log(f"Journal aside copy unreadable, kept: {aside.name}")
             continue
-        _give_back(day_file, aside, objs)
+        if not _give_back(day_file, aside, objs):
+            _log(f"Journal aside copy not given back, kept: {aside.name}")
 
 
 def _drain_locked(daemon_url: str, max_entries: int, deadline: float | None) -> int | None:
-    """The drain body; the caller holds the host drain lock. Returns the number of entries looked at, or None when
-    the daemon did not answer /health (nothing attempted)."""
+    """The drain body; the caller holds the host drain lock. Returns the number of entries looked at once /health
+    answered, or None when it was not asked (nothing to drain) or did not answer (xreview #395 r2.3)."""
     if not PENDING_DIR.is_dir():
-        return 0
+        return None
     _recover_aside_files()
     files = sorted(PENDING_DIR.glob("*.jsonl"))
     if not files:
-        return 0
+        return None
     if not _daemon_healthy(daemon_url, timeout=2.0):
         _log("Journal drain skipped (daemon not reachable)")
         return None
 
     processed = 0
+    replayed: set = set()  # transcripts mined OK in this drain: a later day's entry for one is already covered
     for path in files:
         if processed >= max_entries or (deadline is not None and time.monotonic() >= deadline):
             break
@@ -677,9 +721,11 @@ def _drain_locked(daemon_url: str, max_entries: int, deadline: float | None) -> 
             if processed >= max_entries or out_of_time:
                 remaining.append(obj)
                 continue
-            processed += 1
             tp = obj.get("transcript_path", "")
             wing = obj.get("wing", "")
+            if tp in replayed:
+                continue  # mined OK earlier in this drain: the mine read the file as it is now (xreview #395 r2.2)
+            processed += 1
 
             # Drop entries whose transcript can no longer be mined. The file
             # on disk is the durable source; if it's gone/invalid the entry is
@@ -704,6 +750,7 @@ def _drain_locked(daemon_url: str, max_entries: int, deadline: float | None) -> 
                 _log(f"Journal replay raised (kept for retry): {e}")
                 ok = False
             if ok:
+                replayed.add(tp)
                 _log(f"Journal replay OK: {vpath.name} wing={wing}")
             else:
                 remaining.append(obj)
@@ -733,7 +780,7 @@ def _drain_pending_journal(daemon_url: str, max_entries: int = 50) -> None:
         with _Flock(STATE_DIR / DRAIN_LOCK_NAME, blocking=False) as lk:
             if not lk.ok:
                 return  # another drain on this host has it
-            _drain_locked(daemon_url, max_entries, None)
+            _drain_locked(daemon_url, max_entries, time.monotonic() + SESSION_START_DRAIN_BUDGET_S)
     except Exception as e:  # never crash session start
         _log(f"Journal drain raised (ignored): {e}")
 

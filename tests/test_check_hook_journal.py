@@ -134,3 +134,18 @@ def test_missing_setting_fails(tmp_path, monkeypatch, capsys):
 def test_its_user_unit_has_no_void_namespace_lines(key):
     unit = (ROOT / "scripts" / "systemd" / "palace-check-hook-journal.service").read_text()
     assert not any(ln.startswith(key) for ln in unit.splitlines())
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a 0000 file")
+def test_an_unreadable_journal_file_is_an_unreadable_host_not_an_empty_one(tmp_path):
+    # xreview #395 r2.5: skipping it would print 0 0 0 0 and read as healthy
+    d = tmp_path / ".mempalace" / "hook_state" / "pending"
+    d.mkdir(parents=True)
+    p = d / "2026-12-14.jsonl"
+    p.write_text('{"transcript_path": "/x", "ts": "2026-10-02T09:24:04"}\n')
+    p.chmod(0)
+    try:
+        assert hj.read_local(tmp_path) is None
+        assert hj.assess({"local": hj.read_local(tmp_path)}, NOW) == ("warn", "could not read the journal on local · no host read")
+    finally:
+        p.chmod(0o600)

@@ -51,7 +51,7 @@ if d.is_dir():
             st = p.stat()
             raw = p.read_bytes()
         except OSError:
-            continue
+            sys.exit(3)  # a journal file that cannot be read is an unreadable host, never an empty journal
         files += 1
         size += st.st_size
         for ln in raw.splitlines():
