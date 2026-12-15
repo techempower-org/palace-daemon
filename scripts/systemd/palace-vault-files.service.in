@@ -1,0 +1,29 @@
+[Unit]
+Description=palace lane: the vault CLI's lock and ledger for the needle checks, regular files and never a symlink
+Documentation=file://@HOME@/Projects/palace-daemon/docs/CHECKS.md
+
+# Pulled in (Requires=/After=) by palace-check-palace-secrets and palace-check-secret-drawers, which may write exactly
+# these two files in the runtime dir. Run as the checks owner, not root, with no EnvironmentFile and a fixed PATH: no
+# account-controlled environment reaches it (xreview #394 r2.1), and it can do nothing the account could not. A
+# refusal (a symlink or a non-regular file at either name) fails this unit, so the check does not start: a check's
+# ReadWritePaths would follow a symlink. @USER@/@HOME@/@UID@ are filled in by install-system-checks.sh.
+[Service]
+Type=oneshot
+User=@USER@
+Environment=PATH=/usr/bin:/bin
+ExecStart=/bin/bash @HOME@/Projects/palace-daemon/scripts/systemd/palace-vault-files.sh /run/user/@UID@
+TimeoutStartSec=30s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+# The runtime dir, to create a missing file in it; "-": no runtime dir (no session, no linger) is not a failure.
+ReadWritePaths=-/run/user/@UID@

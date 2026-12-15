@@ -27,9 +27,9 @@ INSTALLER = SYS / "install-system-checks.sh"
 MIGRATED = ("palace-backup", "palace-backup-integrity", "palace-secrets", "secret-drawers", "unit-drift")
 PY = "@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/"
 VAULT_RW = '"-@HOME@/.config/Bitwarden CLI" -/run/user/@UID@/vault-cli.lock -/run/user/@UID@/vault-calls.log'
-# /run/user is a tmpfs: the two allowlisted runtime files are made before every run, as the account, never truncated
-VAULT_PRE = ("-+/usr/bin/setpriv --reuid=@UID@ --regid=@GID@ --clear-groups /bin/sh -c 'umask 077; "
-             "[ -d /run/user/@UID@ ] && touch -a /run/user/@UID@/vault-cli.lock /run/user/@UID@/vault-calls.log'")
+# /run/user is a tmpfs: the two allowlisted runtime files are made before every run by palace-vault-files.service, as
+# the account and with no EnvironmentFile; a check that may write them Requires= it (xreview #394 r2.1: no root step)
+VAULT_DEP = ["palace-vault-files.service"]
 
 
 def props(path: Path) -> dict[str, list[str]]:
@@ -60,20 +60,22 @@ COMMON = {
     "CapabilityBoundingSet": [""],
     # no PrivateNetwork: palace-secrets and secret-drawers reach the database (and the daemon) over the network
     "PrivateNetwork": None,
+    # no step before the check (the r1 root ExecStartPre is gone: xreview #394 r2.1)
+    "ExecStartPre": None,
 }
 PER_UNIT = {
-    "palace-backup": {"ExecStartPre": None, "ExecStart": [PY + "palace_backup.py"], "Nice": ["15"], "TimeoutStartSec": ["5min"],
+    "palace-backup": {"Requires": None, "ExecStart": [PY + "palace_backup.py"], "Nice": ["15"], "TimeoutStartSec": ["5min"],
                       "ReadWritePaths": ["@HOME@/.local/state/checks"]},
     "palace-backup-integrity": {"ExecStart": [PY + "palace_backup.py --integrity"], "Nice": ["15"],
                                 "TimeoutStartSec": ["60min"], "ReadWritePaths": ["@HOME@/.local/state/checks"]},
-    "palace-secrets": {"ExecStartPre": [VAULT_PRE], "ExecStart": [PY + "palace_secrets.py"],
+    "palace-secrets": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ExecStart": [PY + "palace_secrets.py"],
                        "ExecStopPost": [PY + "palace_secrets.py --stopped"],
                        "Nice": ["10"], "TimeoutStartSec": ["120min"],
                        "ReadWritePaths": ["@HOME@/.local/state/checks @HOME@/.local/state/palace-secrets " + VAULT_RW]},
-    "secret-drawers": {"ExecStartPre": [VAULT_PRE], "ExecStart": [PY + "secret_drawers.py"], "Nice": ["10"],
+    "secret-drawers": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ExecStart": [PY + "secret_drawers.py"], "Nice": ["10"],
                        "TimeoutStartSec": ["15min"],
                        "ReadWritePaths": ["@HOME@/.local/state/checks " + VAULT_RW]},
-    "unit-drift": {"ExecStartPre": None, "ExecStart": [PY + "unit_drift.py"], "Nice": ["15"], "TimeoutStartSec": ["2min"],
+    "unit-drift": {"Requires": None, "ExecStart": [PY + "unit_drift.py"], "Nice": ["15"], "TimeoutStartSec": ["2min"],
                    "ReadWritePaths": ["@HOME@/.local/state/checks"]},
 }
 # The timers keep the cadence they had as user timers (OnCalendar, RandomizedDelaySec, Persistent).
@@ -157,6 +159,87 @@ class SystemUnits(unittest.TestCase):
             self.assertIn("from mempalace", (CHECKS / s).read_text(encoding="utf-8"))
 
 
+class VaultFiles(unittest.TestCase):
+    """palace-vault-files: the two runtime files the needle checks may write, plain files and never a symlink."""
+
+    unit = SYS / "palace-vault-files.service.in"
+    script = SYS / "palace-vault-files.sh"
+
+    def test_no_unit_that_reads_an_environment_file_runs_a_privileged_line(self):
+        # "+" and "!" run a line outside the sandbox (as root when User= is set): an EnvironmentFile the account can
+        # write would steer it (LD_PRELOAD before the privilege drop; PATH)
+        units = [*SYS.glob("*.service"), *SYS.glob("*.service.in")]
+        self.assertGreater(len(units), 10)
+        for f in units:
+            p = props(f)
+            if "EnvironmentFile" not in p:
+                continue
+            for key, values in p.items():
+                if key.startswith("Exec"):
+                    for v in values:
+                        with self.subTest(unit=f.name, key=key):
+                            self.assertNotRegex(re.match(r"^[-@:+!]*", v).group(0), r"[+!]")
+
+    def test_the_unit_runs_a_fixed_script_as_the_account_with_no_account_environment(self):
+        p = props(self.unit)
+        want = {
+            "Type": ["oneshot"], "User": ["@USER@"], "Environment": ["PATH=/usr/bin:/bin"], "EnvironmentFile": None,
+            "ExecStart": ["/bin/bash @HOME@/Projects/palace-daemon/scripts/systemd/palace-vault-files.sh /run/user/@UID@"],
+            "ExecStartPre": None, "NoNewPrivileges": ["yes"], "ProtectSystem": ["strict"], "ProtectHome": ["read-only"],
+            "PrivateTmp": ["yes"], "PrivateNetwork": ["yes"], "CapabilityBoundingSet": [""], "UMask": ["0077"],
+            "ReadWritePaths": ["-/run/user/@UID@"],
+        }
+        for key, v in want.items():
+            with self.subTest(key=key):
+                self.assertEqual(p.get(key), v)
+        self.assertNotIn("WantedBy", p)  # started only as a dependency of a check
+
+    def run_script(self, d):
+        return subprocess.run(["bash", str(self.script), str(d)], capture_output=True, text=True, timeout=30)
+
+    def test_it_makes_both_files_private_and_never_truncates(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        self.assertEqual(self.run_script(d).returncode, 0)
+        for name in ("vault-cli.lock", "vault-calls.log"):
+            with self.subTest(name=name):
+                self.assertTrue((d / name).is_file())
+                self.assertEqual((d / name).stat().st_mode & 0o777, 0o600)
+        (d / "vault-calls.log").write_text("kept\n")
+        self.assertEqual(self.run_script(d).returncode, 0)
+        self.assertEqual((d / "vault-calls.log").read_text(), "kept\n")
+
+    def test_a_symlink_or_a_non_file_at_either_name_is_refused_and_not_followed(self):
+        for name in ("vault-cli.lock", "vault-calls.log"):
+            for kind in ("link", "dangling", "dir"):
+                with self.subTest(name=name, kind=kind):
+                    d = Path(tempfile.mkdtemp())
+                    self.addCleanup(shutil.rmtree, d, True)
+                    token = d / "bw-session-token"
+                    token.write_text("fake\n")
+                    token.chmod(0o400)
+                    if kind == "link":
+                        (d / name).symlink_to(token)
+                    elif kind == "dangling":
+                        (d / name).symlink_to(d / "elsewhere")
+                    else:
+                        (d / name).mkdir()
+                    r = self.run_script(d)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn("refusing", r.stderr)
+                    self.assertEqual(token.read_text(), "fake\n")
+                    self.assertEqual(token.stat().st_mode & 0o777, 0o400)
+                    self.assertFalse((d / "elsewhere").exists())
+
+    def test_the_create_does_not_follow_a_symlink(self):
+        src = self.script.read_text(encoding="utf-8")
+        self.assertIn("set -C", src)  # noclobber: ": > f" is an O_EXCL create, refused on any existing name
+        self.assertNotRegex(src, r"\btouch\b")
+
+    def test_no_runtime_dir_is_not_a_failure(self):
+        self.assertEqual(self.run_script(Path(tempfile.gettempdir()) / "no-such-runtime-dir-xyz").returncode, 0)
+
+
 class UserUnits(unittest.TestCase):
     def test_no_user_unit_carries_a_namespace_line(self):
         # every plain .service but the root producer is a user unit (install-checks.sh); none may claim a sandbox
@@ -231,7 +314,8 @@ class NeedleProbe(unittest.TestCase):
 
 # --- the installer, run against stubs -------------------------------------------------------------------------------
 
-# State lives in files under STUB_DIR/state: "<scope>.<unit>" holds "enabled active", "disabled inactive", ...
+# State lives in files under STUB_DIR/state: "<scope>.<unit>" holds "enabled active", "disabled inactive", ...; a
+# system service's runs in "sys.<unit>.run" ("<inactive-enter counter> <result>").
 STUBS = {
     "id": """
         case "$*" in
@@ -252,40 +336,62 @@ STUBS = {
           mkdir -p "$STUB_DIR/varlib"; exec /usr/bin/mktemp -d "$STUB_DIR/varlib/${2##*/}"
         fi
         exec /usr/bin/mktemp "$@\"""",
-    # runuser -u tester -- CMD...: run it as the test's own user; STUB_OWNER_CANT_WRITE refuses the probe paths
+    # runuser -u tester -- CMD...: run it as the test's own user, the account's runtime dir mapped to STUB_DIR/run;
+    # STUB_OWNER_CANT_WRITE refuses the probe paths
     "runuser": """
         echo "runuser $*" >> "$STUB_LOG"
         shift 3
+        a=(); for x; do a+=("${x//\\/run\\/user\\/4242/$STUB_DIR/run}"); done
         if [ -n "${STUB_OWNER_CANT_WRITE:-}" ]; then
-          for a; do case "$a" in *.palace-check-sandbox-probe) exit 1 ;; esac; done
+          for x in "${a[@]}"; do case "$x" in *.palace-check-sandbox-probe) exit 1 ;; esac; done
         fi
-        exec "$@\"""",
+        exec "${a[@]}\"""",
     "systemctl": r"""
         echo "systemctl $*" >> "$STUB_LOG"
+        ORIG="$*"
         st="$STUB_DIR/state"; mkdir -p "$st"
         scope=sys
         if [ "$1" = --user ]; then
           [ "${STUB_USERMGR:-up}" = down ] && exit 1
           scope=user; shift 3
         fi
+        [ -n "${STUB_KILL_ON:-}" ] && [ "$scope $*" = "$STUB_KILL_ON" ] && kill_after=1
         get() { cat "$st/$scope.$1" 2>/dev/null || { case "$scope.$1" in
           user.*.timer) echo "enabled active" ;;
           user.*.service) echo "disabled ${STUB_USER_SVC:-inactive}" ;;
           *) echo "disabled inactive" ;; esac; }; }
         put() { echo "$2" > "$st/$scope.$1"; }
+        lineof() { local n="${1#palace-check-}"; n="${n%.service}"
+          case "$n" in palace-backup|palace-backup-integrity) echo palace-backup.line ;; palace-secrets) echo palace-secrets.line ;;
+            *) echo "palace-$n.line" ;; esac; }
         case "$1" in
           show)
             if [ "$scope" = user ]; then echo "Version=259"; exit 0; fi
-            u="$2"; echo "FragmentPath=/etc/systemd/system/$u"
-            if [ -n "${STUB_DROPIN:-}" ] && [ "$u" = "$STUB_DROPIN_UNIT" ]; then echo "DropInPaths=$STUB_DROPIN"; else echo "DropInPaths="; fi
-            echo "NeedDaemonReload=no" ;;
+            u="$2"; set -- $(cat "$st/sys.$u.run" 2>/dev/null || echo "0 success"); ie="$1"; res="$2"
+            if grep -q -- "-p FragmentPath" <<<"$ORIG"; then
+              echo "FragmentPath=/etc/systemd/system/$u"
+              if [ -n "${STUB_DROPIN:-}" ] && [ "$u" = "$STUB_DROPIN_UNIT" ]; then echo "DropInPaths=$STUB_DROPIN"; else echo "DropInPaths="; fi
+              echo "NeedDaemonReload=no"
+            elif grep -q -- "--value" <<<"$ORIG"; then
+              echo "$ie"
+            else
+              set -- $(get "$u"); as="$2"
+              [ "$res" = success ] || as=failed
+              echo "ActiveState=$as"; echo "Result=$res"; echo "InactiveEnterTimestampMonotonic=$ie"
+            fi ;;
           daemon-reload|list-timers) ;;
-          is-active) set -- $(get "$2"); echo "$2"; [ "$2" = active ] ;;
-          is-enabled) set -- $(get "$2"); echo "$1"; [ "$1" = enabled ] ;;
+          list-jobs) [ -f "$st/sys.$4.job" ] && echo "1 $4 start running" ;;
+          is-active|is-enabled)
+            if [ "$scope" = user ] && [ "${STUB_USER_QUERY_UNIT:-}" = "$2" ]; then
+              case "$STUB_USER_QUERY" in err) exit 1 ;; empty) exit 0 ;; junk) echo "Failed to connect to bus"; exit 0 ;; esac
+            fi
+            set -- "$1" $(get "$2")
+            if [ "$1" = is-active ]; then echo "$3"; [ "$3" = active ]; else echo "$2"; [ "$2" = enabled ]; fi ;;
           enable)
             shift; [ "$1" = --now ] && shift
             for u; do
               if [ "$scope" = sys ] && [ "${STUB_SYS_ENABLE_FAIL:-}" = "$u" ]; then exit 1; fi
+              if [ "$scope" = user ] && [ "${STUB_USER_ENABLE_FAIL:-}" = "$u" ]; then exit 1; fi
               # enable says ok, but the timer ends up in this state (e.g. "enabled inactive")
               if [ "$scope" = sys ] && [ "${STUB_SYS_ENABLE_STATE_UNIT:-}" = "$u" ]; then put "$u" "$STUB_SYS_ENABLE_STATE"; continue; fi
               put "$u" "enabled active"
@@ -294,13 +400,35 @@ STUBS = {
             shift; [ "$1" = --now ] && shift
             for u; do
               if [ "$scope" = user ] && [ "${STUB_USER_DISABLE_FAIL:-}" = "$u" ]; then exit 1; fi
+              # says ok, but the timer stays enabled (stopped, so only the is-enabled check can see it)
+              [ "$scope" = user ] && [ "${STUB_USER_NOOP:-}" = "$u" ] && { put "$u" "enabled inactive"; continue; }
+              if [ "$scope" = sys ] && [ "${STUB_SYS_DISABLE_FAIL:-}" = "$u" ]; then exit 1; fi
               put "$u" "disabled inactive"
             done ;;
           stop)
-            [ "${STUB_USER_STOP_FAIL:-}" = "$2" ] && exit 1
+            [ "$scope" = user ] && [ "${STUB_USER_STOP_FAIL:-}" = "$2" ] && exit 1
+            [ "$scope" = user ] && [ "${STUB_USER_NOOP:-}" = "$2" ] && exit 0  # says ok, changes nothing
+            [ "$scope" = sys ] && [ "${STUB_SYS_STOP_FAIL:-}" = "$2" ] && exit 1
+            rm -f "$st/sys.$2.job"
             set -- "$2" $(get "$2"); put "$1" "$2 inactive" ;;
+          start)
+            # a run of the real unit: STUB_RUN (ok | fail | noline | dep | hang) for STUB_RUN_UNIT, or every unit
+            [ "$2" = --no-block ] && shift
+            u="$2"; mode=ok
+            if [ -z "${STUB_RUN_UNIT:-}" ] || [ "$STUB_RUN_UNIT" = "$u" ]; then mode="${STUB_RUN:-ok}"; fi
+            set -- $(cat "$st/sys.$u.run" 2>/dev/null || echo "0 success"); ie=$(( $1 + 1 ))
+            line="$STUB_HOME/.local/state/checks/$(lineof "$u")"
+            case "$mode" in
+              ok) : > "$line.new" && mv "$line.new" "$line"; echo "$ie success" > "$st/sys.$u.run" ;;
+              fail) : > "$line"; echo "$ie exit-code" > "$st/sys.$u.run" ;;
+              noline) echo "$ie success" > "$st/sys.$u.run" ;;
+              hang) : > "$st/sys.$u.job"; put "$u" "static activating" ;;
+              dep) ;;
+            esac ;;
           *) exit 0 ;;
-        esac""",
+        esac
+        [ -n "${kill_after:-}" ] && kill -TERM "$PPID"
+        exit 0""",
     # an emulated sandbox for the write probe: a path is written when it, or its dir, is a ReadWritePaths entry
     # (STUB_SANDBOX=leak: every path; nowrite: not the palace-secrets dir); the needle probe writes its marker per
     # STUB_VAULT (ok | zero | short | nocontrol | none)
@@ -381,6 +509,13 @@ class InstallerRun(unittest.TestCase):
     def lines(self):
         return self.log.read_text().splitlines()
 
+    def idx(self, line):
+        return self.lines().index(line)
+
+    def reset(self):
+        shutil.rmtree(self.tmp / "state", ignore_errors=True)
+        self.log.write_text("")
+
     def state(self, scope, unit):
         f = self.tmp / "state" / f"{scope}.{unit}"
         return f.read_text().split() if f.exists() else None
@@ -401,32 +536,54 @@ class InstallerRun(unittest.TestCase):
     def no_install(self):
         return not any(x.startswith(("install -o root", "systemctl enable", "systemctl daemon-reload")) for x in self.lines())
 
+    def assert_rolled_back(self, n):
+        self.assertEqual(self.timers_enabled(n), (False, True))
+        self.assertTrue((self.user / f"palace-check-{n}.timer").exists())
+        log = self.lines()
+        sys_off = log.index(f"systemctl disable --now palace-check-{n}.timer")
+        sys_stop = log.index(f"systemctl stop palace-check-{n}.service")
+        user_on = log.index(f"systemctl --user -M tester@ enable --now palace-check-{n}.timer")
+        self.assertLess(sys_off, sys_stop)
+        self.assertLess(sys_stop, user_on)  # the system side is proven stopped before the user side comes back
+        # and the user timer is confirmed enabled AND active after it
+        self.assertIn(f"systemctl --user -M tester@ is-enabled palace-check-{n}.timer", log[user_on:])
+        self.assertIn(f"systemctl --user -M tester@ is-active palace-check-{n}.timer", log[user_on:])
+
     # --- the whole run
 
-    def test_the_whole_run_probes_installs_proves_then_moves_each_timer(self):
+    def test_the_whole_run_probes_installs_proves_runs_then_moves_each_timer(self):
         r = self.run_installer(*MIGRATED)
         self.assertEqual(r.returncode, 0, r.stderr)
         log = self.lines()
         first_install = next(i for i, x in enumerate(log) if x.startswith("install -o root"))
         probes = [i for i, x in enumerate(log) if x.startswith("systemd-run")]
         self.assertEqual(len(probes), len(MIGRATED) + 2)  # one write probe each, and a needle probe for the two
-        self.assertLess(max(probes), first_install)  # every probe before any file is written
+        self.assertLess(max(probes), first_install)  # every probe before any file is installed
+        vfiles = next(i for i, x in enumerate(log) if x.startswith("runuser") and "palace-vault-files.sh" in x)
+        self.assertLess(vfiles, min(probes))  # the runtime files are checked and made before the probes
         controls = [i for i, x in enumerate(log) if x.startswith("runuser -u tester -- /bin/sh -c for f")]
         self.assertEqual(len(controls), len(MIGRATED))  # a positive control before each write probe
+        self.assertTrue(any(x.endswith("/etc/systemd/system/palace-vault-files.service") for x in log))
         reload_ = log.index("systemctl daemon-reload")
-        shows = [i for i, x in enumerate(log) if x.startswith("systemctl show palace-check-")]
-        self.assertEqual(len(shows), 2 * len(MIGRATED))  # the service and the timer of each
+        shows = [i for i, x in enumerate(log) if x.startswith("systemctl show palace-") and "FragmentPath" in x]
+        self.assertEqual(len(shows), 2 * len(MIGRATED) + 1)  # the service and timer of each, and palace-vault-files
         self.assertLess(reload_, min(shows))
+        prev = max(shows)
         for n in MIGRATED:
             user_off = log.index(f"systemctl --user -M tester@ disable --now palace-check-{n}.timer")
             sys_on = log.index(f"systemctl enable --now palace-check-{n}.timer")
-            self.assertLess(max(shows), user_off)  # the installed units are proven before any timer moves
-            self.assertLess(user_off, sys_on)  # the user timer is off before the system one is on
+            run = log.index(f"systemctl start --no-block palace-check-{n}.service")
             with self.subTest(check=n):
+                self.assertLess(prev, user_off)  # proven units first, then one check at a time
+                self.assertLess(user_off, sys_on)
+                self.assertLess(sys_on, run)
                 self.assertFalse((self.user / f"palace-check-{n}.service").exists())
                 self.assertFalse((self.user / f"palace-check-{n}.timer").exists())
                 self.assertFalse((self.user / "timers.target.wants" / f"palace-check-{n}.timer").is_symlink())
+                self.assertIn(f"{n}: the first run succeeded and wrote its line", r.stdout)
+            prev = run
         self.assert_exactly_one(*MIGRATED)
+        self.assertIn("palace-secrets' takes about 45-50 min", r.stdout.splitlines()[0])  # said up front
         # a check that stays a user unit is untouched
         self.assertTrue((self.user / "palace-check-gs-auth.timer").exists())
         self.assertFalse(any("gs-auth" in x for x in log))
@@ -449,6 +606,19 @@ class InstallerRun(unittest.TestCase):
         self.assertIn("needles load in the sandbox (needles=5 configured=5 control=1)", r.stdout)
         self.assertIn(f"runuser -u tester -- mkdir -p -m 0700 {self.home}/.local/state/checks "
                       f"{self.home}/.local/state/palace-secrets", self.lines())
+
+    def test_the_line_each_check_writes_is_the_one_waited_for(self):
+        src = INSTALLER.read_text(encoding="utf-8")
+        a = src.index("line_of() {")
+        fn = src[a: src.index("\n}\n", a) + 3]
+        scripts = {"palace-backup": "palace_backup.py", "palace-backup-integrity": "palace_backup.py",
+                   "palace-secrets": "palace_secrets.py", "secret-drawers": "secret_drawers.py",
+                   "unit-drift": "unit_drift.py", "nvme-endurance": "nvme_endurance.py"}
+        for n, s in scripts.items():
+            with self.subTest(check=n):
+                name = re.search(r'^NAME = "([a-z-]+)"', (CHECKS / s).read_text(encoding="utf-8"), re.M).group(1)
+                got = subprocess.run(["bash", "-c", fn + f"line_of {n}"], capture_output=True, text=True).stdout.strip()
+                self.assertEqual(got, f"{name}.line")
 
     # --- preconditions
 
@@ -474,7 +644,40 @@ class InstallerRun(unittest.TestCase):
         self.assertEqual(self.run_installer("../x").returncode, 2)
         self.assertEqual(self.run_installer("gs-auth").returncode, 2)  # no template: a user check
         self.assertEqual(self.run_installer("unit-drift", PALACE_INSTALL_WAIT_S="5m").returncode, 2)
+        self.assertEqual(self.run_installer("unit-drift", PALACE_INSTALL_RUN_CAP_S="2h").returncode, 2)
         self.assertTrue(self.no_install())
+
+    # --- the runtime files
+
+    def test_a_symlink_at_either_runtime_file_stops_the_install_before_any_file(self):
+        for name in ("vault-cli.lock", "vault-calls.log"):
+            with self.subTest(name=name):
+                run = self.tmp / "run"
+                shutil.rmtree(run, ignore_errors=True)
+                run.mkdir()
+                (run / "bw-session-token").write_text("fake\n")
+                (run / name).symlink_to(run / "bw-session-token")
+                self.reset()
+                r = self.run_installer("unit-drift", "secret-drawers")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("refusing", r.stderr)
+                self.assertIn("not plain files", r.stderr)
+                self.assertTrue(self.no_install())
+                self.assertFalse(any(x.startswith("systemd-run") for x in self.lines()))
+                self.assertEqual((run / "bw-session-token").read_text(), "fake\n")
+
+    def test_the_runtime_files_are_made_when_missing(self):
+        (self.tmp / "run").mkdir()
+        r = self.run_installer("secret-drawers")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in ("vault-cli.lock", "vault-calls.log"):
+            self.assertTrue((self.tmp / "run" / name).is_file())
+
+    def test_a_check_with_no_vault_path_gets_no_vault_files_unit(self):
+        r = self.run_installer("unit-drift", "palace-backup", STUB_VAULT="none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sum(x.startswith("systemd-run") for x in self.lines()), 2)
+        self.assertFalse(any("palace-vault-files" in x for x in self.lines()))
 
     # --- the self-check
 
@@ -508,84 +711,161 @@ class InstallerRun(unittest.TestCase):
     def test_a_needle_probe_without_every_needle_and_the_control_stops_the_install(self):
         for vault in ("none", "zero", "short", "nocontrol"):
             with self.subTest(vault=vault):
-                self.log.write_text("")
+                self.reset()
                 r = self.run_installer("unit-drift", "secret-drawers", STUB_VAULT=vault)
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("secret-drawers: the needle probe failed in the sandbox", r.stderr)
                 self.assertTrue(self.no_install())
-
-    def test_a_check_with_no_vault_path_gets_no_needle_probe(self):
-        r = self.run_installer("unit-drift", "palace-backup", STUB_VAULT="none")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sum(x.startswith("systemd-run") for x in self.lines()), 2)
 
     # --- the installed unit
 
     def test_a_drop_in_dir_is_refused_before_any_change(self):
         # the dir test reads /etc/systemd/system, which the stubs cannot fake: the effective-unit check covers it
         src = INSTALLER.read_text(encoding="utf-8")
-        self.assertIn('"$dest/palace-check-$n.service.d" "$dest/palace-check-$n.timer.d"', src)
+        self.assertIn('"$dest/palace-check-$n.service.d" "$dest/palace-check-$n.timer.d" "$dest/$vf.d"', src)
         self.assertLess(src.index('palace-check-$n.service.d"'), src.index("sandbox_selfcheck \""))
 
-    def test_a_drop_in_on_the_installed_unit_keeps_the_timers_off(self):
-        r = self.run_installer(*MIGRATED, STUB_DROPIN="/run/systemd/system/palace-check-unit-drift.service.d/x.conf",
-                               STUB_DROPIN_UNIT="palace-check-unit-drift.service")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("has drop-ins", r.stderr)
-        self.assertFalse(any(x.startswith(("systemctl enable", "systemctl --user")) for x in self.lines()
-                             if "show -p Version" not in x))
-        self.assert_exactly_one(*MIGRATED)
+    def test_a_drop_in_on_an_installed_unit_keeps_the_timers_off(self):
+        for unit in ("palace-check-unit-drift.service", "palace-vault-files.service"):
+            with self.subTest(unit=unit):
+                self.reset()
+                r = self.run_installer(*MIGRATED, STUB_DROPIN=f"/run/systemd/system/{unit}.d/x.conf", STUB_DROPIN_UNIT=unit)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("has drop-ins", r.stderr)
+                self.assertFalse(any(x.startswith(("systemctl enable", "systemctl --user")) for x in self.lines()
+                                     if "show -p Version" not in x))
+                self.assert_exactly_one(*MIGRATED)
 
     # --- moving the timers: exactly one enabled, whatever fails
 
     def test_a_running_user_run_is_stopped_before_the_system_timer_starts(self):
         r = self.run_installer("palace-secrets", STUB_USER_SVC="activating")
         self.assertEqual(r.returncode, 0, r.stderr)
-        log = self.lines()
-        stop = log.index("systemctl --user -M tester@ stop palace-check-palace-secrets.service")
-        self.assertLess(stop, log.index("systemctl enable --now palace-check-palace-secrets.timer"))
+        stop = self.idx("systemctl --user -M tester@ stop palace-check-palace-secrets.service")
+        self.assertLess(stop, self.idx("systemctl enable --now palace-check-palace-secrets.timer"))
         self.assertIn("still activating", r.stderr)
         self.assert_exactly_one("palace-secrets")
 
-    def test_a_user_run_that_will_not_stop_leaves_the_user_timer_enabled(self):
+    def test_a_user_run_that_will_not_stop_gives_the_check_back_to_its_user_timer(self):
         r = self.run_installer("palace-secrets", STUB_USER_SVC="active",
                                STUB_USER_STOP_FAIL="palace-check-palace-secrets.service")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("would not stop", r.stderr)
-        self.assertFalse(any(x.startswith("systemctl enable --now palace-check-palace-secrets.timer") for x in self.lines()))
-        self.assertTrue((self.user / "palace-check-palace-secrets.timer").exists())
-        self.assert_exactly_one("palace-secrets")
+        self.assertIn("the user run would not stop", r.stderr)
+        self.assertNotIn("systemctl enable --now palace-check-palace-secrets.timer", self.lines())
+        self.assert_rolled_back("palace-secrets")
+
+    def test_a_user_stop_or_disable_that_says_ok_but_changes_nothing_is_not_trusted(self):
+        for unit, env, msg in (
+            ("palace-check-palace-secrets.service", {"STUB_USER_SVC": "active"}, "the user run is active, not stopped"),
+            ("palace-check-palace-secrets.timer", {}, "the user timer is enabled"),
+        ):
+            with self.subTest(unit=unit):
+                self.reset()
+                r = self.run_installer("palace-secrets", STUB_USER_NOOP=unit, **env)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(msg, r.stderr)
+                self.assertNotIn("systemctl enable --now palace-check-palace-secrets.timer", self.lines())
+                self.assertFalse(self.timers_enabled("palace-secrets")[0])
+                self.assertTrue((self.user / "palace-check-palace-secrets.timer").exists())
 
     def test_a_user_timer_that_will_not_disable_leaves_it_and_no_system_timer(self):
         r = self.run_installer("unit-drift", STUB_USER_DISABLE_FAIL="palace-check-unit-drift.timer")
         self.assertEqual(r.returncode, 1)
-        self.assertFalse(any(x.startswith("systemctl enable --now palace-check-unit-drift.timer") for x in self.lines()))
+        self.assertNotIn("systemctl enable --now palace-check-unit-drift.timer", self.lines())
         self.assert_exactly_one("unit-drift")
+
+    def test_a_user_state_query_that_does_not_answer_is_never_read_as_stopped(self):
+        for mode in ("err", "empty", "junk"):
+            for unit in ("palace-check-unit-drift.service", "palace-check-unit-drift.timer"):
+                with self.subTest(mode=mode, unit=unit):
+                    self.reset()
+                    r = self.run_installer("unit-drift", STUB_USER_QUERY=mode, STUB_USER_QUERY_UNIT=unit)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn("the user manager did not say whether", r.stderr)
+                    self.assertNotIn("systemctl enable --now palace-check-unit-drift.timer", self.lines())
+                    self.assertFalse(self.timers_enabled("unit-drift")[0])
+                    if unit.endswith(".service"):
+                        self.assert_rolled_back("unit-drift")
+                    else:  # the timer's own state cannot be confirmed: said loudly, never claimed
+                        self.assertIn("NEITHER TIMER IS ENABLED", r.stderr)
 
     def test_a_system_timer_that_does_not_come_up_gives_the_check_back_to_its_user_timer(self):
         r = self.run_installer(*MIGRATED, STUB_SYS_ENABLE_FAIL="palace-check-secret-drawers.timer")
         self.assertEqual(r.returncode, 1)
         self.assertIn("secret-drawers: the system timer did not come up", r.stderr)
-        self.assertIn("secret-drawers: the user timer is enabled again", r.stderr)
-        # the checks before it moved, it went back, the ones after it were not touched: one timer each
+        self.assertIn("secret-drawers: rolled back", r.stderr)
         self.assert_exactly_one(*MIGRATED)
         order = list(MIGRATED)
         for n in order[: order.index("secret-drawers")]:
             self.assertEqual(self.timers_enabled(n), (True, False), n)
-        for n in order[order.index("secret-drawers"):]:
+        self.assert_rolled_back("secret-drawers")
+        for n in order[order.index("secret-drawers") + 1:]:
             self.assertEqual(self.timers_enabled(n), (False, True), n)
-            self.assertTrue((self.user / f"palace-check-{n}.timer").exists())
 
     def test_a_system_timer_that_says_ok_but_is_not_up_is_not_trusted(self):
         for state in ("enabled inactive", "disabled active"):
             with self.subTest(state=state):
-                shutil.rmtree(self.tmp / "state", ignore_errors=True)
+                self.reset()
                 r = self.run_installer("unit-drift", STUB_SYS_ENABLE_STATE_UNIT="palace-check-unit-drift.timer",
                                        STUB_SYS_ENABLE_STATE=state)
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("unit-drift: the system timer did not come up", r.stderr)
-                self.assertEqual(self.timers_enabled("unit-drift"), (False, True))
-                self.assertTrue((self.user / "palace-check-unit-drift.timer").exists())
+                self.assert_rolled_back("unit-drift")
+
+    # --- the real unit's first run
+
+    def test_a_first_run_that_fails_rolls_the_check_back(self):
+        for mode, msg in (("fail", "ended with Result=exit-code"), ("noline", "wrote no new palace-unit-drift.line"),
+                          ("dep", "never started"), ("hang", "did not end within 0s")):
+            with self.subTest(mode=mode):
+                self.reset()
+                r = self.run_installer("unit-drift", STUB_RUN=mode, PALACE_INSTALL_RUN_CAP_S="0")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(msg, r.stderr)
+                self.assert_rolled_back("unit-drift")
+                self.assertTrue((self.user / "palace-check-unit-drift.service").exists())
+
+    def test_an_old_line_does_not_count_as_the_first_run(self):
+        line = self.home / ".local/state/checks/palace-unit-drift.line"
+        line.parent.mkdir(parents=True)
+        line.write_text("CHECK palace-unit-drift ok · old\n")
+        r = self.run_installer("unit-drift", STUB_RUN="noline")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("wrote no new", r.stderr)
+
+    # --- rollback: the system side proven stopped first
+
+    def test_a_system_service_that_will_not_stop_keeps_the_user_timer_off(self):
+        r = self.run_installer("unit-drift", STUB_RUN="fail", STUB_SYS_STOP_FAIL="palace-check-unit-drift.service")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("could not be proven stopped", r.stderr)
+        self.assertNotIn("systemctl --user -M tester@ enable --now palace-check-unit-drift.timer", self.lines())
+        self.assertLessEqual(sum(self.timers_enabled("unit-drift")), 1)  # never both
+
+    def test_a_system_timer_that_will_not_disable_stays_the_one_timer(self):
+        r = self.run_installer("unit-drift", STUB_RUN="fail", STUB_SYS_DISABLE_FAIL="palace-check-unit-drift.timer")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("could not be proven stopped", r.stderr)
+        self.assertEqual(self.timers_enabled("unit-drift"), (True, False))
+
+    def test_a_user_timer_that_will_not_come_back_is_said_loudly(self):
+        r = self.run_installer("unit-drift", STUB_RUN="fail", STUB_USER_ENABLE_FAIL="palace-check-unit-drift.timer")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NEITHER TIMER IS ENABLED", r.stderr)
+        self.assertFalse(self.timers_enabled("unit-drift")[0])  # never both
+
+    # --- an interruption mid-move rolls back
+
+    def test_a_signal_mid_move_rolls_the_check_back(self):
+        for point in ("sys enable --now palace-check-unit-drift.timer",
+                      "sys start --no-block palace-check-unit-drift.service"):
+            with self.subTest(point=point):
+                self.reset()
+                r = self.run_installer("unit-drift", STUB_KILL_ON=point, STUB_RUN="hang")
+                self.assertEqual(r.returncode, 143)
+                self.assertIn("unit-drift: stopped mid-move (exit 143): rolling back", r.stderr)
+                self.assert_rolled_back("unit-drift")
+                self.assertEqual(list((self.tmp / "varlib").iterdir()), [])
 
     def test_a_check_with_no_user_copy_only_gets_its_system_timer(self):
         for f in self.user.glob("palace-check-unit-drift.*"):

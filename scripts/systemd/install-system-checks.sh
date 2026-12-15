@@ -5,13 +5,16 @@
 #   install-system-checks.sh unit-drift ...     only these
 # Each check is a system unit run as that account (User=), because on this host a user manager cannot build
 # namespaces (kernel.apparmor_restrict_unprivileged_userns=1) and a user unit's ProtectSystem=/ProtectHome=/
-# ReadWritePaths=/PrivateTmp= are silently skipped (#366; Flow 971f6aa7). In this order, and nothing is written
+# ReadWritePaths=/PrivateTmp= are silently skipped (#366; Flow 971f6aa7). In this order, and nothing is installed
 # until every check has passed steps 1-3:
 #   1. preconditions: ~/.config/palace-checks/env names PALACE_CHECKS_DIR as the line dir the units may write (as
-#      install-checks.sh requires); no drop-in dir exists for a check's unit or timer; if a check has user-unit copies,
-#      the account's user manager answers (else nothing changes: the user units stay);
+#      install-checks.sh requires); no drop-in dir exists for a check's unit or timer (or palace-vault-files); if a
+#      check has user-unit copies, the account's user manager answers (else nothing changes: the user units stay);
 #   2. render each .service.in with the account, its home, uid and gid (@USER@/@HOME@/@UID@/@GID@), so no account
-#      name is in this repo;
+#      name is in this repo. The two needle checks may write exactly two files in the runtime dir, the vault CLI's lock
+#      and ledger: palace-vault-files.sh, as the account, refuses a symlink or a non-regular file at either name (a
+#      ReadWritePaths entry would follow a symlink) and makes a missing one without following any (O_EXCL); their
+#      units Require= palace-vault-files.service, which runs the same script before every run (no root step);
 #   3. sandbox self-check of the TEMPLATE: a transient unit with the rendered unit's confining lines must refuse a
 #      write to a path only ProtectHome= guards (in the home dir) and to one only ProtectSystem=strict guards (a dir
 #      under /var/lib the account owns; not /var/tmp, which PrivateTmp= replaces), after the same writes succeeded as
@@ -23,13 +26,20 @@
 #   4. install the rendered units and timers, daemon-reload, and prove the INSTALLED unit is the template: systemd
 #      loads it from /etc/systemd/system with no drop-in (DropInPaths empty, for the service and the timer) and no
 #      reload pending; the transient probe proves the template's sandbox, this proves nothing changes it;
-#   5. per check, so a failure leaves exactly one of the user and system timers enabled, never both, never neither:
+#   5. per check, so that whatever fails, an interruption included, exactly one of the user and system timers is
+#      left enabled (the check being moved is held in mig_n, and the exit trap rolls it back):
 #      a. if it has user copies: disable --now the user timer; wait up to PALACE_INSTALL_WAIT_S (300 s) for a running
 #         user run of the check to end, then stop it; confirm the user timer is disabled and inactive and the service
-#         inactive, else re-enable the user timer and stop;
-#      b. enable --now the system timer and confirm it is enabled and active, else disable it, re-enable the user
-#         timer (if there was one), and stop;
-#      c. only then remove the user unit, timer and wants link, and reload the user manager.
+#         inactive. Every state comes from a query that answered with a known state: an error or an empty reply is
+#         never read as "stopped" or "not enabled", it fails the step;
+#      b. enable --now the system timer and confirm it is enabled and active;
+#      c. the real unit's first run (as install-checks.sh does for a user check): start it, wait for it to end (up to
+#         PALACE_INSTALL_RUN_CAP_S, 7500 s: palace-secrets runs about 45 min), and require Result=success and a line
+#         in the line dir newer than the start;
+#      d. only then remove the user unit, timer and wants link, and reload the user manager.
+#      Rollback (a failed step, an exit, a signal): disable --now the system timer, stop the system service and wait
+#      for it, confirm both inactive; only then re-enable the user timer and confirm it enabled and active. If the
+#      system side cannot be proven stopped, the user timer stays off (one timer: the system's), loudly.
 # nvme-endurance also installs its root producer, palace-nvme-smart.{service,timer} (07:10).
 # The exact properties are pinned by tests/test_check_system_units.py and tests/test_nvme_endurance_units.py; the
 # write probe does NOT catch a weakened ProtectSystem= that still makes /var/lib read-only (e.g. "full"): those tests do.
@@ -50,8 +60,10 @@ rt="/run/user/$uid"
 py="$home/.local/share/palace-daemon/venv/bin/python"
 needle_probe="$(cd "$here/../checks" && pwd)/needle_probe.py"
 probe_name=.palace-check-sandbox-probe
+vf=palace-vault-files.service
 wait_s="${PALACE_INSTALL_WAIT_S:-300}"
-case "$wait_s" in *[!0-9]*|"") echo "PALACE_INSTALL_WAIT_S must be whole seconds" >&2; exit 2 ;; esac
+run_cap="${PALACE_INSTALL_RUN_CAP_S:-7500}"
+case "$wait_s$run_cap" in *[!0-9]*|"") echo "PALACE_INSTALL_WAIT_S and PALACE_INSTALL_RUN_CAP_S are whole seconds" >&2; exit 2 ;; esac
 die() { echo "install-system-checks: $*" >&2; exit 1; }
 
 names=("$@")
@@ -63,13 +75,26 @@ for n in "${names[@]}"; do
   [ -f "$here/palace-check-$n.service.in" ] && [ -f "$here/palace-check-$n.timer" ] \
     || { echo "install-system-checks: no palace-check-$n.service.in + .timer here" >&2; exit 2; }
 done
+# Said up front: each check's first real run is waited for (step 5c), and palace-secrets' is long.
+for n in "${names[@]}"; do
+  [ "$n" = palace-secrets ] || continue
+  echo "install-system-checks: this install waits for each check's first real run; palace-secrets' takes about 45-50 min (cap ${run_cap}s)"
+done
+# The line each check writes in the line dir (its NAME in scripts/checks; the integrity run writes the backup's).
+line_of() {
+  case "$1" in
+    palace-backup|palace-backup-integrity) echo palace-backup.line ;;
+    palace-secrets) echo palace-secrets.line ;;
+    *) echo "palace-$1.line" ;;
+  esac
+}
 
 # --- 1. preconditions ------------------------------------------------------------------------------------------------
 [ -r "$envfile" ] || { echo "install-system-checks: $envfile is missing (docs/CHECKS.md)" >&2; exit 4; }
 want="$(sed -n 's/^PALACE_CHECKS_DIR=//p' "$envfile" | tr -d '"')"
 [ "$want" = "$checks" ] || { echo "install-system-checks: PALACE_CHECKS_DIR must be $checks (the units' writable line dir)" >&2; exit 4; }
 for n in "${names[@]}"; do
-  for d in "$dest/palace-check-$n.service.d" "$dest/palace-check-$n.timer.d"; do
+  for d in "$dest/palace-check-$n.service.d" "$dest/palace-check-$n.timer.d" "$dest/$vf.d"; do
     [ ! -e "$d" ] || die "$n: $d exists; a drop-in could change the sandbox the self-check proves: fold it into the template or remove it"
   done
 done
@@ -83,14 +108,26 @@ for n in "${names[@]}"; do
   fi
 done
 
-# Cleanup on every exit, an interruption included: the work dir, the /var/lib probe dir and every probe file.
+# --- the exit trap: clean up, and roll back a check caught mid-move ---------------------------------------------------
 work="$(mktemp -d)"
 probe_dir=""
 cleanup_files=()
+mig_n=""      # the check being moved: its user timer may be off and its system timer not yet proven
+mig_copy=0    # 1 when it had a user timer to give back
 cleanup() {
+  local rc=$?
+  trap '' HUP INT TERM
+  set +e
+  if [ -n "$mig_n" ]; then
+    echo "install-system-checks: $mig_n: stopped mid-move (exit $rc): rolling back" >&2
+    rollback "$mig_n" "$mig_copy"
+    mig_n=""
+    [ "$rc" != 0 ] || rc=1
+  fi
   rm -rf -- "${work:?}"
   [ -z "$probe_dir" ] || rm -rf -- "$probe_dir"
   [ ${#cleanup_files[@]} = 0 ] || rm -f -- "${cleanup_files[@]}"
+  exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -107,19 +144,20 @@ chown "$user:$group" "$probe_dir"
 # --- 2. render -------------------------------------------------------------------------------------------------------
 render() { sed -e "s#@USER@#$user#g" -e "s#@HOME@#$home#g" -e "s#@UID@#$uid#g" -e "s#@GID@#$gid#g" "$1"; }
 needs_vault() { grep -q '^ReadWritePaths=.*Bitwarden CLI' "$1"; }
+vault=0
 for n in "${names[@]}"; do
   render "$here/palace-check-$n.service.in" > "$work/palace-check-$n.service"
   ! grep -q '@[A-Z]*@' "$work/palace-check-$n.service" || die "$n: an unrendered @...@ placeholder is left"
+  needs_vault "$work/palace-check-$n.service" && vault=1
 done
-# The vault CLI's two runtime files (its host lock and call ledger) are allowlisted one by one, so they must exist:
-# made by the account if missing, never truncated (the unit's ExecStartPre does the same before every run, since
-# /run/user is a tmpfs).
-for n in "${names[@]}"; do
-  if needs_vault "$work/palace-check-$n.service" && [ -d "$rt" ]; then
-    as_user /bin/sh -c 'umask 077; touch -a "$1" "$2"' sh "$rt/vault-cli.lock" "$rt/vault-calls.log"
-    break
-  fi
-done
+if [ "$vault" = 1 ]; then
+  render "$here/$vf.in" > "$work/$vf"
+  ! grep -q '@[A-Z]*@' "$work/$vf" || die "$vf: an unrendered @...@ placeholder is left"
+  # The two runtime files the needle checks may write, regular files and never a symlink, made by the account if
+  # missing: the same script palace-vault-files.service runs before every run.
+  as_user /bin/bash "$here/palace-vault-files.sh" "$rt" \
+    || die "the vault CLI's runtime files are not plain files (a symlink?): nothing installed"
+fi
 
 # --- 3. sandbox self-check of the template ---------------------------------------------------------------------------
 # The confining lines of a rendered unit, and its environment, as systemd-run properties (not Exec*).
@@ -180,59 +218,145 @@ for n in "${names[@]}"; do
 done
 
 # --- 4. install, and prove the installed unit is the template --------------------------------------------------------
+proven=()
 for n in "${names[@]}"; do
   if [ "$n" = nvme-endurance ]; then
     install -o root -g root -m 0644 "$here/palace-nvme-smart.service" "$here/palace-nvme-smart.timer" "$dest/"
   fi
   install -o root -g root -m 0644 "$work/palace-check-$n.service" "$dest/palace-check-$n.service"
   install -o root -g root -m 0644 "$here/palace-check-$n.timer" "$dest/palace-check-$n.timer"
+  proven+=("palace-check-$n.service" "palace-check-$n.timer")
 done
+if [ "$vault" = 1 ]; then
+  install -o root -g root -m 0644 "$work/$vf" "$dest/$vf"
+  proven+=("$vf")
+fi
 systemctl daemon-reload
-for n in "${names[@]}"; do
-  for u in "palace-check-$n.service" "palace-check-$n.timer"; do
-    show="$(systemctl show "$u" -p FragmentPath -p DropInPaths -p NeedDaemonReload)"
-    grep -qxF "FragmentPath=$dest/$u" <<<"$show" || die "$n: systemd does not load $u from $dest; the timers stay off"
-    grep -qx "DropInPaths=" <<<"$show" || die "$n: $u has drop-ins ($(sed -n 's/^DropInPaths=//p' <<<"$show")); the timers stay off"
-    grep -qx "NeedDaemonReload=no" <<<"$show" || die "$n: $u needs a daemon-reload; the timers stay off"
-  done
+for u in "${proven[@]}"; do
+  show="$(systemctl show "$u" -p FragmentPath -p DropInPaths -p NeedDaemonReload)"
+  grep -qxF "FragmentPath=$dest/$u" <<<"$show" || die "systemd does not load $u from $dest; the timers stay off"
+  grep -qx "DropInPaths=" <<<"$show" || die "$u has drop-ins ($(sed -n 's/^DropInPaths=//p' <<<"$show")); the timers stay off"
+  grep -qx "NeedDaemonReload=no" <<<"$show" || die "$u needs a daemon-reload; the timers stay off"
 done
 
 # --- 5. one timer per check, never both, never neither ---------------------------------------------------------------
+# One known state from a unit-state query, else fail. is-active exits 3 for inactive and is-enabled 1 for disabled,
+# so the exit code alone cannot say "answered": the reply must be one of systemd's words; an error or an empty reply
+# (a manager that stopped answering) is never read as "stopped" or "not enabled".
+state_of() { # <is-active|is-enabled> <um|systemctl> <unit>
+  local out
+  out="$("$2" "$1" "$3" 2>/dev/null)" || true
+  case "$1:$out" in
+    is-active:active|is-active:inactive|is-active:activating|is-active:deactivating|is-active:failed) ;;
+    is-active:reloading|is-active:refreshing|is-active:maintenance) ;;
+    is-enabled:enabled|is-enabled:enabled-runtime|is-enabled:linked|is-enabled:linked-runtime|is-enabled:alias) ;;
+    is-enabled:masked|is-enabled:masked-runtime|is-enabled:static|is-enabled:indirect|is-enabled:disabled) ;;
+    is-enabled:generated|is-enabled:transient|is-enabled:bad|is-enabled:not-found) ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$out"
+}
 running() { case "$1" in active|activating|deactivating|reloading|refreshing) return 0 ;; *) return 1 ;; esac; }
-user_back() { # re-enable the user timer after a failed step; says which state the check is left in
-  if um enable --now "palace-check-$1.timer" >/dev/null 2>&1 && [ "$(um is-enabled "palace-check-$1.timer" 2>/dev/null)" = enabled ]; then
-    echo "install-system-checks: $1: the user timer is enabled again; the system timer is off" >&2
+down() { case "$1" in inactive|failed) return 0 ;; *) return 1 ;; esac; }
+off() { case "$1" in disabled|not-found) return 0 ;; *) return 1 ;; esac; }
+
+# The system side of a check, proven stopped: the timer disabled and inactive, the service inactive (a persistent
+# timer can fire on enable, and stopping a timer does not stop the run it started).
+sys_down() {
+  local tmr="palace-check-$1.timer" svc="palace-check-$1.service" s waited=0
+  systemctl disable --now "$tmr" >/dev/null 2>&1 || { echo "install-system-checks: $1: could not disable the system timer" >&2; return 1; }
+  systemctl stop "$svc" >/dev/null 2>&1 || { echo "install-system-checks: $1: could not stop the system service" >&2; return 1; }
+  while :; do
+    s="$(state_of is-active systemctl "$svc")" || return 1
+    running "$s" || break
+    [ "$waited" -lt 90 ] || { echo "install-system-checks: $1: the system service is still $s" >&2; return 1; }
+    sleep 5; waited=$((waited + 5))
+  done
+  s="$(state_of is-enabled systemctl "$tmr")" && off "$s" || return 1
+  s="$(state_of is-active systemctl "$tmr")" && down "$s" || return 1
+}
+# The user timer back on, proven enabled and active.
+user_up() {
+  local tmr="palace-check-$1.timer" s
+  um enable --now "$tmr" >/dev/null 2>&1 || return 1
+  s="$(state_of is-enabled um "$tmr")" && [ "$s" = enabled ] || return 1
+  s="$(state_of is-active um "$tmr")" && [ "$s" = active ] || return 1
+}
+rollback() {
+  local n="$1" copy="$2"
+  if ! sys_down "$n"; then
+    echo "install-system-checks: $n: the system timer or a system run could not be proven stopped, so the user timer stays off (only the system side can run): see systemctl status palace-check-$n.service palace-check-$n.timer" >&2
+    return 1
+  fi
+  if [ "$copy" = 0 ]; then
+    echo "install-system-checks: $n: it had no user timer: no timer is enabled for it now; rerun this" >&2
+  elif user_up "$n"; then
+    echo "install-system-checks: $n: rolled back: the system timer and service are stopped; the user timer is enabled and active again" >&2
   else
-    echo "install-system-checks: $1: NEITHER TIMER IS ENABLED: enable palace-check-$1.timer (user) or rerun this" >&2
+    echo "install-system-checks: $n: NEITHER TIMER IS ENABLED: the system side is stopped but the user timer did not come back: systemctl --user enable --now palace-check-$n.timer, or rerun this" >&2
   fi
 }
+
+# The real unit, run once in its sandbox: Result=success and a new line in the line dir. --no-block and a poll, so a
+# signal is handled within 5 s (and the trap stops the run); InactiveEnterTimestamp changes when the run ends, also
+# when this start joined a run the timer had just begun.
+prove_run() {
+  local n="$1" svc="palace-check-$1.service" line ref before show s res ie waited=0
+  line="$checks/$(line_of "$n")"
+  ref="$work/started-$n"
+  : > "$ref"
+  before="$(systemctl show "$svc" -p InactiveEnterTimestampMonotonic --value)" || die "$n: systemd did not answer for $svc"
+  systemctl start --no-block "$svc" || die "$n: the first run of $svc could not be queued"
+  echo "install-system-checks: $n: first run of $svc started; waiting for it to end (at most ${run_cap}s)"
+  while :; do
+    show="$(systemctl show "$svc" -p ActiveState -p Result -p InactiveEnterTimestampMonotonic)" || die "$n: systemd did not answer for $svc"
+    s="$(sed -n 's/^ActiveState=//p' <<<"$show")"
+    res="$(sed -n 's/^Result=//p' <<<"$show")"
+    ie="$(sed -n 's/^InactiveEnterTimestampMonotonic=//p' <<<"$show")"
+    [ -n "$s" ] || die "$n: systemd gave no state for $svc"
+    if ! running "$s"; then
+      [ "$ie" = "$before" ] || break
+      [ -n "$(systemctl list-jobs --no-legend --no-pager "$svc" 2>/dev/null)" ] \
+        || die "$n: the first run never started (a dependency failed?): journalctl -u $svc -u $vf"
+    fi
+    [ "$waited" -lt "$run_cap" ] || die "$n: the first run did not end within ${run_cap}s"
+    sleep 5; waited=$((waited + 5))
+  done
+  [ "$res" = success ] || die "$n: the first run ended with Result=$res: journalctl -u $svc"
+  [ "$line" -nt "$ref" ] || die "$n: the first run wrote no new $(line_of "$n") in $checks"
+  echo "install-system-checks: $n: the first run succeeded and wrote its line"
+}
+
 migrate() {
-  local n="$1" tmr="palace-check-$1.timer" svc="palace-check-$1.service" copy=0 state waited=0
-  has_user_copy "$n" && copy=1
-  if [ "$copy" = 1 ]; then
-    um disable --now "$tmr" >/dev/null 2>&1 || true
-    while state="$(um is-active "$svc" 2>/dev/null || true)"; running "$state"; do
+  local n="$1" tmr="palace-check-$1.timer" svc="palace-check-$1.service" s waited=0
+  mig_copy=0
+  has_user_copy "$n" && mig_copy=1
+  mig_n="$n"   # from here a failure, an exit or a signal rolls this check back (the exit trap)
+  if [ "$mig_copy" = 1 ]; then
+    um disable --now "$tmr" >/dev/null 2>&1 || die "$n: the user timer would not disable"
+    while :; do
+      s="$(state_of is-active um "$svc")" || die "$n: the user manager did not say whether $svc runs"
+      running "$s" || break
       if [ "$waited" -ge "$wait_s" ]; then
-        echo "install-system-checks: $n: a user run is still $state after ${wait_s}s: stopping it" >&2
-        um stop "$svc" >/dev/null 2>&1 || true
+        echo "install-system-checks: $n: a user run is still $s after ${wait_s}s: stopping it" >&2
+        um stop "$svc" >/dev/null 2>&1 || die "$n: the user run would not stop"
+        s="$(state_of is-active um "$svc")" || die "$n: the user manager did not say whether $svc runs"
         break
       fi
       sleep 5; waited=$((waited + 5))
     done
-    if running "$(um is-active "$svc" 2>/dev/null || true)" || running "$(um is-active "$tmr" 2>/dev/null || true)" \
-       || [ "$(um is-enabled "$tmr" 2>/dev/null || true)" = enabled ]; then
-      echo "install-system-checks: $n: the user timer or a user run would not stop" >&2
-      user_back "$n"; return 1
-    fi
+    down "$s" || die "$n: the user run is $s, not stopped"
+    s="$(state_of is-active um "$tmr")" || die "$n: the user manager did not say whether $tmr runs"
+    down "$s" || die "$n: the user timer is $s"
+    s="$(state_of is-enabled um "$tmr")" || die "$n: the user manager did not say whether $tmr is enabled"
+    off "$s" || die "$n: the user timer is $s"
   fi
-  if ! systemctl enable --now "$tmr" >/dev/null 2>&1 || [ "$(systemctl is-enabled "$tmr" 2>/dev/null || true)" != enabled ] \
-     || [ "$(systemctl is-active "$tmr" 2>/dev/null || true)" != active ]; then
-    echo "install-system-checks: $n: the system timer did not come up" >&2
-    systemctl disable --now "$tmr" >/dev/null 2>&1 || true
-    if [ "$copy" = 1 ]; then user_back "$n"; else echo "install-system-checks: $n: no timer is enabled" >&2; fi
-    return 1
-  fi
-  if [ "$copy" = 1 ]; then
+  systemctl enable --now "$tmr" >/dev/null 2>&1 || die "$n: the system timer did not come up"
+  s="$(state_of is-enabled systemctl "$tmr")" && [ "$s" = enabled ] || die "$n: the system timer did not come up (${s:-no answer})"
+  s="$(state_of is-active systemctl "$tmr")" && [ "$s" = active ] || die "$n: the system timer did not come up (${s:-no answer})"
+  prove_run "$n"
+  mig_n=""     # proven: the user copy may go
+  if [ "$mig_copy" = 1 ]; then
     rm -f -- "$userdir/$svc" "$userdir/$tmr" "$userdir/timers.target.wants/$tmr"
     um daemon-reload >/dev/null 2>&1 || echo "install-system-checks: $n: user manager reload failed; its timer is disabled and stopped, so it cannot fire" >&2
     echo "install-system-checks: $n: the system timer is on; the user unit and timer are retired"
@@ -244,7 +368,7 @@ for n in "${names[@]}"; do
   if [ "$n" = nvme-endurance ]; then
     systemctl enable --now palace-nvme-smart.timer >/dev/null 2>&1 || die "nvme-endurance: palace-nvme-smart.timer did not come up"
   fi
-  migrate "$n" || exit 1
+  migrate "$n"
 done
 
 for n in "${names[@]}"; do sha256sum "$dest/palace-check-$n.service" | cut -c1-16; done
