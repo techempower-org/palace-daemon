@@ -304,7 +304,9 @@ def integrity_run(directory: Path, found, unit: dict, now: float) -> str | None:
 
 def unreadable(path: Path) -> str | None:
     """Why this check cannot open ``path`` for reading ("unreadable (permission)", ...), or None when it can. gzip
-    reports a file it cannot open as exit 1, the same as a corrupt one; this tells the two apart first."""
+    reports a file it cannot open as exit 1, the same as a corrupt one; this probe tells the two apart when the
+    file is already unreadable here. A change between this probe and gzip's own open (a removal, a mode change)
+    still reads as an integrity failure (xreview #396 r1)."""
     try:
         with open(path, "rb") as fh:
             fh.read(1)
