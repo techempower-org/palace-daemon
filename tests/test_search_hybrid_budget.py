@@ -147,6 +147,20 @@ class TestSearchHybridBudget(unittest.IsolatedAsyncioTestCase):
         out, _ = await self._run({"query": "pjsip", "limit": 2, "budget_ms": 50}, call)
         self.assertEqual([h["id"] for h in out["results"]], ["f1", "f2"])
 
+    def test_compute_stops_when_the_worker_finished(self):
+        """A worker that finished before the route resumed: the wait for the event loop is not compute."""
+        import search_routes
+        split = search_routes._stage_split({"entered": 10.0, "started": 10.2, "finished": 10.5}, 12.0)
+        self.assertEqual(split, {"queue": 200.0, "compute": 300.0})
+        # a finish stamped after the cutoff (still running at it) computes to the cutoff
+        split = search_routes._stage_split({"entered": 10.0, "started": 10.2, "finished": 12.5}, 12.0)
+        self.assertEqual(split, {"queue": 200.0, "compute": 1800.0})
+
+    async def test_the_real_worker_stamps_its_finish(self):
+        box = {}
+        main._run_tracked(lambda _r: None, {}, box)
+        self.assertLessEqual(box["started"], box["finished"])
+
     def test_a_start_stamped_after_the_cutoff_counts_as_queued(self):
         """The worker thread can stamp ``started`` after the route read its
         clock: never a negative compute."""

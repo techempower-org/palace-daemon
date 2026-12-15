@@ -414,7 +414,8 @@ def _stage_split(box: dict, t_end: float) -> dict:
 
     Empty when the call never reached the slow path (a fast intercept, or a
     test fake). A worker that has not started by ``t_end`` has queued the
-    whole time and computed nothing; one still running has computed so far.
+    whole time and computed nothing; one still running has computed so far; one that finished computed until
+    its ``finished`` stamp.
     """
     entered = box.get("entered")
     if entered is None:
@@ -426,7 +427,11 @@ def _stage_split(box: dict, t_end: float) -> dict:
         # after the measured interval, so it counts as queued, never as a
         # negative compute.
         return {"queue": _ms(t_end - entered), "compute": 0.0}
-    return {"queue": _ms(started - entered), "compute": _ms(t_end - started)}
+    finished = box.get("finished")
+    # A worker that finished before the cutoff computed until it finished: the time it then waited for the
+    # event loop (another request's synchronous rerank, say) is not mempalace's.
+    end = finished if finished is not None and started <= finished <= t_end else t_end
+    return {"queue": _ms(started - entered), "compute": _ms(end - started)}
 
 
 def _cancel_if_queued(task: asyncio.Future, box: dict) -> None:

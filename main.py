@@ -173,6 +173,7 @@ def _run_tracked(fn, request_dict, box: dict):
     try:
         return fn(request_dict)
     finally:
+        box["finished"] = _time.monotonic()  # #284: compute ends here, not when the route resumes
         box["done"] = True
 
 
