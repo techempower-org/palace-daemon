@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added — *`/search/hybrid` reports its stage timings and can answer within a budget (#284)*
+
+- **Every `/search/hybrid` response carries `timings_ms`** (`hybrid`, `queue`, `compute`, `rerank`, `total`), and the same numbers go to the log (`/search/hybrid timings: …`). A degraded answer carries `fast` in place of `rerank`, and logs `/search/hybrid degraded to bm25-fast: <reason> (…)` instead.
+  - `queue` is the wait for a read slot and a tool thread; `compute` is mempalace's embed, vector, BM25, graph and fusion stages as one figure (`_call` stamps them on a per-call `box`). Under a mine drain, that log line says whether the 24 s went to waiting, computing or reranking.
+  - Still open on #284: the per-stage split inside mempalace (embed / vector / bm25 / fusion). `include_trace` carries per-source counts, not latencies.
+- **Optional `budget_ms` in the body.** If the hybrid leg has not answered by then, or the daemon refuses it as busy (-32003) or timed out (-32001), the route answers from BM25 `/search/fast` with `"degraded": "bm25-fast"` and the reason in `warnings`.
+  - The fallback has no vector leg, no graph leg and no rerank. A room-scoped request is filtered by room in the BM25 SQL, before the limit (`bm25_fast`; `/search/fast` itself still takes no room).
+  - If the fallback also fails, the route returns 504. Without `budget_ms`, behaviour is unchanged.
+  - Past the budget, a hybrid call whose worker is already running is abandoned, not cancelled (`asyncio.shield`): it keeps its read-semaphore slot as a call with no budget would, so a wave of budgeted calls cannot run more hybrid threads than `PALACE_MAX_READ_CONCURRENCY`, and callers without a budget keep queueing behind them. A call still queued for a read slot holds nothing and is cancelled, and so is one whose client goes away while it is queued.
+
 ### Added — *CHECK palace-rss-step: a jump in the daemon's memory alerts (#323)*
 
 - **`scripts/checks/rss_step.py`** (`palace-check-rss-step.timer`, every 5 min) reads the daemon's MainPID and its `VmRSS` + `VmSwap`, and compares them with the previous sample from the same pid.
