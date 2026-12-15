@@ -166,6 +166,23 @@ def _release_tool_slot() -> None:
     _tool_inflight = max(0, _tool_inflight - 1)
 
 
+# Tool work for the watchdog's progress signal (Flow 2e275663): bounded calls submitted and finished.
+# Written from the loop thread (submitted) and worker threads (finished), so under a lock.
+_work_lock = threading.Lock()
+_work = {"submitted": 0, "finished": 0}
+
+
+def _work_note(key: str) -> None:
+    with _work_lock:
+        _work[key] += 1
+
+
+def work_counts() -> tuple[int, int]:
+    """(submitted, finished) bounded tool calls since start."""
+    with _work_lock:
+        return _work["submitted"], _work["finished"]
+
+
 def _run_tracked(fn, request_dict, box: dict):
     """Run ``fn`` in a worker, recording which thread runs it (see _log_overdue_stack)."""
     box["ident"] = threading.get_ident()
@@ -175,6 +192,8 @@ def _run_tracked(fn, request_dict, box: dict):
     finally:
         box["finished"] = _time.monotonic()  # #284: compute ends here, not when the route resumes
         box["done"] = True
+        if box.get("counted"):
+            _work_note("finished")
 
 
 _OVERDUE_STACK_FRAMES = 30
@@ -2439,6 +2458,9 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
         else:
             _tool_inflight += 1
             executor, release = _TOOL_EXECUTOR, _release_tool_slot
+        # A bounded call (not the exempt long mine) counts toward the watchdog's
+        # progress signal: submitted here, finished when its worker returns.
+        box["counted"] = timeout is not None
         try:
             cfut = executor.submit(_run_tracked, _mp.handle_request, request_dict, box)
         except BaseException:
@@ -2450,6 +2472,8 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
         # await since the semaphore was acquired: a budgeted caller that sees
         # no stamp knows this call holds no slot and runs no thread.
         box["submitted"] = _time.monotonic()
+        if box["counted"]:
+            _work_note("submitted")
         # One release per call, from whichever path gets there first; both run
         # on the loop thread, so the flag needs no lock (row 7bfcebcf).
         released = [False]

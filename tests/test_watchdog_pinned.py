@@ -71,12 +71,50 @@ class PinnedMemoryUnit(unittest.TestCase):
         samples = [(100, SWAP_MAX, SWAP_MAX)] * 7  # at the swap cap, but reclaim is not being forced
         self.assertEqual(self._run(samples), [None] * 7)
 
-    def test_one_calm_tick_starts_the_count_again(self):
+    def test_one_calm_tick_keeps_the_stretch(self):
         samples = pinned_samples(4) + [(250, SWAP_MAX, SWAP_MAX)] + pinned_samples(3, start=300)
         out = self._run(samples)
         self.assertEqual(out[3], 120.0)
-        self.assertIsNone(out[4])  # high did not rise
-        self.assertEqual(out[5:], [0.0, 60.0, 120.0])
+        self.assertEqual(out[4], 180.0)  # high did not rise: the one tolerated calm tick
+        self.assertEqual(out[5:], [240.0, 300.0, 360.0])
+
+    def test_two_calm_ticks_in_a_row_end_the_stretch(self):
+        calm = [(250, SWAP_MAX, SWAP_MAX)] * 2
+        out = self._run(pinned_samples(4) + calm + pinned_samples(3, start=300))
+        self.assertEqual(out[4], 180.0)
+        self.assertIsNone(out[5])
+        self.assertEqual(out[6:], [0.0, 60.0, 120.0])  # a new stretch
+
+    def test_the_calm_flag_marks_only_the_tolerated_tick(self):
+        clock = {"t": 0.0}
+        pm = sd_watchdog.PinnedMemory(read=Cgroup(pinned_samples(3) + [(200, SWAP_MAX, SWAP_MAX)]
+                                                  + pinned_samples(2, start=300)),
+                                      clock=lambda: clock["t"])
+        flags = []
+        for _ in range(6):
+            pm.observe()
+            flags.append(pm.calm)
+            clock["t"] += 60
+        self.assertEqual(flags, [False, False, False, True, False, False])
+
+    def test_the_effective_swap_cap_is_the_smallest_on_the_way_up(self):
+        with tempfile.TemporaryDirectory() as root:
+            unit = os.path.join(root, "system.slice", "palace-daemon.service")
+            os.makedirs(unit)
+            for name, body in (("memory.events", "high 7\n"), ("memory.swap.current", "100\n"),
+                               ("memory.swap.max", "max\n")):
+                with open(os.path.join(unit, name), "w") as f:
+                    f.write(body)
+            self.assertEqual(sd_watchdog.read_memory(unit, root=root), (7, 100, None))
+            with open(os.path.join(root, "system.slice", "memory.swap.max"), "w") as f:
+                f.write(f"{GIB}\n")
+            self.assertEqual(sd_watchdog.read_memory(unit, root=root), (7, 100, GIB))
+            with open(os.path.join(unit, "memory.swap.max"), "w") as f:
+                f.write(f"{3 * GIB}\n")
+            self.assertEqual(sd_watchdog.read_memory(unit, root=root), (7, 100, GIB))
+            with open(os.path.join(root, "memory.swap.max"), "w") as f:
+                f.write("512\n")  # the root itself is not read: no cgroup above the hierarchy's top
+            self.assertEqual(sd_watchdog.read_memory(unit, root=root), (7, 100, GIB))
 
     def test_no_swap_cap_or_no_cgroup_never_fires(self):
         self.assertEqual(self._run([(100 + k, GIB, None) for k in range(7)]), [None] * 7)
@@ -129,32 +167,104 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
         main._repair_state.update(self._orig_repair)
         self.tmp.cleanup()
 
-    async def _loop(self, samples, ticks, health=200):
-        """``ticks`` loop iterations; the clock moves 60 s per pinned observation (one read each)."""
+    async def _loop(self, samples, ticks, health=(200, 1.0), work=None):
+        """``ticks`` loop iterations; the clock moves 60 s per pinned observation (one read each).
+
+        ``health``: one (status, latency_s) for every tick, or a list with one per tick. ``work``: a list of
+        (submitted, finished) counts, one per tick, or None for no bounded work at all."""
         fake = Cgroup(samples)
         clock = iter(1000.0 + 60.0 * k for k in range(1000))
+        probes = list(health) if isinstance(health, list) else [health] * ticks
+        latencies = iter(lat for _status, lat in probes)
+        probe_t = {"t": 0.0, "start": True}
+
+        def probe_clock():
+            # two reads per probe: its start, then its end one latency later
+            if probe_t["start"]:
+                probe_t["start"] = False
+                return probe_t["t"]
+            probe_t["start"] = True
+            probe_t["t"] += next(latencies)
+            return probe_t["t"]
+
+        counts = iter(work) if work is not None else None
         with patch("asyncio.sleep", side_effect=_n_iterations(ticks)), \
              patch.object(sd_watchdog, "read_memory", side_effect=lambda _cg: fake()), \
              patch.object(sd_watchdog, "_clock", side_effect=lambda: next(clock)), \
+             patch.object(sd_watchdog, "_probe_clock", side_effect=probe_clock), \
              patch.object(sd_watchdog, "TRIGGER_PATH", self.trigger_path), \
+             patch.object(main, "work_counts", side_effect=(lambda: next(counts)) if counts else (lambda: (0, 0))), \
              patch.object(main, "_sd_notify") as notify, \
-             patch.object(sd_watchdog, "self_health", return_value=health):
+             patch.object(sd_watchdog, "self_health", side_effect=[s for s, _lat in probes]):
             await main._watchdog_loop(180)
         return [c.args[0] for c in notify.call_args_list]
 
-    async def test_pinned_for_five_minutes_triggers_a_watchdog_restart(self):
-        # /health still answers, as it did on Sun 11-22: the probe alone would have kept feeding
-        sent = await self._loop(pinned_samples(8), ticks=8)
-        self.assertIn("WATCHDOG=trigger\n", sent)
-        self.assertEqual(sent.index("WATCHDOG=trigger\n"), 6)  # tick 7: 300 s after the first pinned tick
+    def _record(self):
         with open(self.trigger_path) as f:
-            rec = json.load(f)
+            return json.load(f)
+
+    async def test_pinned_but_serving_never_restarts(self):
+        """Wed 11-26: swap at its cap for hours, /health 200 in 1.1 s, work finishing: pressure, not a hang."""
+        work = [(10 * k, 10 * k) for k in range(12)]  # every call finishes within its tick
+        sent = await self._loop(pinned_samples(12), ticks=12, health=(200, 1.1), work=work)
+        self.assertEqual(sent, ["WATCHDOG=1\n"] * 12)
+        self.assertFalse(os.path.exists(self.trigger_path))
+
+    async def test_pinned_with_slow_health_restarts_at_the_hold(self):
+        """Sun 11-22: /health still answered now and then, slowly, so the keepalive kept the watchdog fed."""
+        sent = await self._loop(pinned_samples(8), ticks=8, health=(200, 12.0))
+        self.assertEqual(sent.index("WATCHDOG=trigger\n"), 6)  # tick 7: 300 s after the first pinned tick
+        self.assertEqual(sent[:6], ["WATCHDOG=1\n"] * 6)  # a slow answer still feeds until the trigger
+        rec = self._record()
         self.assertEqual(rec["trigger"], "pinned-memory")
         self.assertGreaterEqual(rec["pinned_s"], sd_watchdog.PINNED_HOLD_S)
         self.assertEqual(rec["swap_max"], SWAP_MAX)
+        self.assertEqual((rec["stalled_ticks"], rec["good_ticks"]), (6, 0))
+
+    async def test_a_health_answer_at_the_bound_is_stalled(self):
+        sent = await self._loop(pinned_samples(8), ticks=8, health=(200, sd_watchdog.SLOW_HEALTH_S))
+        self.assertEqual(sent.index("WATCHDOG=trigger\n"), 6)
+
+    async def test_never_on_the_tolerated_calm_tick(self):
+        """The hold is reached on a calm tick: the trigger waits for the next pinned one."""
+        samples = pinned_samples(6) + [(350, SWAP_MAX, SWAP_MAX)] + pinned_samples(2, start=400)
+        sent = await self._loop(samples, ticks=9, health=(200, 12.0))
+        self.assertEqual(sent.index("WATCHDOG=trigger\n"), 7)
+
+    async def test_good_ticks_from_an_earlier_stretch_do_not_count(self):
+        """A healthy pinned stretch ends (two calm ticks); a new, stalled one restarts at its own hold."""
+        samples = pinned_samples(4) + [(250, SWAP_MAX, SWAP_MAX)] * 2 + pinned_samples(8, start=400)
+        health = [(200, 1.0)] * 6 + [(200, 12.0)] * 8
+        sent = await self._loop(samples, ticks=14, health=health)
+        self.assertEqual(sent.index("WATCHDOG=trigger\n"), 11)
+
+    async def test_a_health_answer_just_under_the_bound_is_progress(self):
+        sent = await self._loop(pinned_samples(8), ticks=8, health=(200, sd_watchdog.SLOW_HEALTH_S - 0.5))
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def test_pinned_with_stuck_work_restarts_even_when_health_is_fast(self):
+        """Bounded tool calls outstanding and none finishing for a whole tick, tick after tick."""
+        work = [(5, 2)] * 9  # 3 outstanding, nothing finishes
+        sent = await self._loop(pinned_samples(9), ticks=9, health=(200, 1.0), work=work)
+        self.assertIn("WATCHDOG=trigger\n", sent)
+
+    async def test_work_that_finishes_is_progress(self):
+        work = [(5 + k, 2 + k) for k in range(9)]  # outstanding, but one finishes every tick
+        sent = await self._loop(pinned_samples(9), ticks=9, health=(200, 1.0), work=work)
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def test_one_good_tick_in_the_hold_still_restarts_two_do_not(self):
+        slow, fast = (200, 12.0), (200, 1.0)
+        one = [slow, slow, fast, slow, slow, slow, slow, slow]
+        sent = await self._loop(pinned_samples(8), ticks=8, health=one)
+        self.assertIn("WATCHDOG=trigger\n", sent)
+        os.remove(self.trigger_path)
+        two = [slow, slow, fast, slow, fast, slow, slow, slow]
+        sent = await self._loop(pinned_samples(8), ticks=8, health=two)
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
 
     async def test_pinned_for_less_than_the_hold_keeps_feeding(self):
-        sent = await self._loop(pinned_samples(5), ticks=5)
+        sent = await self._loop(pinned_samples(5), ticks=5, health=(200, 12.0))
         self.assertEqual(sent, ["WATCHDOG=1\n"] * 5)
         self.assertFalse(os.path.exists(self.trigger_path))
 
@@ -165,8 +275,111 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
                                   progress={"beat": 1, "beat_at": time.monotonic(),
                                             "started_at_monotonic": time.monotonic()})
         with patch.object(sd_watchdog, "rebuild_quiet_s", return_value=5.0):
-            sent = await self._loop(pinned_samples(8), ticks=8)
+            sent = await self._loop(pinned_samples(8), ticks=8, health=(200, 12.0))
         self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def _rebuild_between(self, start_after, end_after, ticks=8):
+        """Pinned and slow every tick; a rebuild runs on the ticks after probe ``start_after`` up to probe
+        ``end_after`` (each tick makes one probe: /health, or /repair/status during the rebuild)."""
+        import time
+
+        calls = {"k": 0}
+        state = main._repair_state
+
+        def status():
+            calls["k"] += 1
+            if calls["k"] == start_after:
+                state.update(in_progress=True, mode="rebuild",
+                             progress={"beat": 1, "beat_at": time.monotonic(),
+                                       "started_at_monotonic": time.monotonic()})
+            if calls["k"] == end_after:
+                state.clear()
+            return 200
+
+        with patch.object(sd_watchdog, "rebuild_quiet_s", return_value=5.0):
+            fake = Cgroup(pinned_samples(12))
+            clock = iter(1000.0 + 60.0 * k for k in range(1000))
+            with patch("asyncio.sleep", side_effect=_n_iterations(ticks)), \
+                 patch.object(sd_watchdog, "read_memory", side_effect=lambda _cg: fake()), \
+                 patch.object(sd_watchdog, "_clock", side_effect=lambda: next(clock)), \
+                 patch.object(sd_watchdog, "_probe_clock", side_effect=iter([0.0, 12.0] * 20)), \
+                 patch.object(sd_watchdog, "TRIGGER_PATH", self.trigger_path), \
+                 patch.object(main, "_sd_notify") as notify, \
+                 patch.object(sd_watchdog, "self_health", side_effect=lambda **_k: status()):
+                await main._watchdog_loop(180)
+        return [c.args[0] for c in notify.call_args_list]
+
+    async def test_a_rebuild_restarts_the_hold(self):
+        """Three pinned ticks, a two-tick rebuild, three pinned ones: the stretch before the rebuild does not
+        count, so 120 s pinned after it is under the hold (it would be 300 s if the clock ran on)."""
+        sent = await self._rebuild_between(start_after=3, end_after=5)
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def test_the_same_ticks_with_no_rebuild_do_restart(self):
+        sent = await self._rebuild_between(start_after=99, end_after=99)
+        self.assertIn("WATCHDOG=trigger\n", sent)
+
+    async def test_an_unreadable_cgroup_is_logged_once_and_never_fires(self):
+        with patch.object(main._log, "warning") as warn:
+            sent = await self._loop([None] * 8, ticks=8, health=(200, 12.0))
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
+        msgs = [c.args[0] for c in warn.call_args_list if "cgroup memory files" in c.args[0]]
+        self.assertEqual(len(msgs), 1)
+
+class WorkCounts(unittest.IsolatedAsyncioTestCase):
+    """main.work_counts: bounded tool calls submitted and finished, the watchdog's work signal."""
+
+    def _req(self, tool):
+        return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": {"query": "q"}}}
+
+    async def _drain(self):
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+
+    async def test_a_bounded_call_counts_submitted_then_finished(self):
+        before = main.work_counts()
+        with patch.object(main._mp, "handle_request", return_value={"jsonrpc": "2.0", "id": 1, "result": {}}), \
+             patch.object(main, "_tool_inflight", 0):
+            await main._call(self._req("mempalace_search"))
+            await self._drain()
+        after = main.work_counts()
+        self.assertEqual((after[0] - before[0], after[1] - before[1]), (1, 1))
+
+    async def test_a_failing_worker_still_counts_finished(self):
+        before = main.work_counts()
+
+        def boom(_req):
+            raise RuntimeError("handler failed")
+
+        with patch.object(main._mp, "handle_request", side_effect=boom), patch.object(main, "_tool_inflight", 0):
+            await main._call(self._req("mempalace_search"))
+            await self._drain()
+        after = main.work_counts()
+        self.assertEqual((after[0] - before[0], after[1] - before[1]), (1, 1))
+
+    async def test_the_exempt_long_mine_is_not_counted(self):
+        before = main.work_counts()
+        with patch.object(main._mp, "handle_request", return_value={"jsonrpc": "2.0", "id": 1, "result": {}}), \
+             patch.object(main, "_tool_inflight", 0):
+            await main._call(self._req("mempalace_mine"))
+            await self._drain()
+        self.assertEqual(main.work_counts(), before)
+
+    def test_work_stalled_needs_work_outstanding_a_whole_tick(self):
+        seq = iter([(0, 0), (1, 0), (1, 0), (1, 1), (2, 1), (2, 1)])
+        p = sd_watchdog.Progress(counts=lambda: next(seq))
+        got = [p.work_stalled() for _ in range(6)]
+        # tick 2: one call submitted just now, nothing outstanding at tick 1: not stalled yet
+        self.assertEqual(got, [False, False, True, False, False, True])
+
+    def test_a_counter_that_raises_is_no_work_signal(self):
+        def broken():
+            raise RuntimeError("x")
+
+        p = sd_watchdog.Progress(counts=broken)
+        self.assertFalse(p.work_stalled())
+        self.assertFalse(sd_watchdog.Progress(counts=None).work_stalled())
 
 
 if __name__ == "__main__":

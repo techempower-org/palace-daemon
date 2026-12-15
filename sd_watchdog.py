@@ -153,6 +153,8 @@ def rebuild_stall_s() -> int:
 
 # The watchdog's clock (a seam for tests: patching time.monotonic itself would stop the event loop's clock).
 _clock = time.monotonic
+# The /health probe's latency clock: a separate seam, so a test can make a probe slow without moving _clock.
+_probe_clock = time.monotonic
 
 
 # Pinned memory (Flow 970b2e72). On Sun 2026-11-22 the daemon sat at MemoryHigh with swap at MemorySwapMax
@@ -179,9 +181,10 @@ def cgroup_dir(proc_cgroup: str = "/proc/self/cgroup", root: str = CGROUP_ROOT) 
     return None
 
 
-def read_memory(cg: str | None) -> tuple[int, int, int | None] | None:
-    """(memory.events "high" count, memory.swap.current, memory.swap.max or None for "max"), or None when
-    any file is missing or unreadable: the trigger then never fires (it fails open to the old watchdog)."""
+def read_memory(cg: str | None, root: str = CGROUP_ROOT) -> tuple[int, int, int | None] | None:
+    """(memory.events "high" count, memory.swap.current, the effective swap cap or None for none), or None
+    when the unit's own files are missing or unreadable: the trigger then never fires (it fails open to the
+    old watchdog, and the loop logs that once)."""
     if not cg:
         return None
     try:
@@ -191,14 +194,29 @@ def read_memory(cg: str | None) -> tuple[int, int, int | None] | None:
             swap = int(f.read().strip())
         with open(os.path.join(cg, "memory.swap.max")) as f:
             raw = f.read().strip()
-        return high, swap, None if raw == "max" else int(raw)
+        cap = None if raw == "max" else int(raw)
     except (OSError, ValueError, StopIteration):
         return None
+    # The effective cap is the smallest one on the way to the root: a slice above the unit can cap swap
+    # lower than the unit's own MemorySwapMax (or cap it when the unit says "max").
+    parent = os.path.dirname(cg.rstrip("/"))
+    while parent.startswith(root) and len(parent) > len(root.rstrip("/")):
+        try:
+            with open(os.path.join(parent, "memory.swap.max")) as f:
+                raw = f.read().strip()
+            if raw != "max":
+                cap = int(raw) if cap is None else min(cap, int(raw))
+        except (OSError, ValueError):
+            pass  # an ancestor without the file (the root) or unreadable adds no cap
+        parent = os.path.dirname(parent)
+    return high, swap, cap
 
 
 class PinnedMemory:
-    """Seconds the unit has been pinned: each tick, memory.high events rose since the last tick and swap is
-    at SWAP_FULL_FRACTION of a finite MemorySwapMax. One tick that is not pinned starts the count again."""
+    """Seconds the unit has been pinned: a tick is pinned when memory.high events rose since the last tick
+    and swap is at SWAP_FULL_FRACTION of a finite effective cap. The stretch survives one calm tick between
+    pinned ones (review #356 r1: reclaim can pause for a tick); a second calm tick in a row, an unreadable
+    cgroup or reset() ends it. ``calm`` says the last tick was the tolerated calm one."""
 
     def __init__(self, read=None, clock=None):
         cg = cgroup_dir()
@@ -206,25 +224,84 @@ class PinnedMemory:
         self._clock = clock or (lambda: _clock())
         self._last_high = None
         self._since = None
+        self.calm = False
         self.last = None  # the last sample, for the log line
+
+    def reset(self) -> None:
+        self._since = None
+        self.calm = False
 
     def observe(self) -> float | None:
         sample = self._read()
         self.last = sample
         if sample is None:
-            self._last_high = self._since = None
+            self._last_high = None
+            self.reset()
             return None
         high, swap, swap_max = sample
         rising = self._last_high is not None and high > self._last_high
         self._last_high = high
         full = bool(swap_max) and swap >= SWAP_FULL_FRACTION * swap_max
-        if not (rising and full):
-            self._since = None
-            return None
         now = self._clock()
+        if not (rising and full):
+            if self._since is None or self.calm:
+                self.reset()
+                return None
+            self.calm = True
+            return now - self._since
+        self.calm = False
         if self._since is None:
             self._since = now
         return now - self._since
+
+
+# Progress (review #356 r1): pressure is not a hang. On Wed 2026-11-26 swap sat at its 3 GiB cap for hours
+# while /health answered 200 in 1.1 s and the daemon served; a pressure-only trigger would have killed it. A
+# pinned tick is STALLED when this loop's own /health probe missed or took SLOW_HEALTH_S or longer (healthy:
+# 1.02 s median, 1.95 s max over 300 samples of the 02:15 backup window, 2026-12-11), or when bounded tool
+# work was outstanding a whole tick earlier and none of it finished since (a bounded call outlives its
+# 60 s timeout only when stuck). The trigger needs the whole hold pinned AND every tick in it stalled but
+# at most one.
+SLOW_HEALTH_S = 10.0
+GOOD_TICKS_ALLOWED = 1
+
+
+class Progress:
+    """Counts stalled and good ticks over the current pinned stretch."""
+
+    def __init__(self, counts=None):
+        self._counts = counts  # () -> (submitted, finished); None = no work signal
+        self._prev = None
+        self.stalled = self.good = 0
+
+    def reset(self) -> None:
+        self.stalled = self.good = 0
+
+    def forget(self) -> None:
+        """Drop the work snapshot (a rebuild): the next tick has nothing to compare with."""
+        self._prev = None
+
+    def work_stalled(self) -> bool:
+        """Bounded work was outstanding at the previous tick and nothing finished since."""
+        if self._counts is None:
+            return False
+        try:
+            cur = self._counts()
+        except Exception:  # noqa: BLE001 -- an instrument must never stop the watchdog; no signal, not a stall
+            return False
+        prev, self._prev = self._prev, cur
+        if prev is None:
+            return False
+        outstanding_then = prev[0] - prev[1]
+        return outstanding_then > 0 and cur[1] == prev[1]
+
+    def observe(self, status: int | None, latency_s: float, work_stalled: bool) -> bool:
+        stalled = status not in SERVED or latency_s >= SLOW_HEALTH_S or work_stalled
+        if stalled:
+            self.stalled += 1
+        else:
+            self.good += 1
+        return stalled
 
 
 def record_trigger(reason: str, detail: dict, path: str | None = None) -> None:
@@ -276,24 +353,19 @@ async def watchdog_loop(interval_secs: int) -> None:
     tick = watchdog_tick(interval_secs)
     rebuild_seen_at = None  # when this loop first saw the current rebuild: the fail-closed start (review r5)
     pinned = PinnedMemory()
+    progress = Progress(counts=getattr(main, "work_counts", None))
+    unreadable_logged = False
     while True:
         try:
             await asyncio.sleep(tick)
         except asyncio.CancelledError:
             return
-        # Pinned memory (970b2e72): never during a rebuild, which has its own stall bound and is the most
-        # destructive thing to kill (#135); everywhere else it ends the wait for a probe to miss.
-        pinned_s = pinned.observe()
-        rebuilding = main._repair_state.get("in_progress") and main._repair_state.get("mode") == "rebuild"
-        if pinned_s is not None and pinned_s >= PINNED_HOLD_S and not rebuilding:
-            high, swap, swap_max = pinned.last
-            main._log.critical(
-                "Watchdog: pinned-memory trigger: memory.high events rising and swap at %d of %d MiB for %ds:"
-                " WATCHDOG=trigger", swap >> 20, swap_max >> 20, int(pinned_s))
-            record_trigger("pinned-memory", {"pinned_s": int(pinned_s), "swap": swap, "swap_max": swap_max,
-                                             "high_events": high})
-            main._sd_notify("WATCHDOG=trigger\n")
-            continue
+        # Pinned memory (2e275663): the hold clock never runs during a rebuild, which has its own stall
+        # bound and is the most destructive thing to kill (#135).
+        if main._repair_state.get("in_progress") and main._repair_state.get("mode") == "rebuild":
+            pinned.reset()
+            progress.reset()
+            progress.forget()
         # During mode=rebuild, /health is the wrong probe: a rebuild holds _exclusive_palace() with the
         # client/collection caches nulled (see the /repair handler), so _get_collection() can return None or
         # block for the whole operation, and a kill mid-rebuild is the most destructive kind (#135). Review
@@ -315,13 +387,39 @@ async def watchdog_loop(interval_secs: int) -> None:
                 main._log.warning("Watchdog: /repair/status did not answer during the rebuild: skipping WATCHDOG=1")
             continue
         rebuild_seen_at = None
+        pinned_s = pinned.observe()
+        if pinned.last is None and not unreadable_logged:
+            unreadable_logged = True
+            main._log.warning("Watchdog: this unit's cgroup memory files cannot be read: the pinned-memory"
+                              " trigger is off (the /health watchdog still runs)")
+        work_stalled = progress.work_stalled()
         try:
             # /health runs its probes on the FAST pool (#286), so a default pool starved by MCP tool execution does
             # not stop WATCHDOG=1; a stuck loop, listener or fast pool does.
+            t0 = _probe_clock()
             status = await self_health(timeout=max(5.0, tick / 3))
-            if status in SERVED:
-                main._sd_notify("WATCHDOG=1\n")
-            else:
-                main._log.warning("Watchdog: /health did not answer (%s): skipping WATCHDOG=1", status)
+            latency = _probe_clock() - t0
         except Exception as e:
             main._log.warning("Watchdog check failed: %s", e)
+            status, latency = None, float("inf")
+        if pinned_s is None:
+            progress.reset()
+        else:
+            progress.observe(status, latency, work_stalled)
+            if pinned_s >= PINNED_HOLD_S and not pinned.calm and progress.good <= GOOD_TICKS_ALLOWED:
+                high, swap, swap_max = pinned.last
+                main._log.critical(
+                    "Watchdog: pinned-memory trigger: memory.high events rising, swap at %d of %d MiB, and no"
+                    " progress on %d of %d ticks for %ds: WATCHDOG=trigger",
+                    swap >> 20, swap_max >> 20, progress.stalled, progress.stalled + progress.good, int(pinned_s))
+                record_trigger("pinned-memory", {"pinned_s": int(pinned_s), "swap": swap, "swap_max": swap_max,
+                                                 "high_events": high, "stalled_ticks": progress.stalled,
+                                                 "good_ticks": progress.good})
+                main._sd_notify("WATCHDOG=trigger\n")
+                pinned.reset()
+                progress.reset()
+                continue
+        if status in SERVED:
+            main._sd_notify("WATCHDOG=1\n")
+        else:
+            main._log.warning("Watchdog: /health did not answer (%s): skipping WATCHDOG=1", status)
