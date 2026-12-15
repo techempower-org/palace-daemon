@@ -1,10 +1,12 @@
-"""The replay journal drains from save children, not only at session start (Flow c031d026).
+"""The replay journal drains from save children, not only at session start (Flow c031d026; xreview #395 r1).
 
 The drain ran only from hook_session_start, and the plugin's SessionStart hook has been off since it deadlocked Claude
 Code cold starts, so a journal written during an outage was never replayed (2873 entries for 35 transcripts on the
-palace host, 2026-12-14; 20 of the transcripts were gone by then). These tests pin _maybe_drain_journal and its
-two call sites: it drains only with journal files present, at most once per DRAIN_EVERY_S per host, one drainer at a
-time, a bounded number of entries, and it never raises into a save.
+palace host, 2026-12-14; 20 of the transcripts were gone by then). These tests pin _maybe_drain_journal, the shared
+drain body and the journal lock: a drain runs only in a detached child, with journal files present, under one host
+drain lock shared with session start, at most once per DRAIN_EVERY_S (read under that lock, stamped only when the
+daemon answered), within a cap and a time budget; an append during a drain is never lost; a crashed drain's aside
+file is given back; and nothing raises into a save.
 """
 
 import fcntl
@@ -14,6 +16,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -29,102 +32,238 @@ import hook  # noqa: E402
 class _StateDir(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.mkdtemp(prefix="hook-drain-")
-        self._orig = {"STATE_DIR": hook.STATE_DIR, "PENDING_DIR": hook.PENDING_DIR}
+        self._orig = {"STATE_DIR": hook.STATE_DIR, "PENDING_DIR": hook.PENDING_DIR, "_DETACHED": hook._DETACHED}
         hook.STATE_DIR = Path(self._tmp)
         hook.PENDING_DIR = hook.STATE_DIR / "pending"
         hook.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        hook._DETACHED = True  # as in a child _detach_for_async_work detached
 
     def tearDown(self):
         for k, v in self._orig.items():
             setattr(hook, k, v)
         shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def journal(self, n=1):
+    def transcript(self, name="t"):
+        p = Path(self._tmp) / f"{name}.jsonl"
+        p.write_bytes(b'{"message": {"role": "user", "content": "%s"}}\n' % (b"x" * 120))
+        return str(p)
+
+    def journal(self, entries, day="2026-12-14"):
         hook.PENDING_DIR.mkdir(parents=True, exist_ok=True)
-        lines = [json.dumps({"transcript_path": f"/nonexistent/{i}.jsonl", "wing": "w", "session_id": str(i),
-                             "ts": "2026-12-14T00:00:00"}) for i in range(n)]
-        (hook.PENDING_DIR / "2026-12-14.jsonl").write_text("\n".join(lines) + "\n")
+        path = hook.PENDING_DIR / f"{day}.jsonl"
+        with open(path, "a") as f:
+            for e in entries:
+                f.write(json.dumps(e) + "\n")
+        return path
+
+    def gone(self, n=1):
+        return [{"transcript_path": f"/nonexistent/{i}.jsonl", "wing": "w", "session_id": str(i),
+                 "ts": "2026-12-14T00:00:00"} for i in range(n)]
 
     def marker(self):
         return hook.STATE_DIR / hook.DRAIN_MARKER_NAME
 
+    def entries(self, path):
+        return [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()] if path.exists() else []
+
 
 class MaybeDrain(_StateDir):
-    def test_no_journal_no_drain(self):
-        with patch.object(hook, "_drain_pending_journal") as d:
+    def test_not_detached_never_drains(self):
+        hook._DETACHED = False
+        self.journal(self.gone())
+        with patch.object(hook, "_drain_locked") as d:
             self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0))
         d.assert_not_called()
+
+    def test_no_journal_no_drain(self):
+        with patch.object(hook, "_drain_locked") as d:
+            self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0))
+        d.assert_not_called()
+        hook.PENDING_DIR.mkdir(parents=True)
+        with patch.object(hook, "_drain_locked") as d:
+            self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0))
+        d.assert_not_called()
+
+    def test_drain_is_bounded_and_stamps_when_the_daemon_answered(self):
+        self.journal(self.gone())
+        with patch.object(hook, "_drain_locked", return_value=1) as d:
+            self.assertTrue(hook._maybe_drain_journal("http://d", now=10_000.0))
+        args = d.call_args[0]
+        self.assertEqual(args[1], hook.DRAIN_MAX_ENTRIES)
+        self.assertIsNotNone(args[2])  # a deadline
+        self.assertLessEqual(args[2] - time.monotonic(), hook.DRAIN_BUDGET_S + 1)
+        self.assertEqual(self.marker().stat().st_mtime, 10_000.0)
+
+    def test_no_cooldown_when_the_daemon_did_not_answer(self):
+        self.journal(self.gone())
+        with patch.object(hook, "_drain_locked", return_value=None):
+            self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0))
         self.assertFalse(self.marker().exists())
 
-    def test_empty_pending_dir_no_drain(self):
-        hook.PENDING_DIR.mkdir(parents=True)
-        with patch.object(hook, "_drain_pending_journal") as d:
+    def test_no_cooldown_when_the_drain_raised(self):
+        self.journal(self.gone())
+        with patch.object(hook, "_drain_locked", side_effect=RuntimeError("boom")), patch.object(hook, "_log") as log:
             self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0))
-        d.assert_not_called()
-
-    def test_journal_drains_bounded_and_stamps_marker(self):
-        self.journal()
-        with patch.object(hook, "_drain_pending_journal") as d:
-            self.assertTrue(hook._maybe_drain_journal("http://d", now=10_000.0))
-        d.assert_called_once_with("http://d", max_entries=hook.DRAIN_MAX_ENTRIES)
-        self.assertEqual(self.marker().stat().st_mtime, 10_000.0)
-        self.assertLessEqual(hook.DRAIN_MAX_ENTRIES, 50)
+        self.assertFalse(self.marker().exists())
+        self.assertTrue(any("raised" in str(c) for c in log.call_args_list))
 
     def test_rate_limited_per_host(self):
-        self.journal()
-        with patch.object(hook, "_drain_pending_journal") as d:
+        self.journal(self.gone())
+        with patch.object(hook, "_drain_locked", return_value=1) as d:
             self.assertTrue(hook._maybe_drain_journal("http://d", now=10_000.0))
             self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0 + hook.DRAIN_EVERY_S - 1))
             self.assertTrue(hook._maybe_drain_journal("http://d", now=10_000.0 + hook.DRAIN_EVERY_S + 1))
         self.assertEqual(d.call_count, 2)
 
-    def test_one_drainer_per_host(self):
-        self.journal()
+    def test_the_marker_is_read_again_under_the_lock(self):
+        # Two children saw an expired marker; the first drained and stamped before the second took the lock.
+        self.journal(self.gone())
+        real_flock = hook._Flock
+
+        class StampThenLock(real_flock):
+            def __enter__(inner):
+                r = super().__enter__()
+                if inner.path.name == hook.DRAIN_LOCK_NAME:
+                    os.utime(self.marker(), (10_000.0, 10_000.0)) if self.marker().exists() else (
+                        self.marker().touch(), os.utime(self.marker(), (10_000.0, 10_000.0)))
+                return r
+
+        with patch.object(hook, "_Flock", StampThenLock), patch.object(hook, "_drain_locked", return_value=1) as d:
+            self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0 + 5))
+        d.assert_not_called()
+
+    def test_one_drainer_per_host_including_session_start(self):
+        self.journal(self.gone())
         fd = os.open(hook.STATE_DIR / hook.DRAIN_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # another session holds the drain
-            with patch.object(hook, "_drain_pending_journal") as d:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # another drain holds it
+            with patch.object(hook, "_drain_locked") as d:
                 self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0))
+                hook._drain_pending_journal("http://d")  # session start's entry point
             d.assert_not_called()
-            self.assertFalse(self.marker().exists())  # a skipped drain does not push the next one back
+            self.assertFalse(self.marker().exists())
         finally:
             os.close(fd)
 
-    def test_a_raising_drain_never_reaches_the_save(self):
-        self.journal()
-        with patch.object(hook, "_drain_pending_journal", side_effect=RuntimeError("boom")), \
-                patch.object(hook, "_log") as log:
-            self.assertFalse(hook._maybe_drain_journal("http://d", now=10_000.0))
-        self.assertTrue(any("raised" in str(c) for c in log.call_args_list))
 
-    def test_real_drain_discards_gone_transcripts_and_clears_the_file(self):
-        # End to end with the real _drain_pending_journal: entries whose transcript is gone are discarded, so the
-        # journal file goes away (the daemon is never asked for them).
-        self.journal(3)
+class DrainBody(_StateDir):
+    def test_gone_transcripts_are_discarded_and_the_file_cleared(self):
+        path = self.journal(self.gone(3))
         with patch.object(hook, "_daemon_healthy", return_value=True), \
                 patch.object(hook, "_ingest_transcript_via_daemon") as ing:
-            self.assertTrue(hook._maybe_drain_journal("http://d", now=10_000.0))
+            self.assertEqual(hook._drain_locked("http://d", 10, None), 3)
         ing.assert_not_called()
-        self.assertEqual(list(hook.PENDING_DIR.glob("*.jsonl")), [])
+        self.assertFalse(path.exists())
+        self.assertEqual(list(hook.PENDING_DIR.glob("*" + hook.DRAINING_SUFFIX)), [])
+
+    def test_an_append_during_the_drain_is_kept(self):
+        # xreview #395 r1.1: a save that fails while a drain replays must not be lost to the drain's write-back.
+        a = self.transcript("a")
+        path = self.journal([{"transcript_path": a, "wing": "w", "session_id": "s", "ts": "2026-12-14T01:00:00"}])
+        late = self.transcript("late")
+
+        def ingest(url, tp, wing):
+            hook._journal_failed_ingest(late, "w2", "s2")  # another child journals meanwhile, same day file
+            return False  # and the replayed entry fails too
+
+        with patch.object(hook, "_daemon_healthy", return_value=True), \
+                patch.object(hook, "_ingest_transcript_via_daemon", side_effect=ingest), \
+                patch.object(hook, "datetime") as dt:
+            dt.now.return_value = __import__("datetime").datetime(2026, 12, 14, 9, 0, 0)
+            hook._drain_locked("http://d", 10, None)
+        kept = {e["transcript_path"] for e in self.entries(path)}
+        self.assertEqual(kept, {a, late})
+
+    def test_cap_and_deadline_keep_the_rest_for_later(self):
+        ts = [self.transcript(f"t{i}") for i in range(4)]
+        path = self.journal([{"transcript_path": t, "wing": "w", "session_id": "s", "ts": f"2026-12-14T0{i}:00:00"}
+                             for i, t in enumerate(ts)])
+        with patch.object(hook, "_daemon_healthy", return_value=True), \
+                patch.object(hook, "_ingest_transcript_via_daemon", return_value=True) as ing:
+            self.assertEqual(hook._drain_locked("http://d", 2, None), 2)
+        self.assertEqual(ing.call_count, 2)
+        self.assertEqual(len(self.entries(path)), 2)
+        with patch.object(hook, "_daemon_healthy", return_value=True), \
+                patch.object(hook, "_ingest_transcript_via_daemon", return_value=True) as ing:
+            self.assertEqual(hook._drain_locked("http://d", 10, time.monotonic() - 1), 0)  # budget already spent
+        ing.assert_not_called()
+        self.assertEqual(len(self.entries(path)), 2)
+
+    def test_the_budget_stops_new_replays_mid_file(self):
+        ts = [self.transcript(f"m{i}") for i in range(3)]
+        path = self.journal([{"transcript_path": t, "wing": "w", "session_id": "s", "ts": f"2026-12-14T0{i}:00:00"}
+                             for i, t in enumerate(ts)])
+        clock = [100.0]
+
+        def ingest(url, tp, wing):
+            clock[0] += 50.0  # each replay takes 50 s
+            return True
+
+        with patch.object(hook, "_daemon_healthy", return_value=True), \
+                patch.object(hook, "_ingest_transcript_via_daemon", side_effect=ingest) as ing, \
+                patch.object(hook.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(hook._drain_locked("http://d", 10, 120.0), 1)  # 100 < 120: one; then 150 >= 120: stop
+        self.assertEqual(ing.call_count, 1)
+        self.assertEqual(len(self.entries(path)), 2)
+
+    def test_unhealthy_daemon_returns_none_and_keeps_everything(self):
+        path = self.journal(self.gone(2))
+        with patch.object(hook, "_daemon_healthy", return_value=False):
+            self.assertIsNone(hook._drain_locked("http://d", 10, None))
+        self.assertEqual(len(self.entries(path)), 2)
+
+    def test_a_crashed_drains_aside_file_is_given_back(self):
+        hook.PENDING_DIR.mkdir(parents=True)
+        aside = hook.PENDING_DIR / ("2026-12-13.jsonl" + hook.DRAINING_SUFFIX)
+        t = self.transcript("x")
+        aside.write_text(json.dumps({"transcript_path": t, "wing": "w", "session_id": "s",
+                                     "ts": "2026-12-13T01:00:00"}) + "\n")
+        with patch.object(hook, "_daemon_healthy", return_value=False):
+            hook._drain_locked("http://d", 10, None)  # recovery runs before the health gate
+        self.assertFalse(aside.exists())
+        self.assertEqual([e["transcript_path"] for e in self.entries(hook.PENDING_DIR / "2026-12-13.jsonl")], [t])
+
+    def test_the_writer_holds_the_journal_lock(self):
+        hook.PENDING_DIR.mkdir(parents=True)
+        fd = os.open(hook.PENDING_DIR / hook.JOURNAL_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        seen = []
+        real = hook._Flock
+
+        class Probe(real):
+            def __enter__(inner):
+                seen.append((inner.path.name, inner.blocking))
+                os.close(fd)  # release so the blocking writer can proceed
+                return super().__enter__()
+
+        with patch.object(hook, "_Flock", Probe):
+            hook._journal_failed_ingest("/tmp/x.jsonl", "w", "s")
+        self.assertEqual(seen, [(hook.JOURNAL_LOCK_NAME, True)])
 
 
 class CallSites(unittest.TestCase):
-    """Both detached save children drain after their own ingest reached the daemon, and only then."""
+    """Both detached save children drain last, after all their own work, and only when their ingest succeeded."""
 
     def setUp(self):
         self.src = Path(hook.__file__).read_text(encoding="utf-8")
 
-    def test_stop_child_drains_only_after_a_successful_ingest(self):
-        m = re.search(r"\n        if not ok:\n(?:.*\n){1,3}?        else:\n            _maybe_drain_journal\(daemon_url\)",
-                      self.src)
-        self.assertIsNotNone(m, "hook_stop's child must call _maybe_drain_journal in the else of `if not ok:`")
+    def test_stop_child_drains_last_after_a_successful_ingest(self):
+        m = re.search(r'_desktop_notify\("MemPalace", f"Auto-saved at \{exchange_count\} msgs \(\{trigger\}\)"\)\n'
+                      r"(?:        #.*\n)*        if ok:\n            _maybe_drain_journal\(daemon_url\)\n", self.src)
+        self.assertIsNotNone(m)
 
-    def test_precompact_child_drains_only_after_a_successful_ingest(self):
-        m = re.search(r"\n    if not ingest_ok:\n.*\n    else:\n        _maybe_drain_journal\(daemon_url\)", self.src)
-        self.assertIsNotNone(m, "hook_precompact's child must call _maybe_drain_journal in the else of `if not ingest_ok:`")
+    def test_precompact_child_drains_last_after_a_successful_ingest(self):
+        m = re.search(r'_desktop_notify\("MemPalace", "Pre-compaction checkpoint triggered"\)\n\n'
+                      r"(?:    #.*\n)*    if ingest_ok:\n        _maybe_drain_journal\(daemon_url\)\n", self.src)
+        self.assertIsNotNone(m)
 
     def test_exactly_two_call_sites(self):
         self.assertEqual(self.src.count("_maybe_drain_journal(daemon_url)"), 2)
+
+    def test_the_detached_child_marks_itself(self):
+        body = self.src[self.src.index("def _detach_for_async_work"):self.src.index("def _read_last_save_ts")]
+        self.assertIn("os.setsid()\n        _DETACHED = True", body)
+        self.assertEqual(body.count("_DETACHED = True"), 1)
 
 
 if __name__ == "__main__":

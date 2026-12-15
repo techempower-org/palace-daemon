@@ -6,10 +6,10 @@ When a Stop or PreCompact save cannot reach the daemon, clients/hook.py journals
 off since it deadlocked cold starts, so journals grew unseen: 2873 entries for 35 transcripts on the palace host by
 2026-12-14, 20 of them gone (their saves lost). Save children now drain the journal; this check says when one is not
 draining. Per host in PALACE_HOOK_JOURNAL_HOSTS (space separated; ``local`` is this host, anything else is read over
-ssh with BatchMode): journal files, entries, bytes, and the oldest file's age.
+ssh with BatchMode): journal files, entries, bytes, and the oldest entry's age (its own ts).
 
 fail: the setting is missing or names no host, or this check cannot run.
-warn: a host holds a journal file older than JOURNAL_MAX_AGE_H (24 h): a save waiting that long is not draining;
+warn: a host holds a journal entry older than JOURNAL_MAX_AGE_H (24 h): a save waiting that long is not draining;
       or a host could not be read.
 ok:   every host read, nothing older than the limit (a fresh file is an outage in progress, not a fault).
 Counts and ages only; never a transcript path or a line of a journal.
@@ -32,40 +32,59 @@ JOURNAL_MAX_AGE_H = float(os.environ.get("PALACE_HOOK_JOURNAL_MAX_AGE_H", "24"))
 NEXT = ("owner palace lane: on that host, read ~/.mempalace/hook_state/hook.log for 'Journal drain' lines; "
         "a save child drains at most every 15 min once the daemon answers")
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
-# Prints one line: files entries bytes oldest_mtime (0 when there are no files). No path, no content.
-REMOTE = r'''d="$HOME/.mempalace/hook_state/pending"
-f=0; e=0; b=0; o=0
-if [ -d "$d" ]; then
-  for p in "$d"/*.jsonl; do
-    [ -f "$p" ] || continue
-    f=$((f+1)); e=$((e+$(grep -c . "$p" 2>/dev/null || echo 0))); b=$((b+$(stat -c %s "$p")))
-    m=$(stat -c %Y "$p"); if [ "$o" = 0 ] || [ "$m" -lt "$o" ]; then o=$m; fi
-  done
-fi
-echo "$f $e $b $o"
+# Prints one line: files entries bytes oldest_epoch (0 when no entry). The oldest is the oldest ENTRY's own ts, not
+# a file's mtime: a drain gives still-failed entries back to their file and an append refreshes it, so mtimes stay
+# young while a save waits (xreview #395 r1.5). An entry with no readable ts counts at its file's mtime. Runs as
+# `python3 -I -` on the host, here and in the tests; no path and no entry text is printed.
+REMOTE = r'''
+import json, os, sys
+from datetime import datetime
+from pathlib import Path
+d = Path.home() / ".mempalace" / "hook_state" / "pending"
+files = entries = size = 0
+oldest = 0
+if d.is_dir():
+    for p in sorted(d.glob("*.jsonl")) + sorted(d.glob("*.jsonl.draining")):
+        try:
+            if not p.is_file() or p.is_symlink():
+                continue
+            st = p.stat()
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        files += 1
+        size += st.st_size
+        for ln in raw.splitlines():
+            if not ln.strip():
+                continue
+            entries += 1
+            t = int(st.st_mtime)
+            try:
+                ts = json.loads(ln).get("ts")
+                if isinstance(ts, str) and ts:
+                    dt = datetime.fromisoformat(ts)
+                    t = int((dt if dt.tzinfo else dt.astimezone()).timestamp())
+            except (ValueError, AttributeError, TypeError):
+                pass
+            oldest = t if oldest == 0 else min(oldest, t)
+print(files, entries, size, oldest)
 '''
 _REPLY = re.compile(r"^(\d+) (\d+) (\d+) (\d+)$")
 
 
-def read_local(home: Path | None = None) -> tuple[int, int, int, int]:
-    d = (home or Path.home()) / ".mempalace" / "hook_state" / "pending"
-    files = entries = size = oldest = 0
-    if d.is_dir():
-        for p in sorted(d.glob("*.jsonl")):
-            try:
-                st = p.stat()
-                if not p.is_file():
-                    continue
-                with open(p, "rb") as fh:
-                    n = sum(1 for ln in fh if ln.strip())
-            except OSError:
-                continue
-            files += 1
-            entries += n
-            size += st.st_size
-            m = int(st.st_mtime)
-            oldest = m if oldest == 0 else min(oldest, m)
-    return files, entries, size, oldest
+def _parse(out: str) -> tuple[int, int, int, int] | None:
+    m = _REPLY.match((out or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None  # type: ignore[return-value]
+
+
+def read_local(home: Path | None = None) -> tuple[int, int, int, int] | None:
+    env = {**os.environ, "HOME": str(home or Path.home())}
+    try:
+        p = subprocess.run([sys.executable, "-I", "-"], input=REMOTE, capture_output=True, text=True,
+                           env=env, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _parse(p.stdout) if p.returncode == 0 else None
 
 
 def read_remote(host: str) -> tuple[int, int, int, int] | None:
@@ -73,15 +92,12 @@ def read_remote(host: str) -> tuple[int, int, int, int] | None:
         return None
     try:
         p = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", host, "bash", "-s"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", host, "python3", "-I", "-"],
             input=REMOTE, capture_output=True, text=True, timeout=60, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    m = _REPLY.match((p.stdout or "").strip())
-    if p.returncode != 0 or not m:
-        return None
-    return tuple(int(x) for x in m.groups())  # type: ignore[return-value]
+    return _parse(p.stdout) if p.returncode == 0 else None
 
 
 def assess(results: dict, now: float) -> tuple[str, str]:

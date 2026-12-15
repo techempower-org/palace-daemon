@@ -61,17 +61,47 @@ def test_a_stuck_journal_outranks_an_unread_host():
     assert state == "warn" and fact.startswith("journaled saves not drained")
 
 
-def test_the_remote_script_prints_one_line_of_counts(tmp_path):
-    _journal(tmp_path, {"2026-12-01.jsonl": (3, 48), "2026-12-14.jsonl": (2, 1)})
-    out = subprocess.run(["bash", "-s"], input=hj.REMOTE, capture_output=True, text=True,
-                         env={**os.environ, "HOME": str(tmp_path)}, check=True).stdout.strip()
+def _run_remote(home):
+    out = subprocess.run([sys.executable, "-I", "-"], input=hj.REMOTE, capture_output=True, text=True,
+                         env={**os.environ, "HOME": str(home)}, check=True).stdout.strip()
     m = hj._REPLY.match(out)
     assert m, out
-    assert tuple(int(x) for x in m.groups())[:2] == (2, 5)
-    assert int(m.group(4)) == int(NOW - 48 * 3600)
-    empty = subprocess.run(["bash", "-s"], input=hj.REMOTE, capture_output=True, text=True,
-                           env={**os.environ, "HOME": str(tmp_path / "none")}, check=True).stdout.strip()
-    assert empty == "0 0 0 0"
+    return tuple(int(x) for x in m.groups())
+
+
+def test_the_remote_script_prints_one_line_of_counts(tmp_path):
+    _journal(tmp_path, {"2026-12-01.jsonl": (3, 48), "2026-12-14.jsonl": (2, 1)})
+    files, entries, size, oldest = _run_remote(tmp_path)
+    assert (files, entries) == (2, 5) and size > 0 and oldest == int(NOW - 48 * 3600)
+    assert _run_remote(tmp_path / "none") == (0, 0, 0, 0)
+
+
+def test_an_empty_journal_file_reads_as_zero_entries(tmp_path):
+    # xreview #395 r1.6: the old shell counter broke on an empty file and called the host unreadable
+    d = tmp_path / ".mempalace" / "hook_state" / "pending"
+    d.mkdir(parents=True)
+    (d / "2026-12-14.jsonl").write_text("")
+    assert _run_remote(tmp_path)[:2] == (1, 0)
+
+
+def test_age_is_the_oldest_entrys_own_ts_not_the_files_mtime(tmp_path):
+    # xreview #395 r1.5: a drain gives a still-failed entry back to a file whose mtime is then fresh
+    d = tmp_path / ".mempalace" / "hook_state" / "pending"
+    d.mkdir(parents=True)
+    p = d / "2026-12-14.jsonl"
+    p.write_text('{"transcript_path": "/x", "ts": "2026-10-02T09:24:04"}\n{"transcript_path": "/y"}\n')
+    os.utime(p, (NOW, NOW))  # just rewritten
+    from datetime import datetime
+    want = int(datetime.fromisoformat("2026-10-02T09:24:04").astimezone().timestamp())
+    assert _run_remote(tmp_path)[3] == want
+    assert hj.assess({"local": _run_remote(tmp_path)}, NOW)[0] == "warn"
+
+
+def test_a_crashed_drains_aside_file_is_counted(tmp_path):
+    d = tmp_path / ".mempalace" / "hook_state" / "pending"
+    d.mkdir(parents=True)
+    (d / "2026-12-13.jsonl.draining").write_text('{"transcript_path": "/x", "ts": "2026-12-13T01:00:00"}\n')
+    assert _run_remote(tmp_path)[:2] == (1, 1)
 
 
 def test_a_bad_host_name_is_never_passed_to_ssh(monkeypatch):

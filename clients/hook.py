@@ -224,8 +224,10 @@ def _detach_for_async_work() -> bool:
         return False  # parent: caller should immediately return
     # We are the child. Detach so claude's harness pipe-close logic
     # doesn't block on us.
+    global _DETACHED
     try:
         os.setsid()
+        _DETACHED = True
         devnull_in = os.open(os.devnull, os.O_RDONLY)
         devnull_out = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull_in, 0)
@@ -510,13 +512,64 @@ def _attempt_wake(daemon_url: str, settings: dict) -> bool:
                 pass
 
 
+JOURNAL_LOCK_NAME = ".journal.lock"   # in PENDING_DIR: every append and every drain's read/rename/append-back
+DRAIN_EVERY_S = 900          # at most one opportunistic journal drain per host every 15 min
+DRAIN_MAX_ENTRIES = 10       # and at most this many replays per opportunistic drain (each is a /mine post)
+DRAIN_BUDGET_S = 120.0       # and no new replay starts after this many seconds
+DRAIN_MARKER_NAME = "journal_drain_last"   # under STATE_DIR, resolved per call (tests move STATE_DIR)
+DRAIN_LOCK_NAME = "journal_drain.lock"
+DRAINING_SUFFIX = ".draining"
+# True only in a child that _detach_for_async_work really detached (fork + setsid): an inline fallback (fork failed,
+# PALACE_HOOK_NO_DETACH) holds the harness open, so it never drains (xreview #395 r1.7).
+_DETACHED = False
+
+
+class _Flock:
+    """An flock on a file under a directory, as a context manager. ``ok`` says whether it was taken."""
+
+    def __init__(self, path: Path, blocking: bool):
+        self.path, self.blocking, self.fd, self.ok = path, blocking, None, False
+
+    def __enter__(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.blocking else fcntl.LOCK_NB))
+            self.ok = True
+        except OSError:
+            self.ok = False
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)  # closing drops the flock
+        return False
+
+
+def _append_journal_lines(path: Path, objs: list) -> None:
+    """Append entries to a journal file (caller holds the journal lock)."""
+    if not objs:
+        return
+    with open(path, "a", encoding="utf-8") as f:
+        for obj in objs:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+
+
 def _journal_failed_ingest(transcript_path: str, wing: str, session_id: str) -> None:
     """Append a failed transcript ingest to today's replay journal.
 
     The payload is tiny — the transcript file itself survives the outage on
     disk and is the durable source; we only record where to find it. Drained
-    on the next session start (see ``_drain_pending_journal``). Best-effort:
-    any failure is swallowed (the optimistic systemMessage already shipped).
+    by the next save child that reaches the daemon (``_maybe_drain_journal``)
+    and by session start when that hook runs. The append holds the journal
+    lock, so a drain never rewrites a file under it (xreview #395 r1.1).
+    Best-effort: any failure is swallowed (the optimistic systemMessage
+    already shipped).
     """
     try:
         PENDING_DIR.mkdir(parents=True, exist_ok=True)
@@ -527,66 +580,89 @@ def _journal_failed_ingest(transcript_path: str, wing: str, session_id: str) -> 
             "ts": datetime.now().isoformat(timespec="seconds"),
         }
         day = datetime.now().strftime("%Y-%m-%d")
-        path = PENDING_DIR / f"{day}.jsonl"
-        line = json.dumps(line_obj, ensure_ascii=False)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
+        with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True) as lk:
+            if not lk.ok:
+                raise OSError("journal lock unavailable")
+            _append_journal_lines(PENDING_DIR / f"{day}.jsonl", [line_obj])
         _log(f"Journaled failed ingest for replay: {Path(str(transcript_path)).name} wing={wing}")
     except OSError as e:
         _log(f"Journal write failed (non-fatal): {e}")
 
 
-def _drain_pending_journal(daemon_url: str, max_entries: int = 50) -> None:
-    """Replay journaled ingests when the daemon is reachable.
+def _take_journal_file(path: Path):
+    """Under the journal lock, read a day file and rename it aside, so appends during the replay go to a fresh file
+    and nothing is rewritten over them. Returns (entries, aside path) or None."""
+    aside = path.with_name(path.name + DRAINING_SUFFIX)
+    with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True) as lk:
+        if not lk.ok or not path.is_file():
+            return None
+        try:
+            raw = path.read_text(encoding="utf-8")
+            os.replace(path, aside)
+        except OSError:
+            return None
+    objs = []
+    for ln in raw.splitlines():
+        if not ln.strip():
+            continue
+        try:
+            objs.append(json.loads(ln))
+        except json.JSONDecodeError:
+            continue
+    return objs, aside
 
-    Called best-effort from ``hook_session_start``. Quick /health gate first
-    so an asleep host doesn't slow session start. Dedups by transcript_path
-    (keeping the newest entry), caps work at ``max_entries``, replays each via
-    ``_ingest_transcript_via_daemon``, and rewrites each journal file
-    atomically (tempfile + os.replace) keeping only the entries that still
-    failed. Never blocks or crashes session start.
 
-    Entries whose transcript file is gone or no longer valid (deleted,
-    truncated, renamed) are DISCARDED rather than re-queued: they are
-    unrecoverable, and re-appending them would clog the journal forever and
-    burn a replay attempt on every session start. Only genuinely-retryable
-    failures (daemon reachable but the mine didn't take) stay in ``remaining``.
-    """
-    try:
-        if not PENDING_DIR.is_dir():
-            return
-        files = sorted(PENDING_DIR.glob("*.jsonl"))
-        if not files:
-            return
-        if not _daemon_healthy(daemon_url, timeout=2.0):
-            _log("Journal drain skipped (daemon not reachable)")
-            return
-    except OSError:
-        return
+def _give_back(path: Path, aside: Path, remaining: list) -> None:
+    """Under the journal lock, append what is left to the day file (beside anything appended meanwhile) and drop the
+    aside copy. A crash before this leaves the aside file, which the next drain gives back first."""
+    with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True) as lk:
+        if not lk.ok:
+            return  # the aside file stays; the next drain recovers it
+        try:
+            _append_journal_lines(path, remaining)
+            aside.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _recover_aside_files() -> None:
+    """Give back entries a crashed drain left in ``<day>.jsonl.draining`` (caller holds the drain lock)."""
+    for aside in sorted(PENDING_DIR.glob("*.jsonl" + DRAINING_SUFFIX)):
+        day_file = aside.with_name(aside.name[: -len(DRAINING_SUFFIX)])
+        try:
+            objs = [json.loads(ln) for ln in aside.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        except (OSError, json.JSONDecodeError):
+            continue
+        _give_back(day_file, aside, objs)
+
+
+def _drain_locked(daemon_url: str, max_entries: int, deadline: float | None) -> int | None:
+    """The drain body; the caller holds the host drain lock. Returns the number of entries looked at, or None when
+    the daemon did not answer /health (nothing attempted)."""
+    if not PENDING_DIR.is_dir():
+        return 0
+    _recover_aside_files()
+    files = sorted(PENDING_DIR.glob("*.jsonl"))
+    if not files:
+        return 0
+    if not _daemon_healthy(daemon_url, timeout=2.0):
+        _log("Journal drain skipped (daemon not reachable)")
+        return None
 
     processed = 0
     for path in files:
-        if processed >= max_entries:
+        if processed >= max_entries or (deadline is not None and time.monotonic() >= deadline):
             break
-        try:
-            raw_lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        except OSError:
+        taken = _take_journal_file(path)
+        if taken is None:
             continue
+        objs, aside = taken
 
         # Dedup by transcript_path, keeping the newest ts. During a long
         # outage the same transcript is journaled once per Stop fire.
         by_path: dict = {}
         order: list = []
-        for ln in raw_lines:
-            try:
-                obj = json.loads(ln)
-            except json.JSONDecodeError:
-                continue
+        for obj in objs:
             key = obj.get("transcript_path", "")
             prev = by_path.get(key)
             if prev is None:
@@ -597,7 +673,8 @@ def _drain_pending_journal(daemon_url: str, max_entries: int = 50) -> None:
         remaining: list = []
         for key in order:
             obj = by_path[key]
-            if processed >= max_entries:
+            out_of_time = deadline is not None and time.monotonic() >= deadline
+            if processed >= max_entries or out_of_time:
                 remaining.append(obj)
                 continue
             processed += 1
@@ -631,13 +708,34 @@ def _drain_pending_journal(daemon_url: str, max_entries: int = 50) -> None:
             else:
                 remaining.append(obj)
 
-        _rewrite_journal_file(path, remaining)
+        _give_back(path, aside, remaining)
+    return processed
 
 
-DRAIN_EVERY_S = 900          # at most one opportunistic journal drain per host every 15 min
-DRAIN_MAX_ENTRIES = 10       # and at most this many replays per drain (each is a /mine post)
-DRAIN_MARKER_NAME = "journal_drain_last"   # under STATE_DIR, resolved per call (tests move STATE_DIR)
-DRAIN_LOCK_NAME = "journal_drain.lock"
+def _drain_pending_journal(daemon_url: str, max_entries: int = 50) -> None:
+    """Replay journaled ingests when the daemon is reachable (session start's entry point).
+
+    Quick /health gate first so an asleep host doesn't slow session start.
+    Dedups by transcript_path (keeping the newest entry), caps work at
+    ``max_entries``, replays each via ``_ingest_transcript_via_daemon``, and
+    gives back only the entries that still failed. Holds the same host drain
+    lock as the save children's drain, so two drains never work one journal
+    (xreview #395 r1.2), and reads/renames/appends a file only under the
+    journal lock its writer holds (r1.1). Never blocks or crashes session start.
+
+    Entries whose transcript file is gone or no longer valid (deleted,
+    truncated, renamed) are DISCARDED rather than re-queued: they are
+    unrecoverable, and re-appending them would clog the journal forever and
+    burn a replay attempt on every session start. Only genuinely-retryable
+    failures (daemon reachable but the mine didn't take) are kept.
+    """
+    try:
+        with _Flock(STATE_DIR / DRAIN_LOCK_NAME, blocking=False) as lk:
+            if not lk.ok:
+                return  # another drain on this host has it
+            _drain_locked(daemon_url, max_entries, None)
+    except Exception as e:  # never crash session start
+        _log(f"Journal drain raised (ignored): {e}")
 
 
 def _maybe_drain_journal(daemon_url: str, now: float | None = None) -> bool:
@@ -645,47 +743,44 @@ def _maybe_drain_journal(daemon_url: str, now: float | None = None) -> bool:
 
     The drain used to run only from ``hook_session_start``, and the plugin's
     SessionStart hook has been off since it deadlocked Claude Code cold starts,
-    so a journal written during an outage was never replayed (the palace host held 2873
-    entries for 35 transcripts on 2026-12-14; 20 transcripts were gone by then).
-    Now every save child whose own ingest just reached the daemon calls this:
-    when the journal has files and the last drain on this host is over
-    ``DRAIN_EVERY_S`` old, it takes a non-blocking host lock, stamps the marker
-    and replays up to ``DRAIN_MAX_ENTRIES`` entries. Concurrent sessions skip
-    (one drainer per host), and a busy hour costs one small drain per 15 min.
-    Returns True when it drained. Never raises.
+    so a journal written during an outage was never replayed (the palace host
+    held 2873 entries for 35 transcripts on 2026-12-14; 20 transcripts were
+    gone by then). Every save child calls this last, after its own work, once
+    its ingest reached the daemon. Only in a really detached child; with
+    journal files present; under the host drain lock (one drainer per host);
+    and only when the last drain that reached the daemon is over
+    ``DRAIN_EVERY_S`` old, read again under the lock (r1.3). The marker is
+    stamped only when the daemon answered /health (r1.4); at most
+    ``DRAIN_MAX_ENTRIES`` replays and ``DRAIN_BUDGET_S`` seconds. Returns True
+    when a drain reached the daemon. Never raises.
     """
-    marker, lock = STATE_DIR / DRAIN_MARKER_NAME, STATE_DIR / DRAIN_LOCK_NAME
-    try:
-        if not PENDING_DIR.is_dir() or not any(PENDING_DIR.glob("*.jsonl")):
-            return False
-        now = time.time() if now is None else now
-        try:
-            if now - marker.stat().st_mtime < DRAIN_EVERY_S:
-                return False
-        except FileNotFoundError:
-            pass
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError:
+    if not _DETACHED:
         return False
+    marker = STATE_DIR / DRAIN_MARKER_NAME
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False  # another session on this host is draining
-        try:
+        if not PENDING_DIR.is_dir() or not (
+            any(PENDING_DIR.glob("*.jsonl")) or any(PENDING_DIR.glob("*.jsonl" + DRAINING_SUFFIX))
+        ):
+            return False
+        with _Flock(STATE_DIR / DRAIN_LOCK_NAME, blocking=False) as lk:
+            if not lk.ok:
+                return False  # another session on this host is draining
+            now = time.time() if now is None else now
+            try:
+                if now - marker.stat().st_mtime < DRAIN_EVERY_S:
+                    return False
+            except FileNotFoundError:
+                pass
+            _log(f"Journal drain (from a save child): up to {DRAIN_MAX_ENTRIES} entries, {DRAIN_BUDGET_S:.0f} s")
+            done = _drain_locked(daemon_url, DRAIN_MAX_ENTRIES, time.monotonic() + DRAIN_BUDGET_S)
+            if done is None:
+                return False  # the daemon did not answer: no cooldown, the next save child tries again
             marker.touch()
             os.utime(marker, (now, now))
-        except OSError:
-            return False
-        _log(f"Journal drain (from a save child): up to {DRAIN_MAX_ENTRIES} entries")
-        _drain_pending_journal(daemon_url, max_entries=DRAIN_MAX_ENTRIES)
-        return True
+            return True
     except Exception as e:  # a drain never breaks a save
         _log(f"Journal drain raised (ignored): {e}")
         return False
-    finally:
-        os.close(fd)
 
 
 def _rewrite_journal_file(path: Path, remaining: list) -> None:
@@ -2221,10 +2316,12 @@ def hook_stop(data: dict, harness: str):
         if not ok:
             failure_themed = _theme_save_fail(exchange_count, trigger, {"error": "mine via daemon failed"})
             _log(f"FAILURE themed (would-have-emitted): {failure_themed}")
-        else:
-            _maybe_drain_journal(daemon_url)  # the daemon answered: replay what an outage left (Flow c031d026)
         if toast:
             _desktop_notify("MemPalace", f"Auto-saved at {exchange_count} msgs ({trigger})")
+        # Last, after all of this save's own work (xreview #395 r1.7): replay what an outage left, when this save
+        # reached the daemon (Flow c031d026).
+        if ok:
+            _maybe_drain_journal(daemon_url)
     else:
         if toast:
             _desktop_notify("MemPalace checkpoint", "Save requested — check Claude")
@@ -2300,8 +2397,6 @@ def hook_precompact(data: dict, harness: str):
     _log(f"Pre-compact mine {'OK' if ingest_ok else 'FAILED (journaled for replay)'} → {wing}")
     if not ingest_ok:
         _log("FAILURE themed (would-have-emitted): ✘ Pre-compact transcript ingest failed — daemon unreachable")
-    else:
-        _maybe_drain_journal(daemon_url)  # the daemon answered: replay what an outage left (Flow c031d026)
 
     if mine_dir:
         _log(f"Precompact mine via daemon: {mine_dir}")
@@ -2320,6 +2415,11 @@ def hook_precompact(data: dict, harness: str):
 
     if toast:
         _desktop_notify("MemPalace", "Pre-compaction checkpoint triggered")
+
+    # Last, after all of this save's own work (xreview #395 r1.7): replay what an outage left, when this
+    # save reached the daemon (Flow c031d026).
+    if ingest_ok:
+        _maybe_drain_journal(daemon_url)
 
 
 COMPACTION_TOPIC = "compaction"
