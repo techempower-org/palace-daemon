@@ -63,6 +63,8 @@ COMMON = {
     "CapabilityBoundingSet": [""],
     # no PrivateNetwork: palace-secrets and secret-drawers reach the database (and the daemon) over the network
     "PrivateNetwork": None,
+    # only the integrity unit reads the dumps (2026-12-15), so only it is given their group
+    "SupplementaryGroups": None,
     # no step before the check (the r1 root ExecStartPre is gone: xreview #394 r2.1)
     "ExecStartPre": None,
 }
@@ -70,6 +72,7 @@ PER_UNIT = {
     "palace-backup": {"Requires": None, "ReadOnlyPaths": None, "ExecStart": [PY + "palace_backup.py"], "Nice": ["15"], "TimeoutStartSec": ["5min"],
                       "ReadWritePaths": ["@HOME@/.local/state/checks"]},
     "palace-backup-integrity": {"ExecStart": [PY + "palace_backup.py --integrity"], "Nice": ["15"],
+                                "SupplementaryGroups": ["palace-dumps"],
                                 "TimeoutStartSec": ["60min"], "ReadWritePaths": ["@HOME@/.local/state/checks"]},
     "palace-secrets": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ReadOnlyPaths": TOKEN_RO, "ExecStart": [PY + "palace_secrets.py"],
                        "ExecStopPost": [PY + "palace_secrets.py --stopped"],

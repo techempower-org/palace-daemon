@@ -2469,6 +2469,7 @@ class PalaceBackup(unittest.TestCase):
                 seen.append(pbk.read_integrity())
                 return "ok", "whole stream, closing line last"
             found = [("mempalace-20261120.sql.gz", 4e9, self.NOW - 3600)]
+            Path(d, found[0][0]).write_bytes(b"x")      # readable, so integrity_of (mocked) runs
             with mock.patch.object(pbk, "integrity_of", side_effect=look):
                 pbk.integrity_run(Path(d), found, {"ActiveState": "inactive"}, self.NOW)
             self.assertEqual(seen[0]["last_completed"]["result"], "fail")     # during the run
@@ -2560,10 +2561,58 @@ class PalaceBackup(unittest.TestCase):
                 return 0 if big.tell() == len(big.getvalue()) else 141      # SIGPIPE-like when left unread
         self.assertEqual(pbk.globals_integrity_of(Path("g"), lambda _p: Proc()), ("ok", "role present"))
 
+    def test_an_unreadable_dump_is_blind_not_an_integrity_failure(self):
+        # 2026-12-15: root-only 0600 dumps, read by a check running as the checks owner, were "integrity fail"
+        found = [("mempalace-20261120.sql.gz", 4, self.NOW - 3600)]
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": d}):
+            Path(d, found[0][0]).write_bytes(b"x")
+            Path(d, "mempalace-globals-20261120.sql.gz").write_bytes(b"x")
+            real_open = open
+
+            def denied(path, *a, **k):
+                if str(path).endswith(".sql.gz"):
+                    raise PermissionError(13, "Permission denied")
+                return real_open(path, *a, **k)
+            with mock.patch("builtins.open", denied), \
+                    mock.patch.object(pbk, "integrity_of", side_effect=AssertionError("gzip must not run")), \
+                    mock.patch.object(pbk, "globals_integrity_of", side_effect=AssertionError("gzip must not run")):
+                pbk.integrity_run(Path(d), found, {"ActiveState": "inactive"}, self.NOW)
+            done = pbk.read_integrity()["last_completed"]
+        self.assertEqual((done["result"], done["why"]), ("unreadable", "unreadable (permission)"))
+        self.assertEqual((done["globals"], done["globals_why"]), ("unreadable", "unreadable (permission)"))
+        found = self._dumps([4e9] * 3)
+        rec = dict(self.good(found), result="unreadable", why="unreadable (permission)", globals="unreadable",
+                   globals_why="unreadable (permission)")
+        state, fact = pbk.assess(found, self.NOW, self.unit(), "active", self.wrap(rec),
+                                 (found[-1][1], found[-1][2]), globals_ok=True)
+        self.assertEqual(state, "fail", fact)
+        self.assertIn("the check cannot read the dump: unreadable (permission) (blind, not an integrity failure)", fact)
+        self.assertIn("the check cannot read the globals file: unreadable (permission)", fact)
+        self.assertNotIn("the last integrity run failed", fact)
+        self.assertNotIn("globals file failed its integrity check", fact)
+
+    def test_unreadable_names_the_reason_and_passes_a_readable_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "f")
+            p.write_bytes(b"x")
+            self.assertIsNone(pbk.unreadable(p))
+            self.assertEqual(pbk.unreadable(Path(d, "missing")), "unreadable (FileNotFoundError)")
+            with mock.patch("builtins.open", side_effect=PermissionError(13, "denied")):
+                self.assertEqual(pbk.unreadable(p), "unreadable (permission)")
+
+    def test_a_readable_corrupt_dump_is_still_an_integrity_failure(self):
+        found = [("mempalace-20261120.sql.gz", 4, self.NOW - 3600)]
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": d}), \
+                mock.patch.object(pbk, "integrity_of", return_value=("fail", "gzip exit 1")):
+            Path(d, found[0][0]).write_bytes(b"x")
+            pbk.integrity_run(Path(d), found, {"ActiveState": "inactive"}, self.NOW)
+            self.assertEqual(pbk.read_integrity()["last_completed"]["result"], "fail")
+
     def test_the_integrity_run_records_the_globals_result(self):
         found = [("mempalace-20261120.sql.gz", 4, self.NOW - 3600)]
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": d}), \
                 mock.patch.object(pbk, "integrity_of", return_value=("ok", "x")):
+            Path(d, found[0][0]).write_bytes(b"x")
             pbk.integrity_run(Path(d), found, {"ActiveState": "inactive"}, self.NOW)
             self.assertEqual(pbk.read_integrity()["last_completed"]["globals"], "absent")
             Path(d, "mempalace-globals-20261120.sql.gz").write_bytes(b"x")

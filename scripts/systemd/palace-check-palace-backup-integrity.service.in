@@ -14,6 +14,11 @@ User=@USER@
 # PATH named (a system unit gets a bare one) (systemctl, gzip).
 Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=@HOME@
+# The dumps are root:palace-dumps 0640, and palace-dumps has no members by design (the dump host's NFS export maps
+# its one reader to that group). This unit alone gets the group for its process, without adding the account to
+# /etc/group, so it can read what it checks (2026-12-15: it read root-only dumps as "integrity fail"). The group must
+# exist before this unit is installed: systemd refuses to start a unit whose supplementary group is unknown.
+SupplementaryGroups=palace-dumps
 # Paths and hosts only (PALACE_BACKUP_DIR). Never a secrets file: systemd logs a line it cannot parse in full.
 EnvironmentFile=@HOME@/.config/palace-checks/env
 ExecStart=@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/palace_backup.py --integrity
