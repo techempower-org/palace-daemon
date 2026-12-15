@@ -69,7 +69,7 @@ READER_SANDBOX = {
 }
 # What the installer's self-check hands to its transient unit: everything in CHECK_SANDBOX (Environment confines no
 # write, but the vault probe of tests/test_check_system_units.py needs it).
-SELFCHECK_KEYS = set(CHECK_SANDBOX) | {"EnvironmentFile"}  # the needle probe needs a check's EnvironmentFile
+SELFCHECK_KEYS = set(CHECK_SANDBOX) | {"EnvironmentFile", "ReadOnlyPaths"}  # the needle probe needs a check's EnvironmentFile
 
 
 class CheckUnit(unittest.TestCase):

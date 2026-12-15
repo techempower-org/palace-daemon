@@ -17,6 +17,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +31,8 @@ VAULT_RW = '"-@HOME@/.config/Bitwarden CLI" -/run/user/@UID@/vault-cli.lock -/ru
 # /run/user is a tmpfs: the two allowlisted runtime files are made before every run by palace-vault-files.service, as
 # the account and with no EnvironmentFile; a check that may write them Requires= it (xreview #394 r2.1: no root step)
 VAULT_DEP = ["palace-vault-files.service"]
+# the cached session token read-only in the needle checks even if a runtime-file name were swapped for a symlink to it
+TOKEN_RO = ["-/run/user/@UID@/bw-session-token"]
 
 
 def props(path: Path) -> dict[str, list[str]]:
@@ -64,18 +67,18 @@ COMMON = {
     "ExecStartPre": None,
 }
 PER_UNIT = {
-    "palace-backup": {"Requires": None, "ExecStart": [PY + "palace_backup.py"], "Nice": ["15"], "TimeoutStartSec": ["5min"],
+    "palace-backup": {"Requires": None, "ReadOnlyPaths": None, "ExecStart": [PY + "palace_backup.py"], "Nice": ["15"], "TimeoutStartSec": ["5min"],
                       "ReadWritePaths": ["@HOME@/.local/state/checks"]},
     "palace-backup-integrity": {"ExecStart": [PY + "palace_backup.py --integrity"], "Nice": ["15"],
                                 "TimeoutStartSec": ["60min"], "ReadWritePaths": ["@HOME@/.local/state/checks"]},
-    "palace-secrets": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ExecStart": [PY + "palace_secrets.py"],
+    "palace-secrets": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ReadOnlyPaths": TOKEN_RO, "ExecStart": [PY + "palace_secrets.py"],
                        "ExecStopPost": [PY + "palace_secrets.py --stopped"],
                        "Nice": ["10"], "TimeoutStartSec": ["120min"],
                        "ReadWritePaths": ["@HOME@/.local/state/checks @HOME@/.local/state/palace-secrets " + VAULT_RW]},
-    "secret-drawers": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ExecStart": [PY + "secret_drawers.py"], "Nice": ["10"],
+    "secret-drawers": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ReadOnlyPaths": TOKEN_RO, "ExecStart": [PY + "secret_drawers.py"], "Nice": ["10"],
                        "TimeoutStartSec": ["15min"],
                        "ReadWritePaths": ["@HOME@/.local/state/checks " + VAULT_RW]},
-    "unit-drift": {"Requires": None, "ExecStart": [PY + "unit_drift.py"], "Nice": ["15"], "TimeoutStartSec": ["2min"],
+    "unit-drift": {"Requires": None, "ReadOnlyPaths": None, "ExecStart": [PY + "unit_drift.py"], "Nice": ["15"], "TimeoutStartSec": ["2min"],
                    "ReadWritePaths": ["@HOME@/.local/state/checks"]},
 }
 # The timers keep the cadence they had as user timers (OnCalendar, RandomizedDelaySec, Persistent).
@@ -98,7 +101,7 @@ NAMESPACE_KEYS = re.compile(
 SELFCHECK_KEYS = {
     "User", "Environment", "EnvironmentFile", "UMask", "LimitCORE", "NoNewPrivileges", "ProtectSystem", "ProtectHome", "PrivateTmp",
     "PrivateNetwork", "ProtectKernelTunables", "ProtectKernelModules", "ProtectControlGroups", "CapabilityBoundingSet",
-    "ReadWritePaths",
+    "ReadWritePaths", "ReadOnlyPaths",
 }
 
 
@@ -184,10 +187,11 @@ class VaultFiles(unittest.TestCase):
         p = props(self.unit)
         want = {
             "Type": ["oneshot"], "User": ["@USER@"], "Environment": ["PATH=/usr/bin:/bin"], "EnvironmentFile": None,
-            "ExecStart": ["/bin/bash @HOME@/Projects/palace-daemon/scripts/systemd/palace-vault-files.sh /run/user/@UID@"],
+            # the root-owned installed copy, never the account's checkout (xreview #394 r3.1)
+            "ExecStart": ["/usr/local/libexec/palace-checks/palace-vault-files.sh /run/user/@UID@"],
             "ExecStartPre": None, "NoNewPrivileges": ["yes"], "ProtectSystem": ["strict"], "ProtectHome": ["read-only"],
             "PrivateTmp": ["yes"], "PrivateNetwork": ["yes"], "CapabilityBoundingSet": [""], "UMask": ["0077"],
-            "ReadWritePaths": ["-/run/user/@UID@"],
+            "ReadWritePaths": ["-/run/user/@UID@"], "ReadOnlyPaths": TOKEN_RO,
         }
         for key, v in want.items():
             with self.subTest(key=key):
@@ -236,8 +240,59 @@ class VaultFiles(unittest.TestCase):
         self.assertIn("set -C", src)  # noclobber: ": > f" is an O_EXCL create, refused on any existing name
         self.assertNotRegex(src, r"\btouch\b")
 
+    def test_it_refuses_a_file_another_account_owns(self):
+        # a root-only case to build for real; the check itself is pinned here
+        self.assertIn('[ ! -O "$f" ]', self.script.read_text(encoding="utf-8"))
+
+    def test_the_installer_runs_only_a_root_owned_copy(self):
+        src = INSTALLER.read_text(encoding="utf-8")
+        self.assertIn("helper_dir=/usr/local/libexec/palace-checks", src)
+        self.assertIn('install -o root -g root -m 0755 "$here/palace-vault-files.sh" "$helper"', src)
+        self.assertIn('cmp -s "$here/palace-vault-files.sh" "$helper"', src)
+
     def test_no_runtime_dir_is_not_a_failure(self):
         self.assertEqual(self.run_script(Path(tempfile.gettempdir()) / "no-such-runtime-dir-xyz").returncode, 0)
+
+
+class CheckReceipt(unittest.TestCase):
+    """checklib writes <unit>.receipt = "<$INVOCATION_ID> <line>" after the line, under a palace-check unit only."""
+
+    def setUp(self):
+        sys.path.insert(0, str(CHECKS))
+        import checklib
+
+        self.cl = checklib
+        self.out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.out, True)
+        self.inv = "0123456789abcdef0123456789abcdef"
+
+    def test_its_own_unit_comes_from_its_cgroup(self):
+        own = self.cl.own_unit
+        self.assertEqual(own("0::/system.slice/palace-check-palace-backup-integrity.service\n"),
+                         "palace-check-palace-backup-integrity.service")
+        self.assertEqual(own("0::/user.slice/user-1000.slice/user@1000.service/app.slice/palace-check-gs-auth.service"),
+                         "palace-check-gs-auth.service")
+        self.assertIsNone(own("0::/user.slice/user-1000.slice/session-2.scope\n"))
+        self.assertIsNone(own("0::/system.slice/palace-daemon.service\n"))
+
+    def test_the_receipt_names_the_invocation_and_the_line(self):
+        with unittest.mock.patch.dict(os.environ, {"INVOCATION_ID": self.inv}):
+            self.cl.write_receipt(self.out, "palace-backup", "0::/system.slice/palace-check-palace-backup-integrity.service")
+        self.assertEqual((self.out / "palace-check-palace-backup-integrity.service.receipt").read_text(),
+                         f"{self.inv} palace-backup.line\n")
+        self.assertEqual([p.name for p in self.out.iterdir()], ["palace-check-palace-backup-integrity.service.receipt"])
+
+    def test_no_receipt_outside_a_palace_check_unit(self):
+        for env, cg in (({}, "0::/system.slice/palace-check-unit-drift.service"),
+                        ({"INVOCATION_ID": "not-an-id"}, "0::/system.slice/palace-check-unit-drift.service"),
+                        ({"INVOCATION_ID": self.inv}, "0::/user.slice/session-2.scope")):
+            with self.subTest(env=env, cg=cg), unittest.mock.patch.dict(os.environ, env, clear=True):
+                self.cl.write_receipt(self.out, "palace-unit-drift", cg)
+                self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_emit_writes_the_receipt_after_the_line(self):
+        src = (CHECKS / "checklib.py").read_text(encoding="utf-8")
+        self.assertLess(src.index('os.replace(tmp, out / f"{name}.line")'), src.index("write_receipt(out, name)"))
 
 
 class UserUnits(unittest.TestCase):
@@ -330,6 +385,17 @@ STUBS = {
     "chown": 'echo "chown $*" >> "$STUB_LOG"',
     "sha256sum": 'echo "0000000000000000  $1"',
     "sleep": "exit 0",
+    # the installed helper's owner, mode and content (STUB_HELPER_STAT=bad, STUB_HELPER_CMP=1); every other path is real
+    "stat": """
+        for a; do case "$a" in
+          /usr/local/libexec/*.sh) k="${STUB_HELPER_STAT:-ok}" ;;
+          /usr/local/libexec/*) k="${STUB_HELPER_DIR_STAT:-ok}" ;;
+          *) continue ;; esac
+          if [ "$k" = ok ]; then echo "root:root 755"; else echo "tester:testers 775"; fi; exit 0; done
+        exec /usr/bin/stat "$@\"""",
+    "cmp": """
+        for a; do case "$a" in /usr/local/libexec/*) exit "${STUB_HELPER_CMP:-0}" ;; esac; done
+        exec /usr/bin/cmp "$@\"""",
     # /var/lib is the host's: the probe dir is made under STUB_DIR instead
     "mktemp": """
         if [ "${1:-}" = -d ] && [ "${2#/var/lib/}" != "${2:-}" ]; then
@@ -372,6 +438,8 @@ STUBS = {
               echo "FragmentPath=/etc/systemd/system/$u"
               if [ -n "${STUB_DROPIN:-}" ] && [ "$u" = "$STUB_DROPIN_UNIT" ]; then echo "DropInPaths=$STUB_DROPIN"; else echo "DropInPaths="; fi
               echo "NeedDaemonReload=no"
+            elif grep -q -- "-p InvocationID" <<<"$ORIG"; then
+              cat "$st/sys.$u.inv" 2>/dev/null || echo
             elif grep -q -- "--value" <<<"$ORIG"; then
               echo "$ie"
             else
@@ -410,16 +478,27 @@ STUBS = {
             [ "$scope" = user ] && [ "${STUB_USER_NOOP:-}" = "$2" ] && exit 0  # says ok, changes nothing
             [ "$scope" = sys ] && [ "${STUB_SYS_STOP_FAIL:-}" = "$2" ] && exit 1
             rm -f "$st/sys.$2.job"
+            if [ "$scope" = sys ] && [ -n "${STUB_SYS_SVC_AFTER_STOP:-}" ] && [ "${2%.service}" != "$2" ]; then
+              set -- "$2" $(get "$2"); put "$1" "$2 $STUB_SYS_SVC_AFTER_STOP"; exit 0
+            fi
             set -- "$2" $(get "$2"); put "$1" "$2 inactive" ;;
           start)
-            # a run of the real unit: STUB_RUN (ok | fail | noline | dep | hang) for STUB_RUN_UNIT, or every unit
+            # a run of the real unit: STUB_RUN (ok | fail | noline | dep | hang | noreceipt | wronginv | future |
+            # stale) for STUB_RUN_UNIT, or every unit; a run leaves its invocation id and, as checklib does, a receipt
             [ "$2" = --no-block ] && shift
             u="$2"; mode=ok
             if [ -z "${STUB_RUN_UNIT:-}" ] || [ "$STUB_RUN_UNIT" = "$u" ]; then mode="${STUB_RUN:-ok}"; fi
             set -- $(cat "$st/sys.$u.run" 2>/dev/null || echo "0 success"); ie=$(( $1 + 1 ))
             line="$STUB_HOME/.local/state/checks/$(lineof "$u")"
+            rcpt="$STUB_HOME/.local/state/checks/$u.receipt"
+            inv="$(printf '%032x' "$ie")"
+            case "$mode" in hang|dep) ;; *) echo "$inv" > "$st/sys.$u.inv" ;; esac
             case "$mode" in
-              ok) : > "$line.new" && mv "$line.new" "$line"; echo "$ie success" > "$st/sys.$u.run" ;;
+              ok) : > "$line.new" && mv "$line.new" "$line"; echo "$inv $(lineof "$u")" > "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
+              noreceipt) : > "$line"; rm -f "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
+              wronginv) : > "$line"; echo "ffffffffffffffffffffffffffffffff $(lineof "$u")" > "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
+              future) : > "$line"; touch -d "@$(( $(date +%s) + 3600 ))" "$line"; echo "$inv $(lineof "$u")" > "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
+              stale) echo "$inv $(lineof "$u")" > "$rcpt"; echo "$ie success" > "$st/sys.$u.run" ;;
               fail) : > "$line"; echo "$ie exit-code" > "$st/sys.$u.run" ;;
               noline) echo "$ie success" > "$st/sys.$u.run" ;;
               hang) : > "$st/sys.$u.job"; put "$u" "static activating" ;;
@@ -564,6 +643,10 @@ class InstallerRun(unittest.TestCase):
         controls = [i for i, x in enumerate(log) if x.startswith("runuser -u tester -- /bin/sh -c for f")]
         self.assertEqual(len(controls), len(MIGRATED))  # a positive control before each write probe
         self.assertTrue(any(x.endswith("/etc/systemd/system/palace-vault-files.service") for x in log))
+        self.assertTrue(any(x.startswith("install -o root -g root -m 0755 ") and
+                            x.endswith(" /usr/local/libexec/palace-checks/palace-vault-files.sh") for x in log))
+        for n in MIGRATED:
+            self.assertTrue((self.home / f".local/state/checks/palace-check-{n}.service.receipt").exists(), n)
         reload_ = log.index("systemctl daemon-reload")
         shows = [i for i, x in enumerate(log) if x.startswith("systemctl show palace-") and "FragmentPath" in x]
         self.assertEqual(len(shows), 2 * len(MIGRATED) + 1)  # the service and timer of each, and palace-vault-files
@@ -815,7 +898,7 @@ class InstallerRun(unittest.TestCase):
     # --- the real unit's first run
 
     def test_a_first_run_that_fails_rolls_the_check_back(self):
-        for mode, msg in (("fail", "ended with Result=exit-code"), ("noline", "wrote no new palace-unit-drift.line"),
+        for mode, msg in (("fail", "ended with Result=exit-code"), ("noline", "left no receipt for invocation"),
                           ("dep", "never started"), ("hang", "did not end within 0s")):
             with self.subTest(mode=mode):
                 self.reset()
@@ -829,23 +912,28 @@ class InstallerRun(unittest.TestCase):
         line = self.home / ".local/state/checks/palace-unit-drift.line"
         line.parent.mkdir(parents=True)
         line.write_text("CHECK palace-unit-drift ok · old\n")
-        r = self.run_installer("unit-drift", STUB_RUN="noline")
+        r = self.run_installer("unit-drift", STUB_RUN="stale")  # its receipt, but the line is the old one
         self.assertEqual(r.returncode, 1)
         self.assertIn("wrote no new", r.stderr)
 
     # --- rollback: the system side proven stopped first
 
-    def test_a_system_service_that_will_not_stop_keeps_the_user_timer_off(self):
-        r = self.run_installer("unit-drift", STUB_RUN="fail", STUB_SYS_STOP_FAIL="palace-check-unit-drift.service")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("could not be proven stopped", r.stderr)
-        self.assertNotIn("systemctl --user -M tester@ enable --now palace-check-unit-drift.timer", self.lines())
-        self.assertLessEqual(sum(self.timers_enabled("unit-drift")), 1)  # never both
+    def test_a_system_service_that_will_not_stop_still_gets_the_user_timer_back(self):
+        # the system timer is proven off: two timers are worse only if both are enabled, and neither is worse still
+        for env in ({"STUB_SYS_STOP_FAIL": "palace-check-unit-drift.service"},
+                    {"STUB_SYS_SVC_AFTER_STOP": "maintenance"}, {"STUB_SYS_SVC_AFTER_STOP": "deactivating"}):
+            with self.subTest(env=env):
+                self.reset()
+                r = self.run_installer("unit-drift", STUB_RUN="fail", **env)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("unit-drift: the system timer is off but its service could not be proven stopped", r.stderr)
+                self.assertIn("unit-drift: rolled back", r.stderr)
+                self.assertEqual(self.timers_enabled("unit-drift"), (False, True))
 
     def test_a_system_timer_that_will_not_disable_stays_the_one_timer(self):
         r = self.run_installer("unit-drift", STUB_RUN="fail", STUB_SYS_DISABLE_FAIL="palace-check-unit-drift.timer")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("could not be proven stopped", r.stderr)
+        self.assertIn("the system timer could not be proven disabled and inactive, so the user timer stays off", r.stderr)
         self.assertEqual(self.timers_enabled("unit-drift"), (True, False))
 
     def test_a_user_timer_that_will_not_come_back_is_said_loudly(self):
@@ -866,6 +954,58 @@ class InstallerRun(unittest.TestCase):
                 self.assertIn("unit-drift: stopped mid-move (exit 143): rolling back", r.stderr)
                 self.assert_rolled_back("unit-drift")
                 self.assertEqual(list((self.tmp / "varlib").iterdir()), [])
+
+    def test_a_check_with_no_user_copy_that_fails_says_plainly_it_has_no_timer(self):
+        for f in self.user.glob("palace-check-unit-drift.*"):
+            f.unlink()
+        (self.user / "timers.target.wants" / "palace-check-unit-drift.timer").unlink()
+        r = self.run_installer("unit-drift", STUB_RUN="fail")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("unit-drift: rolled back to no timer: it had no user timer to restore", r.stderr)
+        self.assertEqual(self.timers_enabled("unit-drift"), (False, False))
+
+    # --- the first run bound to its invocation
+
+    def test_a_first_run_without_its_own_receipt_is_not_proof(self):
+        for mode, msg in (("noreceipt", "left no receipt for invocation"), ("wronginv", "left no receipt for invocation"),
+                          ("future", "is dated in the future")):
+            with self.subTest(mode=mode):
+                self.reset()
+                r = self.run_installer("unit-drift", STUB_RUN=mode)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(msg, r.stderr)
+                self.assert_rolled_back("unit-drift")
+
+    def test_a_future_dated_old_line_is_not_a_new_one(self):
+        line = self.home / ".local/state/checks/palace-unit-drift.line"
+        line.parent.mkdir(parents=True)
+        line.write_text("CHECK palace-unit-drift ok · old\n")
+        os.utime(line, (line.stat().st_atime, line.stat().st_mtime + 86400))
+        r = self.run_installer("unit-drift", STUB_RUN="stale")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dated in the future", r.stderr)
+
+    def test_the_two_backup_checks_each_need_their_own_receipt(self):
+        r = self.run_installer("palace-backup", "palace-backup-integrity", STUB_RUN="noreceipt",
+                               STUB_RUN_UNIT="palace-check-palace-backup-integrity.service")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("palace-backup-integrity: the first run left no receipt", r.stderr)  # palace-backup's line is no proof
+        self.assertEqual(self.timers_enabled("palace-backup"), (True, False))
+        self.assert_rolled_back("palace-backup-integrity")
+
+    # --- the installed helper
+
+    def test_a_helper_that_is_not_roots_or_not_the_reviewed_one_keeps_the_timers_off(self):
+        for env, msg in (({"STUB_HELPER_STAT": "bad"}, "palace-vault-files.sh is not root's 0755"),
+                         ({"STUB_HELPER_DIR_STAT": "bad"}, "palace-checks is not root's 0755"),
+                         ({"STUB_HELPER_CMP": "1"}, "differs from the repo's")):
+            with self.subTest(env=env):
+                self.reset()
+                r = self.run_installer("secret-drawers", **env)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(msg, r.stderr)
+                self.assertFalse(any(x.startswith(("systemctl enable", "systemctl --user -M tester@ disable")) for x in self.lines()))
+                self.assert_exactly_one("secret-drawers")
 
     def test_a_check_with_no_user_copy_only_gets_its_system_timer(self):
         for f in self.user.glob("palace-check-unit-drift.*"):
