@@ -914,10 +914,14 @@ class PalaceChecks(unittest.TestCase):
     def test_the_installer_creates_the_writable_dir_and_checks_the_configured_one(self):
         text = (CHECKS.parent / "systemd" / "install-checks.sh").read_text()
         assert 'mkdir -p "$lines"' in text and "PALACE_CHECKS_DIR must be" in text
-        for unit in (CHECKS.parent / "systemd").glob("*.service"):
+        # the writable line dir is a system unit's (a user unit on the palace host cannot build the namespace:
+        # Flow 971f6aa7, tests/test_check_system_units.py), its path rendered at install
+        for unit in (CHECKS.parent / "systemd").glob("palace-check-*.service*"):
             body = unit.read_text()
-            if "ReadWritePaths" in body:
-                assert "ReadWritePaths=%h/.local/state/checks" in body
+            if unit.name.endswith(".service.in"):
+                assert re.search(r"^ReadWritePaths=@HOME@/\.local/state/checks\b", body, re.M), unit.name
+            else:
+                assert not re.search(r"^ReadWritePaths=", body, re.M), unit.name
 
     def test_the_remote_takes_only_the_token_header_and_never_runs_the_host_curl_config(
         self,
@@ -1758,7 +1762,7 @@ class PalaceSecretsScanShards(unittest.TestCase):
         self.assertTrue(psec._is_probe_row(("mempalace_drawers", "d3", "jp", "", own, {}, ()), pdir, path))
 
     def test_the_unit_leaves_room_after_the_budget_and_writes_the_line_of_a_stopped_run(self):
-        unit = (CHECKS.parent / "systemd" / "palace-check-palace-secrets.service").read_text(encoding="utf-8")
+        unit = (CHECKS.parent / "systemd" / "palace-check-palace-secrets.service.in").read_text(encoding="utf-8")
         start = int(re.search(r"^TimeoutStartSec=(\d+)min$", unit, re.MULTILINE).group(1))
         self.assertGreaterEqual(start * 60 - psec.SCAN_BUDGET_MAX_S, 30 * 60)  # any accepted budget fits
         execs = re.findall(r"^Exec(Start|StopPost)=(.+)$", unit, re.MULTILINE)

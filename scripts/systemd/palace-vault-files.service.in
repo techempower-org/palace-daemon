@@ -1,0 +1,34 @@
+[Unit]
+Description=palace lane: the vault CLI's lock and ledger for the needle checks, regular files and never a symlink
+Documentation=file://@HOME@/Projects/palace-daemon/docs/CHECKS.md
+
+# Pulled in (Requires=/After=) by palace-check-palace-secrets and palace-check-secret-drawers, which may write exactly
+# these two files in the runtime dir. Run as the checks owner, not root, with no EnvironmentFile and a fixed PATH: no
+# account-controlled environment reaches it (xreview #394 r2.1). Its script is the root-owned copy the installer puts
+# in /usr/local/libexec, not the account's checkout, so the account cannot replace what runs here (r3.1). A refusal (a
+# symlink, a non-regular file or another owner at either name) fails this unit, so the check does not start.
+# @USER@/@HOME@/@UID@ are filled in by install-system-checks.sh.
+[Service]
+Type=oneshot
+User=@USER@
+Environment=PATH=/usr/bin:/bin
+ExecStart=/usr/local/libexec/palace-checks/palace-vault-files.sh /run/user/@UID@
+TimeoutStartSec=30s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+# The runtime dir, not only the two files: /run/user is a tmpfs, so after a reboot the two files must be created, and
+# a ReadWritePaths entry for a missing file is skipped (left read-only). What runs here is the fixed root-owned
+# script, which only creates those two names (O_EXCL) and checks them; "-": no runtime dir is not a failure. The
+# cached session token stays read-only even so.
+ReadWritePaths=-/run/user/@UID@
+ReadOnlyPaths=-/run/user/@UID@/bw-session-token

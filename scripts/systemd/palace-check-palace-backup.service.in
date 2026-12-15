@@ -1,0 +1,34 @@
+[Unit]
+Description=palace lane check: last night's palace database dump: age, size, change, unit result
+Documentation=file://@HOME@/Projects/palace-daemon/docs/CHECKS.md
+
+# A SYSTEM unit run as the checks owner (User=), not a user unit (Flow 971f6aa7): on this host
+# kernel.apparmor_restrict_unprivileged_userns=1 stops a user manager from building namespaces, so a user unit's
+# ProtectSystem=, ReadWritePaths= and PrivateTmp= were silently skipped (CHECK user-unit-sandbox). The system manager
+# builds them for real; install-system-checks.sh proves it before enabling the timer.
+# It asks only the system manager (systemctl show mempalace-backup.service/.timer) and reads the dump dir.
+# @USER@/@HOME@/@UID@/@GID@ are filled in by install-system-checks.sh, so no account name is in this repo.
+[Service]
+Type=oneshot
+User=@USER@
+# PATH named (a system unit gets a bare one) (systemctl, gzip).
+Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=@HOME@
+# Paths and hosts only (PALACE_BACKUP_DIR). Never a secrets file: systemd logs a line it cannot parse in full.
+EnvironmentFile=@HOME@/.config/palace-checks/env
+ExecStart=@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/palace_backup.py
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=5min
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+# Only its line dir (the line, and palace-backup.integrity.json beside it).
+ReadWritePaths=@HOME@/.local/state/checks

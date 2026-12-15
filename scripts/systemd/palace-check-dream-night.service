@@ -15,8 +15,6 @@ TimeoutStartSec=15min
 NoNewPrivileges=yes
 UMask=0077
 LimitCORE=0
-# Read-only filesystem but the line dir (PALACE_CHECKS_DIR must be it). Not on gs-auth: in a
-# user unit these work through a user namespace, and ssh then refuses /etc/ssh as "bad owner".
-ProtectSystem=strict
-ReadWritePaths=%h/.local/state/checks
-PrivateTmp=yes
+# A user unit on purpose, without ProtectSystem=/ReadWritePaths=/PrivateTmp= (Flow 971f6aa7): it asks the user manager
+# (systemctl --user show palace-dream.service), which a system unit cannot reach, and on this host a user manager
+# cannot build namespaces (kernel.apparmor_restrict_unprivileged_userns=1), so those lines did nothing here.
