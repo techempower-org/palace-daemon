@@ -162,7 +162,7 @@ class DrainBody(_StateDir):
         path = self.journal([{"transcript_path": a, "wing": "w", "session_id": "s", "ts": "2026-12-14T01:00:00"}])
         late = self.transcript("late")
 
-        def ingest(url, tp, wing):
+        def ingest(url, tp, wing, **kw):
             hook._journal_failed_ingest(late, "w2", "s2")  # another child journals meanwhile, same day file
             return False  # and the replayed entry fails too
 
@@ -195,7 +195,7 @@ class DrainBody(_StateDir):
                              for i, t in enumerate(ts)])
         clock = [100.0]
 
-        def ingest(url, tp, wing):
+        def ingest(url, tp, wing, **kw):
             clock[0] += 50.0  # each replay takes 50 s
             return True
 
@@ -417,3 +417,33 @@ class RoundThree(_StateDir):
             hook._run_drain_process({}, "palace")
         m.assert_called_once_with("http://d:1")
         self.assertTrue(hook._DETACHED)
+
+
+class RoundFour(_StateDir):
+    """xreview #395 r4.1: a replay whose mine slot is not claimed keeps its entry; a live save keeps its old behaviour."""
+
+    def test_the_drain_asks_for_strict_slot_handling(self):
+        t = self.transcript("slot")
+        self.journal([{"transcript_path": t, "wing": "w", "session_id": "s", "ts": "2026-12-14T01:00:00"}])
+        with patch.object(hook, "_daemon_healthy", return_value=True), \
+                patch.object(hook, "_ingest_transcript_via_daemon", return_value=False) as ing:
+            hook._drain_locked("http://d", 10, None)
+        self.assertIs(ing.call_args.kwargs.get("slot_held_ok"), False)
+
+    def test_an_unclaimed_slot_keeps_the_replayed_entry(self):
+        t = self.transcript("held")
+        path = self.journal([{"transcript_path": t, "wing": "w", "session_id": "s", "ts": "2026-12-14T01:00:00"}])
+        with patch.object(hook, "_daemon_healthy", return_value=True), \
+                patch.object(hook, "_validate_transcript_path", side_effect=lambda p: Path(p)), \
+                patch.object(hook, "_try_claim_mine_slot", return_value=None), \
+                patch.object(hook, "_post_mine") as post:
+            hook._drain_locked("http://d", 10, None)
+        post.assert_not_called()
+        self.assertEqual([e["transcript_path"] for e in self.entries(path)], [t])
+
+    def test_a_live_save_still_reads_a_held_slot_as_done(self):
+        t = self.transcript("live")
+        with patch.object(hook, "_validate_transcript_path", side_effect=lambda p: Path(p)), \
+                patch.object(hook, "_try_claim_mine_slot", return_value=None):
+            self.assertTrue(hook._ingest_transcript_via_daemon("http://d", t, "w"))
+            self.assertFalse(hook._ingest_transcript_via_daemon("http://d", t, "w", slot_held_ok=False))

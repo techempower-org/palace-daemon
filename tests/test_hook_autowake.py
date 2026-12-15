@@ -349,7 +349,7 @@ class TestDrainJournal(_StateDirMixin, unittest.TestCase):
             {"transcript_path": b, "wing": "w2", "session_id": "s", "ts": "2026-06-14T02:00:00"},
         ])
 
-        def fake_ingest(daemon_url, tp, wing):
+        def fake_ingest(daemon_url, tp, wing, **kw):
             return tp == a  # a succeeds, b fails (daemon-level, retryable)
 
         with patch.object(hook, "_daemon_healthy", return_value=True), \
@@ -379,7 +379,7 @@ class TestDrainJournal(_StateDirMixin, unittest.TestCase):
         ])
         seen = []
 
-        def fake_ingest(daemon_url, tp, wing):
+        def fake_ingest(daemon_url, tp, wing, **kw):
             seen.append((tp, wing))
             return True
 

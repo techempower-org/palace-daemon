@@ -771,7 +771,7 @@ def _drain_locked(daemon_url: str, max_entries: int, deadline: float | None) -> 
 
             ok = False
             try:
-                ok = _ingest_transcript_via_daemon(daemon_url, tp, wing)
+                ok = _ingest_transcript_via_daemon(daemon_url, tp, wing, slot_held_ok=False)
             except Exception as e:
                 _log(f"Journal replay raised (kept for retry): {e}")
                 ok = False
@@ -1807,7 +1807,7 @@ def _try_claim_mine_slot(directory: str, mode: str, wing: str):
 
 
 def _ingest_transcript_via_daemon(daemon_url: str, transcript_path: str, wing: str,
-                                  failure_out: dict = None):
+                                  failure_out: dict = None, slot_held_ok: bool = True):
     """Restore the transcript-ingest step that mempalace's upstream
     ``hooks_cli._ingest_transcript`` does on every save and precompact.
 
@@ -1846,9 +1846,12 @@ def _ingest_transcript_via_daemon(daemon_url: str, transcript_path: str, wing: s
     slot = _try_claim_mine_slot(mine_dir, "convos", wing)
     if slot is None:
         _log(f"Transcript ingest skipped (lock held): {path.name} wing={wing}")
-        # Treat lock-held as success: another hook is already doing the
-        # work; don't show a failure in themed output.
-        return True
+        # A live save treats lock-held as success: another hook is already
+        # doing the work; don't show a failure in themed output. A journal
+        # replay passes slot_held_ok=False: an unclaimed slot (contention, or
+        # an error opening the slot dir) proves no /mine was accepted, so the
+        # entry is kept for the next drain (xreview #395 r4.1).
+        return slot_held_ok
 
     ok = False
     try:

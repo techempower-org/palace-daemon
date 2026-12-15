@@ -162,3 +162,32 @@ def test_a_journal_directory_that_cannot_be_listed_is_an_unreadable_host(tmp_pat
         assert hj.read_local(tmp_path) is None
     finally:
         d.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root passes a 0000 ancestor")
+def test_an_inaccessible_ancestor_is_an_unreadable_host_not_an_empty_one(tmp_path):
+    # xreview #395 r4.2: Path.exists() swallows the PermissionError on newer Pythons and read this as no journal
+    hs = tmp_path / ".mempalace" / "hook_state"
+    (hs / "pending").mkdir(parents=True)
+    (hs / "pending" / "2026-12-14.jsonl").write_text('{"transcript_path": "/x"}\n')
+    hs.chmod(0)
+    try:
+        assert hj.read_local(tmp_path) is None
+        # The reader also runs as `python3 -I -` on each lane host, whose python3 may be newer than this venv's: run
+        # it under every python3 here (the venv's and the system's) and require the failure exit under each.
+        import shutil
+        for py in sorted({sys.executable, shutil.which("python3") or sys.executable}):
+            r = subprocess.run([py, "-I", "-"], input=hj.REMOTE, capture_output=True, text=True,
+                               env={**os.environ, "HOME": str(tmp_path)}, check=False)
+            assert r.returncode == 3 and r.stdout.strip() == "", (py, r.returncode, r.stdout)
+    finally:
+        hs.chmod(0o700)
+
+
+def test_a_symlinked_journal_file_is_never_followed(tmp_path):
+    d = tmp_path / ".mempalace" / "hook_state" / "pending"
+    d.mkdir(parents=True)
+    target = tmp_path / "elsewhere.jsonl"
+    target.write_text('{"transcript_path": "/x"}\n{"transcript_path": "/y"}\n')
+    (d / "2026-12-14.jsonl").symlink_to(target)
+    assert hj.read_local(tmp_path) == (0, 0, 0, 0)

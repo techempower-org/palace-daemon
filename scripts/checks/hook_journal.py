@@ -37,23 +37,35 @@ _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
 # young while a save waits (xreview #395 r1.5). An entry with no readable ts counts at its file's mtime. Runs as
 # `python3 -I -` on the host, here and in the tests; no path and no entry text is printed.
 REMOTE = r'''
-import json, os, sys
+import json, os, stat, sys
 from datetime import datetime
 from pathlib import Path
 d = Path.home() / ".mempalace" / "hook_state" / "pending"
 files = entries = size = 0
 oldest = 0
-if d.exists():
+# Error-raising calls only (xreview #395 r4.2): Path.exists()/is_file() swallow OSError on newer Pythons, which would
+# read inaccessible storage as an empty journal. Only a journal dir that is truly absent is "no journal".
+try:
+    os.stat(d)
+    present = True
+except FileNotFoundError:
+    present = False
+except OSError:
+    sys.exit(3)
+if present:
     try:
         names = os.listdir(d)  # raises on a directory it cannot list; glob would quietly find nothing
     except OSError:
         sys.exit(3)
     for p in sorted(d / n for n in names if n.endswith(".jsonl") or n.endswith(".jsonl.draining")):
         try:
-            if not p.is_file() or p.is_symlink():
-                continue
-            st = p.stat()
-            raw = p.read_bytes()
+            if not stat.S_ISREG(os.lstat(p).st_mode):
+                continue  # not a regular file (a symlink, a dir): never followed, never counted
+            with open(p, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                raw = fh.read()
+        except FileNotFoundError:
+            continue  # a drain renamed it between the listing and the open
         except OSError:
             sys.exit(3)  # a journal file that cannot be read is an unreadable host, never an empty journal
         files += 1
