@@ -69,7 +69,7 @@ READER_SANDBOX = {
 }
 # What the installer's self-check hands to its transient unit: everything in CHECK_SANDBOX (Environment confines no
 # write, but the vault probe of tests/test_check_system_units.py needs it).
-SELFCHECK_KEYS = set(CHECK_SANDBOX)
+SELFCHECK_KEYS = set(CHECK_SANDBOX) | {"EnvironmentFile"}  # the needle probe needs a check's EnvironmentFile
 
 
 class CheckUnit(unittest.TestCase):
@@ -118,7 +118,7 @@ class Installer(unittest.TestCase):
 
     def test_the_installer_installs_the_producer_with_the_check(self):
         self.assertIn('"$here/palace-nvme-smart.service" "$here/palace-nvme-smart.timer"', self.text)
-        self.assertIn("timers+=(palace-nvme-smart.timer)", self.text)
+        self.assertIn("systemctl enable --now palace-nvme-smart.timer", self.text)
 
     def test_the_self_check_probes_with_every_confining_property(self):
         # the transient unit gets the rendered unit's own lines, picked by this key list (review #366 r3 note 3)

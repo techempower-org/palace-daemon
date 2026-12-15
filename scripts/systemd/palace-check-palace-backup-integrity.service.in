@@ -7,7 +7,7 @@ Documentation=file://@HOME@/Projects/palace-daemon/docs/CHECKS.md
 # ProtectSystem=, ReadWritePaths= and PrivateTmp= were silently skipped (CHECK user-unit-sandbox). The system manager
 # builds them for real; install-system-checks.sh proves it before enabling the timer.
 # It asks only the system manager (systemctl show mempalace-backup.service/.timer) and reads the dump dir.
-# @USER@/@HOME@/@UID@ are filled in by install-system-checks.sh, so no account name is in this repo.
+# @USER@/@HOME@/@UID@/@GID@ are filled in by install-system-checks.sh, so no account name is in this repo.
 [Service]
 Type=oneshot
 User=@USER@
