@@ -126,13 +126,21 @@ def integrity_facts(rec: dict | None, current: tuple[int, float] | None, newest:
         which = "" if dump == newest else " (not the newest)"
         fact.append(f"integrity {done.get('result', '?')} on "
                     f"{DUMP.match(dump).group(1) if DUMP.match(dump) else '?'}{which} {days:.0f} d ago")
-        if done.get("result") != "ok":
+        if done.get("result") == "unreadable":
+            # The check could not open the dump: it is blind, which says nothing about the file (2026-12-15: root
+            # 0600 dumps read as "integrity fail" by a check running as the checks owner).
+            fails.append(f"the check cannot read the dump: {done.get('why', 'unreadable')} (blind, not an integrity "
+                         "failure)")
+        elif done.get("result") != "ok":
             fails.append("the last integrity run failed")
         elif current is not None and (current[0] != done.get("size") or current[1] != done.get("mtime")):
             fails.append("the dump changed since its integrity run")
         elif days > INTEGRITY_MAX_DAYS:
             warns.append(f"integrity older than {INTEGRITY_MAX_DAYS} d")
-        if done.get("globals") == "fail":
+        if done.get("globals") == "unreadable":
+            fails.append(f"the check cannot read the globals file: {done.get('globals_why', 'unreadable')} (blind, "
+                         "not an integrity failure)")
+        elif done.get("globals") == "fail":
             fails.append("the globals file failed its integrity check")
     since = rec.get("running_since")
     if since:
@@ -277,12 +285,35 @@ def integrity_run(directory: Path, found, unit: dict, now: float) -> str | None:
     rec = read_integrity() or {}
     rec.update({"running_since": now, "running_dump": name})          # last_completed stays as it was
     write_integrity(rec)
-    result, why = integrity_of(directory / name)
+    blind = unreadable(directory / name)
+    result, why = ("unreadable", blind) if blind else integrity_of(directory / name)
     gpath = directory / globals_name(name)
-    gresult = globals_integrity_of(gpath)[0] if gpath.is_file() else "absent"
-    write_integrity({"last_completed": {"result": result, "why": why, "dump": name, "size": size, "mtime": mtime,
-                                        "globals": gresult, "started": now, "at": dt.datetime.now().timestamp()},
-                     "running_since": None})
+    gwhy = None
+    if not gpath.is_file():
+        gresult = "absent"
+    else:
+        gwhy = unreadable(gpath)
+        gresult = "unreadable" if gwhy else globals_integrity_of(gpath)[0]
+    done = {"result": result, "why": why, "dump": name, "size": size, "mtime": mtime, "globals": gresult,
+            "started": now, "at": dt.datetime.now().timestamp()}
+    if gwhy:
+        done["globals_why"] = gwhy
+    write_integrity({"last_completed": done, "running_since": None})
+    return None
+
+
+def unreadable(path: Path) -> str | None:
+    """Why this check cannot open ``path`` for reading ("unreadable (permission)", ...), or None when it can. gzip
+    reports a file it cannot open as exit 1, the same as a corrupt one; this probe tells the two apart when the
+    file is already unreadable here. A change between this probe and gzip's own open (a removal, a mode change)
+    still reads as an integrity failure (xreview #396 r1)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.read(1)
+    except PermissionError:
+        return "unreadable (permission)"
+    except OSError as exc:
+        return f"unreadable ({type(exc).__name__})"
     return None
 
 
