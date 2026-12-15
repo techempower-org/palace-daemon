@@ -3100,6 +3100,67 @@ class RssStep(unittest.TestCase):
                 self.assertEqual(rss.run(rss.NAME, rss.body), 0)
         self.assertIn(" fail · ", (tmp / "palace-rss-step.line").read_text())
 
+    def test_huge_numbers_are_no_baseline_and_never_raise(self):
+        good = self.prev(1.0, 300, step=self.held(3.0, 600))
+        for bad in (dict(good, mono=10**400), dict(good, at=10**400), dict(good, rss_kb=10**400),
+                    dict(good, swap_kb=2**60), dict(good, step=dict(self.held(3.0, 600), at=1e300)),
+                    dict(good, step=dict(self.held(3.0, 600), kb=10**400)), dict(good, start=10**400)):
+            state, fact, _, keep = self.judge(bad, self.cur(5.0))
+            self.assertIn("unusable", fact)
+            self.assertNotIn("step", keep)
+        self.assertEqual(rss._clock(1e300), "?")
+
+    def _run_body(self, tmp, cur, mono):
+        with mock.patch.object(rss, "collect", return_value=(cur, "")), \
+             mock.patch.object(rss, "boot_id", return_value="B"), \
+             mock.patch.object(rss, "uptime_clock", return_value=mono), \
+             mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rss.body()
+        line_file = tmp / "palace-rss-step.line"
+        return (line_file.read_text() if line_file.exists() else ""), err.getvalue()
+
+    def test_an_overlapping_run_waits_for_the_lock_and_writes_nothing(self):
+        tmp = self._proc()
+        held = os.open(tmp / ".palace-rss-step.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, held)
+        rss.fcntl.flock(held, rss.fcntl.LOCK_EX)
+        orig = rss._lock
+        with mock.patch.object(rss, "_lock", lambda p, wait_s=None: orig(p, 0.3)):
+            text, err = self._run_body(tmp, self.cur(1.0), 1_000.0)
+        self.assertEqual(text, "", "a run that could not take the lock writes no line")
+        self.assertFalse((tmp / ".palace-rss-step.sample").exists())
+        self.assertIn("another run holds the lock", err)
+        rss.fcntl.flock(held, rss.fcntl.LOCK_UN)
+        text, _ = self._run_body(tmp, self.cur(1.0), 1_000.0)
+        self.assertIn(" ok · ", text)
+
+    def test_a_failed_replace_keeps_the_old_baseline_says_so_and_the_next_run_recovers(self):
+        tmp = self._proc()
+        text, _ = self._run_body(tmp, self.cur(1.0), 1_000.0)  # sample 1: 1 GiB
+        self.assertIn(" ok · ", text)
+        sample = tmp / ".palace-rss-step.sample"
+        before = sample.read_text()
+        real = os.replace
+
+        def refuse_sample(src, dst):
+            if str(dst).endswith(".sample"):
+                raise PermissionError(13, "refused")
+            return real(src, dst)
+
+        with mock.patch.object(rss.os, "replace", side_effect=refuse_sample):
+            text, _ = self._run_body(tmp, self.cur(4.5), 1_300.0)  # a 3.5 GiB step that cannot be kept
+        self.assertIn(" fail · ", text)
+        self.assertIn("not saved (PermissionError)", text)
+        self.assertIn("compares with the previous sample", text)
+        self.assertIn("the step seen now is not kept", text)
+        self.assertEqual(sample.read_text(), before, "the old baseline is intact")
+        self.assertEqual(sorted(p.name for p in tmp.iterdir() if p.name.endswith(".tmp")), [], "no temp left")
+        text, _ = self._run_body(tmp, self.cur(1.1), 1_500.0)  # recovered: compares with sample 1 (500 s old)
+        self.assertIn(" ok · ", text)
+        self.assertIn("+0.10 GiB in 8 min", text)
+
     def test_bad_thresholds_fall_back_to_the_defaults(self):
         for bad in ("x", "0", "-3", "inf", "-inf", "nan"):
             with mock.patch.dict(os.environ, {"PALACE_RSS_STEP_GIB": bad}):

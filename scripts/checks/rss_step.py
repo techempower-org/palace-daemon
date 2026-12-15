@@ -22,13 +22,16 @@ held one early; a sample from another boot is no baseline. Wall time is kept onl
   process at most ``WINDOW_S`` old; or the daemon could not be read (MainPID 0, /proc unreadable, VmRSS or
   VmSwap missing, or it changed under the read twice).
 - **warn**: RSS + swap at or above ``PALACE_RSS_WARN_GIB`` (default 4; MemoryHigh is 5G); a step seen by
-  the same process in the last ``HOLD_S``; or the sample could not be saved (the next run has no baseline).
+  the same process in the last ``HOLD_S``; or the sample could not be saved (the next run compares with the previous sample; a step seen
+  on this run is not kept, so its warning may end early, and the line says so). Runs are serialized by
+  a flock on ``.palace-rss-step.lock``, from reading the previous sample to writing the line.
 - **ok**: none of these. The line says when the daemon restarted since the last sample, and when the
   previous sample was unusable (missing fields, another boot, corrupt), which only means no baseline.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -135,12 +138,21 @@ def collect(pid_of=None, proc: Path = PROC, tries: int = 2) -> tuple[dict | None
     return None, why
 
 
+MAX_COUNT = 2**53         # pids, ticks and kB: anything larger is not a reading (and would overflow a float)
+MAX_TIME = 1e11           # seconds, boot clock or epoch: about 3,000 years
+
+
 def _is_count(v) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_COUNT
 
 
 def _is_time(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+    """A non-negative time in range. Compared before any float conversion, so a 10**400 int cannot overflow."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    if isinstance(v, float) and not math.isfinite(v):
+        return False
+    return 0 <= v <= MAX_TIME
 
 
 def valid_sample(s) -> bool:
@@ -168,7 +180,11 @@ def _gib(kb: int) -> str:
 
 
 def _clock(epoch: float) -> str:
-    return time.strftime("%H:%M", time.localtime(epoch))
+    """HH:MM for the line; '?' for a time the platform cannot convert (never raises)."""
+    try:
+        return time.strftime("%H:%M", time.localtime(epoch))
+    except (OverflowError, OSError, ValueError):
+        return "?"
 
 
 def judge(prev, cur: dict | None, boot: str, mono: float, now: float,
@@ -254,18 +270,52 @@ def save(sample: dict | None) -> str:
                 pass
 
 
+LOCK_WAIT_S = 40.0        # under the unit's TimeoutStartSec (1 min); systemd never overlaps the timer's runs
+
+
+def _lock(path: Path, wait_s: float = LOCK_WAIT_S):
+    """An exclusive flock on ``path`` (created 0600, never through a symlink), or None after wait_s."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.2)
+
+
 def body() -> None:
-    cur, why = collect()
-    state, fact, nxt, keep = judge(
-        load_prev(), cur, boot_id(), uptime_clock(), time.time(),
-        gib_env("PALACE_RSS_STEP_GIB", 2.0), gib_env("PALACE_RSS_WARN_GIB", 4.0), why,
-    )
-    err = save(keep)
-    if err:
-        fact += f"; the sample was not saved ({err}): the next run has no baseline"
-        if state == "ok":
-            state, nxt = "warn", f"{OWNER}: fix {sample_file().parent} (the sample could not be written)"
-    emit(NAME, line(NAME, state, fact, nxt))
+    # One run at a time, from the read of the previous sample to the line: two overlapping runs (a hand
+    # run beside the timer's) could otherwise both read sample N and the later save drop the other's step.
+    checks_dir().mkdir(parents=True, exist_ok=True)
+    fd = _lock(checks_dir() / f".{NAME}.lock")
+    if fd is None:
+        print(f"{NAME}: another run holds the lock; this one wrote nothing", file=sys.stderr)
+        return
+    try:
+        mono = uptime_clock()
+        cur, why = collect()
+        state, fact, nxt, keep = judge(
+            load_prev(), cur, boot_id(), mono, time.time(),
+            gib_env("PALACE_RSS_STEP_GIB", 2.0), gib_env("PALACE_RSS_WARN_GIB", 4.0), why,
+        )
+        err = save(keep)
+        if err:
+            # A failed save leaves the PREVIOUS sample (if any) as the next run's baseline, not none.
+            fact += f"; the sample was not saved ({err}): the next run compares with the previous sample"
+            new_step = keep and isinstance(keep.get("step"), dict) and keep["step"].get("mono") == mono
+            if new_step:
+                fact += "; the step seen now is not kept, so its 6 h warning may end early"
+            if state == "ok":
+                state = "warn"
+            nxt = f"{OWNER}: fix {sample_file().parent} (the sample could not be written)"
+        emit(NAME, line(NAME, state, fact, nxt))
+    finally:
+        os.close(fd)
 
 
 if __name__ == "__main__":
