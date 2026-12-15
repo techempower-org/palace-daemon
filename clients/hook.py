@@ -578,6 +578,28 @@ def _append_journal_lines(path: Path, objs: list) -> None:
             pass
 
 
+def _write_own_journal_file(day: str, obj: dict) -> None:
+    """One entry in a new journal file ``<day>-<pid>-<ns>.jsonl``, created under a temp name and renamed into place,
+    so a drain lists it whole or not at all."""
+    name = f"{day}-{os.getpid()}-{time.monotonic_ns()}.jsonl"
+    fd, tmp = tempfile.mkstemp(prefix=".journal-", suffix=".tmp", dir=str(PENDING_DIR))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, PENDING_DIR / name)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _journal_failed_ingest(transcript_path: str, wing: str, session_id: str) -> None:
     """Append a failed transcript ingest to today's replay journal.
 
@@ -599,10 +621,14 @@ def _journal_failed_ingest(transcript_path: str, wing: str, session_id: str) -> 
         }
         day = datetime.now().strftime("%Y-%m-%d")
         with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True, wait_s=JOURNAL_LOCK_WAIT_S) as lk:
-            if not lk.ok:
-                # A save is never held hostage by a stuck drain: append anyway and say so (xreview #395 r2.6).
-                _log("Journal lock not taken in time; appending without it")
-            _append_journal_lines(PENDING_DIR / f"{day}.jsonl", [line_obj])
+            if lk.ok:
+                _append_journal_lines(PENDING_DIR / f"{day}.jsonl", [line_obj])
+            else:
+                # A save is never held hostage by a stuck drain (xreview #395 r2.6), and an append without the lock
+                # could land in a file a drain is renaming aside (r3.1). So the entry goes whole into a new file of
+                # its own: written under a temp name no drain lists, then renamed into place in one step.
+                _write_own_journal_file(day, line_obj)
+                _log("Journal lock not taken in time; wrote the entry to a file of its own")
         _log(f"Journaled failed ingest for replay: {Path(str(transcript_path)).name} wing={wing}")
     except OSError as e:
         _log(f"Journal write failed (non-fatal): {e}")
@@ -612,7 +638,7 @@ def _take_journal_file(path: Path):
     """Under the journal lock, read a day file and rename it aside, so appends during the replay go to a fresh file
     and nothing is rewritten over them. Returns (entries, aside path) or None."""
     aside = path.with_name(path.name + DRAINING_SUFFIX)
-    with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True) as lk:
+    with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True, wait_s=JOURNAL_LOCK_WAIT_S) as lk:
         if not lk.ok or not path.is_file():
             return None
         if aside.exists():
@@ -646,7 +672,7 @@ def _give_back(path: Path, aside: Path, remaining: list) -> bool:
     replay but before the give-back, replays an entry again. That is safe because a replay is a mine of the
     transcript file as it is now, and the miner is idempotent (deterministic drawer ids; only new or changed chunks
     are written)."""
-    with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True) as lk:
+    with _Flock(PENDING_DIR / JOURNAL_LOCK_NAME, blocking=True, wait_s=JOURNAL_LOCK_WAIT_S) as lk:
         if not lk.ok:
             return False
         try:
@@ -783,6 +809,34 @@ def _drain_pending_journal(daemon_url: str, max_entries: int = 50) -> None:
             _drain_locked(daemon_url, max_entries, time.monotonic() + SESSION_START_DRAIN_BUDGET_S)
     except Exception as e:  # never crash session start
         _log(f"Journal drain raised (ignored): {e}")
+
+
+def _spawn_journal_drain() -> bool:
+    """Session start's drain (xreview #395 r3.2): never inline. When journal files exist, start
+    ``hook.py --hook drain-journal`` as its own process in a new session with no stdio, and return at once; it runs
+    the save children's drain (host lock, 15-min cooldown, cap, budget) with no harness waiting on it."""
+    try:
+        if not PENDING_DIR.is_dir() or not (
+            any(PENDING_DIR.glob("*.jsonl")) or any(PENDING_DIR.glob("*.jsonl" + DRAINING_SUFFIX))
+        ):
+            return False
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--hook", "drain-journal", "--harness", "palace"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True,
+        )
+        return True
+    except Exception as e:  # never crash session start
+        _log(f"Journal drain not started (ignored): {e}")
+        return False
+
+
+def _run_drain_process(data: dict, harness: str) -> None:
+    """``--hook drain-journal``: a process session start started with no stdio and its own session, so the drain
+    holds nothing open."""
+    global _DETACHED
+    _DETACHED = True
+    _maybe_drain_journal(_daemon_url(_load_hook_settings()))
 
 
 def _maybe_drain_journal(daemon_url: str, now: float | None = None) -> bool:
@@ -2155,7 +2209,7 @@ def hook_session_start(data: dict, harness: str):
     # /health so an asleep host doesn't slow session start; never blocks or
     # crashes startup on drain errors.
     try:
-        _drain_pending_journal(daemon_url)
+        _spawn_journal_drain()
     except Exception as e:
         _log(f"Journal drain skipped (non-fatal): {e}")
 
@@ -2567,6 +2621,7 @@ def run_hook(hook_name: str, harness: str):
         "stop": hook_stop,
         "precompact": hook_precompact,
         "postcompact": hook_postcompact,
+        "drain-journal": _run_drain_process,
     }
 
     handler = hooks.get(hook_name)
@@ -2580,7 +2635,7 @@ def run_hook(hook_name: str, harness: str):
 def main():
     parser = argparse.ArgumentParser(description="palace-daemon hook runner")
     parser.add_argument("--hook", required=True,
-                        choices=["session-start", "stop", "precompact", "postcompact"])
+                        choices=["session-start", "stop", "precompact", "postcompact", "drain-journal"])
     parser.add_argument("--harness", required=True)
     args = parser.parse_args()
     run_hook(args.hook, args.harness)

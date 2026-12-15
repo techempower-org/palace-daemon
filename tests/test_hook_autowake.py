@@ -438,10 +438,12 @@ class TestDrainJournal(_StateDirMixin, unittest.TestCase):
         self.assertTrue(path.exists(), "journal must survive an unreachable daemon")
 
     def test_session_start_invokes_drain(self):
-        # End-to-end: hook_session_start should call the drain. We stub the
-        # greeting calls so the test stays offline-deterministic.
+        # End-to-end: hook_session_start should start the drain. We stub the
+        # greeting calls so the test stays offline-deterministic. Since
+        # xreview #395 r3.2 it starts a detached drain process instead of
+        # draining inline (tests/test_hook_journal_drain.py pins the spawn).
         data = {"session_id": "sess", "transcript_path": ""}
-        with patch.object(hook, "_drain_pending_journal") as drain, \
+        with patch.object(hook, "_spawn_journal_drain") as drain, \
              patch.object(hook, "_post_mcp", return_value=(False, {"error": "stub"})), \
              patch("sys.stdout", new=io.StringIO()):
             hook.hook_session_start(data, "claude-code")

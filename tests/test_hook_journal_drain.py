@@ -283,7 +283,7 @@ class DrainBody(_StateDir):
                 t0 = time.monotonic()
                 hook._journal_failed_ingest("/tmp/x.jsonl", "w", "s")
                 self.assertLess(time.monotonic() - t0, 2.0)
-            self.assertTrue(any("without it" in str(c) for c in log.call_args_list))
+            self.assertTrue(any("of its own" in str(c) for c in log.call_args_list))
             self.assertEqual(sum(len(self.entries(p)) for p in hook.PENDING_DIR.glob("*.jsonl")), 1)
         finally:
             os.close(fd)
@@ -304,7 +304,7 @@ class DrainBody(_StateDir):
         with patch.object(hook, "_Flock", Probe), patch.object(hook, "_log") as log:
             hook._journal_failed_ingest("/tmp/x.jsonl", "w", "s")
         self.assertEqual(seen, [(hook.JOURNAL_LOCK_NAME, True)])
-        self.assertFalse(any("without it" in str(c) for c in log.call_args_list))  # it took the lock
+        self.assertFalse(any("of its own" in str(c) for c in log.call_args_list))  # it took the lock
 
 
 class CallSites(unittest.TestCase):
@@ -334,3 +334,86 @@ class CallSites(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoundThree(_StateDir):
+    """xreview #395 r3: no unlocked append into a file a drain may rename; session start never drains inline; the
+    drain's own lock waits are bounded."""
+
+    def hold_journal_lock(self):
+        hook.PENDING_DIR.mkdir(parents=True, exist_ok=True)
+        fd = os.open(hook.PENDING_DIR / hook.JOURNAL_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    def test_a_writer_without_the_lock_writes_a_whole_file_of_its_own(self):
+        day_file = self.journal(self.gone(1))  # an existing day file a drain could be renaming
+        before = day_file.read_text()
+        fd = self.hold_journal_lock()
+        try:
+            with patch.object(hook, "JOURNAL_LOCK_WAIT_S", 0.1), patch.object(hook, "_log"):
+                hook._journal_failed_ingest("/tmp/late.jsonl", "w", "s")
+        finally:
+            os.close(fd)
+        self.assertEqual(day_file.read_text(), before)  # the day file was not touched
+        own = [p for p in hook.PENDING_DIR.glob("*.jsonl") if p != day_file]
+        self.assertEqual(len(own), 1)
+        self.assertRegex(own[0].name, r"^\d{4}-\d\d-\d\d-\d+-\d+\.jsonl$")
+        self.assertEqual([e["transcript_path"] for e in self.entries(own[0])], ["/tmp/late.jsonl"])
+        self.assertEqual([p.name for p in hook.PENDING_DIR.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_a_drain_replays_a_file_of_its_own_too(self):
+        t = self.transcript("own")
+        hook.PENDING_DIR.mkdir(parents=True)
+        hook._write_own_journal_file("2026-12-14", {"transcript_path": t, "wing": "w", "session_id": "s",
+                                                    "ts": "2026-12-14T01:00:00"})
+        with patch.object(hook, "_daemon_healthy", return_value=True), \
+                patch.object(hook, "_ingest_transcript_via_daemon", return_value=True) as ing:
+            hook._drain_locked("http://d", 10, None)
+        ing.assert_called_once()
+        self.assertEqual(list(hook.PENDING_DIR.glob("*.jsonl")), [])
+
+    def test_take_and_give_back_wait_a_bounded_time(self):
+        day_file = self.journal(self.gone(1))
+        aside = day_file.with_name(day_file.name + hook.DRAINING_SUFFIX)
+        fd = self.hold_journal_lock()
+        try:
+            with patch.object(hook, "JOURNAL_LOCK_WAIT_S", 0.1):
+                t0 = time.monotonic()
+                self.assertIsNone(hook._take_journal_file(day_file))
+                self.assertFalse(hook._give_back(day_file, aside, [{"transcript_path": "/x"}]))
+                self.assertLess(time.monotonic() - t0, 2.0)
+        finally:
+            os.close(fd)
+        self.assertTrue(day_file.exists())  # nothing was taken
+
+    def test_session_start_starts_a_detached_drain_process(self):
+        self.journal(self.gone(1))
+        with patch.object(hook.subprocess, "Popen") as popen:
+            self.assertTrue(hook._spawn_journal_drain())
+        args, kw = popen.call_args
+        self.assertEqual(args[0][1:], [os.path.abspath(hook.__file__), "--hook", "drain-journal", "--harness", "palace"])
+        self.assertTrue(kw["start_new_session"])
+        for k in ("stdin", "stdout", "stderr"):
+            self.assertIs(kw[k], hook.subprocess.DEVNULL)
+
+    def test_session_start_starts_nothing_with_no_journal(self):
+        with patch.object(hook.subprocess, "Popen") as popen:
+            self.assertFalse(hook._spawn_journal_drain())
+        popen.assert_not_called()
+
+    def test_session_start_never_drains_inline(self):
+        src = Path(hook.__file__).read_text(encoding="utf-8")
+        body = src[src.index("def hook_session_start"):]
+        body = body[: body.index("\ndef ", 1)]
+        self.assertIn("_spawn_journal_drain()", body)
+        self.assertNotIn("_drain_pending_journal(", body)
+        self.assertNotIn("_drain_locked(", body)
+
+    def test_the_drain_process_runs_the_rate_limited_drain_detached(self):
+        hook._DETACHED = False
+        with patch.object(hook, "_maybe_drain_journal") as m, \
+                patch.object(hook, "_load_hook_settings", return_value={"daemon_url": "http://d:1"}):
+            hook._run_drain_process({}, "palace")
+        m.assert_called_once_with("http://d:1")
+        self.assertTrue(hook._DETACHED)

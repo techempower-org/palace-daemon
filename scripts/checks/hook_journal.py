@@ -43,8 +43,12 @@ from pathlib import Path
 d = Path.home() / ".mempalace" / "hook_state" / "pending"
 files = entries = size = 0
 oldest = 0
-if d.is_dir():
-    for p in sorted(d.glob("*.jsonl")) + sorted(d.glob("*.jsonl.draining")):
+if d.exists():
+    try:
+        names = os.listdir(d)  # raises on a directory it cannot list; glob would quietly find nothing
+    except OSError:
+        sys.exit(3)
+    for p in sorted(d / n for n in names if n.endswith(".jsonl") or n.endswith(".jsonl.draining")):
         try:
             if not p.is_file() or p.is_symlink():
                 continue

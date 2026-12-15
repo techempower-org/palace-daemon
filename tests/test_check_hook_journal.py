@@ -149,3 +149,16 @@ def test_an_unreadable_journal_file_is_an_unreadable_host_not_an_empty_one(tmp_p
         assert hj.assess({"local": hj.read_local(tmp_path)}, NOW) == ("warn", "could not read the journal on local · no host read")
     finally:
         p.chmod(0o600)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a 0000 directory")
+def test_a_journal_directory_that_cannot_be_listed_is_an_unreadable_host(tmp_path):
+    # xreview #395 r3.3: glob finds nothing in a directory it cannot list, which read as an empty journal
+    d = tmp_path / ".mempalace" / "hook_state" / "pending"
+    d.mkdir(parents=True)
+    (d / "2026-12-14.jsonl").write_text('{"transcript_path": "/x"}\n')
+    d.chmod(0)
+    try:
+        assert hj.read_local(tmp_path) is None
+    finally:
+        d.chmod(0o700)
