@@ -104,10 +104,12 @@ class FastExecutorIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("run_in_executor", inspect.getsource(main.repair_status))
 
     async def test_the_fast_routes_do_not_use_the_default_executor(self):
-        """status_fast / search_fast / health must name the fast pool."""
+        """status_fast / search_fast / health must name the fast pool. search_fast's query
+        runs in bm25_fast (#284: shared with the /search/hybrid budget fallback)."""
         import inspect
 
-        for fn in (main.health, main.status_fast, main.search_fast):
+        self.assertIn("await bm25_fast(", inspect.getsource(main.search_fast))
+        for fn in (main.health, main.status_fast, main.bm25_fast):
             src = inspect.getsource(fn)
             self.assertNotIn(
                 "run_in_executor(None", src,

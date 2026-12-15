@@ -123,5 +123,35 @@ class SearchFastMetadataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit["tags"], ["a"])
 
 
+class Bm25FastRoomTests(unittest.IsolatedAsyncioTestCase):
+    """#284: the /search/hybrid budget fallback scopes by room in SQL, before the LIMIT."""
+
+    async def _sql(self, **kw):
+        cur = _FakeCursor([])
+        with patch.dict(os.environ, {"MEMPALACE_POSTGRES_DSN": "postgresql:///fake"}), \
+             patch("psycopg2.connect", return_value=_FakeConn(cur)):
+            await main.bm25_fast("pjsip", 3, None, **kw)
+        return cur.last_sql, cur.last_params
+
+    async def test_a_room_is_a_predicate_before_the_limit(self):
+        sql, params = await self._sql(room="problems")
+        self.assertLess(sql.index("AND room = %s"), sql.index("LIMIT"))
+        self.assertEqual(params[-2:], ["problems", 3])
+
+    async def test_no_room_adds_no_predicate(self):
+        sql, _ = await self._sql()
+        self.assertNotIn("room = %s", sql)
+
+    async def test_the_route_never_takes_a_room(self):
+        import inspect
+        self.assertNotIn("room", inspect.signature(main.search_fast).parameters)
+        cur = _FakeCursor([])
+        with patch.object(main, "_check_auth"), \
+             patch.dict(os.environ, {"MEMPALACE_POSTGRES_DSN": "postgresql:///fake"}), \
+             patch("psycopg2.connect", return_value=_FakeConn(cur)):
+            await main.search_fast(q="pjsip", limit=3, wing=None, x_api_key=None)
+        self.assertNotIn("room = %s", cur.last_sql)
+
+
 if __name__ == "__main__":
     unittest.main()

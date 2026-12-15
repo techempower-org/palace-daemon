@@ -358,13 +358,16 @@ async def search_hybrid(
         result = await call
     else:
         # Shielded: past the budget only THIS route stops waiting. A _call
-        # task whose worker is submitted runs on, holding the read semaphore and its in-flight
-        # slot until the worker thread finishes, so callers without a budget
-        # keep queueing behind it exactly as before. Cancelling _call instead
-        # would free the semaphore while the thread ran on, and a wave of
-        # budgeted hook calls could then run PALACE_MCP_TOOL_MAX_INFLIGHT
-        # hybrid threads at once instead of PALACE_MAX_READ_CONCURRENCY,
-        # adding CPU contention in exactly the mine drain this is for.
+        # task whose worker is submitted runs on to its own end, so the budget
+        # changes nothing for other callers: the call keeps the read semaphore
+        # until the worker returns or the daemon's own tool timeout
+        # (PALACE_MCP_TOOL_TIMEOUT_SECONDS, -32001) ends the await, and its
+        # in-flight slot until the worker thread ends, exactly as for a call
+        # with no budget. Cancelling _call at the budget instead would free the
+        # semaphore while the thread ran on, and a wave of budgeted hook calls
+        # could then run PALACE_MCP_TOOL_MAX_INFLIGHT hybrid threads at once
+        # instead of PALACE_MAX_READ_CONCURRENCY, adding CPU contention in
+        # exactly the mine drain this is for.
         task = asyncio.ensure_future(call)
         task.add_done_callback(_retrieve_abandoned)
         try:
@@ -372,13 +375,12 @@ async def search_hybrid(
         except asyncio.TimeoutError:
             result = None
             degraded_reason = f"hybrid exceeded budget_ms={body.budget_ms}"
-            if "submitted" not in box:
-                # Still queued for a read slot: it holds nothing and no thread
-                # runs, so cancelling only spares the daemon a full hybrid
-                # search nobody will read. _call stamps ``submitted`` with no
-                # await between the semaphore and the executor, so a task
-                # without it cannot be holding a slot.
-                task.cancel()
+            _cancel_if_queued(task, box)
+        except asyncio.CancelledError:
+            # The route itself was cancelled (the client went away): the same
+            # rule, then the cancellation goes on up.
+            _cancel_if_queued(task, box)
+            raise
         else:
             err = result.get("error") if isinstance(result, dict) else None
             if isinstance(err, dict) and err.get("code") in _HYBRID_DEGRADE_CODES:
@@ -388,7 +390,7 @@ async def search_hybrid(
     split = _stage_split(box, t_hybrid)
 
     if degraded_reason is not None:
-        return await _hybrid_degraded_to_fast(body, degraded_reason, hybrid_ms, split, t0, x_api_key)
+        return await _hybrid_degraded_to_fast(body, degraded_reason, hybrid_ms, split, t0)
 
     t1 = time.monotonic()
     response = main._rerank.rerank_response(body.query, main._unwrap(result), enabled=body.rerank)
@@ -418,9 +420,25 @@ def _stage_split(box: dict, t_end: float) -> dict:
     if entered is None:
         return {}
     started = box.get("started")
-    if started is None:
+    if started is None or started > t_end:
+        # Not started by the cutoff. The worker thread can stamp ``started``
+        # between the route reading the clock and this read: that start is
+        # after the measured interval, so it counts as queued, never as a
+        # negative compute.
         return {"queue": _ms(t_end - entered), "compute": 0.0}
     return {"queue": _ms(started - entered), "compute": _ms(t_end - started)}
+
+
+def _cancel_if_queued(task: asyncio.Future, box: dict) -> None:
+    """Cancel a _call nobody will read if it is still queued for a read slot.
+
+    Queued, it holds nothing and no thread runs, so cancelling only spares the
+    daemon a full hybrid search with no reader. _call stamps ``submitted``
+    only after the executor took the worker, with no await since the
+    semaphore was acquired, so a task without the stamp holds no slot. One
+    with it is left to run on (see the shield in search_hybrid)."""
+    if "submitted" not in box:
+        task.cancel()
 
 
 def _retrieve_abandoned(task: asyncio.Future) -> None:
@@ -436,22 +454,22 @@ def _retrieve_abandoned(task: asyncio.Future) -> None:
 _HYBRID_DEGRADE_CODES = (-32003, -32001)
 
 
-async def _hybrid_degraded_to_fast(body, reason: str, hybrid_ms: float, split: dict, t0: float, x_api_key):
+async def _hybrid_degraded_to_fast(body, reason: str, hybrid_ms: float, split: dict, t0: float):
     """Answer a budgeted /search/hybrid from BM25 /search/fast (#284).
 
-    The fallback has no vector leg, no graph leg and no rerank; /search/fast
-    has no room filter, so a room-scoped request over-fetches and filters
-    here. The response says all of that: ``degraded`` names the route that
+    The fallback has no vector leg, no graph leg and no rerank. It runs the
+    /search/fast BM25 query with the room in SQL (main.bm25_fast), so a
+    room-scoped request finds its room's hits however many outrank them
+    elsewhere. The response says all of that: ``degraded`` names the route that
     answered and ``warnings`` carries the reason, so a caller never mistakes
     a keyword answer for a hybrid one.
     """
     import main
-    fetch = min(100, body.limit * 3) if body.room else body.limit
     t1 = time.monotonic()
     try:
-        hits = await main.search_fast(
-            q=body.query, limit=fetch, wing=body.wing,
-            all_classes=body.all_classes, x_api_key=x_api_key,
+        hits = await main.bm25_fast(
+            q=body.query, limit=body.limit, wing=body.wing,
+            all_classes=body.all_classes, room=body.room,
         )
     except HTTPException as e:
         _log.warning("/search/hybrid degraded (%s) and the BM25 fallback failed: %s", reason, e.detail)
@@ -461,15 +479,11 @@ async def _hybrid_degraded_to_fast(body, reason: str, hybrid_ms: float, split: d
         )
     fast_ms = round((time.monotonic() - t1) * 1000, 1)
     results = []
-    for hit in hits or []:
-        if body.room and hit.get("room") != body.room:
-            continue
+    for hit in (hits or [])[: body.limit]:
         hit = dict(hit)
         hit.setdefault("text", hit.get("snippet") or "")
         hit["matched_via"] = "bm25_postgres"
         results.append(hit)
-        if len(results) >= body.limit:
-            break
     total_ms = round((time.monotonic() - t0) * 1000, 1)
     _log.warning(
         "/search/hybrid degraded to bm25-fast: %s (hybrid=%.0fms queue=%s compute=%s fast=%.0fms total=%.0fms)",

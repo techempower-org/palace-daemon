@@ -2438,7 +2438,6 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
         else:
             _tool_inflight += 1
             executor, release = _TOOL_EXECUTOR, _release_tool_slot
-        box["submitted"] = _time.monotonic()
         try:
             cfut = executor.submit(_run_tracked, _mp.handle_request, request_dict, box)
         except BaseException:
@@ -2446,6 +2445,10 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
             # slot just taken: give it back before re-raising.
             release()
             raise
+        # #284: stamped only once a worker is really submitted, and with no
+        # await since the semaphore was acquired: a budgeted caller that sees
+        # no stamp knows this call holds no slot and runs no thread.
+        box["submitted"] = _time.monotonic()
         # One release per call, from whichever path gets there first; both run
         # on the loop thread, so the flag needs no lock (row 7bfcebcf).
         released = [False]
@@ -3852,6 +3855,15 @@ async def search_fast(
     count (use /search or /search/keyword for the count)."""
     _check_auth(x_api_key)
     # wing already canonicalized by dependency (palace-daemon#179).
+    return await bm25_fast(q, limit, wing, all_classes)
+
+
+async def bm25_fast(
+    q: str, limit: int, wing: str | None, all_classes: bool = False, room: str | None = None,
+) -> list:
+    """The BM25 query behind /search/fast; ``room`` is for internal callers
+    (the /search/hybrid budget fallback, #284), so a room-scoped request is
+    filtered in SQL, before the limit. Raises HTTPException (503, 500)."""
     dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(
         _mp._config, "postgres_dsn", None
     )
@@ -3881,6 +3893,9 @@ async def search_fast(
                 if wing:
                     sql += " AND wing = %s"
                     params.append(wing)
+                if room:
+                    sql += " AND room = %s"
+                    params.append(room)
                 if not all_classes:
                     # judged classes: rows flagged chatter/stale stay out; NULL (unflagged) passes.
                     sql += " AND COALESCE(metadata->>'judged_class', '') NOT IN ('chatter', 'stale')"

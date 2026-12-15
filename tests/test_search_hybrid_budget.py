@@ -60,7 +60,7 @@ class TestSearchHybridBudget(unittest.IsolatedAsyncioTestCase):
     async def _run(self, body, call, fast=None):
         fast_mock = AsyncMock(return_value=list(_FAST_HITS) if fast is None else fast)
         with patch.object(main, "_call", side_effect=call), \
-                patch.object(main, "search_fast", fast_mock):
+                patch.object(main, "bm25_fast", fast_mock):
             out = await main.search_hybrid(SearchHybridBody(**body), x_api_key="k")
         return out, fast_mock
 
@@ -127,14 +127,81 @@ class TestSearchHybridBudget(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["error"]["code"], -32003)
         fast.assert_not_awaited()
 
-    async def test_room_filter_applied_to_fallback(self):
+    async def test_room_filter_goes_to_the_bm25_query(self):
+        """The room is a SQL predicate, not a filter over a global top N: with
+        limit=1, hits in other rooms that outrank the room's own can't hide it."""
         async def call(_env, **_kw):
             await asyncio.sleep(5)
             return _HYBRID_OK
+        problems = [h for h in _FAST_HITS if h["room"] == "problems"]
         out, fast = await self._run(
-            {"query": "pjsip", "room": "problems", "limit": 5, "budget_ms": 50}, call)
-        self.assertEqual([h["id"] for h in out["results"]], ["f1", "f3"])
-        self.assertEqual(fast.await_args.kwargs["limit"], 15)
+            {"query": "pjsip", "room": "problems", "limit": 1, "budget_ms": 50}, call, fast=problems)
+        self.assertEqual(fast.await_args.kwargs["room"], "problems")
+        self.assertEqual(fast.await_args.kwargs["limit"], 1)
+        self.assertEqual([h["id"] for h in out["results"]], ["f1"])
+
+    async def test_the_fallback_never_returns_more_than_the_limit(self):
+        async def call(_env, **_kw):
+            await asyncio.sleep(5)
+            return _HYBRID_OK
+        out, _ = await self._run({"query": "pjsip", "limit": 2, "budget_ms": 50}, call)
+        self.assertEqual([h["id"] for h in out["results"]], ["f1", "f2"])
+
+    def test_a_start_stamped_after_the_cutoff_counts_as_queued(self):
+        """The worker thread can stamp ``started`` after the route read its
+        clock: never a negative compute."""
+        import search_routes
+        split = search_routes._stage_split({"entered": 10.0, "started": 10.6}, 10.5)
+        self.assertEqual(split, {"queue": 500.0, "compute": 0.0})
+
+    async def test_a_cancelled_route_cancels_its_queued_call(self):
+        """The client goes away while the hybrid call still waits for a read
+        slot: the call is cancelled too, not left to run for nobody."""
+        seen = {}
+
+        async def call(_env, box=None, **_kw):
+            box["entered"] = time.monotonic()
+            try:
+                await asyncio.sleep(5)  # queued for the semaphore: no "submitted"
+            except asyncio.CancelledError:
+                seen["cancelled"] = True
+                raise
+            return _HYBRID_OK
+
+        with patch.object(main, "_call", side_effect=call), \
+                patch.object(main, "bm25_fast", AsyncMock(return_value=[])):
+            route = asyncio.ensure_future(main.search_hybrid(
+                SearchHybridBody(query="pjsip", budget_ms=2000), x_api_key="k"))
+            await asyncio.sleep(0.05)
+            route.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await route
+            await asyncio.sleep(0.05)
+        self.assertEqual(seen, {"cancelled": True})
+
+    async def test_a_cancelled_route_leaves_a_submitted_call_running(self):
+        seen = {}
+
+        async def call(_env, box=None, **_kw):
+            box["entered"] = box["submitted"] = time.monotonic()
+            try:
+                await asyncio.sleep(0.2)
+            except asyncio.CancelledError:
+                seen["cancelled"] = True
+                raise
+            seen["finished"] = True
+            return _HYBRID_OK
+
+        with patch.object(main, "_call", side_effect=call), \
+                patch.object(main, "bm25_fast", AsyncMock(return_value=[])):
+            route = asyncio.ensure_future(main.search_hybrid(
+                SearchHybridBody(query="pjsip", budget_ms=2000), x_api_key="k"))
+            await asyncio.sleep(0.05)
+            route.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await route
+            await asyncio.sleep(0.3)
+        self.assertEqual(seen, {"finished": True})
 
     async def test_fallback_failure_is_504(self):
         async def call(_env, **_kw):
@@ -142,7 +209,7 @@ class TestSearchHybridBudget(unittest.IsolatedAsyncioTestCase):
             return _HYBRID_OK
         fast_mock = AsyncMock(side_effect=HTTPException(status_code=500, detail="db down"))
         with patch.object(main, "_call", side_effect=call), \
-                patch.object(main, "search_fast", fast_mock):
+                patch.object(main, "bm25_fast", fast_mock):
             with self.assertRaises(HTTPException) as ctx:
                 await main.search_hybrid(
                     SearchHybridBody(query="pjsip", budget_ms=50), x_api_key="k")
@@ -254,7 +321,7 @@ class TestBudgetedCallsRespectReadConcurrency(unittest.IsolatedAsyncioTestCase):
 
         fast_mock = AsyncMock(return_value=list(_FAST_HITS))
         with patch.object(main._mp, "handle_request", handle_request), \
-                patch.object(main, "search_fast", fast_mock):
+                patch.object(main, "bm25_fast", fast_mock):
             budgeted = [
                 main.search_hybrid(SearchHybridBody(query="pjsip", budget_ms=50), x_api_key="k")
                 for _ in range(3)
@@ -283,7 +350,7 @@ class TestBudgetedCallsRespectReadConcurrency(unittest.IsolatedAsyncioTestCase):
 
         fast_mock = AsyncMock(return_value=list(_FAST_HITS))
         with patch.object(main._mp, "handle_request", handle_request), \
-                patch.object(main, "search_fast", fast_mock):
+                patch.object(main, "bm25_fast", fast_mock):
             await main._read_sem.acquire()  # the one read slot is taken elsewhere
             try:
                 out = await main.search_hybrid(
@@ -308,6 +375,69 @@ class TestBudgetedCallsRespectReadConcurrency(unittest.IsolatedAsyncioTestCase):
             await self._drain()
         self.assertGreaterEqual(out["timings_ms"]["compute"], 90)
         self.assertLess(out["timings_ms"]["queue"], 90)
+
+    async def test_the_daemons_tool_timeout_frees_the_read_slot_and_the_inflight_bound_holds(self):
+        """The bound under the daemon's own timeout (-32001) is the in-flight
+        ceiling, as for any tool call: _call leaves the semaphore when its
+        await times out, the thread runs on and keeps its in-flight slot, so a
+        next call meets the ceiling (-32003 here, degraded) rather than a
+        second thread. The slot comes back when the thread ends."""
+        gate = threading.Event()
+        lock = threading.Lock()
+        running = {"now": 0, "peak": 0, "calls": 0}
+
+        def handle_request(_req):
+            with lock:
+                running["now"] += 1
+                running["calls"] += 1
+                running["peak"] = max(running["peak"], running["now"])
+            try:
+                gate.wait(5)
+                return _HYBRID_OK
+            finally:
+                with lock:
+                    running["now"] -= 1
+
+        fast_mock = AsyncMock(return_value=list(_FAST_HITS))
+        with patch.object(main._mp, "handle_request", handle_request), \
+                patch.object(main, "bm25_fast", fast_mock), \
+                patch.object(main, "PALACE_MCP_TOOL_TIMEOUT_SECONDS", 0.1), \
+                patch.object(main, "PALACE_MCP_TOOL_MAX_INFLIGHT", 1):
+            try:
+                first = await main.search_hybrid(
+                    SearchHybridBody(query="pjsip", budget_ms=2000), x_api_key="k")
+                self.assertEqual(first["degraded"], "bm25-fast")
+                self.assertIn("-32001", first["warnings"][0])
+                self.assertEqual(main._read_sem._value, 1, "the timed-out await gave the read slot back")
+                self.assertEqual(main._tool_inflight, 1, "the running thread keeps its in-flight slot")
+                second = await main.search_hybrid(
+                    SearchHybridBody(query="pjsip", budget_ms=2000), x_api_key="k")
+                self.assertEqual(second["degraded"], "bm25-fast")
+                self.assertIn("-32003", second["warnings"][0])
+            finally:
+                gate.set()
+            await self._drain()
+            for _ in range(50):
+                if main._tool_inflight == 0:
+                    break
+                await asyncio.sleep(0.02)
+        self.assertEqual(running["peak"], 1)
+        self.assertEqual(running["calls"], 1)
+        self.assertEqual(main._tool_inflight, 0)
+
+    async def test_a_refused_submit_leaves_no_submitted_stamp_and_no_slot(self):
+        class _Refusing:
+            def submit(self, *_a, **_k):
+                raise RuntimeError("cannot schedule new futures after shutdown")
+
+        box = {}
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "mempalace_search", "arguments": {"query": "q"}}}
+        with patch.object(main, "_TOOL_EXECUTOR", _Refusing()), self.assertRaises(RuntimeError):
+            await main._call(request, box=box)
+        self.assertIn("entered", box)
+        self.assertNotIn("submitted", box)
+        self.assertEqual(main._tool_inflight, 0)
 
 
 if __name__ == "__main__":
