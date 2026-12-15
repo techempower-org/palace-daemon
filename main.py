@@ -1385,6 +1385,13 @@ _DRAIN_BOUNDARY_STATE = {
 #     (normalize, chunk, file, hallways ...), not just that it is. A mempalace
 #     too old to write the file leaves it absent and the beat says "phase ?".
 _ACTIVE_MINE_STATE: dict = {}
+# The last drain mine that ENDED, whatever its exit code (mempalace#618: the
+# Hearth memory card's "last mine"). Set by _communicate_with_heartbeat when the
+# mine's communicate() returns, from the same target and phase file the beat
+# reads. `drawers_added` is the mine's own last phase record's `drawers_filed`
+# (the convos miner writes it at `done`); None when the mine wrote no such
+# record. In memory only: None until the first mine ends after a restart.
+_LAST_MINE_STATE: dict = {}
 _MINE_PHASE_ENV = "MEMPALACE_MINE_PHASE_FILE"
 
 
@@ -1465,6 +1472,22 @@ def _proc_cpu_seconds(pid: int) -> float | None:
         return None
 
 
+def _record_last_mine(target: str, started_at: str, started: float, rc, phase_file: str | None) -> None:
+    """Replace _LAST_MINE_STATE with the mine that just ended (mempalace#618)."""
+    phase = _read_mine_phase(phase_file)
+    added = phase.get("drawers_filed") if phase else None
+    _LAST_MINE_STATE.clear()
+    _LAST_MINE_STATE.update({
+        "source": target,
+        "started_at": started_at,
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "elapsed_s": int(_time.monotonic() - started),
+        "rc": rc,
+        "drawers_added": added if isinstance(added, int) and not isinstance(added, bool) else None,
+        "phase": phase.get("phase") if phase else None,
+    })
+
+
 async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None = None):
     """proc.communicate(), plus a heartbeat and a one-shot budget warning."""
     beat = _env_seconds("MEMPALACE_DRAIN_HEARTBEAT_S", 300.0)
@@ -1483,7 +1506,9 @@ async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None 
         while True:
             done, _ = await asyncio.wait({communicate}, timeout=beat)
             if done:
-                return communicate.result()
+                result = communicate.result()
+                _record_last_mine(target, started_at, started, proc.returncode, phase_file)
+                return result
             elapsed = _time.monotonic() - started
             cpu = _proc_cpu_seconds(proc.pid)
             delta = None if cpu is None or last_cpu is None else cpu - last_cpu
@@ -3683,6 +3708,7 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         # #548: the live drain mine, with elapsed and CPU seconds, so an idle
         # mine is visible without reading /proc. None when nothing is running.
         "active_mine": dict(_ACTIVE_MINE_STATE) or None,
+        "last_mine": dict(_LAST_MINE_STATE) or None,
         "repair_in_progress": bool(_repair_state.get("in_progress")),
         "next": _peek(path) + _peek(proc_path),
         # #344 r1: the probe drains at priority 1, so its timing no longer shows the transcript backlog;

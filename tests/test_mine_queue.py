@@ -396,6 +396,21 @@ class TestMineStatusEndpoint(unittest.IsolatedAsyncioTestCase):
         out = await main.mine_status(x_api_key=None)
         self.assertEqual((out["queued"], out["processing"], out["next"]), (0, 0, []))
 
+    async def test_last_mine_is_served_and_none_before_any(self):
+        """mempalace#618: the Hearth memory card reads the last mine from here."""
+        saved = dict(main._LAST_MINE_STATE)
+        try:
+            main._LAST_MINE_STATE.clear()
+            self.assertIsNone((await main.mine_status(x_api_key=None))["last_mine"])
+            main._LAST_MINE_STATE.update({"source": "/a.jsonl", "rc": 0, "drawers_added": 4})
+            out = await main.mine_status(x_api_key=None)
+            self.assertEqual(out["last_mine"], {"source": "/a.jsonl", "rc": 0, "drawers_added": 4})
+            out["last_mine"]["rc"] = 9
+            self.assertEqual(main._LAST_MINE_STATE["rc"], 0, "the response must be a copy")
+        finally:
+            main._LAST_MINE_STATE.clear()
+            main._LAST_MINE_STATE.update(saved)
+
 
 class TestDrainBatchCapAndPriority(unittest.IsolatedAsyncioTestCase):
     """The drain must not swallow the whole queue in one pass (daemon#260).

@@ -212,5 +212,57 @@ class DrainMinePhase(unittest.TestCase):
             self.assertEqual(main._describe_mine_phase({"phase": "file", "since": since}), "phase file")
 
 
+class LastMine(unittest.TestCase):
+    """The mine that ended is kept for /mine/status as `last_mine` (mempalace#618)."""
+
+    def setUp(self):
+        main._LAST_MINE_STATE.clear()
+        self.addCleanup(main._LAST_MINE_STATE.clear)
+
+    def end_mine(self, code, phase_body=None):
+        path = main._new_mine_phase_file()
+        self.addCleanup(main._drop_mine_phase_file, path)
+        if phase_body is not None:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(phase_body)
+
+        async def go():
+            proc = await _spawn(code)
+            return await main._communicate_with_heartbeat(proc, "/t/last.jsonl", path)
+
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_HEARTBEAT_S": "5"}):
+            asyncio.run(go())
+        return dict(main._LAST_MINE_STATE)
+
+    def test_a_finished_mine_is_recorded_with_its_drawer_count(self):
+        last = self.end_mine("pass", '{"phase": "done", "since": 1, "drawers_filed": 7}')
+        self.assertEqual(last["source"], "/t/last.jsonl")
+        self.assertEqual(last["rc"], 0)
+        self.assertEqual(last["drawers_added"], 7)
+        self.assertEqual(last["phase"], "done")
+        self.assertTrue(last["at"] >= last["started_at"], last)
+        self.assertGreaterEqual(last["elapsed_s"], 0)
+
+    def test_a_failed_mine_is_recorded_too_with_its_exit_code(self):
+        last = self.end_mine("import sys; sys.exit(3)")
+        self.assertEqual(last["rc"], 3)
+        self.assertIsNone(last["drawers_added"], "no phase file: no count, not a zero")
+        self.assertIsNone(last["phase"])
+
+    def test_a_count_that_is_not_an_integer_is_not_reported(self):
+        for body in ('{"phase": "done", "drawers_filed": true}', '{"phase": "done", "drawers_filed": "7"}',
+                     '{"phase": "done", "drawers_filed": 7.5}', '{"phase": "hallways"}'):
+            self.assertIsNone(self.end_mine("pass", body)["drawers_added"], body)
+
+    def test_the_next_mine_replaces_the_record(self):
+        self.end_mine("pass", '{"phase": "done", "drawers_filed": 7}')
+        last = self.end_mine("import sys; sys.exit(1)")
+        self.assertEqual((last["rc"], last["drawers_added"]), (1, None), "no field may survive from the mine before")
+
+    def test_the_live_state_still_clears(self):
+        self.end_mine("pass")
+        self.assertEqual(main._ACTIVE_MINE_STATE, {})
+
+
 if __name__ == "__main__":
     unittest.main()
