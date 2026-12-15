@@ -24,6 +24,7 @@ Run with::
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import os
 import sys
@@ -44,6 +45,52 @@ def _req(tool="mempalace_search", args=None):
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": {"name": tool, "arguments": args or {"query": "x"}},
     }
+
+
+class _HeldCallbackFuture(concurrent.futures.Future):
+    """A worker that finishes between _call's two add_done_callback calls (#296).
+
+    The worker thread sets FINISHED, then the GIL switches before it delivers
+    its callbacks. The loop thread's next add_done_callback (wrap_future's)
+    sees FINISHED and runs at once, so the awaiting task can resume before the
+    worker's slot-release callback is even scheduled. Idle, the window is
+    tiny; under a full-suite run it was about 1 run in 6.
+
+    No timer: the FIRST callback (the worker's own delivery) is captured and
+    held until the test delivers it with deliver(); later callbacks
+    (wrap_future's) run as usual. The order is set by the test, not the clock.
+    """
+
+    def __init__(self, value):
+        super().__init__()
+        self._value = value
+        self.held = None
+        self.delivered = False
+
+    def add_done_callback(self, fn):
+        if self.held is None and not self.delivered:
+            self.held = fn
+            self.set_result(self._value)  # FINISHED, its callback not yet delivered
+            return
+        super().add_done_callback(fn)
+
+    def deliver(self):
+        """Run the held callback now (as the preempted worker finally would)."""
+        fn, self.held = self.held, None
+        if fn is not None:
+            self.delivered = True
+            fn(self)
+
+
+class _HeldCallbackExecutor:
+    def __init__(self, value):
+        self._value = value
+        self.futures: list = []
+
+    def submit(self, *_a, **_k):
+        f = _HeldCallbackFuture(self._value)
+        self.futures.append(f)
+        return f
 
 
 class BoundedToolPoolTests(unittest.IsolatedAsyncioTestCase):
@@ -150,6 +197,53 @@ class BoundedToolPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(a, c)
         self.assertEqual(main._args_hash({"a": 1, "b": 2}), main._args_hash({"b": 2, "a": 1}))
 
+    async def _drain_loop(self):
+        """Return once the callbacks queued on this loop BEFORE this call have run (call_soon is FIFO).
+
+        Not a general idle barrier: callbacks or tasks those callbacks spawn may still be pending. It is
+        enough here because the delivered callback queues the slot release directly.
+        """
+        loop = asyncio.get_running_loop()
+        marker = loop.create_future()
+        loop.call_soon(marker.set_result, None)
+        await asyncio.wait_for(marker, timeout=5)
+
+    async def test_the_slot_is_free_on_return_even_if_the_worker_callback_lags(self):
+        """#296: a completed call must not still hold its slot when _call returns.
+
+        The release used to arrive only through the worker thread's
+        done-callback, which can be scheduled AFTER the awaiting task resumes.
+        The worker's callback is held until after the return-time assertion,
+        then delivered by the test, so the interleaving is the same every run.
+        """
+        saved = main._tool_inflight
+        main._tool_inflight = 1  # another call in flight: a double release would show
+        ok = {"jsonrpc": "2.0", "id": 3, "result": {}}
+        executor = _HeldCallbackExecutor(ok)
+        try:
+            with patch.object(main, "_TOOL_EXECUTOR", executor):
+                r = await asyncio.wait_for(main._call(_req()), timeout=5)
+            self.assertNotIn("error", r)
+            self.assertEqual(len(executor.futures), 1)
+            fut = executor.futures[0]
+            self.assertIsNotNone(fut.held, "the worker's callback must still be held at this point")
+            self.assertEqual(main._tool_inflight, 1, "the finished call's slot must be free on return")
+
+            # The worker's late callback arrives now; whatever it schedules on
+            # the loop runs before the marker, and must not release a second slot.
+            fut.deliver()
+            await self._drain_loop()
+            self.assertTrue(fut.delivered)
+            self.assertEqual(main._tool_inflight, 1, "a late callback must not double-release")
+        finally:
+            # Never leave a held callback or its loop-side work behind for the next test,
+            # and restore the counter even if that cleanup itself raises.
+            try:
+                for f in executor.futures:
+                    f.deliver()
+                await self._drain_loop()
+            finally:
+                main._tool_inflight = saved
 
     async def test_a_timed_out_call_keeps_its_slot_until_the_thread_finishes(self):
         """The mechanism of the outage, pinned.
