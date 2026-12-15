@@ -1,6 +1,6 @@
 """palace-nvme-endurance's units carry the sandbox they claim (review #366 r2).
 
-The runtime proof is install-nvme-endurance.sh's self-check (a transient unit with the check unit's exact
+The runtime proof is install-system-checks.sh's self-check (a transient unit with the check unit's exact
 properties: a write outside ReadWritePaths must fail, inside must work), run as root at every install. This file
 keeps the properties themselves from drifting.
 """
@@ -67,9 +67,9 @@ READER_SANDBOX = {
     "MemoryDenyWriteExecute": ["yes"],
     "SystemCallArchitectures": ["native"],
 }
-# What the installer's self-check hands to its transient unit: everything in CHECK_SANDBOX that can confine a
-# write (Environment does not; it is checked above, not probed).
-SELFCHECK_KEYS = set(CHECK_SANDBOX) - {"Environment"}
+# What the installer's self-check hands to its transient unit: everything in CHECK_SANDBOX (Environment confines no
+# write, but the vault probe of tests/test_check_system_units.py needs it).
+SELFCHECK_KEYS = set(CHECK_SANDBOX)
 
 
 class CheckUnit(unittest.TestCase):
@@ -107,12 +107,18 @@ class ReaderUnit(unittest.TestCase):
 
 
 class Installer(unittest.TestCase):
-    text = (SYS / "install-nvme-endurance.sh").read_text(encoding="utf-8")
+    # install-nvme-endurance.sh is kept as a one-line shim onto the system-check installer (Flow 971f6aa7)
+    text = (SYS / "install-system-checks.sh").read_text(encoding="utf-8")
 
     def test_the_installer_proves_the_sandbox_before_enabling(self):
         self.assertIn("sandbox_selfcheck", self.text)
         self.assertLess(self.text.index("sandbox_selfcheck \""), self.text.index("systemctl enable"))
-        self.assertIn('sandbox_selfcheck "$rendered" || exit 1', self.text)  # a failed probe stops the install
+        self.assertIn('sandbox_selfcheck "$work/palace-check-$n.service" "$n" || exit 1', self.text)  # stops the install
+        self.assertIn('install-system-checks.sh" nvme-endurance', (SYS / "install-nvme-endurance.sh").read_text())
+
+    def test_the_installer_installs_the_producer_with_the_check(self):
+        self.assertIn('"$here/palace-nvme-smart.service" "$here/palace-nvme-smart.timer"', self.text)
+        self.assertIn("timers+=(palace-nvme-smart.timer)", self.text)
 
     def test_the_self_check_probes_with_every_confining_property(self):
         # the transient unit gets the rendered unit's own lines, picked by this key list (review #366 r3 note 3)
