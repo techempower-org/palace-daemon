@@ -174,8 +174,10 @@ class TestDebouncedMineHandler(unittest.TestCase):
             def cancel(self):
                 self.cancelled = True
 
-        # Scoped to the watcher module: the process-wide threading.Timer
-        # stays real for every other thread.
+        # Scoped to the watcher module's `threading` name: other modules'
+        # threading.Timer is unchanged. It is not thread-local, so watcher
+        # code running in another thread during this block would see the
+        # fake too; unit tests run serially, and no watcher runs here.
         fake_threading = types.SimpleNamespace(Timer=_FakeTimer, Lock=threading.Lock)
         with patch.object(_watcher, "threading", fake_threading):
             handler = _watcher._DebouncedMineHandler(target, lambda p, w: fired.append((p, w)))
