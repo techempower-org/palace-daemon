@@ -196,29 +196,93 @@ class Times(unittest.TestCase):
             self.assertFalse(naive.match(bad) or aware.match(bad), bad)
 
     def test_sql_maximises_offset_values_as_instants(self):
-        self.assertIn("max((metadata->>'filed_at')::timestamptz) FILTER (WHERE metadata->>'filed_at' ~ %(aware)s)",
-                      ml.SQL)
-        self.assertIn("max(metadata->>'filed_at') FILTER (WHERE metadata->>'filed_at' ~ %(naive)s)", ml.SQL)
+        self.assertIn("max((d.metadata->>'filed_at')::timestamptz) FILTER (WHERE d.metadata->>'filed_at' ~ "
+                      f"{ml._lit(ml.AWARE_RX)})", ml.SQL)
+        self.assertIn("ORDER BY d.metadata->>'filed_at' DESC LIMIT 1", ml.SQL)
 
-    def test_newest_takes_the_later_of_the_two_forms(self):
+    def test_the_query_repeats_each_index_predicate_text_for_text(self):
+        # a partial index serves a query only when the planner can prove its predicate from the WHERE clause
+        naive_pred = f"(metadata->>'filed_at') ~ {ml._lit(ml.NAIVE_RX)}"
+        self.assertTrue(all(naive_pred in cols for cols in ml.INDEXES.values()))
+        self.assertIn(f"AND (d.metadata->>'filed_at') ~ {ml._lit(ml.NAIVE_RX)}", ml.SQL)
+        self.assertIn(f"AND NOT ((d.metadata->>'filed_at') ~ {ml._lit(ml.NAIVE_RX)})", ml.SQL)
+        self.assertEqual(len(ml.INDEX_DDL), 2)
+        self.assertTrue(all(d.startswith("CREATE INDEX CONCURRENTLY ") for d in ml.INDEX_DDL))
+        self.assertFalse(any("IF NOT EXISTS" in d for d in ml.INDEX_DDL))  # an index that appears is never skipped
+
+    def test_newest_takes_the_later_of_the_two_forms_and_counts_the_rest(self):
         class Conn:
-            def execute(self, sql, params):
+            def execute(self, sql, params=None):
+                if sql == ml.INDEX_SQL:
+                    return types.SimpleNamespace(fetchall=lambda: [(n,) for n in ml.INDEXES])
                 self.params = params
                 return types.SimpleNamespace(fetchall=lambda: [
-                    ("/a.jsonl", "2026-12-14T12:00:00", NOW + dt.timedelta(hours=1)),
-                    ("/b.jsonl", "2026-12-10T12:00:00", None),
-                    ("/c.jsonl", None, None),
+                    ("/a.jsonl", "2026-12-14T12:00:00", NOW + dt.timedelta(hours=1), 0),
+                    ("/b.jsonl", "2026-12-10T12:00:00", None, 2),
+                    ("/c.jsonl", None, None, 1),
                 ])
 
         conn = Conn()
         with _tz("UTC"):
-            got = ml.newest_drawers(conn, ["/a.jsonl", "/b.jsonl", "/c.jsonl"])
+            got, excluded = ml.newest_drawers(conn, ["/a.jsonl", "/b.jsonl", "/c.jsonl"])
             self.assertEqual(got["/b.jsonl"], dt.datetime(2026, 12, 10, 12, tzinfo=UTC))
         self.assertEqual(got["/a.jsonl"], NOW + dt.timedelta(hours=1))
         self.assertNotIn("/c.jsonl", got)
-        self.assertEqual(conn.params["naive"], ml.NAIVE_RX)
-        self.assertEqual(conn.params["aware"], ml.AWARE_RX)
+        self.assertEqual(excluded, 3)
+        self.assertEqual(conn.params, {"paths": ["/a.jsonl", "/b.jsonl", "/c.jsonl"]})
 
+    def test_no_lookup_unless_both_indexes_are_built_and_valid(self):
+        for have in ([], [ml.NAIVE_IDX], [ml.OTHER_IDX]):
+            class Conn:
+                calls = []
+
+                def execute(self, sql, params=None, have=have):
+                    self.calls.append(sql)
+                    return types.SimpleNamespace(fetchall=lambda: [(n,) for n in have])
+
+            conn = Conn()
+            with self.assertRaises(ml.IndexesMissing):
+                ml.newest_drawers(conn, ["/a.jsonl"])
+            self.assertEqual(conn.calls, [ml.INDEX_SQL])  # the catalog only; the lookup never ran
+        self.assertIn("i.indisvalid AND i.indisready", ml.INDEX_SQL)
+
+    def test_the_builders_plan_report(self):
+        self.assertIsNone(ml.plan_problem(good_plan()))
+        bad = {
+            "a forward scan (another definition: a sort)": good_plan(direction="Forward"),
+            "the naive index under a longer name": good_plan(naive=ml.NAIVE_IDX + "_replacement"),
+            "a backward scan of the naive name not keyed on source_file": good_plan(naive_cond=""),
+            "the other index under a longer name": good_plan(other=ml.OTHER_IDX + "_replacement"),
+            "the other index not keyed on source_file": good_plan(other_cond=""),
+            "a sequential scan": good_plan(extra={"Node Type": "Seq Scan", "Relation Name": ml.TABLE}),
+        }
+        for what, plan in bad.items():
+            self.assertIsNotNone(ml.plan_problem(plan), what)
+
+    def test_the_fallback_is_capped_at_20_s(self):
+        # with the indexes gone or wrong the lookup may do repeated scans; this timeout is what cuts it off
+        self.assertLessEqual(ml.QUERY_TIMEOUT_S, 20)
+        self.assertGreater(ml.QUERY_TIMEOUT_S, 0)
+
+    def test_literals_do_not_depend_on_standard_conforming_strings(self):
+        lit = ml._lit(ml.NAIVE_RX)
+        self.assertTrue(lit.startswith("E'"))
+        self.assertIn(r"(\\.[0-9]{1,6})", lit)  # the backslash doubled inside an escape string
+        self.assertEqual(ml._lit("a'b"), r"E'a\'b'")
+
+
+def good_plan(direction="Backward", naive=ml.NAIVE_IDX, other=ml.OTHER_IDX,
+              naive_cond="((metadata ->> 'source_file'::text) = p.path)",
+              other_cond="((metadata ->> 'source_file'::text) = p.path)", extra=None):
+    """The shape of the real EXPLAIN (FORMAT JSON) (postgres 16, the live test's fixture), trimmed."""
+    sub = {"Node Type": "Limit", "Plans": [{"Node Type": "Index Scan", "Scan Direction": direction,
+                                             "Index Name": naive, "Relation Name": ml.TABLE,
+                                             "Index Cond": naive_cond}]}
+    agg = {"Node Type": "Aggregate", "Plans": [{"Node Type": "Bitmap Heap Scan", "Relation Name": ml.TABLE,
+                                                 "Plans": [{"Node Type": "Bitmap Index Scan", "Index Name": other,
+                                                            "Index Cond": other_cond}]}]}
+    plans = [{"Node Type": "Function Scan"}, agg, sub] + ([extra] if extra else [])
+    return [{"Plan": {"Node Type": "Nested Loop", "Plans": plans}}]
 
 class Assess(unittest.TestCase):
     P = f"/r/{HOME}-Projects-raven/135bb02c-98cb-45a2-87e8-77ef384bc01e.jsonl"
@@ -316,8 +380,11 @@ class Body(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def _run(self, rows=None, raise_exc=None):
-        captured = {}
+    def _run(self, rows=None, raise_exc=None, indexes=None, query_exc=None):
+        """rows: (path, naive, aware, other) per path. indexes: the valid lookup indexes the catalog reports (default
+        both). query_exc: raised by the lookup itself (after the SET and the index check)."""
+        captured = {"sql": []}
+        have = list(ml.INDEXES) if indexes is None else indexes
 
         class Conn:
             read_only = False
@@ -328,7 +395,14 @@ class Body(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-            def execute(self, sql, params):
+            def execute(self, sql, params=None):
+                captured["sql"].append(sql)
+                if sql.startswith("SET "):
+                    return types.SimpleNamespace(fetchall=lambda: [])
+                if sql == ml.INDEX_SQL:
+                    return types.SimpleNamespace(fetchall=lambda: [(n,) for n in have])
+                if query_exc:
+                    raise query_exc
                 captured["paths"] = params["paths"]
                 return types.SimpleNamespace(fetchall=lambda: rows or [])
 
@@ -352,15 +426,40 @@ class Body(unittest.TestCase):
         fresh = _write(self.root / f"{HOME}-Projects-dreamteam" / "88cd5146-bbbb.jsonl")
         old = (dt.datetime.now() - dt.timedelta(days=16)).isoformat()
         new = dt.datetime.now(UTC) - dt.timedelta(hours=1)
-        text, cap = self._run(rows=[(stale, old, None), (fresh, None, new)])
+        text, cap = self._run(rows=[(stale, old, None, 0), (fresh, None, new, 0)])
         self.assertIn("CHECK palace-mine-lag warn", text)
         self.assertIn("raven/135bb02c (16.0 d", text)
         self.assertEqual(set(cap["paths"]), {stale, fresh})
 
     def test_end_to_end_ok(self):
         p = _write(self.root / "-p" / "s.jsonl")
-        text, _ = self._run(rows=[(p, dt.datetime.now().isoformat(), None)])
+        text, cap = self._run(rows=[(p, dt.datetime.now().isoformat(), None, 0)])
         self.assertIn("CHECK palace-mine-lag ok · 1 session transcripts", text)
+        self.assertNotIn("neither shape", text)
+        self.assertIn(f"SET statement_timeout = '{ml.QUERY_TIMEOUT_S}s'", cap["sql"])
+
+    def test_stamps_of_neither_shape_are_counted_on_the_line(self):
+        p = _write(self.root / "-p" / "s.jsonl")
+        text, _ = self._run(rows=[(p, dt.datetime.now().isoformat(), None, 3)])
+        self.assertIn("CHECK palace-mine-lag ok · 1 session transcripts", text)
+        self.assertIn("; 3 drawers with a filed_at of neither shape not counted", text)
+
+    def test_indexes_not_built_fail_and_never_run_the_lookup(self):
+        _write(self.root / "-p" / "s.jsonl")
+        for have in ([], [ml.NAIVE_IDX]):
+            text, cap = self._run(indexes=have, rows=[("x", None, None, 0)])
+            self.assertIn("CHECK palace-mine-lag fail · the drawer lookup indexes are not built or not valid (", text)
+            self.assertIn("not run. Build them off-peak with scripts/checks/mine_lag_build_indexes.py", text)
+            self.assertNotIn(ml.SQL, cap["sql"])
+            self.assertNotIn("paths", cap)
+
+    def test_a_cancelled_lookup_names_the_timeout(self):
+        _write(self.root / "-p" / "s.jsonl")
+        QueryCanceled = type("QueryCanceled", (Exception,), {})
+        text, _ = self._run(query_exc=QueryCanceled("canceling statement due to statement timeout"))
+        self.assertIn(f"CHECK palace-mine-lag fail · the drawer lookup ran past {ml.QUERY_TIMEOUT_S} s (QueryCanceled)",
+                      text)
+        self.assertNotIn("canceling", text)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads anything")
     def test_an_unreadable_transcript_with_a_fresh_drawer_is_never_ok(self):
@@ -369,7 +468,7 @@ class Body(unittest.TestCase):
         os.chmod(locked, 0)
         now = dt.datetime.now().isoformat()
         try:
-            text, cap = self._run(rows=[(ok, now, None), (locked, now, None)])
+            text, cap = self._run(rows=[(ok, now, None, 0), (locked, now, None, 0)])
         finally:
             os.chmod(locked, 0o600)
         self.assertIn("CHECK palace-mine-lag warn", text)
