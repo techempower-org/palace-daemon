@@ -259,6 +259,11 @@ class Times(unittest.TestCase):
         for what, plan in bad.items():
             self.assertIsNotNone(ml.plan_problem(plan), what)
 
+    def test_the_fallback_is_capped_at_20_s(self):
+        # the threat model's worst case (indexes gone or wrong: the old scan) is bounded by this, once per run
+        self.assertLessEqual(ml.QUERY_TIMEOUT_S, 20)
+        self.assertGreater(ml.QUERY_TIMEOUT_S, 0)
+
     def test_literals_do_not_depend_on_standard_conforming_strings(self):
         lit = ml._lit(ml.NAIVE_RX)
         self.assertTrue(lit.startswith("E'"))
