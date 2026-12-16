@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed — *a fresh install resolves `tokenizers` below 1.0*
+
+- **`requirements.txt` pins `tokenizers<1.0`.** tokenizers 1.0.0 (released 2026-12-15) has no `Tokenizer.enable_truncation`, which chromadb 1.5.9's built-in ONNX embedder calls, so the first CI run that resolved it errored in `tests.test_chromadb_metadata_recovery`. The production venv runs 0.23.1. Lift the pin when chromadb supports tokenizers 1.x.
+
 ### Added — *`/search/hybrid` reports its stage timings and can answer within a budget (#284)*
 
 - **Every `/search/hybrid` response carries `timings_ms`** (`hybrid`, `queue`, `compute`, `rerank`, `total`), and the same numbers go to the log (`/search/hybrid timings: …`). A degraded answer carries `fast` in place of `rerank`, and logs `/search/hybrid degraded to bm25-fast: <reason> (…)` instead.
