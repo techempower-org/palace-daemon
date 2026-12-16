@@ -31,10 +31,11 @@ query's: naive stamps keep text-max semantics under the database's collation, of
 Threat model, stated so nothing here overclaims: the two indexes are made and dropped only by the builder, and the
 palace database has no other DDL author. Before the lookup the check asks the catalog whether both exist on the
 table, valid and ready; if not it fails ("not built") without running the lookup. That is a detector for "not built
-yet" or "a build failed", not a guarantee against someone replacing an index meanwhile. Whatever the plan, the
-lookup runs under the check's own short ``statement_timeout`` (``QUERY_TIMEOUT_S``): the worst case, the indexes
-gone or wrong, is the old scan cut off after that many seconds of IO, once per run (every 6 h), and a fail line.
-The builder reports the plan it gets after building (mine_lag.plan_problem on EXPLAIN (FORMAT JSON)).
+yet" or "a build failed", not a guarantee against someone replacing an index meanwhile. The lookup has a
+``QUERY_TIMEOUT_S`` (20 s) statement timeout. With the indexes gone or wrong, an inefficient plan may do substantial
+IO, up to repeated table scans per path within that one statement, before cancellation; a cancellation produces a
+fail line, and a lookup that completes returns its normal result. A wrong index changes the cost, not the answer.
+The builder reports the plan of one sample lookup after building (mine_lag.plan_problem on EXPLAIN (FORMAT JSON)).
 
 A transcript LAGS when its newest drawer is over ``LAG_DAYS`` old, or it has no drawer and its first message is
 over ``LAG_DAYS`` old. A drawer or first message more than ``FUTURE_SKEW_MIN`` in the future is clock skew.
@@ -77,8 +78,8 @@ FUTURE_SKEW_MIN = 10
 NAIVE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?$"
 AWARE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:?[0-9]{2})$"
 TABLE = "mempalace_drawers"
-QUERY_TIMEOUT_S = 20  # the check's own statement_timeout: the indexed lookup takes well under a second; it caps
-#                       the fallback (indexes gone or wrong: the old scan) at 20 s of IO per run
+QUERY_TIMEOUT_S = 20  # the check's own statement_timeout. Observed: the indexed lookup runs well under a second on
+#                       the test fixture; with the indexes gone or wrong the lookup is cancelled after 20 s (a fail line)
 
 
 def _lit(s: str) -> str:

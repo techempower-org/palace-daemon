@@ -7,7 +7,8 @@ transaction older than it (and conflicts with maintenance or DDL on the table), 
 explicit ``lock_timeout`` and an operator budget (``--budget-min``) instead of no limit.
 
 This builder is the only author of these indexes (the threat model in mine_lag's docstring). Its last step plans the
-check's query (EXPLAIN (FORMAT JSON), nothing read) and reports whether it is the indexed lookup
+check's query for ONE sample path (EXPLAIN (FORMAT JSON) with paths=["/"], nothing read) and reports whether that
+plan is the indexed lookup: a report on that sample, not a certificate for future runs
 (mine_lag.plan_problem: exact index names, a backward probe keyed on source_file, no sequential scan); rc 1 if not.
 
 Names are qualified with the schema the table resolves to. Per index: one that exists on the table and is valid is

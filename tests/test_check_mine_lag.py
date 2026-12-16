@@ -260,7 +260,7 @@ class Times(unittest.TestCase):
             self.assertIsNotNone(ml.plan_problem(plan), what)
 
     def test_the_fallback_is_capped_at_20_s(self):
-        # the threat model's worst case (indexes gone or wrong: the old scan) is bounded by this, once per run
+        # with the indexes gone or wrong the lookup may do repeated scans; this timeout is what cuts it off
         self.assertLessEqual(ml.QUERY_TIMEOUT_S, 20)
         self.assertGreater(ml.QUERY_TIMEOUT_S, 0)
 
