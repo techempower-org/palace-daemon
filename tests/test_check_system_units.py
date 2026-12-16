@@ -296,6 +296,19 @@ class UserUnits(unittest.TestCase):
         self.assertRegex((CHECKS / "dream_night.py").read_text(encoding="utf-8"), r"\"systemctl\",\s*\"--user\"")
 
 
+    def test_every_user_check_unit_has_the_checks_md_hardening(self):
+        """docs/CHECKS.md: every unit runs with NoNewPrivileges, UMask=0077, no core dumps, at idle I/O. Review
+        #356 (CodeRabbit): palace-check-daemon-restarts shipped with Nice=15 alone and nothing caught it."""
+        want = {"NoNewPrivileges": ["yes"], "UMask": ["0077"], "LimitCORE": ["0"], "IOSchedulingClass": ["idle"]}
+        units = sorted(SYS.glob("palace-check-*.service"))
+        self.assertIn("palace-check-daemon-restarts.service", [f.name for f in units])
+        for f in units:
+            p = props(f)
+            for key, value in want.items():
+                with self.subTest(unit=f.name, key=key):
+                    self.assertEqual(p.get(key), value)
+
+
 class InstallerText(unittest.TestCase):
     text = INSTALLER.read_text(encoding="utf-8")
 

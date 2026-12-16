@@ -166,8 +166,26 @@ def _release_tool_slot() -> None:
     _tool_inflight = max(0, _tool_inflight - 1)
 
 
-def _run_tracked(fn, request_dict, box: dict):
-    """Run ``fn`` in a worker, recording which thread runs it (see _log_overdue_stack)."""
+# Tool work for the watchdog's progress signal (Flow 2e275663): bounded calls submitted and finished.
+# Written from the loop thread (submitted) and worker threads (finished), so under a lock.
+_work_lock = threading.Lock()
+_work = {"submitted": 0, "finished": 0}
+
+
+def _work_note(key: str) -> None:
+    with _work_lock:
+        _work[key] += 1
+
+
+def work_counts() -> tuple[int, int]:
+    """(submitted, finished) bounded tool calls since start."""
+    with _work_lock:
+        return _work["submitted"], _work["finished"]
+
+
+def _run_tracked(fn, request_dict, box: dict, counted: bool = False):
+    """Run ``fn`` in a worker, recording which thread runs it (see _log_overdue_stack). ``counted``: this
+    submission counts toward main.work_counts (its own flag, not the box's: review #356 r5)."""
     box["ident"] = threading.get_ident()
     box["started"] = _time.monotonic()  # #284: when the worker began, for queue/compute
     try:
@@ -175,6 +193,8 @@ def _run_tracked(fn, request_dict, box: dict):
     finally:
         box["finished"] = _time.monotonic()  # #284: compute ends here, not when the route resumes
         box["done"] = True
+        if counted:
+            _work_note("finished")
 
 
 _OVERDUE_STACK_FRAMES = 30
@@ -293,8 +313,19 @@ _mine_sem = asyncio.Semaphore(1)
 # Repair state — when in_progress is True, /silent-save queues instead of writing.
 # The fast-path check is lock-free (single-assignment dict); _repair_lock serializes
 # start/end transitions and prevents overlapping repairs.
-_repair_state: dict[str, Any] = {"in_progress": False, "mode": None, "started_at": None}
+_repair_state: dict[str, Any] = {"in_progress": False, "mode": None, "started_at": None, "rebuilds": 0}
 _repair_lock = asyncio.Lock()
+
+
+def _begin_repair(mode: str) -> None:
+    """Mark a repair begun (the caller holds _repair_lock). ``rebuilds`` counts rebuild starts and never goes
+    back: the watchdog compares it across a probe and between ticks, so a rebuild that began and ended where
+    it never looked still clears the pinned-memory history (review #356 r3)."""
+    _repair_state["in_progress"] = True
+    _repair_state["mode"] = mode
+    _repair_state["started_at"] = datetime.now().isoformat()
+    if mode == "rebuild":
+        _repair_state["rebuilds"] = _repair_state.get("rebuilds", 0) + 1
 
 _log = logging.getLogger("palace-daemon")
 
@@ -2439,8 +2470,14 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
         else:
             _tool_inflight += 1
             executor, release = _TOOL_EXECUTOR, _release_tool_slot
+        # A bounded call (not the exempt long mine) counts toward the watchdog's
+        # progress signal: submitted here, finished when its worker returns (or
+        # in _on_done when it was cancelled before it began). The flag travels
+        # with this submission, not on the box, which a caller may share
+        # (review #356 r5).
+        counted = timeout is not None
         try:
-            cfut = executor.submit(_run_tracked, _mp.handle_request, request_dict, box)
+            cfut = executor.submit(_run_tracked, _mp.handle_request, request_dict, box, counted)
         except BaseException:
             # A refused submit (executor shut down) would otherwise leak the
             # slot just taken: give it back before re-raising.
@@ -2450,6 +2487,8 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
         # await since the semaphore was acquired: a budgeted caller that sees
         # no stamp knows this call holds no slot and runs no thread.
         box["submitted"] = _time.monotonic()
+        if counted:
+            _work_note("submitted")
         # One release per call, from whichever path gets there first; both run
         # on the loop thread, so the flag needs no lock (row 7bfcebcf).
         released = [False]
@@ -2459,7 +2498,12 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
                 _flag[0] = True
                 _release()
 
-        def _on_done(_f, _loop=loop, _release=_release_once):
+        def _on_done(_f, _loop=loop, _release=_release_once, _counted=counted):
+            # Cancelled while still queued: _run_tracked never ran, so its
+            # finally will not count the finish (a running future cannot be
+            # cancelled, so this never doubles it). Review #356 r5.
+            if _counted and _f.cancelled():
+                _work_note("finished")
             # The worker can outlive the loop (shutdown, or a test's loop
             # closing under a still-parked thread). A slot on a dead loop is
             # meaningless; never let bookkeeping raise inside a worker thread.
@@ -5142,9 +5186,7 @@ async def repair(request: Request, x_api_key: str | None = Header(default=None))
                 status_code=409,
                 detail=f"repair already in progress (mode={_repair_state['mode']})",
             )
-        _repair_state["in_progress"] = True
-        _repair_state["mode"] = mode
-        _repair_state["started_at"] = datetime.now().isoformat()
+        _begin_repair(mode)
 
     _log.info(messages.repair_begin(mode))
     start = datetime.now()
