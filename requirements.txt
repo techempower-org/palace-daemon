@@ -45,6 +45,11 @@ networkx>=3.0
 # Installed by hand until now; a scratch daemon on 2026-10-24 refused to start
 # from a requirements-only venv. 0.7.6 is what the production venv runs.
 chroma-hnswlib>=0.7.6
+# tokenizers 1.0.0 (released 2026-12-15) has no Tokenizer.enable_truncation, which chromadb 1.5.9's
+# built-in ONNX embedder calls: the first CI run that resolved 1.0.0 errored in
+# tests.test_chromadb_metadata_recovery (the run before it resolved 0.23.3 and passed). The production
+# venv runs 0.23.1. Lift this when chromadb supports tokenizers 1.x.
+tokenizers<1.0
 # realm-sigil: the /api/version contract every realm web service serves (status.realm.watch sigil-coverage,
 # JP 2026-11-17). Pinned to a commit of the public repo.
 sigil.realm.watch @ git+https://github.com/jphein/sigil.realm.watch@4693abbf23db8f3607d471844874ea95e0b169ac#subdirectory=python
