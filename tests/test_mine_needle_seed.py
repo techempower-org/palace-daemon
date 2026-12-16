@@ -170,6 +170,7 @@ class TestMineChildEnvironment(unittest.IsolatedAsyncioTestCase):
         "PALACE_DAEMON_URL": "http://localhost:8085",
         "PALACE_DAEMON_STRICT": "0",
         "PALACE_KG_CANONICAL_THRESHOLD": "0.9",
+        "ORT_DISABLE_TELEMETRY": "1",  # ONNX Runtime 1DS off in the child too (the unit sets it)
         # never
         "BW_SESSION": "sentinel-session",
         "PALACE_API_KEY": "sentinel-api-key",
@@ -190,7 +191,7 @@ class TestMineChildEnvironment(unittest.IsolatedAsyncioTestCase):
     ALLOWED = {
         "PATH", "HOME", "LANG", "LC_TIME", "XDG_RUNTIME_DIR", "MEMPALACE_BACKEND",
         "MEMPALACE_POSTGRES_DSN", "MEMPALACE_KG_WRITETHROUGH", "PALACE_DAEMON_URL",
-        "PALACE_DAEMON_STRICT", "PALACE_KG_CANONICAL_THRESHOLD",
+        "PALACE_DAEMON_STRICT", "PALACE_KG_CANONICAL_THRESHOLD", "ORT_DISABLE_TELEMETRY",
     }
 
     async def test_a_real_child_inherits_exactly_the_allowlist(self):

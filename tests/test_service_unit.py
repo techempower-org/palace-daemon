@@ -140,6 +140,10 @@ class FoldedDropIns(unittest.TestCase):
         """2026-12-10 (row d1a7cc71): MALLOC_ARENA_MAX=8 lived only in a host drop-in since 11-23."""
         self.assertEqual(_effective_environment().get("MALLOC_ARENA_MAX"), "8")
 
+    def test_onnxruntime_telemetry_is_off_in_the_unit(self):
+        """2026-12-16 (row 1a2944a5): ONNX Runtime 1.29+ sends 1DS telemetry unless this is 1 when it loads."""
+        self.assertEqual(_effective_environment().get("ORT_DISABLE_TELEMETRY"), "1")
+
     def test_the_environment_reader_sees_resets_overrides_and_unsets(self):
         """The reader above must fail where systemd would not apply the cap."""
         base = "[Service]\nEnvironment=MALLOC_ARENA_MAX=8\n"

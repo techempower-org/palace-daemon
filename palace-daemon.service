@@ -44,6 +44,11 @@ Environment=PALACE_RERANK_MODEL=ms-marco-TinyBERT-L-2-v2
 # 0.72 GB RSS + 1.25 GB swap after 5 d 23 h (2026-12-10). It did not remove the slow slope; jemalloc or a
 # malloc_trim after index builds is the next arm if that slope matters.
 Environment=MALLOC_ARENA_MAX=8
+# ONNX Runtime 1.29+ sends 1DS telemetry to Microsoft from its Linux wheels; this is its opt-out, read when it
+# loads (row 1a2944a5). mempalace also sets it on import (setdefault), but the reranker and the embedder load
+# ONNX Runtime in this process and in every mine child, so it is set here whatever the import order. The mine
+# child's environment allowlist (main.py) passes it on.
+Environment=ORT_DISABLE_TELEMETRY=1
 EnvironmentFile=/home/jp/.config/palace-daemon/env
 Restart=always
 RestartSec=10
