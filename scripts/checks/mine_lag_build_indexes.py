@@ -6,16 +6,18 @@ for, and watch IO pressure while it runs. Ordinary reads and writes go on during
 transaction older than it (and conflicts with maintenance or DDL on the table), so each statement runs under an
 explicit ``lock_timeout`` and an operator budget (``--budget-min``) instead of no limit.
 
-Every name is qualified with the schema the table resolves to, so a same-named object in another schema on the
-search_path is never commented on or named for a DROP. Order, one index at a time: a preflight (an existing index is
-skipped only if it is valid, ready and carries its DDL's tag; any other one stops the run with the exact DROP to run
-first), the CREATE (no IF NOT EXISTS: an index that appears in between makes it fail, never get tagged), a validity
-check, then the tag (``COMMENT ON INDEX``). ``ANALYZE`` comes last, only after both are usable. Only this builder
-tags: ``--dry-run`` prints the DDL for reading, with no tag statement.
+Nothing here certifies an index: the check itself trusts only the plan of its own query (mine_lag.plan_problem), so
+an index that is missing, invalid or of another definition, built here or not, is simply not used and the check
+fails. This builder's last step runs that same plan test and reports it.
+
+Names are qualified with the schema the table resolves to. Per index: one that exists on the table and is valid is
+left as it is; one that exists on the table and is invalid (a failed earlier build) stops the run with the exact
+``DROP INDEX CONCURRENTLY`` to run first; a name taken by anything else (an index on another table, any other
+object) stops the run with no DROP suggested. ``ANALYZE`` comes after both builds.
 
 Usage: mine_lag_build_indexes.py [--dry-run] [--budget-min N] [--lock-timeout-s N]
        (the DSN comes from the daemon env file; it is never printed)
-Exit: 0 both usable · 1 a step failed or an index is not usable (the line says which) · 2 no DSN · 22 bad usage
+Exit: 0 built and the check's plan is the indexed one · 1 a step failed or the plan is not · 2 no DSN · 22 bad usage
 """
 
 from __future__ import annotations
@@ -31,19 +33,24 @@ from checklib import read_var  # noqa: E402
 
 SCHEMA_SQL = ("SELECT quote_ident(n.nspname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
               " WHERE c.oid = %(table)s::regclass")
+# what a qualified name is now: (exists, an index on the table, valid and ready)
+STATE_SQL = ("SELECT true, coalesce(i.indrelid = %(table)s::regclass, false), coalesce(i.indisvalid AND i.indisready,"
+             " false) FROM pg_class c LEFT JOIN pg_index i ON i.indexrelid = c.oid WHERE c.oid = to_regclass(%(q)s)")
 
 
-def _state(conn, name: str):
-    """(exists, valid_and_ready, tag) of one lookup index on the table."""
-    for relname, tag, ok in conn.execute(ml.INDEX_SQL, {"table": ml.TABLE, "names": [name]}).fetchall():
-        if relname == name:
-            return True, bool(ok), tag
-    return False, False, None
+def _state(conn, qtable: str, qname: str) -> tuple[bool, bool, bool]:
+    row = conn.execute(STATE_SQL, {"table": qtable, "q": qname}).fetchone()
+    return (False, False, False) if row is None else (bool(row[0]), bool(row[1]), bool(row[2]))
 
 
-def _qualified_ddl(ddl: str, schema: str) -> str:
-    """INDEX_DDL with the table qualified (the index is created in the table's schema)."""
-    return ddl.replace(f" ON {ml.TABLE} ", f" ON {schema}.{ml.TABLE} ", 1)
+def _blocked(state, qname: str) -> str | None:
+    """What stops the build of qname, or None when it can go ahead (absent) or be left (valid on the table)."""
+    exists, on_table, ok = state
+    if not exists or (on_table and ok):
+        return None
+    if on_table:
+        return f"{qname}: exists on the table but is invalid. Run DROP INDEX CONCURRENTLY {qname}; then run this again"
+    return f"{qname}: the name is taken by another object (not an index on the table); nothing done, no DROP suggested"
 
 
 def build(conn, budget_s: int, lock_timeout_s: int, out=print) -> int:
@@ -53,42 +60,39 @@ def build(conn, budget_s: int, lock_timeout_s: int, out=print) -> int:
         conn.execute(f"SET lock_timeout = '{lock_timeout_s}s'")
         step = "resolving the table's schema"
         schema = conn.execute(SCHEMA_SQL, {"table": ml.TABLE}).fetchone()[0]
+        qtable = f"{schema}.{ml.TABLE}"
         for name, ddl in zip(ml.INDEXES, ml.INDEX_DDL):
             qname = f"{schema}.{name}"
             step = "the preflight"
-            exists, ok, tag = _state(conn, name)
-            if exists and ok and tag == ml.INDEX_TAGS[name]:
-                out(f"{qname}: already built and tagged; skipped")
-                continue
-            if exists:
-                why = "invalid or not ready" if not ok else "not tagged with this DDL"
-                out(f"{qname}: exists but {why}. Run DROP INDEX CONCURRENTLY {qname}; then run this again")
+            state = _state(conn, qtable, qname)
+            stop = _blocked(state, qname)
+            if stop:
+                out(stop)
                 return 1
+            if state[0]:
+                out(f"{qname}: present and valid; left as it is (the plan test below decides if it serves)")
+                continue
             t0 = time.monotonic()
             step = "the build"
-            conn.execute(_qualified_ddl(ddl, schema))
-            step = "the validity check"
-            exists, ok, _ = _state(conn, name)
-            if not (exists and ok):
-                out(f"{qname}: built but not valid. Run DROP INDEX CONCURRENTLY {qname}; then run this again")
+            try:
+                conn.execute(ddl.replace(f" ON {ml.TABLE} ", f" ON {qtable} ", 1))
+            except Exception as exc:  # noqa: BLE001 -- say what the name is now, and only then what to do
+                stop = _blocked(_state(conn, qtable, qname), qname)
+                out(f"the build failed for {qname} ({type(exc).__name__})" + (f"; {stop}" if stop else ""))
                 return 1
-            step = "the tag"
-            conn.execute(f"COMMENT ON INDEX {qname} IS {ml._lit(ml.INDEX_TAGS[name])}")
-            out(f"{qname}: built and tagged in {time.monotonic() - t0:.0f} s")
-        qname = f"{schema}.{ml.TABLE}"
-        step = "ANALYZE"
+            out(f"{qname}: built in {time.monotonic() - t0:.0f} s")
+        step, qname = "ANALYZE", qtable
         t0 = time.monotonic()
-        conn.execute(f"ANALYZE {qname}")
-        out(f"ANALYZE {qname}: {time.monotonic() - t0:.0f} s")
-        step = "the final check"
-        missing = sorted(set(ml.INDEXES) - ml.usable_indexes(conn))
-    except Exception as exc:  # noqa: BLE001 -- one line naming the step and the object, and what to do
-        fix = (f"; if {qname} exists now, it is untagged or invalid: DROP INDEX CONCURRENTLY {qname}; then run this "
-               f"again" if step in ("the build", "the validity check", "the tag") else "")
-        out(f"{step} failed for {qname} ({type(exc).__name__}){fix}")
+        conn.execute(f"ANALYZE {qtable}")
+        out(f"ANALYZE {qtable}: {time.monotonic() - t0:.0f} s")
+        step = "the plan test"
+        plan = "\n".join(str(r[0]) for r in conn.execute("EXPLAIN " + ml.SQL, {"paths": ["/"]}).fetchall())
+        why = ml.plan_problem(plan)
+    except Exception as exc:  # noqa: BLE001 -- one line naming the step and the object
+        out(f"{step} failed for {qname} ({type(exc).__name__})")
         return 1
-    out("usable: both" if not missing else f"NOT usable: {', '.join(missing)}")
-    return 0 if not missing else 1
+    out("the check's plan: indexed lookup, both indexes" if not why else f"the check's plan is NOT the indexed lookup: {why}")
+    return 0 if not why else 1
 
 
 def main(argv: list[str]) -> int:
@@ -104,7 +108,6 @@ def main(argv: list[str]) -> int:
         print("need 1 <= --budget-min <= 600 and 1 <= --lock-timeout-s <= 3600")
         return 22
     if a.dry_run:
-        print("-- for reading only: run the builder itself, which checks each index before it tags it")
         for ddl in ml.INDEX_DDL:
             print(ddl + ";")
         print(f"ANALYZE {ml.TABLE};")

@@ -10,7 +10,8 @@ proves:
   and with generic and custom plans;
 - stamps of neither shape are counted, never read as a time;
 - the plan uses both partial indexes and never scans the table, under each of those settings;
-- an index that is invalid, or untagged, counts as missing; the builder skips a usable one and stops on a bad one.
+- the check runs the lookup only when its plan is the indexed one: an invalid index, one of another definition
+  (built before, or swapped in after the build) is refused; the builder never suggests dropping what is not its own.
 """
 
 from __future__ import annotations
@@ -146,46 +147,38 @@ class IndexedLookup(unittest.TestCase):
                 self.assertNotIn(D, got)
                 self.assertEqual(excluded, 3)  # "yesterday", "soon", the space-separated one; null and absent are not
 
-    def test_the_plan_uses_both_partial_indexes_and_never_scans_the_table(self):
+    def test_the_check_plan_is_the_indexed_lookup_under_each_setting(self):
         for what, settings in self.SETTINGS.items():
             with self.subTest(what), self._connect(*settings) as conn:
                 plan = "\n".join(r[0] for r in conn.execute("EXPLAIN " + ml.SQL, {"paths": [A, B, C]}).fetchall())
-                for name in ml.INDEXES:
-                    self.assertIn(name, plan)
-                self.assertNotIn(f"Seq Scan on {ml.TABLE}", plan)
+                self.assertIsNone(ml.plan_problem(plan), plan)
 
-    def test_an_invalid_or_untagged_index_counts_as_missing(self):
-        name = next(iter(ml.INDEXES))
+    def test_an_invalid_index_is_not_in_the_plan_so_the_lookup_never_runs(self):
+        name = ml.NAIVE_IDX
         self.conn.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = %s::regclass", (name,))
         try:
             with self.assertRaises(ml.IndexesMissing):
                 ml.newest_drawers(self.conn, [A])
         finally:
             self.conn.execute("UPDATE pg_index SET indisvalid = true WHERE indexrelid = %s::regclass", (name,))
-        self.conn.execute(f"COMMENT ON INDEX {name} IS NULL")
-        try:
-            with self.assertRaises(ml.IndexesMissing):
-                ml.newest_drawers(self.conn, [A])
-        finally:
-            self.conn.execute(f"COMMENT ON INDEX {name} IS {ml._lit(ml.INDEX_TAGS[name])}")
-        self.assertEqual(ml.usable_indexes(self.conn), set(ml.INDEXES))
+        ml.newest_drawers(self.conn, [A])  # and back to normal
 
-    def test_the_builder_skips_usable_indexes_and_stops_on_a_bad_one(self):
+    def test_the_builder_leaves_valid_indexes_and_stops_on_an_invalid_one(self):
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(bi.build(self.conn, 600, 30), 0)
-        self.assertEqual(buf.getvalue().count("already built and tagged; skipped"), 2)
-        name = list(ml.INDEXES)[1]
+        self.assertEqual(buf.getvalue().count("present and valid; left as it is"), 2)
+        self.assertIn("the check's plan: indexed lookup, both indexes", buf.getvalue())
+        name = ml.OTHER_IDX
         self.conn.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = %s::regclass", (name,))
         try:
             buf = io.StringIO()
             with redirect_stdout(buf):
                 self.assertEqual(bi.build(self.conn, 600, 30), 1)
             out = buf.getvalue()
-            self.assertIn(f"{SCHEMA}.{name}: exists but invalid or not ready. Run DROP INDEX CONCURRENTLY {SCHEMA}.{name};",
-                          out)
+            self.assertIn(f"{SCHEMA}.{name}: exists on the table but is invalid. Run DROP INDEX CONCURRENTLY "
+                          f"{SCHEMA}.{name};", out)
             self.assertNotIn("ANALYZE", out)
-            self.assertNotIn("built and tagged in", out)
         finally:
             self.conn.execute("UPDATE pg_index SET indisvalid = true WHERE indexrelid = %s::regclass", (name,))
             self.conn.execute("RESET statement_timeout")
@@ -193,8 +186,8 @@ class IndexedLookup(unittest.TestCase):
 
 
 @unittest.skipUnless(DSN and _psycopg(), "set MINE_LAG_TEST_DSN and install psycopg")
-class BuilderNeverCertifiesWhatItDidNotBuild(unittest.TestCase):
-    """Each test gets its own schemas (a table with a few rows), so every build here starts from nothing."""
+class WrongIndexesAreNeverUsed(unittest.TestCase):
+    """Each test gets its own schemas (a table with enough rows for real plans), so every build starts from nothing."""
 
     def setUp(self):
         import psycopg
@@ -209,8 +202,9 @@ class BuilderNeverCertifiesWhatItDidNotBuild(unittest.TestCase):
         self.admin.execute(f"CREATE TABLE {self.main}.{ml.TABLE} (id text PRIMARY KEY, metadata jsonb)")
         with self.admin.cursor() as cur:
             cur.executemany(f"INSERT INTO {self.main}.{ml.TABLE} VALUES (%s, %s)",
-                            [(f"r{i}", Jsonb({"source_file": "/x", "filed_at": f"2026-12-0{1 + i % 9}T00:00:00"}))
-                             for i in range(50)])
+                            [(f"r{f}-{i}", Jsonb({"source_file": f"/f/{f}",
+                                                  "filed_at": f"2026-12-0{1 + i % 9}T00:00:{i % 60:02d}"}))
+                             for f in range(200) for i in range(50)])
         self.conn = psycopg.connect(DSN, autocommit=True)
         self.conn.execute(f"SET search_path = {self.main}")
 
@@ -224,53 +218,67 @@ class BuilderNeverCertifiesWhatItDidNotBuild(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = bi.build(self.conn, 600, 30)
+        self.conn.execute("RESET statement_timeout")
+        self.conn.execute("RESET lock_timeout")
         return rc, buf.getvalue()
 
-    def _tag(self, schema, name):
-        return self.admin.execute("SELECT obj_description(%s::regclass, 'pg_class')", (f"{schema}.{name}",)).fetchone()[0]
+    def test_a_same_named_index_of_another_definition_is_left_and_the_plan_test_refuses(self):
+        self.admin.execute(f"CREATE INDEX {ml.NAIVE_IDX} ON {self.main}.{ml.TABLE} ((metadata->>'source_file'))")
+        rc, out = self._build()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{self.main}.{ml.NAIVE_IDX}: present and valid; left as it is", out)
+        self.assertIn("the check's plan is NOT the indexed lookup: the plan has no backward scan of", out)
+        with self.assertRaises(ml.IndexesMissing):
+            ml.newest_drawers(self.conn, ["/f/1"])
 
-    def test_a_same_named_index_of_another_definition_is_refused_never_tagged(self):
-        name = next(iter(ml.INDEXES))
-        self.admin.execute(f"CREATE INDEX {name} ON {self.main}.{ml.TABLE} ((metadata->>'source_file'))")
+    def test_an_index_swapped_after_the_build_is_refused_at_check_time(self):
+        rc, out = self._build()
+        self.assertEqual(rc, 0, out)
+        ml.newest_drawers(self.conn, ["/f/1"])
+        self.admin.execute(f"DROP INDEX {self.main}.{ml.NAIVE_IDX}")
+        self.admin.execute(f"CREATE INDEX {ml.NAIVE_IDX} ON {self.main}.{ml.TABLE} ((metadata->>'source_file'))")
+        with self.assertRaises(ml.IndexesMissing):
+            ml.newest_drawers(self.conn, ["/f/1"])
+
+    def test_a_name_taken_on_another_table_stops_with_no_drop_suggested(self):
+        self.admin.execute(f"CREATE TABLE {self.main}.other_t (metadata jsonb)")
+        self.admin.execute(f"CREATE INDEX {ml.NAIVE_IDX} ON {self.main}.other_t ((metadata->>'x'))")
         rc, out = self._build()
         self.assertEqual(rc, 1)
-        self.assertIn(f"{self.main}.{name}: exists but not tagged with this DDL. Run DROP INDEX CONCURRENTLY "
-                      f"{self.main}.{name};", out)
-        self.assertIsNone(self._tag(self.main, name))
+        self.assertIn(f"{self.main}.{ml.NAIVE_IDX}: the name is taken by another object", out)
+        self.assertNotIn("DROP INDEX", out)
 
-    def test_an_index_that_appears_after_the_preflight_makes_the_build_fail_untagged(self):
-        name = next(iter(ml.INDEXES))
+    def test_an_index_that_appears_after_the_preflight_makes_the_build_fail_with_no_drop_of_it(self):
         real_state = bi._state
+        seen = []
 
-        def blind_once(conn, n, _seen=[]):
-            if n == name and not _seen:
-                _seen.append(1)
-                # another session creates a wrong index right after the preflight looked
-                self.admin.execute(f"CREATE INDEX {name} ON {self.main}.{ml.TABLE} ((metadata->>'source_file'))")
-                return False, False, None
-            return real_state(conn, n)
+        def blind_once(conn, qtable, qname):
+            if qname.endswith(ml.NAIVE_IDX) and not seen:
+                seen.append(1)
+                self.admin.execute(f"CREATE INDEX {ml.NAIVE_IDX} ON {self.main}.{ml.TABLE} ((metadata->>'source_file'))")
+                return False, False, False
+            return real_state(conn, qtable, qname)
 
         with unittest.mock.patch.object(bi, "_state", blind_once):
             rc, out = self._build()
         self.assertEqual(rc, 1)
-        self.assertIn(f"the build failed for {self.main}.{name} (", out)
-        self.assertIn(f"DROP INDEX CONCURRENTLY {self.main}.{name};", out)
-        self.assertIsNone(self._tag(self.main, name))
-        self.assertEqual(ml.usable_indexes(self.conn), set())
+        self.assertIn(f"the build failed for {self.main}.{ml.NAIVE_IDX} (", out)
+        self.assertNotIn("DROP INDEX", out)  # the index there is valid and not ours to drop
+        with self.assertRaises(ml.IndexesMissing):
+            ml.newest_drawers(self.conn, ["/f/1"])
 
     def test_names_are_qualified_so_a_shadow_schema_is_never_touched(self):
-        name = next(iter(ml.INDEXES))
         self.admin.execute(f"CREATE TABLE {self.shadow}.other_t (metadata jsonb)")
-        self.admin.execute(f"CREATE INDEX {name} ON {self.shadow}.other_t ((metadata->>'x'))")
+        self.admin.execute(f"CREATE INDEX {ml.NAIVE_IDX} ON {self.shadow}.other_t ((metadata->>'x'))")
         self.conn.execute(f"SET search_path = {self.shadow}, {self.main}")
         rc, out = self._build()
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"{self.main}.{name}: built and tagged", out)
-        self.assertIsNone(self._tag(self.shadow, name))
-        self.assertEqual(self._tag(self.main, name), ml.INDEX_TAGS[name])
-        self.assertEqual(ml.usable_indexes(self.conn), set(ml.INDEXES))
+        self.assertIn(f"{self.main}.{ml.NAIVE_IDX}: built in", out)
+        n = self.admin.execute("SELECT count(*) FROM pg_index WHERE indexrelid = %s::regclass AND indrelid = %s::regclass",
+                               (f"{self.shadow}.{ml.NAIVE_IDX}", f"{self.shadow}.other_t")).fetchone()[0]
+        self.assertEqual(n, 1)  # the shadow index is still there, on its own table
 
-    def test_dry_run_prints_no_tag_statement(self):
+    def test_dry_run_prints_only_the_ddl(self):
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(bi.main(["--dry-run"]), 0)

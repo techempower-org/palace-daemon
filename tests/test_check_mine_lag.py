@@ -213,8 +213,8 @@ class Times(unittest.TestCase):
     def test_newest_takes_the_later_of_the_two_forms_and_counts_the_rest(self):
         class Conn:
             def execute(self, sql, params=None):
-                if sql == ml.INDEX_SQL:
-                    return types.SimpleNamespace(fetchall=lambda: [(n, ml.INDEX_TAGS[n], True) for n in ml.INDEXES])
+                if sql.startswith("EXPLAIN "):
+                    return types.SimpleNamespace(fetchall=lambda: [(ln,) for ln in GOOD_PLAN.splitlines()])
                 self.params = params
                 return types.SimpleNamespace(fetchall=lambda: [
                     ("/a.jsonl", "2026-12-14T12:00:00", NOW + dt.timedelta(hours=1), 0),
@@ -231,26 +231,30 @@ class Times(unittest.TestCase):
         self.assertEqual(excluded, 3)
         self.assertEqual(conn.params, {"paths": ["/a.jsonl", "/b.jsonl", "/c.jsonl"]})
 
-    def test_no_lookup_without_both_usable_indexes(self):
-        a, b = ml.INDEXES
+    def test_the_plan_test(self):
+        self.assertIsNone(ml.plan_problem(GOOD_PLAN))
         cases = {
-            "one missing": [(a, ml.INDEX_TAGS[a], True)],
-            "one invalid or not ready": [(a, ml.INDEX_TAGS[a], True), (b, ml.INDEX_TAGS[b], False)],
-            "one untagged (same name, built another way)": [(a, ml.INDEX_TAGS[a], True), (b, None, True)],
-            "one with an older definition's tag": [(a, ml.INDEX_TAGS[a], True), (b, "palace-mine-lag 0000", True)],
+            "no backward scan of the naive index (another definition: a sort)":
+                GOOD_PLAN.replace(f"Index Scan Backward using {ml.NAIVE_IDX}", f"Index Scan using {ml.NAIVE_IDX}"),
+            "the naive index missing": GOOD_PLAN.replace(ml.NAIVE_IDX, "mempalace_drawers_source_file_id_idx"),
+            "the other index missing": GOOD_PLAN.replace(ml.OTHER_IDX, "mempalace_drawers_source_file_id_idx"),
+            "a sequential scan": GOOD_PLAN + f"\n  ->  Parallel Seq Scan on {ml.TABLE} d_2",
         }
-        for what, rows in cases.items():
-            class Conn:
-                calls = []
+        for what, plan in cases.items():
+            self.assertIsNotNone(ml.plan_problem(plan), what)
 
-                def execute(self, sql, params=None, rows=rows):
-                    self.calls.append(sql)
-                    return types.SimpleNamespace(fetchall=lambda: rows)
+    def test_no_lookup_unless_the_plan_is_the_indexed_one(self):
+        class Conn:
+            calls = []
 
-            conn = Conn()
-            with self.assertRaises(ml.IndexesMissing, msg=what):
-                ml.newest_drawers(conn, ["/a.jsonl"])
-            self.assertEqual(conn.calls, [ml.INDEX_SQL], what)
+            def execute(self, sql, params=None):
+                self.calls.append(sql)
+                return types.SimpleNamespace(fetchall=lambda: [(f"Seq Scan on {ml.TABLE} d",)])
+
+        conn = Conn()
+        with self.assertRaises(ml.IndexesMissing):
+            ml.newest_drawers(conn, ["/a.jsonl"])
+        self.assertEqual(conn.calls, ["EXPLAIN " + ml.SQL])  # the plan only; the lookup never ran
 
     def test_literals_do_not_depend_on_standard_conforming_strings(self):
         lit = ml._lit(ml.NAIVE_RX)
@@ -258,11 +262,17 @@ class Times(unittest.TestCase):
         self.assertIn(r"(\\.[0-9]{1,6})", lit)  # the backslash doubled inside an escape string
         self.assertEqual(ml._lit("a'b"), r"E'a\'b'")
 
-    def test_each_tag_is_its_ddl_hash(self):
-        import hashlib
-        for name, ddl in zip(ml.INDEXES, ml.INDEX_DDL):
-            self.assertEqual(ml.INDEX_TAGS[name], "palace-mine-lag " + hashlib.sha256(ddl.encode()).hexdigest()[:16])
-            self.assertIn(name, ddl)
+
+
+# the shape of the real plan (postgres 16, the live test's fixture), trimmed
+GOOD_PLAN = f"""Nested Loop Left Join
+  ->  Function Scan on unnest p
+  ->  Aggregate
+        ->  Bitmap Heap Scan on {ml.TABLE} d_1
+              ->  Bitmap Index Scan on {ml.OTHER_IDX}
+  SubPlan 1
+    ->  Limit
+          ->  Index Scan Backward using {ml.NAIVE_IDX} on {ml.TABLE} d"""
 
 
 class Assess(unittest.TestCase):
@@ -365,7 +375,7 @@ class Body(unittest.TestCase):
         """rows: (path, naive, aware, other) per path. indexes: the valid lookup indexes the catalog reports (default
         both). query_exc: raised by the lookup itself (after the SET and the index check)."""
         captured = {"sql": []}
-        have = list(ml.INDEXES) if indexes is None else indexes
+        plan = GOOD_PLAN if indexes is None else indexes
 
         class Conn:
             read_only = False
@@ -380,8 +390,8 @@ class Body(unittest.TestCase):
                 captured["sql"].append(sql)
                 if sql.startswith("SET "):
                     return types.SimpleNamespace(fetchall=lambda: [])
-                if sql == ml.INDEX_SQL:
-                    return types.SimpleNamespace(fetchall=lambda: [(n, ml.INDEX_TAGS[n], True) for n in have])
+                if sql.startswith("EXPLAIN "):
+                    return types.SimpleNamespace(fetchall=lambda: [(ln,) for ln in plan.splitlines()])
                 if query_exc:
                     raise query_exc
                 captured["paths"] = params["paths"]
@@ -425,13 +435,14 @@ class Body(unittest.TestCase):
         self.assertIn("CHECK palace-mine-lag ok · 1 session transcripts", text)
         self.assertIn("; 3 drawers with a filed_at of neither shape not counted", text)
 
-    def test_missing_or_invalid_lookup_indexes_fail_and_never_run_the_lookup(self):
+    def test_a_plan_that_is_not_the_indexed_lookup_fails_and_never_runs_it(self):
         _write(self.root / "-p" / "s.jsonl")
-        for have in ([], [next(iter(ml.INDEXES))]):
-            text, cap = self._run(indexes=have, rows=[("x", None, None, 0)])
-            self.assertIn("CHECK palace-mine-lag fail · the drawer lookup indexes are missing or invalid (", text)
-            self.assertIn("mine_lag_build_indexes.py", text)
+        for plan in (f"Gather\n  ->  Parallel Seq Scan on {ml.TABLE}", GOOD_PLAN.replace("Backward ", "")):
+            text, cap = self._run(indexes=plan, rows=[("x", None, None, 0)])
+            self.assertIn("CHECK palace-mine-lag fail · the drawer lookup would not use its indexes (", text)
+            self.assertIn("not run. Build them off-peak with scripts/checks/mine_lag_build_indexes.py", text)
             self.assertNotIn(ml.SQL, cap["sql"])
+            self.assertIn("EXPLAIN " + ml.SQL, cap["sql"])
             self.assertNotIn("paths", cap)
 
     def test_a_cancelled_lookup_names_the_timeout(self):
