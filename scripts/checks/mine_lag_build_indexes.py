@@ -6,9 +6,9 @@ for, and watch IO pressure while it runs. Ordinary reads and writes go on during
 transaction older than it (and conflicts with maintenance or DDL on the table), so each statement runs under an
 explicit ``lock_timeout`` and an operator budget (``--budget-min``) instead of no limit.
 
-Nothing here certifies an index: the check itself trusts only the plan of its own query (mine_lag.plan_problem), so
-an index that is missing, invalid or of another definition, built here or not, is simply not used and the check
-fails. This builder's last step runs that same plan test and reports it.
+This builder is the only author of these indexes (the threat model in mine_lag's docstring). Its last step plans the
+check's query (EXPLAIN (FORMAT JSON), nothing read) and reports whether it is the indexed lookup
+(mine_lag.plan_problem: exact index names, a backward probe keyed on source_file, no sequential scan); rc 1 if not.
 
 Names are qualified with the schema the table resolves to. Per index: one that exists on the table and is valid is
 left as it is; one that exists on the table and is invalid (a failed earlier build) stops the run with the exact
@@ -86,7 +86,7 @@ def build(conn, budget_s: int, lock_timeout_s: int, out=print) -> int:
         conn.execute(f"ANALYZE {qtable}")
         out(f"ANALYZE {qtable}: {time.monotonic() - t0:.0f} s")
         step = "the plan test"
-        plan = "\n".join(str(r[0]) for r in conn.execute("EXPLAIN " + ml.SQL, {"paths": ["/"]}).fetchall())
+        plan = conn.execute("EXPLAIN (FORMAT JSON) " + ml.SQL, {"paths": ["/"]}).fetchone()[0]
         why = ml.plan_problem(plan)
     except Exception as exc:  # noqa: BLE001 -- one line naming the step and the object
         out(f"{step} failed for {qname} ({type(exc).__name__})")

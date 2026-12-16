@@ -213,8 +213,8 @@ class Times(unittest.TestCase):
     def test_newest_takes_the_later_of_the_two_forms_and_counts_the_rest(self):
         class Conn:
             def execute(self, sql, params=None):
-                if sql.startswith("EXPLAIN "):
-                    return types.SimpleNamespace(fetchall=lambda: [(ln,) for ln in GOOD_PLAN.splitlines()])
+                if sql == ml.INDEX_SQL:
+                    return types.SimpleNamespace(fetchall=lambda: [(n,) for n in ml.INDEXES])
                 self.params = params
                 return types.SimpleNamespace(fetchall=lambda: [
                     ("/a.jsonl", "2026-12-14T12:00:00", NOW + dt.timedelta(hours=1), 0),
@@ -231,30 +231,33 @@ class Times(unittest.TestCase):
         self.assertEqual(excluded, 3)
         self.assertEqual(conn.params, {"paths": ["/a.jsonl", "/b.jsonl", "/c.jsonl"]})
 
-    def test_the_plan_test(self):
-        self.assertIsNone(ml.plan_problem(GOOD_PLAN))
-        cases = {
-            "no backward scan of the naive index (another definition: a sort)":
-                GOOD_PLAN.replace(f"Index Scan Backward using {ml.NAIVE_IDX}", f"Index Scan using {ml.NAIVE_IDX}"),
-            "the naive index missing": GOOD_PLAN.replace(ml.NAIVE_IDX, "mempalace_drawers_source_file_id_idx"),
-            "the other index missing": GOOD_PLAN.replace(ml.OTHER_IDX, "mempalace_drawers_source_file_id_idx"),
-            "a sequential scan": GOOD_PLAN + f"\n  ->  Parallel Seq Scan on {ml.TABLE} d_2",
+    def test_no_lookup_unless_both_indexes_are_built_and_valid(self):
+        for have in ([], [ml.NAIVE_IDX], [ml.OTHER_IDX]):
+            class Conn:
+                calls = []
+
+                def execute(self, sql, params=None, have=have):
+                    self.calls.append(sql)
+                    return types.SimpleNamespace(fetchall=lambda: [(n,) for n in have])
+
+            conn = Conn()
+            with self.assertRaises(ml.IndexesMissing):
+                ml.newest_drawers(conn, ["/a.jsonl"])
+            self.assertEqual(conn.calls, [ml.INDEX_SQL])  # the catalog only; the lookup never ran
+        self.assertIn("i.indisvalid AND i.indisready", ml.INDEX_SQL)
+
+    def test_the_builders_plan_report(self):
+        self.assertIsNone(ml.plan_problem(good_plan()))
+        bad = {
+            "a forward scan (another definition: a sort)": good_plan(direction="Forward"),
+            "the naive index under a longer name": good_plan(naive=ml.NAIVE_IDX + "_replacement"),
+            "a backward scan of the naive name not keyed on source_file": good_plan(naive_cond=""),
+            "the other index under a longer name": good_plan(other=ml.OTHER_IDX + "_replacement"),
+            "the other index not keyed on source_file": good_plan(other_cond=""),
+            "a sequential scan": good_plan(extra={"Node Type": "Seq Scan", "Relation Name": ml.TABLE}),
         }
-        for what, plan in cases.items():
+        for what, plan in bad.items():
             self.assertIsNotNone(ml.plan_problem(plan), what)
-
-    def test_no_lookup_unless_the_plan_is_the_indexed_one(self):
-        class Conn:
-            calls = []
-
-            def execute(self, sql, params=None):
-                self.calls.append(sql)
-                return types.SimpleNamespace(fetchall=lambda: [(f"Seq Scan on {ml.TABLE} d",)])
-
-        conn = Conn()
-        with self.assertRaises(ml.IndexesMissing):
-            ml.newest_drawers(conn, ["/a.jsonl"])
-        self.assertEqual(conn.calls, ["EXPLAIN " + ml.SQL])  # the plan only; the lookup never ran
 
     def test_literals_do_not_depend_on_standard_conforming_strings(self):
         lit = ml._lit(ml.NAIVE_RX)
@@ -263,17 +266,18 @@ class Times(unittest.TestCase):
         self.assertEqual(ml._lit("a'b"), r"E'a\'b'")
 
 
-
-# the shape of the real plan (postgres 16, the live test's fixture), trimmed
-GOOD_PLAN = f"""Nested Loop Left Join
-  ->  Function Scan on unnest p
-  ->  Aggregate
-        ->  Bitmap Heap Scan on {ml.TABLE} d_1
-              ->  Bitmap Index Scan on {ml.OTHER_IDX}
-  SubPlan 1
-    ->  Limit
-          ->  Index Scan Backward using {ml.NAIVE_IDX} on {ml.TABLE} d"""
-
+def good_plan(direction="Backward", naive=ml.NAIVE_IDX, other=ml.OTHER_IDX,
+              naive_cond="((metadata ->> 'source_file'::text) = p.path)",
+              other_cond="((metadata ->> 'source_file'::text) = p.path)", extra=None):
+    """The shape of the real EXPLAIN (FORMAT JSON) (postgres 16, the live test's fixture), trimmed."""
+    sub = {"Node Type": "Limit", "Plans": [{"Node Type": "Index Scan", "Scan Direction": direction,
+                                             "Index Name": naive, "Relation Name": ml.TABLE,
+                                             "Index Cond": naive_cond}]}
+    agg = {"Node Type": "Aggregate", "Plans": [{"Node Type": "Bitmap Heap Scan", "Relation Name": ml.TABLE,
+                                                 "Plans": [{"Node Type": "Bitmap Index Scan", "Index Name": other,
+                                                            "Index Cond": other_cond}]}]}
+    plans = [{"Node Type": "Function Scan"}, agg, sub] + ([extra] if extra else [])
+    return [{"Plan": {"Node Type": "Nested Loop", "Plans": plans}}]
 
 class Assess(unittest.TestCase):
     P = f"/r/{HOME}-Projects-raven/135bb02c-98cb-45a2-87e8-77ef384bc01e.jsonl"
@@ -375,7 +379,7 @@ class Body(unittest.TestCase):
         """rows: (path, naive, aware, other) per path. indexes: the valid lookup indexes the catalog reports (default
         both). query_exc: raised by the lookup itself (after the SET and the index check)."""
         captured = {"sql": []}
-        plan = GOOD_PLAN if indexes is None else indexes
+        have = list(ml.INDEXES) if indexes is None else indexes
 
         class Conn:
             read_only = False
@@ -390,8 +394,8 @@ class Body(unittest.TestCase):
                 captured["sql"].append(sql)
                 if sql.startswith("SET "):
                     return types.SimpleNamespace(fetchall=lambda: [])
-                if sql.startswith("EXPLAIN "):
-                    return types.SimpleNamespace(fetchall=lambda: [(ln,) for ln in plan.splitlines()])
+                if sql == ml.INDEX_SQL:
+                    return types.SimpleNamespace(fetchall=lambda: [(n,) for n in have])
                 if query_exc:
                     raise query_exc
                 captured["paths"] = params["paths"]
@@ -435,14 +439,13 @@ class Body(unittest.TestCase):
         self.assertIn("CHECK palace-mine-lag ok · 1 session transcripts", text)
         self.assertIn("; 3 drawers with a filed_at of neither shape not counted", text)
 
-    def test_a_plan_that_is_not_the_indexed_lookup_fails_and_never_runs_it(self):
+    def test_indexes_not_built_fail_and_never_run_the_lookup(self):
         _write(self.root / "-p" / "s.jsonl")
-        for plan in (f"Gather\n  ->  Parallel Seq Scan on {ml.TABLE}", GOOD_PLAN.replace("Backward ", "")):
-            text, cap = self._run(indexes=plan, rows=[("x", None, None, 0)])
-            self.assertIn("CHECK palace-mine-lag fail · the drawer lookup would not use its indexes (", text)
+        for have in ([], [ml.NAIVE_IDX]):
+            text, cap = self._run(indexes=have, rows=[("x", None, None, 0)])
+            self.assertIn("CHECK palace-mine-lag fail · the drawer lookup indexes are not built or not valid (", text)
             self.assertIn("not run. Build them off-peak with scripts/checks/mine_lag_build_indexes.py", text)
             self.assertNotIn(ml.SQL, cap["sql"])
-            self.assertIn("EXPLAIN " + ml.SQL, cap["sql"])
             self.assertNotIn("paths", cap)
 
     def test_a_cancelled_lookup_names_the_timeout(self):

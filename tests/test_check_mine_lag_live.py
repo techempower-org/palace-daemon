@@ -10,8 +10,8 @@ proves:
   and with generic and custom plans;
 - stamps of neither shape are counted, never read as a time;
 - the plan uses both partial indexes and never scans the table, under each of those settings;
-- the check runs the lookup only when its plan is the indexed one: an invalid index, one of another definition
-  (built before, or swapped in after the build) is refused; the builder never suggests dropping what is not its own.
+- the check runs the lookup only when both indexes are built and valid; the builder reports whether the plan is the
+  indexed lookup (exact names, a backward probe keyed on source_file), and never suggests dropping what is not its own.
 """
 
 from __future__ import annotations
@@ -150,10 +150,10 @@ class IndexedLookup(unittest.TestCase):
     def test_the_check_plan_is_the_indexed_lookup_under_each_setting(self):
         for what, settings in self.SETTINGS.items():
             with self.subTest(what), self._connect(*settings) as conn:
-                plan = "\n".join(r[0] for r in conn.execute("EXPLAIN " + ml.SQL, {"paths": [A, B, C]}).fetchall())
+                plan = conn.execute("EXPLAIN (FORMAT JSON) " + ml.SQL, {"paths": [A, B, C]}).fetchone()[0]
                 self.assertIsNone(ml.plan_problem(plan), plan)
 
-    def test_an_invalid_index_is_not_in_the_plan_so_the_lookup_never_runs(self):
+    def test_an_invalid_index_counts_as_not_built_so_the_lookup_never_runs(self):
         name = ml.NAIVE_IDX
         self.conn.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = %s::regclass", (name,))
         try:
@@ -222,23 +222,23 @@ class WrongIndexesAreNeverUsed(unittest.TestCase):
         self.conn.execute("RESET lock_timeout")
         return rc, buf.getvalue()
 
-    def test_a_same_named_index_of_another_definition_is_left_and_the_plan_test_refuses(self):
+    def test_a_same_named_index_of_another_definition_is_left_and_the_builders_plan_report_says_so(self):
         self.admin.execute(f"CREATE INDEX {ml.NAIVE_IDX} ON {self.main}.{ml.TABLE} ((metadata->>'source_file'))")
         rc, out = self._build()
         self.assertEqual(rc, 1, out)
         self.assertIn(f"{self.main}.{ml.NAIVE_IDX}: present and valid; left as it is", out)
-        self.assertIn("the check's plan is NOT the indexed lookup: the plan has no backward scan of", out)
-        with self.assertRaises(ml.IndexesMissing):
-            ml.newest_drawers(self.conn, ["/f/1"])
+        self.assertIn(f"the check's plan is NOT the indexed lookup: no backward scan of {ml.NAIVE_IDX}", out)
 
-    def test_an_index_swapped_after_the_build_is_refused_at_check_time(self):
+    def test_outside_the_threat_model_a_wrong_index_still_gives_right_answers_under_the_timeout(self):
+        # an index replaced by another author (out of scope: see the docstring) costs time, never correctness
         rc, out = self._build()
         self.assertEqual(rc, 0, out)
-        ml.newest_drawers(self.conn, ["/f/1"])
+        before = ml.newest_drawers(self.conn, ["/f/1", "/f/2"])
         self.admin.execute(f"DROP INDEX {self.main}.{ml.NAIVE_IDX}")
         self.admin.execute(f"CREATE INDEX {ml.NAIVE_IDX} ON {self.main}.{ml.TABLE} ((metadata->>'source_file'))")
-        with self.assertRaises(ml.IndexesMissing):
-            ml.newest_drawers(self.conn, ["/f/1"])
+        self.conn.execute(f"SET statement_timeout = '{ml.QUERY_TIMEOUT_S}s'")
+        self.assertEqual(ml.newest_drawers(self.conn, ["/f/1", "/f/2"]), before)
+        self.conn.execute("RESET statement_timeout")
 
     def test_a_name_taken_on_another_table_stops_with_no_drop_suggested(self):
         self.admin.execute(f"CREATE TABLE {self.main}.other_t (metadata jsonb)")

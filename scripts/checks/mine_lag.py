@@ -26,10 +26,15 @@ and the line says how many there were. Ages are computed between timezone-aware 
 The lookup goes through two partial indexes (``INDEXES``; built once, off-peak, by ``mine_lag_build_indexes.py``):
 one index probe per path for its newest naive stamp, plus a read of that path's other stamps (offset ISO or neither
 shape, about 0.5 % of drawers overall; a path made mostly of them costs its own share). The results are the old
-query's: naive stamps keep text-max semantics under the database's collation, offset stamps instant-max. Before
-running the lookup the check EXPLAINs it (planning only) and refuses to run it unless the plan uses both indexes and
-no sequential scan of the table (fail), since the unindexed form reads every drawer of the day's transcripts. It
-sets its own ``statement_timeout`` (``QUERY_TIMEOUT_S``), which limits time, not the IO done before a cancel.
+query's: naive stamps keep text-max semantics under the database's collation, offset stamps instant-max.
+
+Threat model, stated so nothing here overclaims: the two indexes are made and dropped only by the builder, and the
+palace database has no other DDL author. Before the lookup the check asks the catalog whether both exist on the
+table, valid and ready; if not it fails ("not built") without running the lookup. That is a detector for "not built
+yet" or "a build failed", not a guarantee against someone replacing an index meanwhile. Whatever the plan, the
+lookup runs under the check's own short ``statement_timeout`` (``QUERY_TIMEOUT_S``): the worst case, the indexes
+gone or wrong, is the old scan cut off after that many seconds of IO, once per run (every 6 h), and a fail line.
+The builder reports the plan it gets after building (mine_lag.plan_problem on EXPLAIN (FORMAT JSON)).
 
 A transcript LAGS when its newest drawer is over ``LAG_DAYS`` old, or it has no drawer and its first message is
 over ``LAG_DAYS`` old. A drawer or first message more than ``FUTURE_SKEW_MIN`` in the future is clock skew.
@@ -72,7 +77,8 @@ FUTURE_SKEW_MIN = 10
 NAIVE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?$"
 AWARE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:?[0-9]{2})$"
 TABLE = "mempalace_drawers"
-QUERY_TIMEOUT_S = 60  # the check's own statement_timeout: the indexed lookup takes well under a second
+QUERY_TIMEOUT_S = 20  # the check's own statement_timeout: the indexed lookup takes well under a second; it caps
+#                       the fallback (indexes gone or wrong: the old scan) at 20 s of IO per run
 
 
 def _lit(s: str) -> str:
@@ -86,12 +92,7 @@ def _lit(s: str) -> str:
 # pressure; Flow 05102b85). Per path: one index probe for the newest naive stamp, and a read of that path's other
 # stamps (offset ISO or neither shape; about 0.5 % of drawers overall, so its cost is that path's share of them, not
 # a bound in general). The query's WHERE clauses repeat the index predicates from one literal, so the planner can
-# prove them. Built once, off-peak, by mine_lag_build_indexes.py.
-#
-# What the check trusts is the PLAN, not the catalog (#399 r3: certifying an index by name, validity and a tag kept
-# leaving races with concurrent DDL). Before running the query it EXPLAINs that same query with the same paths
-# (planning only, nothing read) and runs it only if the plan names both indexes and has no sequential scan of the
-# table. An index that is missing, invalid, of another definition, or replaced meanwhile is not in such a plan.
+# prove them. Built once, off-peak, by mine_lag_build_indexes.py. Threat model: see the module docstring.
 _NAIVE = f"(metadata->>'filed_at') ~ {_lit(NAIVE_RX)}"
 INDEXES = {
     # newest naive stamp per file: top-1 of (source_file, filed_at), naive stamps only (about 99.5 % of drawers)
@@ -106,18 +107,31 @@ INDEX_DDL = [f"CREATE INDEX CONCURRENTLY {name} ON {TABLE} {cols}" for name, col
 
 
 NAIVE_IDX, OTHER_IDX = INDEXES
+# both lookup indexes on the table, valid and ready (the check's "not built yet" detector)
+INDEX_SQL = (
+    "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
+    " WHERE i.indrelid = %(table)s::regclass AND i.indisvalid AND i.indisready AND c.relname = ANY(%(names)s)"
+)
 
 
-def plan_problem(plan: str) -> str | None:
-    """Why this EXPLAIN output is not the indexed lookup, or None when it is. The newest naive stamp must come from a
-    BACKWARD scan of the naive index (the top-1 probe: an index by that name of another definition would need a sort
-    and is refused), the other stamps from the other index, and nothing may scan the table sequentially."""
-    if f"Scan Backward using {NAIVE_IDX}" not in plan:
-        return f"the plan has no backward scan of {NAIVE_IDX}"
-    if f"using {OTHER_IDX}" not in plan and f"on {OTHER_IDX}" not in plan:
-        return f"the plan does not use {OTHER_IDX}"
-    if f"Seq Scan on {TABLE}" in plan:
-        return f"the plan scans {TABLE}"
+def _plan_nodes(node: dict):
+    yield node
+    for child in node.get("Plans", []):
+        yield from _plan_nodes(child)
+
+
+def plan_problem(plan_json) -> str | None:
+    """For the builder's report: why EXPLAIN (FORMAT JSON) of SQL is not the indexed lookup, or None. Exact index
+    names on scan nodes: a backward scan of the naive index whose Index Cond is on source_file (the top-1 probe per
+    path), a scan of the other index whose condition is on source_file, and no sequential scan of the table."""
+    nodes = [n for top in plan_json for n in _plan_nodes(top["Plan"])]
+    naive = [n for n in nodes if n.get("Index Name") == NAIVE_IDX]
+    if not any(n.get("Scan Direction") == "Backward" and "source_file" in n.get("Index Cond", "") for n in naive):
+        return f"no backward scan of {NAIVE_IDX} keyed on source_file"
+    if not any(n.get("Index Name") == OTHER_IDX and "source_file" in n.get("Index Cond", "") for n in nodes):
+        return f"no scan of {OTHER_IDX} keyed on source_file"
+    if any(n.get("Node Type") == "Seq Scan" and n.get("Relation Name") == TABLE for n in nodes):
+        return f"a sequential scan of {TABLE}"
     return None
 # Per path: the newest naive stamp (an index probe, ordered as fixed-shape text), the latest offset stamp as an
 # instant, and a count of stamps of neither shape (excluded, and said so on the line). Drawers with no filed_at at
@@ -239,18 +253,15 @@ def first_timestamp(head: bytes) -> dt.datetime | None:
 
 
 class IndexesMissing(Exception):
-    """The plan for the lookup is not the indexed one (an index missing, invalid, of another definition, or the
-    planner chose a scan); args[0] says which."""
+    """A lookup index is not on the table, valid and ready (not built yet, or a build failed); args[0] names them."""
 
 
 def newest_drawers(conn, paths: list[str]) -> tuple[dict[str, dt.datetime], int]:
-    """({path: newest drawer instant}, drawers whose filed_at is of neither shape). EXPLAINs the lookup first (plan
-    only) and refuses to run it unless the plan uses both lookup indexes and no sequential scan: otherwise it is the
-    full scan this replaced."""
-    plan = "\n".join(str(r[0]) for r in conn.execute("EXPLAIN " + SQL, {"paths": paths}).fetchall())
-    why = plan_problem(plan)
-    if why:
-        raise IndexesMissing(why)
+    """({path: newest drawer instant}, drawers whose filed_at is of neither shape). Asks the catalog first and does
+    not run the lookup unless both indexes are there, valid and ready (see the threat model in the docstring)."""
+    have = {r[0] for r in conn.execute(INDEX_SQL, {"table": TABLE, "names": list(INDEXES)}).fetchall()}
+    if have != set(INDEXES):
+        raise IndexesMissing(", ".join(sorted(set(INDEXES) - have)))
     out: dict[str, dt.datetime] = {}
     excluded = 0
     for src, naive, aware, other in conn.execute(SQL, {"paths": paths}).fetchall():
@@ -343,7 +354,7 @@ def body() -> None:
             conn.execute(f"SET statement_timeout = '{QUERY_TIMEOUT_S}s'")
             newest, excluded = newest_drawers(conn, list(recent)) if recent else ({}, 0)
     except IndexesMissing as exc:
-        emit(NAME, line(NAME, "fail", f"the drawer lookup would not use its indexes ({exc.args[0]}); not run."
+        emit(NAME, line(NAME, "fail", f"the drawer lookup indexes are not built or not valid ({exc.args[0]}); not run."
                                       " Build them off-peak with scripts/checks/mine_lag_build_indexes.py", NEXT))
         return
     except Exception as exc:  # noqa: BLE001 -- any database failure is a fail line
