@@ -213,7 +213,7 @@ class Times(unittest.TestCase):
         class Conn:
             def execute(self, sql, params=None):
                 if sql == ml.INDEX_SQL:
-                    return types.SimpleNamespace(fetchall=lambda: [(n,) for n in ml.INDEXES])
+                    return types.SimpleNamespace(fetchall=lambda: [(n, ml.INDEX_TAGS[n], True) for n in ml.INDEXES])
                 self.params = params
                 return types.SimpleNamespace(fetchall=lambda: [
                     ("/a.jsonl", "2026-12-14T12:00:00", NOW + dt.timedelta(hours=1), 0),
@@ -230,18 +230,38 @@ class Times(unittest.TestCase):
         self.assertEqual(excluded, 3)
         self.assertEqual(conn.params, {"paths": ["/a.jsonl", "/b.jsonl", "/c.jsonl"]})
 
-    def test_no_lookup_without_both_valid_indexes(self):
-        class Conn:
-            calls = []
+    def test_no_lookup_without_both_usable_indexes(self):
+        a, b = ml.INDEXES
+        cases = {
+            "one missing": [(a, ml.INDEX_TAGS[a], True)],
+            "one invalid or not ready": [(a, ml.INDEX_TAGS[a], True), (b, ml.INDEX_TAGS[b], False)],
+            "one untagged (same name, built another way)": [(a, ml.INDEX_TAGS[a], True), (b, None, True)],
+            "one with an older definition's tag": [(a, ml.INDEX_TAGS[a], True), (b, "palace-mine-lag 0000", True)],
+        }
+        for what, rows in cases.items():
+            class Conn:
+                calls = []
 
-            def execute(self, sql, params=None):
-                self.calls.append(sql)
-                return types.SimpleNamespace(fetchall=lambda: [(next(iter(ml.INDEXES)),)])
+                def execute(self, sql, params=None, rows=rows):
+                    self.calls.append(sql)
+                    return types.SimpleNamespace(fetchall=lambda: rows)
 
-        conn = Conn()
-        with self.assertRaises(ml.IndexesMissing):
-            ml.newest_drawers(conn, ["/a.jsonl"])
-        self.assertEqual(conn.calls, [ml.INDEX_SQL])
+            conn = Conn()
+            with self.assertRaises(ml.IndexesMissing, msg=what):
+                ml.newest_drawers(conn, ["/a.jsonl"])
+            self.assertEqual(conn.calls, [ml.INDEX_SQL], what)
+
+    def test_literals_do_not_depend_on_standard_conforming_strings(self):
+        lit = ml._lit(ml.NAIVE_RX)
+        self.assertTrue(lit.startswith("E'"))
+        self.assertIn(r"(\\.[0-9]{1,6})", lit)  # the backslash doubled inside an escape string
+        self.assertEqual(ml._lit("a'b"), r"E'a\'b'")
+
+    def test_each_tag_is_its_ddl_hash(self):
+        import hashlib
+        for name, ddl in zip(ml.INDEXES, ml.INDEX_DDL):
+            self.assertEqual(ml.INDEX_TAGS[name], "palace-mine-lag " + hashlib.sha256(ddl.encode()).hexdigest()[:16])
+            self.assertIn(name, ddl)
 
 
 class Assess(unittest.TestCase):
@@ -360,7 +380,7 @@ class Body(unittest.TestCase):
                 if sql.startswith("SET "):
                     return types.SimpleNamespace(fetchall=lambda: [])
                 if sql == ml.INDEX_SQL:
-                    return types.SimpleNamespace(fetchall=lambda: [(n,) for n in have])
+                    return types.SimpleNamespace(fetchall=lambda: [(n, ml.INDEX_TAGS[n], True) for n in have])
                 if query_exc:
                     raise query_exc
                 captured["paths"] = params["paths"]

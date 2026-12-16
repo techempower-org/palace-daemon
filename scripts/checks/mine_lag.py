@@ -23,10 +23,13 @@ instant; naive local time (the miner's ``datetime.now().isoformat()``) is maximi
 sorts chronologically, and read as this host's local time. Values matching neither strict shape are not counted,
 and the line says how many there were. Ages are computed between timezone-aware instants, so DST does not skew them.
 
-The lookup is bounded: two partial indexes (``INDEXES``; built once, off-peak, by ``mine_lag_build_indexes.py``)
-give each path one index probe for its newest naive stamp and a read of its few other stamps. The check refuses to
-query without them (fail), since the unindexed form reads every drawer of the day's transcripts, and it sets its
-own ``statement_timeout`` (``QUERY_TIMEOUT_S``).
+The lookup goes through two partial indexes (``INDEXES``; built once, off-peak, by ``mine_lag_build_indexes.py``):
+one index probe per path for its newest naive stamp, plus a read of that path's other stamps (offset ISO or neither
+shape, about 0.5 % of drawers overall; a path made mostly of them costs its own share). The results are the old
+query's: naive stamps keep text-max semantics under the database's collation, offset stamps instant-max. The check
+refuses to query unless both indexes are valid, ready and carry the tag of their DDL (fail), since the unindexed
+form reads every drawer of the day's transcripts, and it sets its own ``statement_timeout`` (``QUERY_TIMEOUT_S``),
+which limits time, not the IO done before a cancel.
 
 A transcript LAGS when its newest drawer is over ``LAG_DAYS`` old, or it has no drawer and its first message is
 over ``LAG_DAYS`` old. A drawer or first message more than ``FUTURE_SKEW_MIN`` in the future is clock skew.
@@ -49,6 +52,7 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
+import hashlib
 import json
 import os
 import stat
@@ -69,19 +73,21 @@ FUTURE_SKEW_MIN = 10
 NAIVE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?$"
 AWARE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:?[0-9]{2})$"
 TABLE = "mempalace_drawers"
-QUERY_TIMEOUT_S = 60  # the check's own statement_timeout: a bounded lookup takes well under a second
+QUERY_TIMEOUT_S = 60  # the check's own statement_timeout: the indexed lookup takes well under a second
 
 
 def _lit(s: str) -> str:
-    """A SQL string literal. The patterns are constants of this file; a quote in one would be doubled."""
-    return "'" + s.replace("'", "''") + "'"
+    """An escape-string SQL literal (E'...'): its value does not depend on standard_conforming_strings, so the
+    index predicates and the query's clauses are the same constant under any session setting."""
+    return "E'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-# Two partial lookup indexes make the query bounded: one index probe per path, never a scan of every drawer of the
-# day's transcripts (2026-12-16 06:27: that scan read 457k drawers, about 5.4 GB of buffers, and passed the palace
-# role's 30 s statement_timeout under swap and IO pressure; Flow 05102b85). The query's WHERE clauses repeat the
-# index predicates text for text (one literal, made here), so the planner can prove them. Built once, off-peak, by
-# mine_lag_build_indexes.py.
+# Two partial lookup indexes replace a scan of every drawer of the day's transcripts (2026-12-16 06:27: that scan
+# read 457k drawers, about 5.4 GB of buffers, and passed the palace role's 30 s statement_timeout under swap and IO
+# pressure; Flow 05102b85). Per path: one index probe for the newest naive stamp, and a read of that path's other
+# stamps (offset ISO or neither shape; about 0.5 % of drawers overall, so its cost is that path's share of them, not
+# a bound in general). The query's WHERE clauses repeat the index predicates from one literal, so the planner can
+# prove them. Built once, off-peak, by mine_lag_build_indexes.py, which tags each index with a hash of its DDL.
 _NAIVE = f"(metadata->>'filed_at') ~ {_lit(NAIVE_RX)}"
 INDEXES = {
     # newest naive stamp per file: top-1 of (source_file, filed_at), naive stamps only (about 99.5 % of drawers)
@@ -92,10 +98,21 @@ INDEXES = {
         f"((metadata->>'source_file')) WHERE NOT ({_NAIVE})",
 }
 INDEX_DDL = [f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {TABLE} {cols}" for name, cols in INDEXES.items()]
+# The identity an index must carry (COMMENT ON INDEX, set by the builder): a same-named index built any other way,
+# or from an older definition, is not this one.
+INDEX_TAGS = {name: "palace-mine-lag " + hashlib.sha256(ddl.encode()).hexdigest()[:16]
+              for name, ddl in zip(INDEXES, INDEX_DDL)}
 INDEX_SQL = (
-    "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
-    " WHERE i.indrelid = %(table)s::regclass AND i.indisvalid AND c.relname = ANY(%(names)s)"
+    "SELECT c.relname, obj_description(c.oid, 'pg_class'), i.indisvalid AND i.indisready"
+    " FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
+    " WHERE i.indrelid = %(table)s::regclass AND c.relname = ANY(%(names)s)"
 )
+
+
+def usable_indexes(conn) -> set[str]:
+    """The lookup indexes on TABLE that are valid, ready and carry their DDL's tag."""
+    return {name for name, tag, ok in conn.execute(INDEX_SQL, {"table": TABLE, "names": list(INDEXES)}).fetchall()
+            if ok and tag == INDEX_TAGS.get(name)}
 # Per path: the newest naive stamp (an index probe, ordered as fixed-shape text), the latest offset stamp as an
 # instant, and a count of stamps of neither shape (excluded, and said so on the line). Drawers with no filed_at at
 # all are in neither index and ignored, as before.
@@ -222,7 +239,7 @@ class IndexesMissing(Exception):
 def newest_drawers(conn, paths: list[str]) -> tuple[dict[str, dt.datetime], int]:
     """({path: newest drawer instant}, drawers whose filed_at is of neither shape). Refuses to query without both
     lookup indexes: without them the query is the full scan this replaced."""
-    have = {r[0] for r in conn.execute(INDEX_SQL, {"table": TABLE, "names": list(INDEXES)}).fetchall()}
+    have = usable_indexes(conn)
     if have != set(INDEXES):
         raise IndexesMissing(sorted(set(INDEXES) - have))
     out: dict[str, dt.datetime] = {}
