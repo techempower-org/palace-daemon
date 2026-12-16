@@ -9,7 +9,7 @@ proves:
 - the same newest value per path as the full-scan form it replaced, under standard_conforming_strings on and off,
   and with generic and custom plans;
 - stamps of neither shape are counted, never read as a time;
-- the plan uses both partial indexes and never scans the table, under each of those settings;
+- the plan uses both partial indexes and has no sequential scan of the table, under each of those settings;
 - the check runs the lookup only when both indexes are built and valid; the builder reports whether the plan is the
   indexed lookup (exact names, a backward probe keyed on source_file), and never suggests dropping what is not its own.
 """

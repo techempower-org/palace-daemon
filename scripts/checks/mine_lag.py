@@ -79,7 +79,7 @@ NAIVE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6}
 AWARE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:?[0-9]{2})$"
 TABLE = "mempalace_drawers"
 QUERY_TIMEOUT_S = 20  # the check's own statement_timeout. Observed: the indexed lookup runs well under a second on
-#                       the test fixture; with the indexes gone or wrong the lookup is cancelled after 20 s (a fail line)
+#                       the test fixture; an inefficient lookup has a 20 s statement timeout; a cancellation gives a fail line
 
 
 def _lit(s: str) -> str:
