@@ -312,8 +312,19 @@ _mine_sem = asyncio.Semaphore(1)
 # Repair state — when in_progress is True, /silent-save queues instead of writing.
 # The fast-path check is lock-free (single-assignment dict); _repair_lock serializes
 # start/end transitions and prevents overlapping repairs.
-_repair_state: dict[str, Any] = {"in_progress": False, "mode": None, "started_at": None}
+_repair_state: dict[str, Any] = {"in_progress": False, "mode": None, "started_at": None, "rebuilds": 0}
 _repair_lock = asyncio.Lock()
+
+
+def _begin_repair(mode: str) -> None:
+    """Mark a repair begun (the caller holds _repair_lock). ``rebuilds`` counts rebuild starts and never goes
+    back: the watchdog compares it across a probe and between ticks, so a rebuild that began and ended where
+    it never looked still clears the pinned-memory history (review #356 r3)."""
+    _repair_state["in_progress"] = True
+    _repair_state["mode"] = mode
+    _repair_state["started_at"] = datetime.now().isoformat()
+    if mode == "rebuild":
+        _repair_state["rebuilds"] = _repair_state.get("rebuilds", 0) + 1
 
 _log = logging.getLogger("palace-daemon")
 
@@ -5166,9 +5177,7 @@ async def repair(request: Request, x_api_key: str | None = Header(default=None))
                 status_code=409,
                 detail=f"repair already in progress (mode={_repair_state['mode']})",
             )
-        _repair_state["in_progress"] = True
-        _repair_state["mode"] = mode
-        _repair_state["started_at"] = datetime.now().isoformat()
+        _begin_repair(mode)
 
     _log.info(messages.repair_begin(mode))
     start = datetime.now()

@@ -131,6 +131,32 @@ class PinnedMemoryUnit(unittest.TestCase):
             os.remove(slice_cap)  # absent: that level adds no cap
             self.assertEqual(sd_watchdog.read_memory(unit, root=root), (7, 100, 3 * GIB))
 
+    def test_an_unreadable_ancestor_cap_is_unknown_even_as_root(self):
+        """The 000-file case above skips under root; this one raises PermissionError the way a non-root
+        daemon sees it (review #356 r3), so privileged CI runs the unreadable branch too."""
+        import builtins
+
+        with tempfile.TemporaryDirectory() as root:
+            unit = os.path.join(root, "system.slice", "palace-daemon.service")
+            os.makedirs(unit)
+            for name, body in (("memory.events", "high 7\n"), ("memory.swap.current", "100\n"),
+                               ("memory.swap.max", "max\n")):
+                with open(os.path.join(unit, name), "w") as f:
+                    f.write(body)
+            slice_cap = os.path.join(root, "system.slice", "memory.swap.max")
+            with open(slice_cap, "w") as f:
+                f.write(f"{GIB}\n")
+            real_open = builtins.open
+
+            def guarded(path, *a, **k):
+                if os.fspath(path) == slice_cap:
+                    raise PermissionError(13, "Permission denied", path)
+                return real_open(path, *a, **k)
+
+            with patch("builtins.open", side_effect=guarded):
+                self.assertIsNone(sd_watchdog.read_memory(unit, root=root))
+            self.assertEqual(sd_watchdog.read_memory(unit, root=root), (7, 100, GIB))
+
     def test_no_swap_cap_or_no_cgroup_never_fires(self):
         self.assertEqual(self._run([(100 + k, GIB, None) for k in range(7)]), [None] * 7)
         self.assertEqual(self._run([None] * 7), [None] * 7)
@@ -295,16 +321,23 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
             sent = await self._loop(pinned_samples(8), ticks=8, health=(200, 12.0))
         self.assertNotIn("WATCHDOG=trigger\n", sent)
 
-    async def _rebuild_between(self, start_after, end_after, ticks=8, between_ticks=False):
+    async def _rebuild_between(self, start_after, end_after, ticks=8, between_ticks=False, blip=False):
         """Pinned and slow every tick; a rebuild runs on the ticks after probe ``start_after`` up to probe
         ``end_after`` (each tick makes one probe: /health, or /repair/status during the rebuild). It begins
-        inside that probe, or with ``between_ticks`` in the sleep before the next tick."""
+        inside that probe, or with ``between_ticks`` in the sleep before the next tick. With ``blip`` it
+        begins (through main._begin_repair, as /repair does) and ends at that same point, so no state check
+        of the loop ever sees it running (review #356 r3)."""
         import time
 
         calls = {"k": 0}
         state = main._repair_state
 
         def begin():
+            if blip:
+                main._begin_repair("rebuild")
+                state.update(in_progress=False, mode=None, started_at=None)
+                return
+            state["rebuilds"] = state.get("rebuilds", 0) + 1
             state.update(in_progress=True, mode="rebuild",
                          progress={"beat": 1, "beat_at": time.monotonic(), "started_at_monotonic": time.monotonic()})
 
@@ -315,8 +348,8 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
             sleeps["k"] += 1
             if between_ticks and sleeps["k"] == start_after + 1:
                 begin()
-            if between_ticks and sleeps["k"] == end_after + 1:
-                state.clear()
+            if between_ticks and not blip and sleeps["k"] == end_after + 1:
+                state.update(in_progress=False, mode=None, progress=None)
             return await base_sleep(secs)
 
         def status():
@@ -324,11 +357,9 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
             if between_ticks:
                 return 200
             if calls["k"] == start_after:
-                state.update(in_progress=True, mode="rebuild",
-                             progress={"beat": 1, "beat_at": time.monotonic(),
-                                       "started_at_monotonic": time.monotonic()})
-            if calls["k"] == end_after:
-                state.clear()
+                begin()
+            if calls["k"] == end_after and not blip:
+                state.update(in_progress=False, mode=None, progress=None)
             return 200
 
         with patch.object(sd_watchdog, "rebuild_quiet_s", return_value=5.0):
@@ -358,6 +389,33 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
         """The 7th probe is the one after which the hold is reached; a rebuild starts while it is awaited."""
         sent = await self._rebuild_between(start_after=7, end_after=99)
         self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def test_a_rebuild_begun_and_ended_during_the_triggering_probe_is_never_killed(self):
+        sent = await self._rebuild_between(start_after=7, end_after=7, blip=True)
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def test_a_rebuild_begun_and_ended_between_ticks_restarts_the_hold(self):
+        """It runs wholly in the sleep before tick 4: ticks 4-8 are 240 s pinned, under the hold (without the
+        count the stretch from tick 1 would reach it at tick 6)."""
+        sent = await self._rebuild_between(start_after=3, end_after=3, between_ticks=True, blip=True)
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def test_a_rebuild_long_past_does_not_block_a_later_restart(self):
+        """One blip before tick 1, then pinned and slow for the whole hold: the count is read once per change,
+        so the later stretch still restarts."""
+        sent = await self._rebuild_between(start_after=0, end_after=0, between_ticks=True, blip=True)
+        self.assertIn("WATCHDOG=trigger\n", sent)
+
+    def test_begin_repair_counts_rebuilds_only(self):
+        before = main._repair_state.get("rebuilds", 0)
+        try:
+            main._begin_repair("light")
+            self.assertEqual(main._repair_state.get("rebuilds", 0), before)
+            main._begin_repair("rebuild")
+            self.assertEqual(main._repair_state["rebuilds"], before + 1)
+            self.assertEqual((main._repair_state["in_progress"], main._repair_state["mode"]), (True, "rebuild"))
+        finally:
+            main._repair_state.update(in_progress=False, mode=None, started_at=None)
 
     async def test_the_same_ticks_with_no_rebuild_do_restart(self):
         sent = await self._rebuild_between(start_after=99, end_after=99)

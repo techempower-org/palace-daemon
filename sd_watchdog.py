@@ -37,6 +37,7 @@ unchanged.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import time
@@ -313,9 +314,9 @@ def record_trigger(reason: str, detail: dict, path: str | None = None) -> None:
     """Append why this process asked for a watchdog restart, one JSON line per trigger, for the CHECK to
     name each restart (review #356 r1: one overwritten file lost all but the last). The log is private
     (0600, never through a link) and kept to its last TRIGGER_KEEP lines. Best effort: a write that fails
-    must not stop the restart."""
-    import json
-
+    must not stop the restart. json is imported with the module: a first import inside a pinned cgroup took
+    22.5 s in the live test (review #356 r3). If the record is still lost, the CHECK names the restart
+    "watchdog: requested" from systemd's own line."""
     path = path or TRIGGER_PATH
     rec = json.dumps({"trigger": reason, "at": time.time(), "pid": os.getpid(), **detail})
     try:
@@ -376,6 +377,12 @@ def _rebuilding(main) -> bool:
     return bool(main._repair_state.get("in_progress")) and main._repair_state.get("mode") == "rebuild"
 
 
+def _rebuilds(main) -> int:
+    """How many rebuilds this process has begun (main._begin_repair): a change means one ran, even if it
+    began and ended inside a probe or between ticks (review #356 r3)."""
+    return main._repair_state.get("rebuilds", 0)
+
+
 async def watchdog_loop(interval_secs: int) -> None:
     """Ping systemd's watchdog every ``watchdog_tick`` seconds, only after this process served its own /health.
 
@@ -390,17 +397,21 @@ async def watchdog_loop(interval_secs: int) -> None:
     pinned = PinnedMemory()
     progress = Progress(counts=getattr(main, "work_counts", None))
     unreadable_logged = False
+    rebuilds_seen = _rebuilds(main)
     while True:
         try:
             await asyncio.sleep(tick)
         except asyncio.CancelledError:
             return
         # Pinned memory (2e275663): the hold clock never runs during a rebuild, which has its own stall
-        # bound and is the most destructive thing to kill (#135).
-        if _rebuilding(main):
+        # bound and is the most destructive thing to kill (#135), nor across one that began and ended while
+        # this loop slept (review #356 r3).
+        rebuilds_now = _rebuilds(main)
+        if _rebuilding(main) or rebuilds_now != rebuilds_seen:
             pinned.reset()
             progress.reset()
             progress.forget()
+        rebuilds_seen = rebuilds_now
         # During mode=rebuild, /health is the wrong probe: a rebuild holds _exclusive_palace() with the
         # client/collection caches nulled (see the /repair handler), so _get_collection() can return None or
         # block for the whole operation, and a kill mid-rebuild is the most destructive kind (#135). Review
@@ -441,9 +452,9 @@ async def watchdog_loop(interval_secs: int) -> None:
             progress.reset()
         else:
             progress.observe(status, latency, work_stalled)
-            # Re-read after the probe: a rebuild can begin while the probe is awaited (review #356 r2), and
-            # the hold clock must not run, nor the trigger fire, during one.
-            if _rebuilding(main):
+            # Re-read after the probe: a rebuild can begin (review #356 r2), or begin and end (r3), while the
+            # probe is awaited, and the hold clock must not run, nor the trigger fire, across one.
+            if _rebuilding(main) or _rebuilds(main) != rebuilds_seen:
                 pinned.reset()
                 progress.reset()
                 progress.forget()
