@@ -2836,57 +2836,172 @@ class UnitDrift(unittest.TestCase):
 
 
 class DaemonRestarts(unittest.TestCase):
-    """CHECK palace-daemon-restarts names each unrequested stop, and the trigger of the watchdog's own."""
+    """CHECK palace-daemon-restarts: each failed transition by kind, the watchdog's own named from its
+    per-event trigger log, systemd's NRestarts, and a journal proven readable."""
 
     T = 1795400000.0
 
     def _j(self, dt_s, msg):
         return f"{self.T + dt_s:.6f} palace-host systemd[1]: palace-daemon.service: {msg}"
 
+    def _rec(self, dt_s, **kw):
+        return {"trigger": "pinned-memory", "at": self.T + dt_s, "swap": 3 << 30, "swap_max": 3 << 30,
+                "pinned_s": 300, "high_events": 9, **kw}
+
     def test_a_pinned_memory_request_is_named_with_its_trigger(self):
-        trig = {"trigger": "pinned-memory", "at": self.T - 5, "swap": 3 << 30, "swap_max": 3 << 30,
-                "pinned_s": 300, "high_events": 9}
         lines = [self._j(0, "Watchdog request (last status: n/a)!"),
                  self._j(1, "Failed with result 'watchdog'.")]
-        stops = drest.classify(lines, trig)
+        stops = drest.classify(lines, [self._rec(-5)])
         self.assertEqual([(k, d) for _a, k, d in stops],
                          [("watchdog: pinned-memory", "swap 3072 of 3072 MiB, pinned 300 s")])
-        out = drest.build(stops, True)
+        out = drest.build(stops, True, nrestarts=1)
         self.assertRegex(out, SHAPE)
         self.assertIn("warn", out.split(" · ")[0])
         self.assertIn("watchdog: pinned-memory ×1", out)
+        self.assertIn("systemd NRestarts 1", out)
 
-    def test_a_timeout_is_a_hang_and_an_old_trigger_file_does_not_name_it(self):
-        old = {"trigger": "pinned-memory", "at": self.T - 3600}
-        lines = [self._j(0, "Watchdog timeout (limit 3min)!"), self._j(1, "Failed with result 'watchdog'."),
-                 self._j(50, "Watchdog request (last status: n/a)!"),
-                 self._j(51, "Failed with result 'watchdog'.")]
-        kinds = [k for _a, k, _d in drest.classify(lines, old)]
-        self.assertEqual(kinds, ["watchdog: hang", "watchdog: requested"])
+    def test_the_journal_wording_systemd_really_writes(self):
+        """Captured from a transient Type=notify unit that sent WATCHDOG=trigger through sd_watchdog.sd_notify
+        (systemd 259, 2026-12-15), the unit name swapped in."""
+        lines = [self._j(0, "Watchdog request (last status: <unset>)!"),
+                 self._j(0.01, "Killing process 1936601 (python3) with signal SIGABRT."),
+                 self._j(0.02, "Main process exited, code=killed, status=6/ABRT"),
+                 self._j(0.03, "Failed with result 'watchdog'.")]
+        stops = drest.classify(lines, [self._rec(-3)])
+        self.assertEqual([k for _a, k, _d in stops], ["watchdog: pinned-memory"])
+
+    def test_two_triggers_each_name_their_own_request(self):
+        """The old single file kept only the last trigger; the log names both."""
+        lines = [self._j(0, "Watchdog request (last status: n/a)!"), self._j(1, "Failed with result 'watchdog'."),
+                 self._j(900, "Watchdog request (last status: n/a)!"), self._j(901, "Failed with result 'watchdog'.")]
+        stops = drest.classify(lines, [self._rec(-5, pinned_s=310), self._rec(895, pinned_s=420)])
+        self.assertEqual([d for _a, _k, d in stops],
+                         ["swap 3072 of 3072 MiB, pinned 310 s", "swap 3072 of 3072 MiB, pinned 420 s"])
+
+    def test_a_record_after_the_request_or_too_old_does_not_name_it(self):
+        lines = [self._j(0, "Watchdog request (last status: n/a)!"), self._j(1, "Failed with result 'watchdog'.")]
+        for rec in (self._rec(5), self._rec(-121)):
+            self.assertEqual([k for _a, k, _d in drest.classify(lines, [rec])], ["watchdog: requested"])
+        self.assertEqual([k for _a, k, _d in drest.classify(lines, [self._rec(-120)])], ["watchdog: pinned-memory"])
+
+    def test_a_timeout_is_a_hang(self):
+        lines = [self._j(0, "Watchdog timeout (limit 3min)!"), self._j(1, "Failed with result 'watchdog'.")]
+        self.assertEqual([k for _a, k, _d in drest.classify(lines, [self._rec(-5)])], ["watchdog: hang"])
 
     def test_other_results_count_and_three_stops_fail(self):
         lines = [self._j(0, "Failed with result 'oom-kill'."), self._j(10, "Failed with result 'signal'."),
                  self._j(20, "Watchdog timeout (limit 3min)!"), self._j(21, "Failed with result 'watchdog'."),
                  "garbage line", self._j(30, "Started palace-daemon.service")]
-        stops = drest.classify(lines, None)
+        stops = drest.classify(lines, [])
         self.assertEqual([k for _a, k, _d in stops], ["oom-kill", "signal", "watchdog: hang"])
         self.assertTrue(drest.build(stops, True).startswith("CHECK palace-daemon-restarts fail · 3 "))
 
     def test_none_is_ok_and_an_unread_journal_is_not(self):
-        self.assertTrue(drest.build([], True).startswith("CHECK palace-daemon-restarts ok · "))
+        out = drest.build([], True, nrestarts=0)
+        self.assertTrue(out.startswith("CHECK palace-daemon-restarts ok · no failed transition"))
+        self.assertIn("NRestarts 0", out)
+        self.assertIn("NRestarts ?", drest.build([], True))
         out = drest.build([], False, "rc 1: boom")
         self.assertTrue(out.startswith("CHECK palace-daemon-restarts fail · "))
         self.assertIn("rc 1: boom", out)
 
-    def test_it_reads_the_file_the_watchdog_writes(self):
+    def test_the_journal_counts_as_read_only_with_a_system_manager_line(self):
+        ok = lambda _cmd: (0, f"{self.T:.6f} palace-host systemd[1]: Started x.timer.\n", "")
+        self.assertEqual(drest.journal_readable(ok), (True, ""))
+        # rc 0 and nothing shown: a user without journal access, or an empty window: not a zero
+        empty = lambda _cmd: (0, "-- No entries --\n", "")
+        readable, why = drest.journal_readable(empty)
+        self.assertFalse(readable)
+        self.assertIn("no line from the system manager", why)
+        self.assertEqual(drest.journal_readable(lambda _cmd: (1, "", "denied"))[0], False)
+        partial = (1, f"{self.T:.6f} palace-host systemd[1]: Started x.timer.\n", "some files unreadable")
+        self.assertEqual(drest.journal_readable(lambda _cmd: partial), (False, "rc 1: some files unreadable"))
+
+        def gone(_cmd):
+            raise FileNotFoundError("journalctl")
+
+        self.assertEqual(drest.journal_readable(gone), (False, "FileNotFoundError"))
+        self.assertIn("_PID=1", drest.MARKER_CMD)
+
+    def _main(self, marker, journal, nrest="2\n"):
+        def fake(cmd):
+            if cmd == drest.MARKER_CMD:
+                return marker
+            if cmd == drest.JOURNAL_CMD:
+                return journal
+            if cmd == drest.NRESTARTS_CMD:
+                return (0, nrest, "")
+            raise AssertionError(cmd)
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        with mock.patch.object(drest, "_run", side_effect=fake), \
+             mock.patch.object(drest, "TRIGGER_PATH", tmp / "none.jsonl"), \
+             mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(tmp)}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            drest.main()
+        return (tmp / "palace-daemon-restarts.line").read_text().strip()
+
+    def test_main_needs_the_access_proof_before_it_says_ok(self):
+        pid1 = (0, f"{self.T:.6f} palace-host systemd[1]: Started x.timer.\n", "")
+        quiet = (0, "", "")
+        self.assertTrue(self._main(pid1, quiet).startswith("CHECK palace-daemon-restarts ok · "))
+        self.assertIn("NRestarts 2", self._main(pid1, quiet))
+        unread = self._main((0, "-- No entries --\n", ""), quiet)
+        self.assertTrue(unread.startswith("CHECK palace-daemon-restarts fail · "), unread)
+        failed = (0, self._j(0, "Failed with result 'oom-kill'.") + "\n", "")
+        self.assertTrue(self._main(pid1, failed).startswith("CHECK palace-daemon-restarts warn · 1 "))
+        self.assertTrue(self._main(pid1, (1, "", "denied")).startswith("CHECK palace-daemon-restarts fail · "))
+
+    def test_nrestarts_is_read_from_systemd(self):
+        self.assertEqual(drest.nrestarts(lambda _cmd: (0, "3\n", "")), 3)
+        self.assertIsNone(drest.nrestarts(lambda _cmd: (1, "", "no unit")))
+        self.assertIsNone(drest.nrestarts(lambda _cmd: (1, "3\n", "failed")))
+        self.assertIsNone(drest.nrestarts(lambda _cmd: (0, "x\n", "")))
+
+    def test_bad_trigger_records_are_skipped_and_counted(self):
+        good = self._rec(-5)
+        bad = [dict(good, trigger="other"), dict(good, at=float("nan")), dict(good, at=True),
+               dict(good, swap=-1), dict(good, pinned_s=2**60), dict(good, swap_max="3G"), [1, 2]]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "watchdog-triggers.jsonl"
+            p.write_text("\n".join([json.dumps(good)] + [json.dumps(b) for b in bad] + ["{not json", "[" * 100000])
+                         + "\n")
+            recs, n_bad = drest.read_triggers(p)
+            self.assertEqual((len(recs), n_bad), (1, len(bad) + 2))
+            self.assertEqual(drest.read_triggers(Path(d) / "absent"), ([], 0))
+        self.assertIn("9 unreadable trigger record(s)", drest.build([], True, nrestarts=0, bad_records=9))
+
+    def test_it_reads_the_log_the_watchdog_writes(self):
         import sd_watchdog
 
         with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "watchdog-trigger.json")
-            sd_watchdog.record_trigger("pinned-memory", {"pinned_s": 301, "swap": 1, "swap_max": 1}, p)
-            got = drest.read_trigger(Path(p))
-        self.assertEqual((got["trigger"], got["pinned_s"]), ("pinned-memory", 301))
+            p = os.path.join(d, "watchdog-triggers.jsonl")
+            for s in (301, 302):
+                sd_watchdog.record_trigger("pinned-memory", {"pinned_s": s, "swap": 1, "swap_max": 1}, p)
+            self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+            recs, bad = drest.read_triggers(Path(p))
+        self.assertEqual(([r["pinned_s"] for r in recs], bad), ([301, 302], 0))
         self.assertEqual(Path(sd_watchdog.TRIGGER_PATH), drest.TRIGGER_PATH)
+
+    def test_the_log_keeps_its_last_lines_and_never_follows_a_link(self):
+        import sd_watchdog
+
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "watchdog-triggers.jsonl")
+            with mock.patch.object(sd_watchdog, "TRIGGER_KEEP", 3):
+                for s in range(5):
+                    sd_watchdog.record_trigger("pinned-memory", {"pinned_s": s, "swap": 1, "swap_max": 1}, p)
+            recs, _ = drest.read_triggers(Path(p))
+            self.assertEqual([r["pinned_s"] for r in recs], [2, 3, 4])
+            victim = os.path.join(d, "victim")
+            with open(victim, "w") as f:
+                f.write("keep")
+            link = os.path.join(d, "linked.jsonl")
+            os.symlink(victim, link)
+            sd_watchdog.record_trigger("pinned-memory", {"pinned_s": 1, "swap": 1, "swap_max": 1}, link)
+            with open(victim) as f:
+                self.assertEqual(f.read(), "keep")
 
 class RssStep(unittest.TestCase):
     """palace-rss-step: a step in the daemon's RSS + swap between two 5-minute samples (#323)."""

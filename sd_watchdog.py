@@ -166,7 +166,7 @@ _probe_clock = time.monotonic
 PINNED_HOLD_S = 300
 SWAP_FULL_FRACTION = 0.98
 CGROUP_ROOT = "/sys/fs/cgroup"
-TRIGGER_PATH = os.path.join(os.path.expanduser("~"), ".cache", "palace-daemon", "watchdog-trigger.json")
+TRIGGER_PATH = os.path.join(os.path.expanduser("~"), ".cache", "palace-daemon", "watchdog-triggers.jsonl")
 
 
 def cgroup_dir(proc_cgroup: str = "/proc/self/cgroup", root: str = CGROUP_ROOT) -> str | None:
@@ -305,19 +305,45 @@ class Progress:
 
 
 def record_trigger(reason: str, detail: dict, path: str | None = None) -> None:
-    """Write why this process asked for a watchdog restart, for the CHECK to name after the restart. Best
-    effort: a write that fails must not stop the restart."""
+    """Append why this process asked for a watchdog restart, one JSON line per trigger, for the CHECK to
+    name each restart (review #356 r1: one overwritten file lost all but the last). The log is private
+    (0600, never through a link) and kept to its last TRIGGER_KEEP lines. Best effort: a write that fails
+    must not stop the restart."""
     import json
 
     path = path or TRIGGER_PATH
+    rec = json.dumps({"trigger": reason, "at": time.time(), "pid": os.getpid(), **detail})
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump({"trigger": reason, "at": time.time(), "pid": os.getpid(), **detail}, f)
-        os.replace(tmp, path)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(rec + "\n")
+        _trim_triggers(path)
     except OSError:
         pass
+
+
+TRIGGER_KEEP = 200
+
+
+def _trim_triggers(path: str) -> None:
+    """Keep the last TRIGGER_KEEP lines (a restart loop must not grow the file without bound)."""
+    with open(path, errors="replace") as f:
+        lines = f.readlines()
+    if len(lines) <= TRIGGER_KEEP:
+        return
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.writelines(lines[-TRIGGER_KEEP:])
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _stamp(v) -> float | None:

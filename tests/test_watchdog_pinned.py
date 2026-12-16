@@ -160,7 +160,7 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
         self._orig_repair = dict(main._repair_state)
         main._repair_state.clear()
         self.tmp = tempfile.TemporaryDirectory()
-        self.trigger_path = os.path.join(self.tmp.name, "watchdog-trigger.json")
+        self.trigger_path = os.path.join(self.tmp.name, "watchdog-triggers.jsonl")
 
     async def asyncTearDown(self):
         main._repair_state.clear()
@@ -201,7 +201,9 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
 
     def _record(self):
         with open(self.trigger_path) as f:
-            return json.load(f)
+            lines = f.read().splitlines()
+        self.assertEqual(len(lines), 1, "one trigger, one record")
+        return json.loads(lines[-1])
 
     async def test_pinned_but_serving_never_restarts(self):
         """Wed 11-26: swap at its cap for hours, /health 200 in 1.1 s, work finishing: pressure, not a hang."""
