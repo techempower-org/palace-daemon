@@ -783,11 +783,12 @@ def _needle_seed():
 # What a mine child may inherit from the daemon (Flow 3a002409, lead ruling on #360): an allowlist, so a vault
 # session, an API key or a needle value in the daemon's environment never reaches a mine. The miner needs its
 # MEMPALACE_* settings (backend, DSN, KG flags), PALACE_KG_* tuning, and PALACE_DAEMON_STRICT so that a config
-# file's daemon_url never routes the child's writes back into this daemon.
+# file's daemon_url never routes the child's writes back into this daemon. ORT_DISABLE_TELEMETRY keeps ONNX
+# Runtime's 1DS telemetry off in the child, whose embedder loads it (the unit sets it; row 1a2944a5).
 _MINE_ENV_NAMES = frozenset({
     "PATH", "HOME", "LANG", "LANGUAGE", "TZ", "USER", "LOGNAME", "TMPDIR",
     "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
-    "BITWARDENCLI_APPDATA_DIR", "MALLOC_ARENA_MAX", "NO_COLOR",
+    "BITWARDENCLI_APPDATA_DIR", "MALLOC_ARENA_MAX", "NO_COLOR", "ORT_DISABLE_TELEMETRY",
     "PALACE_DAEMON_URL", "PALACE_DAEMON_STRICT",
 })
 _MINE_ENV_PREFIXES = ("LC_", "MEMPALACE_", "PALACE_KG_", "HF_", "CUDA_", "OMP_")
