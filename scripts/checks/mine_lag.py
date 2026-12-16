@@ -20,13 +20,19 @@ and a transcript nobody writes for ``WINDOW_H`` leaves the window.
 
 ``filed_at`` comes in two forms. ISO with an offset is cast to ``timestamptz`` in SQL and maximised as an
 instant; naive local time (the miner's ``datetime.now().isoformat()``) is maximised as fixed-shape text, which
-sorts chronologically, and read as this host's local time. Values matching neither strict shape are ignored.
-Ages are computed between timezone-aware instants, so DST does not skew them.
+sorts chronologically, and read as this host's local time. Values matching neither strict shape are not counted,
+and the line says how many there were. Ages are computed between timezone-aware instants, so DST does not skew them.
+
+The lookup is bounded: two partial indexes (``INDEXES``; built once, off-peak, by ``mine_lag_build_indexes.py``)
+give each path one index probe for its newest naive stamp and a read of its few other stamps. The check refuses to
+query without them (fail), since the unindexed form reads every drawer of the day's transcripts, and it sets its
+own ``statement_timeout`` (``QUERY_TIMEOUT_S``).
 
 A transcript LAGS when its newest drawer is over ``LAG_DAYS`` old, or it has no drawer and its first message is
 over ``LAG_DAYS`` old. A drawer or first message more than ``FUTURE_SKEW_MIN`` in the future is clock skew.
 
-- **fail**: the database or the transcript root could not be read, no DSN, or invalid settings.
+- **fail**: the database or the transcript root could not be read, the lookup indexes are missing or invalid, the
+  lookup ran past its timeout, no DSN, or invalid settings.
 - **warn**: any transcript lags (project, session-id prefix, age, size: ``NAMED_MAX`` named, the rest counted);
   or the inspection was incomplete: a project dir or transcript could not be read, a transcript has no drawer
   and no readable first timestamp, or a timestamp is in the future; or 0 transcripts were written in the window,
@@ -62,11 +68,51 @@ FUTURE_SKEW_MIN = 10
 # strict shapes (the same pattern text works in python re and postgres ~)
 NAIVE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?$"
 AWARE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:?[0-9]{2})$"
+TABLE = "mempalace_drawers"
+QUERY_TIMEOUT_S = 60  # the check's own statement_timeout: a bounded lookup takes well under a second
+
+
+def _lit(s: str) -> str:
+    """A SQL string literal. The patterns are constants of this file; a quote in one would be doubled."""
+    return "'" + s.replace("'", "''") + "'"
+
+
+# Two partial lookup indexes make the query bounded: one index probe per path, never a scan of every drawer of the
+# day's transcripts (2026-12-16 06:27: that scan read 457k drawers, about 5.4 GB of buffers, and passed the palace
+# role's 30 s statement_timeout under swap and IO pressure; Flow 05102b85). The query's WHERE clauses repeat the
+# index predicates text for text (one literal, made here), so the planner can prove them. Built once, off-peak, by
+# mine_lag_build_indexes.py.
+_NAIVE = f"(metadata->>'filed_at') ~ {_lit(NAIVE_RX)}"
+INDEXES = {
+    # newest naive stamp per file: top-1 of (source_file, filed_at), naive stamps only (about 99.5 % of drawers)
+    f"{TABLE}_minelag_naive_idx":
+        f"((metadata->>'source_file'), (metadata->>'filed_at')) WHERE {_NAIVE}",
+    # every other stamp (offset ISO, or neither shape): a small set, read whole per file
+    f"{TABLE}_minelag_other_idx":
+        f"((metadata->>'source_file')) WHERE NOT ({_NAIVE})",
+}
+INDEX_DDL = [f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {TABLE} {cols}" for name, cols in INDEXES.items()]
+INDEX_SQL = (
+    "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
+    " WHERE i.indrelid = %(table)s::regclass AND i.indisvalid AND c.relname = ANY(%(names)s)"
+)
+# Per path: the newest naive stamp (an index probe, ordered as fixed-shape text), the latest offset stamp as an
+# instant, and a count of stamps of neither shape (excluded, and said so on the line). Drawers with no filed_at at
+# all are in neither index and ignored, as before.
 SQL = (
-    "SELECT metadata->>'source_file',"
-    " max(metadata->>'filed_at') FILTER (WHERE metadata->>'filed_at' ~ %(naive)s),"
-    " max((metadata->>'filed_at')::timestamptz) FILTER (WHERE metadata->>'filed_at' ~ %(aware)s)"
-    " FROM mempalace_drawers WHERE metadata->>'source_file' = ANY(%(paths)s) GROUP BY 1"
+    "SELECT p.path,"
+    f" (SELECT d.metadata->>'filed_at' FROM {TABLE} d"
+    f"   WHERE d.metadata->>'source_file' = p.path AND (d.metadata->>'filed_at') ~ {_lit(NAIVE_RX)}"
+    "   ORDER BY d.metadata->>'filed_at' DESC LIMIT 1),"
+    " o.aware, o.other"
+    " FROM unnest(%(paths)s::text[]) AS p(path)"
+    " LEFT JOIN LATERAL ("
+    f"   SELECT max((d.metadata->>'filed_at')::timestamptz) FILTER (WHERE d.metadata->>'filed_at' ~ {_lit(AWARE_RX)})"
+    "     AS aware,"
+    f"   count(*) FILTER (WHERE NOT (d.metadata->>'filed_at' ~ {_lit(AWARE_RX)})) AS other"
+    f"   FROM {TABLE} d"
+    f"   WHERE d.metadata->>'source_file' = p.path AND NOT ((d.metadata->>'filed_at') ~ {_lit(NAIVE_RX)})"
+    " ) o ON true"
 )
 
 
@@ -169,14 +215,24 @@ def first_timestamp(head: bytes) -> dt.datetime | None:
     return None
 
 
-def newest_drawers(conn, paths: list[str]) -> dict[str, dt.datetime]:
+class IndexesMissing(Exception):
+    """The bounded lookup's indexes are not there (or a CONCURRENTLY build left one invalid)."""
+
+
+def newest_drawers(conn, paths: list[str]) -> tuple[dict[str, dt.datetime], int]:
+    """({path: newest drawer instant}, drawers whose filed_at is of neither shape). Refuses to query without both
+    lookup indexes: without them the query is the full scan this replaced."""
+    have = {r[0] for r in conn.execute(INDEX_SQL, {"table": TABLE, "names": list(INDEXES)}).fetchall()}
+    if have != set(INDEXES):
+        raise IndexesMissing(sorted(set(INDEXES) - have))
     out: dict[str, dt.datetime] = {}
-    rows = conn.execute(SQL, {"naive": NAIVE_RX, "aware": AWARE_RX, "paths": paths}).fetchall()
-    for src, naive, aware in rows:
+    excluded = 0
+    for src, naive, aware, other in conn.execute(SQL, {"paths": paths}).fetchall():
+        excluded += other or 0
         stamps = [t for t in (instant(naive) if naive else None, instant(aware) if aware else None) if t]
         if stamps:
             out[src] = max(stamps)
-    return out
+    return out, excluded
 
 
 def _project(dirname: str) -> str:
@@ -258,13 +314,22 @@ def body() -> None:
 
         with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
             conn.read_only = True
-            newest = newest_drawers(conn, list(recent)) if recent else {}
+            conn.execute(f"SET statement_timeout = '{QUERY_TIMEOUT_S}s'")
+            newest, excluded = newest_drawers(conn, list(recent)) if recent else ({}, 0)
+    except IndexesMissing as exc:
+        emit(NAME, line(NAME, "fail", f"the drawer lookup indexes are missing or invalid ({', '.join(exc.args[0])});"
+                                      " build them off-peak with scripts/checks/mine_lag_build_indexes.py", NEXT))
+        return
     except Exception as exc:  # noqa: BLE001 -- any database failure is a fail line
-        emit(NAME, line(NAME, "fail", f"the palace database could not be read ({type(exc).__name__})", NEXT))
+        why = (f"the drawer lookup ran past {QUERY_TIMEOUT_S} s" if type(exc).__name__ == "QueryCanceled"
+               else "the palace database could not be read")
+        emit(NAME, line(NAME, "fail", f"{why} ({type(exc).__name__})", NEXT))
         return
     first = {p: t for p, (_, t) in found.items()}
     now = dt.datetime.now(dt.timezone.utc)
     state, fact = assess(recent, newest, first, now, window_h, lag_days, unreadable)
+    if excluded:
+        fact += f"; {excluded} drawers with a filed_at of neither shape not counted"
     emit(NAME, line(NAME, state, fact, NEXT))
 
 
