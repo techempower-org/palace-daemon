@@ -115,6 +115,21 @@ class PinnedMemoryUnit(unittest.TestCase):
             with open(os.path.join(root, "memory.swap.max"), "w") as f:
                 f.write("512\n")  # the root itself is not read: no cgroup above the hierarchy's top
             self.assertEqual(sd_watchdog.read_memory(unit, root=root), (7, 100, GIB))
+            slice_cap = os.path.join(root, "system.slice", "memory.swap.max")
+            with open(slice_cap, "w") as f:
+                f.write("lots\n")  # malformed: the cap is unknown, not absent
+            self.assertIsNone(sd_watchdog.read_memory(unit, root=root))
+            with open(slice_cap, "w") as f:
+                f.write(f"{GIB}\n")
+            os.chmod(slice_cap, 0)  # unreadable: unknown too
+            try:
+                if os.access(slice_cap, os.R_OK):
+                    self.skipTest("running as root: a 000 file stays readable")
+                self.assertIsNone(sd_watchdog.read_memory(unit, root=root))
+            finally:
+                os.chmod(slice_cap, 0o644)
+            os.remove(slice_cap)  # absent: that level adds no cap
+            self.assertEqual(sd_watchdog.read_memory(unit, root=root), (7, 100, 3 * GIB))
 
     def test_no_swap_cap_or_no_cgroup_never_fires(self):
         self.assertEqual(self._run([(100 + k, GIB, None) for k in range(7)]), [None] * 7)
@@ -280,16 +295,34 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
             sent = await self._loop(pinned_samples(8), ticks=8, health=(200, 12.0))
         self.assertNotIn("WATCHDOG=trigger\n", sent)
 
-    async def _rebuild_between(self, start_after, end_after, ticks=8):
+    async def _rebuild_between(self, start_after, end_after, ticks=8, between_ticks=False):
         """Pinned and slow every tick; a rebuild runs on the ticks after probe ``start_after`` up to probe
-        ``end_after`` (each tick makes one probe: /health, or /repair/status during the rebuild)."""
+        ``end_after`` (each tick makes one probe: /health, or /repair/status during the rebuild). It begins
+        inside that probe, or with ``between_ticks`` in the sleep before the next tick."""
         import time
 
         calls = {"k": 0}
         state = main._repair_state
 
+        def begin():
+            state.update(in_progress=True, mode="rebuild",
+                         progress={"beat": 1, "beat_at": time.monotonic(), "started_at_monotonic": time.monotonic()})
+
+        base_sleep = _n_iterations(ticks)
+        sleeps = {"k": 0}
+
+        async def sleep(secs):
+            sleeps["k"] += 1
+            if between_ticks and sleeps["k"] == start_after + 1:
+                begin()
+            if between_ticks and sleeps["k"] == end_after + 1:
+                state.clear()
+            return await base_sleep(secs)
+
         def status():
             calls["k"] += 1
+            if between_ticks:
+                return 200
             if calls["k"] == start_after:
                 state.update(in_progress=True, mode="rebuild",
                              progress={"beat": 1, "beat_at": time.monotonic(),
@@ -301,7 +334,7 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
         with patch.object(sd_watchdog, "rebuild_quiet_s", return_value=5.0):
             fake = Cgroup(pinned_samples(12))
             clock = iter(1000.0 + 60.0 * k for k in range(1000))
-            with patch("asyncio.sleep", side_effect=_n_iterations(ticks)), \
+            with patch("asyncio.sleep", side_effect=sleep), \
                  patch.object(sd_watchdog, "read_memory", side_effect=lambda _cg: fake()), \
                  patch.object(sd_watchdog, "_clock", side_effect=lambda: next(clock)), \
                  patch.object(sd_watchdog, "_probe_clock", side_effect=iter([0.0, 12.0] * 20)), \
@@ -315,6 +348,15 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
         """Three pinned ticks, a two-tick rebuild, three pinned ones: the stretch before the rebuild does not
         count, so 120 s pinned after it is under the hold (it would be 300 s if the clock ran on)."""
         sent = await self._rebuild_between(start_after=3, end_after=5)
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def test_a_rebuild_begun_between_ticks_restarts_the_hold(self):
+        sent = await self._rebuild_between(start_after=3, end_after=5, between_ticks=True)
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def test_a_rebuild_begun_during_the_triggering_probe_is_never_killed(self):
+        """The 7th probe is the one after which the hold is reached; a rebuild starts while it is awaited."""
+        sent = await self._rebuild_between(start_after=7, end_after=99)
         self.assertNotIn("WATCHDOG=trigger\n", sent)
 
     async def test_the_same_ticks_with_no_rebuild_do_restart(self):

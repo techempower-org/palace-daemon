@@ -204,10 +204,15 @@ def read_memory(cg: str | None, root: str = CGROUP_ROOT) -> tuple[int, int, int 
         try:
             with open(os.path.join(parent, "memory.swap.max")) as f:
                 raw = f.read().strip()
-            if raw != "max":
+        except FileNotFoundError:
+            raw = "max"  # no memory controller delegated at this level: it adds no cap
+        except OSError:
+            return None  # unreadable: the effective cap is unknown, so the trigger fails open (review #356 r2)
+        if raw != "max":
+            try:
                 cap = int(raw) if cap is None else min(cap, int(raw))
-        except (OSError, ValueError):
-            pass  # an ancestor without the file (the root) or unreadable adds no cap
+            except ValueError:
+                return None  # malformed: unknown, as above
         parent = os.path.dirname(parent)
     return high, swap, cap
 
@@ -367,6 +372,10 @@ def rebuild_quiet_s(progress, now: float | None = None, since: float | None = No
     return max(0.0, now - last)
 
 
+def _rebuilding(main) -> bool:
+    return bool(main._repair_state.get("in_progress")) and main._repair_state.get("mode") == "rebuild"
+
+
 async def watchdog_loop(interval_secs: int) -> None:
     """Ping systemd's watchdog every ``watchdog_tick`` seconds, only after this process served its own /health.
 
@@ -388,7 +397,7 @@ async def watchdog_loop(interval_secs: int) -> None:
             return
         # Pinned memory (2e275663): the hold clock never runs during a rebuild, which has its own stall
         # bound and is the most destructive thing to kill (#135).
-        if main._repair_state.get("in_progress") and main._repair_state.get("mode") == "rebuild":
+        if _rebuilding(main):
             pinned.reset()
             progress.reset()
             progress.forget()
@@ -432,7 +441,13 @@ async def watchdog_loop(interval_secs: int) -> None:
             progress.reset()
         else:
             progress.observe(status, latency, work_stalled)
-            if pinned_s >= PINNED_HOLD_S and not pinned.calm and progress.good <= GOOD_TICKS_ALLOWED:
+            # Re-read after the probe: a rebuild can begin while the probe is awaited (review #356 r2), and
+            # the hold clock must not run, nor the trigger fire, during one.
+            if _rebuilding(main):
+                pinned.reset()
+                progress.reset()
+                progress.forget()
+            elif pinned_s >= PINNED_HOLD_S and not pinned.calm and progress.good <= GOOD_TICKS_ALLOWED:
                 high, swap, swap_max = pinned.last
                 main._log.critical(
                     "Watchdog: pinned-memory trigger: memory.high events rising, swap at %d of %d MiB, and no"

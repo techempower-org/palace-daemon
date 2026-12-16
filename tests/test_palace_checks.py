@@ -2846,7 +2846,7 @@ class DaemonRestarts(unittest.TestCase):
 
     def _rec(self, dt_s, **kw):
         return {"trigger": "pinned-memory", "at": self.T + dt_s, "swap": 3 << 30, "swap_max": 3 << 30,
-                "pinned_s": 300, "high_events": 9, **kw}
+                "pinned_s": 300, "high_events": 9, "stalled_ticks": 5, "good_ticks": 0, **kw}
 
     def test_a_pinned_memory_request_is_named_with_its_trigger(self):
         lines = [self._j(0, "Watchdog request (last status: n/a)!"),
@@ -2962,7 +2962,9 @@ class DaemonRestarts(unittest.TestCase):
     def test_bad_trigger_records_are_skipped_and_counted(self):
         good = self._rec(-5)
         bad = [dict(good, trigger="other"), dict(good, at=float("nan")), dict(good, at=True),
-               dict(good, swap=-1), dict(good, pinned_s=2**60), dict(good, swap_max="3G"), [1, 2]]
+               dict(good, swap=-1), dict(good, pinned_s=2**60), dict(good, swap_max="3G"), [1, 2],
+               dict(good, trigger=[]), dict(good, trigger={}), dict(good, stalled_ticks=-1),
+               {k: v for k, v in good.items() if k != "good_ticks"}]
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "watchdog-triggers.jsonl"
             p.write_text("\n".join([json.dumps(good)] + [json.dumps(b) for b in bad] + ["{not json", "[" * 100000])
@@ -2978,7 +2980,7 @@ class DaemonRestarts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "watchdog-triggers.jsonl")
             for s in (301, 302):
-                sd_watchdog.record_trigger("pinned-memory", {"pinned_s": s, "swap": 1, "swap_max": 1}, p)
+                sd_watchdog.record_trigger("pinned-memory", {"pinned_s": s, "swap": 1, "swap_max": 1, "stalled_ticks": 5, "good_ticks": 0}, p)
             self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
             recs, bad = drest.read_triggers(Path(p))
         self.assertEqual(([r["pinned_s"] for r in recs], bad), ([301, 302], 0))
@@ -2991,7 +2993,7 @@ class DaemonRestarts(unittest.TestCase):
             p = os.path.join(d, "watchdog-triggers.jsonl")
             with mock.patch.object(sd_watchdog, "TRIGGER_KEEP", 3):
                 for s in range(5):
-                    sd_watchdog.record_trigger("pinned-memory", {"pinned_s": s, "swap": 1, "swap_max": 1}, p)
+                    sd_watchdog.record_trigger("pinned-memory", {"pinned_s": s, "swap": 1, "swap_max": 1, "stalled_ticks": 5, "good_ticks": 0}, p)
             recs, _ = drest.read_triggers(Path(p))
             self.assertEqual([r["pinned_s"] for r in recs], [2, 3, 4])
             victim = os.path.join(d, "victim")
@@ -2999,7 +3001,7 @@ class DaemonRestarts(unittest.TestCase):
                 f.write("keep")
             link = os.path.join(d, "linked.jsonl")
             os.symlink(victim, link)
-            sd_watchdog.record_trigger("pinned-memory", {"pinned_s": 1, "swap": 1, "swap_max": 1}, link)
+            sd_watchdog.record_trigger("pinned-memory", {"pinned_s": 1, "swap": 1, "swap_max": 1, "stalled_ticks": 5, "good_ticks": 0}, link)
             with open(victim) as f:
                 self.assertEqual(f.read(), "keep")
 

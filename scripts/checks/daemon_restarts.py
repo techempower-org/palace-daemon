@@ -57,12 +57,12 @@ def _count(v) -> bool:
 
 def valid_record(r) -> bool:
     """A trigger record the check can use: a known trigger, a finite epoch, and non-negative whole numbers."""
-    if not isinstance(r, dict) or r.get("trigger") not in TRIGGERS:
+    if not isinstance(r, dict) or not isinstance(r.get("trigger"), str) or r["trigger"] not in TRIGGERS:
         return False
     at = r.get("at")
     if isinstance(at, bool) or not isinstance(at, (int, float)) or not 0 < at < 1e11:  # NaN and inf fail the range
         return False
-    return all(_count(r.get(k)) for k in ("pinned_s", "swap", "swap_max"))
+    return all(_count(r.get(k)) for k in ("pinned_s", "swap", "swap_max", "stalled_ticks", "good_ticks"))
 
 
 def read_triggers(path: Path = TRIGGER_PATH) -> tuple[list, int]:
