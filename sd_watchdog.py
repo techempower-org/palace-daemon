@@ -266,8 +266,9 @@ class PinnedMemory:
 # pinned tick is STALLED when this loop's own /health probe missed or took SLOW_HEALTH_S or longer (healthy:
 # 1.02 s median, 1.95 s max over 300 samples of the 02:15 backup window, 2026-12-11), or when bounded tool
 # work was outstanding a whole tick earlier and none of it finished since (a bounded call outlives its
-# 60 s timeout only when stuck). The trigger needs the whole hold pinned AND every tick in it stalled but
-# at most one.
+# 60 s timeout only when stuck). A slow probe does not stall a tick in which bounded work finished: the
+# daemon is still doing work (review #356, CodeRabbit); a missed probe still does. The trigger needs the
+# whole hold pinned AND every tick in it stalled but at most one, the triggering tick itself stalled.
 SLOW_HEALTH_S = 10.0
 GOOD_TICKS_ALLOWED = 1
 
@@ -279,6 +280,7 @@ class Progress:
         self._counts = counts  # () -> (submitted, finished); None = no work signal
         self._prev = None
         self.stalled = self.good = 0
+        self.work_done = False  # bounded work finished since the previous tick (set by work_stalled)
 
     def reset(self) -> None:
         self.stalled = self.good = 0
@@ -286,9 +288,12 @@ class Progress:
     def forget(self) -> None:
         """Drop the work snapshot (a rebuild): the next tick has nothing to compare with."""
         self._prev = None
+        self.work_done = False
 
     def work_stalled(self) -> bool:
-        """Bounded work was outstanding at the previous tick and nothing finished since."""
+        """Bounded work was outstanding at the previous tick and nothing finished since. Also sets
+        ``work_done``: something finished since the previous tick."""
+        self.work_done = False
         if self._counts is None:
             return False
         try:
@@ -298,11 +303,13 @@ class Progress:
         prev, self._prev = self._prev, cur
         if prev is None:
             return False
+        self.work_done = cur[1] > prev[1]
         outstanding_then = prev[0] - prev[1]
         return outstanding_then > 0 and cur[1] == prev[1]
 
-    def observe(self, status: int | None, latency_s: float, work_stalled: bool) -> bool:
-        stalled = status not in SERVED or latency_s >= SLOW_HEALTH_S or work_stalled
+    def observe(self, status: int | None, latency_s: float, work_stalled: bool, work_done: bool = False) -> bool:
+        slow = latency_s >= SLOW_HEALTH_S and not work_done
+        stalled = status not in SERVED or slow or work_stalled
         if stalled:
             self.stalled += 1
         else:
@@ -451,14 +458,15 @@ async def watchdog_loop(interval_secs: int) -> None:
         if pinned_s is None:
             progress.reset()
         else:
-            progress.observe(status, latency, work_stalled)
+            stalled_now = progress.observe(status, latency, work_stalled, progress.work_done)
             # Re-read after the probe: a rebuild can begin (review #356 r2), or begin and end (r3), while the
             # probe is awaited, and the hold clock must not run, nor the trigger fire, across one.
             if _rebuilding(main) or _rebuilds(main) != rebuilds_seen:
                 pinned.reset()
                 progress.reset()
                 progress.forget()
-            elif pinned_s >= PINNED_HOLD_S and not pinned.calm and progress.good <= GOOD_TICKS_ALLOWED:
+            elif (stalled_now and pinned_s >= PINNED_HOLD_S and not pinned.calm
+                  and progress.good <= GOOD_TICKS_ALLOWED):
                 high, swap, swap_max = pinned.last
                 main._log.critical(
                     "Watchdog: pinned-memory trigger: memory.high events rising, swap at %d of %d MiB, and no"

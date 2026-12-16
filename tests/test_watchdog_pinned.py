@@ -296,6 +296,26 @@ class PinnedMemoryLoop(unittest.IsolatedAsyncioTestCase):
         sent = await self._loop(pinned_samples(9), ticks=9, health=(200, 1.0), work=work)
         self.assertNotIn("WATCHDOG=trigger\n", sent)
 
+    async def test_never_on_a_good_tick_even_at_the_hold(self):
+        """Review #356 (CodeRabbit): the tick that reaches the hold must itself be stalled. Slow for six ticks,
+        fast at the 7th (where the hold is reached): no trigger there; the slow 8th triggers."""
+        slow, fast = (200, 12.0), (200, 1.0)
+        sent = await self._loop(pinned_samples(8), ticks=8, health=[slow] * 6 + [fast, slow])
+        self.assertEqual(sent[6], "WATCHDOG=1\n")
+        self.assertEqual(sent.index("WATCHDOG=trigger\n"), 7)
+
+    async def test_slow_health_while_work_finishes_is_progress(self):
+        """Review #356 (CodeRabbit): bounded work finishing every tick is a daemon doing work, however slow its
+        /health answer."""
+        work = [(5 + k, 2 + k) for k in range(9)]
+        sent = await self._loop(pinned_samples(9), ticks=9, health=(200, 12.0), work=work)
+        self.assertNotIn("WATCHDOG=trigger\n", sent)
+
+    async def test_a_missed_probe_stays_stalled_even_while_work_finishes(self):
+        work = [(5 + k, 2 + k) for k in range(9)]
+        sent = await self._loop(pinned_samples(9), ticks=9, health=(None, 1.0), work=work)
+        self.assertIn("WATCHDOG=trigger\n", sent)
+
     async def test_one_good_tick_in_the_hold_still_restarts_two_do_not(self):
         slow, fast = (200, 12.0), (200, 1.0)
         one = [slow, slow, fast, slow, slow, slow, slow, slow]

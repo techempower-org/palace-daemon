@@ -10,3 +10,7 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=%h/.config/palace-checks/env
 ExecStart=%h/.local/share/palace-daemon/venv/bin/python %h/Projects/palace-daemon/scripts/checks/daemon_restarts.py
 Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
