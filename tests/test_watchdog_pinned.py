@@ -460,6 +460,60 @@ class WorkCounts(unittest.IsolatedAsyncioTestCase):
         after = main.work_counts()
         self.assertEqual((after[0] - before[0], after[1] - before[1]), (1, 1))
 
+    async def test_a_shared_box_keeps_each_submissions_own_count(self):
+        """Review #356 r5: a caller may pass one box to overlapping calls. An exempt call made with it while a
+        bounded one runs must not change how the bounded one's finish is counted."""
+        import threading
+
+        gate = threading.Event()
+
+        def handler(req):
+            if req["params"]["name"] == "mempalace_search":
+                gate.wait(5)
+            return {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+        before = main.work_counts()
+        box = {}
+        with patch.object(main._mp, "handle_request", side_effect=handler), patch.object(main, "_tool_inflight", 0):
+            a = asyncio.create_task(main._call(self._req("mempalace_search"), box=box))
+            for _ in range(200):
+                if main.work_counts()[0] > before[0]:
+                    break
+                await asyncio.sleep(0.01)
+            await main._call(self._req("mempalace_mine"), box=box)
+            gate.set()
+            await a
+            await self._drain()
+        after = main.work_counts()
+        self.assertEqual((after[0] - before[0], after[1] - before[1]), (1, 1))
+
+    async def test_a_bounded_call_cancelled_while_queued_counts_finished(self):
+        """Review #356 r5: cancelled before a worker took it, _run_tracked never runs; without a finish the
+        watchdog would read work outstanding forever (a false 'no progress'). Checked before the queue moves."""
+        import concurrent.futures
+        import threading
+
+        gate = threading.Event()
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        pool.submit(gate.wait, 5)  # holds the only worker: the call below queues
+        before = main.work_counts()
+        try:
+            with patch.object(main._mp, "handle_request", return_value={"jsonrpc": "2.0", "id": 1, "result": {}}), \
+                 patch.object(main, "_tool_inflight", 0), patch.object(main, "_TOOL_EXECUTOR", pool):
+                t = asyncio.create_task(main._call(self._req("mempalace_search")))
+                for _ in range(200):
+                    if main.work_counts()[0] > before[0]:
+                        break
+                    await asyncio.sleep(0.01)
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
+                await self._drain()
+                after = main.work_counts()
+        finally:
+            gate.set()
+            pool.shutdown(wait=True)
+        self.assertEqual((after[0] - before[0], after[1] - before[1]), (1, 1))
+
     async def test_the_exempt_long_mine_is_not_counted(self):
         before = main.work_counts()
         with patch.object(main._mp, "handle_request", return_value={"jsonrpc": "2.0", "id": 1, "result": {}}), \
