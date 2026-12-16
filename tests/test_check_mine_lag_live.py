@@ -19,6 +19,7 @@ import io
 import os
 import sys
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -181,13 +182,102 @@ class IndexedLookup(unittest.TestCase):
             with redirect_stdout(buf):
                 self.assertEqual(bi.build(self.conn, 600, 30), 1)
             out = buf.getvalue()
-            self.assertIn(f"{name}: exists but invalid or not ready. Run DROP INDEX CONCURRENTLY {name};", out)
+            self.assertIn(f"{SCHEMA}.{name}: exists but invalid or not ready. Run DROP INDEX CONCURRENTLY {SCHEMA}.{name};",
+                          out)
             self.assertNotIn("ANALYZE", out)
             self.assertNotIn("built and tagged in", out)
         finally:
             self.conn.execute("UPDATE pg_index SET indisvalid = true WHERE indexrelid = %s::regclass", (name,))
             self.conn.execute("RESET statement_timeout")
             self.conn.execute("RESET lock_timeout")
+
+
+@unittest.skipUnless(DSN and _psycopg(), "set MINE_LAG_TEST_DSN and install psycopg")
+class BuilderNeverCertifiesWhatItDidNotBuild(unittest.TestCase):
+    """Each test gets its own schemas (a table with a few rows), so every build here starts from nothing."""
+
+    def setUp(self):
+        import psycopg
+        from psycopg.types.json import Jsonb
+
+        self.main = f"mlb_main_{os.getpid()}"
+        self.shadow = f"mlb_shadow_{os.getpid()}"
+        self.admin = psycopg.connect(DSN, autocommit=True)
+        for s in (self.main, self.shadow):
+            self.admin.execute(f"DROP SCHEMA IF EXISTS {s} CASCADE")
+            self.admin.execute(f"CREATE SCHEMA {s}")
+        self.admin.execute(f"CREATE TABLE {self.main}.{ml.TABLE} (id text PRIMARY KEY, metadata jsonb)")
+        with self.admin.cursor() as cur:
+            cur.executemany(f"INSERT INTO {self.main}.{ml.TABLE} VALUES (%s, %s)",
+                            [(f"r{i}", Jsonb({"source_file": "/x", "filed_at": f"2026-12-0{1 + i % 9}T00:00:00"}))
+                             for i in range(50)])
+        self.conn = psycopg.connect(DSN, autocommit=True)
+        self.conn.execute(f"SET search_path = {self.main}")
+
+    def tearDown(self):
+        self.conn.close()
+        for s in (self.main, self.shadow):
+            self.admin.execute(f"DROP SCHEMA IF EXISTS {s} CASCADE")
+        self.admin.close()
+
+    def _build(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = bi.build(self.conn, 600, 30)
+        return rc, buf.getvalue()
+
+    def _tag(self, schema, name):
+        return self.admin.execute("SELECT obj_description(%s::regclass, 'pg_class')", (f"{schema}.{name}",)).fetchone()[0]
+
+    def test_a_same_named_index_of_another_definition_is_refused_never_tagged(self):
+        name = next(iter(ml.INDEXES))
+        self.admin.execute(f"CREATE INDEX {name} ON {self.main}.{ml.TABLE} ((metadata->>'source_file'))")
+        rc, out = self._build()
+        self.assertEqual(rc, 1)
+        self.assertIn(f"{self.main}.{name}: exists but not tagged with this DDL. Run DROP INDEX CONCURRENTLY "
+                      f"{self.main}.{name};", out)
+        self.assertIsNone(self._tag(self.main, name))
+
+    def test_an_index_that_appears_after_the_preflight_makes_the_build_fail_untagged(self):
+        name = next(iter(ml.INDEXES))
+        real_state = bi._state
+
+        def blind_once(conn, n, _seen=[]):
+            if n == name and not _seen:
+                _seen.append(1)
+                # another session creates a wrong index right after the preflight looked
+                self.admin.execute(f"CREATE INDEX {name} ON {self.main}.{ml.TABLE} ((metadata->>'source_file'))")
+                return False, False, None
+            return real_state(conn, n)
+
+        with unittest.mock.patch.object(bi, "_state", blind_once):
+            rc, out = self._build()
+        self.assertEqual(rc, 1)
+        self.assertIn(f"the build failed for {self.main}.{name} (", out)
+        self.assertIn(f"DROP INDEX CONCURRENTLY {self.main}.{name};", out)
+        self.assertIsNone(self._tag(self.main, name))
+        self.assertEqual(ml.usable_indexes(self.conn), set())
+
+    def test_names_are_qualified_so_a_shadow_schema_is_never_touched(self):
+        name = next(iter(ml.INDEXES))
+        self.admin.execute(f"CREATE TABLE {self.shadow}.other_t (metadata jsonb)")
+        self.admin.execute(f"CREATE INDEX {name} ON {self.shadow}.other_t ((metadata->>'x'))")
+        self.conn.execute(f"SET search_path = {self.shadow}, {self.main}")
+        rc, out = self._build()
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{self.main}.{name}: built and tagged", out)
+        self.assertIsNone(self._tag(self.shadow, name))
+        self.assertEqual(self._tag(self.main, name), ml.INDEX_TAGS[name])
+        self.assertEqual(ml.usable_indexes(self.conn), set(ml.INDEXES))
+
+    def test_dry_run_prints_no_tag_statement(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(bi.main(["--dry-run"]), 0)
+        out = buf.getvalue()
+        self.assertNotIn("COMMENT", out)
+        self.assertNotIn("IF NOT EXISTS", out)
+        self.assertEqual(out.count("CREATE INDEX CONCURRENTLY "), 2)
 
 
 if __name__ == "__main__":

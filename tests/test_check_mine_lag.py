@@ -207,7 +207,8 @@ class Times(unittest.TestCase):
         self.assertIn(f"AND (d.metadata->>'filed_at') ~ {ml._lit(ml.NAIVE_RX)}", ml.SQL)
         self.assertIn(f"AND NOT ((d.metadata->>'filed_at') ~ {ml._lit(ml.NAIVE_RX)})", ml.SQL)
         self.assertEqual(len(ml.INDEX_DDL), 2)
-        self.assertTrue(all(d.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ") for d in ml.INDEX_DDL))
+        self.assertTrue(all(d.startswith("CREATE INDEX CONCURRENTLY ") for d in ml.INDEX_DDL))
+        self.assertFalse(any("IF NOT EXISTS" in d for d in ml.INDEX_DDL))  # an index that appears is never skipped
 
     def test_newest_takes_the_later_of_the_two_forms_and_counts_the_rest(self):
         class Conn:

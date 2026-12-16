@@ -97,7 +97,9 @@ INDEXES = {
     f"{TABLE}_minelag_other_idx":
         f"((metadata->>'source_file')) WHERE NOT ({_NAIVE})",
 }
-INDEX_DDL = [f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {TABLE} {cols}" for name, cols in INDEXES.items()]
+# No IF NOT EXISTS: a same-named index that appears between the builder's preflight and its CREATE makes the CREATE
+# fail; it is never skipped and then tagged (#399 r2.1).
+INDEX_DDL = [f"CREATE INDEX CONCURRENTLY {name} ON {TABLE} {cols}" for name, cols in INDEXES.items()]
 # The identity an index must carry (COMMENT ON INDEX, set by the builder): a same-named index built any other way,
 # or from an older definition, is not this one.
 INDEX_TAGS = {name: "palace-mine-lag " + hashlib.sha256(ddl.encode()).hexdigest()[:16]
