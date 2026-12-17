@@ -23,9 +23,9 @@ What it changes, and only when a secret is actually present:
 
 A record with no secret in it is returned untouched, ``args`` included: uvicorn's access formatter unpacks
 ``args``. The factory never raises: if a record's message cannot be formatted (bad arguments, a ``__str__``
-that raises), the record is left as it was, for logging's own error handling. A record made while the
-factory is already running in the same thread (the DSN lookup logs when the config cannot be read) passes
-through untouched, so the factory cannot recurse.
+that raises), the record is left as it was, for logging's own error handling. A record that the DSN lookup itself makes
+(it logs when the config cannot be read) is redacted with the current list: the rebuild lock is taken
+without waiting and is not re-entrant, so the factory cannot recurse.
 
 Limits:
 
@@ -54,8 +54,7 @@ TTL_S = 60.0
 MIN_NEEDLE = 4
 
 _MARK = "_palace_log_redaction"
-_busy = threading.local()
-_rebuild = threading.Lock()
+_rebuild = threading.Lock()  # not re-entrant: a record the provider makes uses the current list, never recurses
 _now = time.monotonic  # tests patch this
 # (needles, rebuild due at), replaced as one tuple so a reader never sees one without the other
 _cache: dict = {"entry": ((), float("-inf"))}
@@ -122,17 +121,12 @@ def install(provider: Callable[[], Optional[str]]) -> Callable:
 
     def factory(*args, **kwargs):
         record = current(*args, **kwargs)
-        if getattr(_busy, "on", False):
-            return record
-        _busy.on = True
         try:
             needles = _needles(factory.provider)
             if needles:
                 _scrub(record, needles)
         except Exception:  # noqa: BLE001 - logging must never fail because of this
             pass
-        finally:
-            _busy.on = False
         return record
 
     factory.provider = provider
