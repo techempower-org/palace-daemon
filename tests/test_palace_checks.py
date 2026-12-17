@@ -354,6 +354,34 @@ class PalaceChecks(unittest.TestCase):
         assert unhashed == 2 and n == 3
 
 
+    def test_a_multi_word_redaction_kind_is_reported_by_name_not_as_unknown(self):
+        """Flow a5797eb0: "[redacted vault listed]" was counted as kind "unknown"."""
+        loaded = dt.datetime(2026, 11, 14, 16, 0, tzinfo=dt.timezone.utc)
+
+        def redact(doc):
+            return doc.replace("SECRET", "[redacted vault listed]")
+
+        rows = [
+            ("w1", "2026-11-14T17:00:00Z", "a SECRET here"),
+            ("w2", "2026-11-14T18:00:00Z", "an earlier [redacted vault listed], clean now"),
+        ]
+        raw, older, unhashed, n = secrets.scan_window(rows, redact, loaded)
+        assert raw == {("w1", "vault listed"): 1} and older == {}
+        assert unhashed == 1 and n == 2
+
+    def test_multi_word_kinds_match_hashed_and_unhashed_and_in_the_sql_pattern(self):
+        text = "a [redacted vault listed] b [redacted vault listed sha256:0123abcd] c [redacted aws sha256:89abcdef]"
+        assert secrets.PLACEHOLDER.findall(text) == ["vault listed", "vault listed", "aws"]
+        # The SQL pattern runs in postgres (ARE); the same expression read by Python's re:
+        assert re.findall(secrets.HASHED_SQL, text) == [("vault listed", "0123abcd"), ("aws", "89abcdef")]
+        assert secrets.PLACEHOLDER.findall("[redacted Vault]") == []  # kinds stay lowercase words
+
+    def test_a_multi_word_kind_is_ignored_with_underscores(self):
+        assert secrets.ignored("vault_listed:0123abcd aws:89abcdef Vault_x:0123abcd") == {
+            ("vault listed", "0123abcd"),
+            ("aws", "89abcdef"),
+        }
+
     # --- secret-drawers: metadata (Flow b91a60ee, 2026-12-13: 94 diary drawers held raw runs in
     # aaak_source, the verbatim copy of the line, while the document was clean; the check read only
     # the document). Stub redactors here; the production redactor and body() are below.

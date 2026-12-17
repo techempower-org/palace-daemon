@@ -60,6 +60,11 @@ _BACKFILL_DSN_ENV = "MEMPALACE_POSTGRES_DSN"
 # one. The probe and the child use the same interpreter, flags and environment, so they import the same module.
 _CHILD_PY_FLAGS = ("-I",)
 _PROBE_TIMEOUT_S = 60.0
+# The probe prints one small JSON object. More than this is a failure, and the daemon stops reading.
+_PROBE_MAX_STDOUT = 64 * 1024
+# The killed probe's leftover stdout is drained and its exit awaited for at most this long. Past it (a
+# grandchild holding the pipe open, say) the pipes are closed instead and the kind is logged.
+_REAP_TIMEOUT_S = 10.0
 _PROBE_CODE = (
     "import json, mempalace.backfill_age as m; "
     "print(json.dumps({'dsn_env': getattr(m, 'DSN_ENV', None)}))"
@@ -70,14 +75,71 @@ def _log() -> logging.Logger:
     return logging.getLogger("palace-daemon")
 
 
+class _ProbeOutputTooLarge(Exception):
+    """The probe printed more than ``_PROBE_MAX_STDOUT`` bytes."""
+
+
+async def _read_probe(proc) -> bytes:
+    """The probe's whole stdout, read in chunks and given up past ``_PROBE_MAX_STDOUT``; then its exit."""
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        chunk = await proc.stdout.read(65536)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > _PROBE_MAX_STDOUT:
+            raise _ProbeOutputTooLarge()
+        chunks.append(chunk)
+    await proc.wait()
+    return b"".join(chunks)
+
+
+async def _drain_and_wait(proc) -> None:
+    """Read and discard what is left on the probe's stdout, then await its exit.
+
+    asyncio's ``wait()`` resolves only once every pipe has disconnected as well as the process having
+    exited, and a pipe whose reading is paused (its buffer full, because the reader gave up at the cap or
+    was cancelled) never sees EOF. Draining resumes reading, so the pipe reaches EOF once the probe is dead.
+    """
+    if proc.stdout is not None:
+        while await proc.stdout.read(65536):
+            pass
+    await proc.wait()
+
+
+async def _reap(proc) -> None:
+    """Drain and await the (killed) probe, for at most ``_REAP_TIMEOUT_S``, even if this task is cancelled
+    again meanwhile; then re-raise the cancel. Past the bound the probe's pipes are closed and the kind of
+    failure is logged, so cleanup never holds the request (and its lock) for longer than that."""
+    job = asyncio.ensure_future(asyncio.wait_for(_drain_and_wait(proc), _REAP_TIMEOUT_S))
+    cancelled = False
+    while not job.done():
+        try:
+            await asyncio.shield(job)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:  # noqa: BLE001 -- read from the finished job below
+            pass
+    failure = None if job.cancelled() else job.exception()
+    if failure is not None:
+        _log().warning("backfill-age: the mempalace capability probe was not reaped: %s", type(failure).__name__)
+        # Closing the subprocess transport closes its pipes (and kills the process if it is still running).
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            transport.close()
+    if cancelled:
+        raise asyncio.CancelledError()
+
+
 async def _backfill_takes_env_dsn(env: dict) -> bool:
     """Whether the mempalace.backfill_age the child will run reads the DSN from its environment.
 
     Asked of a child started exactly as the backfill is (same interpreter, ``_CHILD_PY_FLAGS`` and
     environment, without the DSN), not of this process's cached import, so it reflects the installed
     version without a daemon restart. Every failure is a "no", and each is logged by kind: a launch error,
-    a crash, a non-zero exit, a timeout, stdout that is not exactly one JSON object, a missing or different
-    marker. The probe's stderr is discarded and only
+    a crash, a non-zero exit, a timeout, stdout over ``_PROBE_MAX_STDOUT`` bytes, stdout that is not exactly
+    one JSON object, a missing or different marker. The probe's stderr is discarded and only
     the failure's kind is logged, so an import error that quotes a secret goes nowhere.
     """
     try:
@@ -91,18 +153,22 @@ async def _backfill_takes_env_dsn(env: dict) -> bool:
             stderr=asyncio.subprocess.DEVNULL,
             env=env,
         )
-        # The probe is killed if still running and always awaited, on every way out: a timeout, an error,
-        # or the request being cancelled mid-probe.
+        # The probe is killed if still running and always reaped (its stdout drained, its exit awaited, for at
+        # most _REAP_TIMEOUT_S), on every way out: a timeout, stdout over the cap, an error, or the request
+        # being cancelled mid-probe, even if it is cancelled again while being reaped.
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), _PROBE_TIMEOUT_S)
+            out = await asyncio.wait_for(_read_probe(proc), _PROBE_TIMEOUT_S)
         except asyncio.TimeoutError:
             _log().warning("backfill-age: the mempalace capability probe timed out")
+            return False
+        except _ProbeOutputTooLarge:
+            _log().warning("backfill-age: the mempalace capability probe printed too much")
             return False
         finally:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
-            await proc.wait()
+            await _reap(proc)
         if proc.returncode != 0:
             _log().warning("backfill-age: the mempalace capability probe exited %s", proc.returncode)
             return False
@@ -432,7 +498,7 @@ async def backfill_age_indexes(
             try:
                 conn = psycopg2.connect(dsn, connect_timeout=5)
             except psycopg2.OperationalError as e:
-                _record_db_error(e)
+                _record_db_error(e, secrets=_dsn_secrets(dsn))
                 raise
             # CONCURRENTLY forbids an open transaction; autocommit each DDL.
             conn.autocommit = True
@@ -505,7 +571,7 @@ async def backfill_age_status(
             try:
                 _bf_conn = psycopg2.connect(dsn, connect_timeout=5)
             except psycopg2.OperationalError as e:
-                _record_db_error(e)
+                _record_db_error(e, secrets=_dsn_secrets(dsn))
                 raise
             with _bf_conn as conn:
                 with conn.cursor() as cur:

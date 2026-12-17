@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import collections
 import threading
+from typing import Iterable
 
 # Bounded ring buffer of recent (timestamp, pattern, preview) tuples. 1000
 # entries × ~100 bytes = ~100 KB ceiling; the 5-minute window we summarize
@@ -69,17 +70,29 @@ def classify_db_error(exc: BaseException) -> str:
     return "other"
 
 
-def record_db_error(exc: BaseException) -> None:
+def record_db_error(exc: BaseException, secrets: "Iterable[str]" = ()) -> None:
     """Append a classified DB error to the ring buffer with a preview.
 
     Lock-guarded against concurrent ``db_errors_summary`` iteration so
     snapshots stay consistent under load. Preview is truncated to 200
     chars so a runaway error message can't bloat the ring buffer beyond
     its rough memory ceiling.
+
+    ``secrets`` (for example the DSN and its password, from a caller that
+    has them) are replaced with ``[REDACTED]`` before truncation, longest
+    first: a driver error can quote a DSN it could not parse, and a cut
+    made first could leave a piece of a secret that no longer matches.
+    This is exact replacement of the strings supplied, nothing more: a
+    secret the error spells differently (re-encoded, escaped by the
+    driver, or only partly quoted) is not covered unless that spelling is
+    supplied too.
     """
     import time
     pattern = classify_db_error(exc)
-    preview = str(exc)[:200]
+    text = str(exc)
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    preview = text[:200]
     with DB_ERROR_LOG_LOCK:
         DB_ERROR_LOG.append((time.time(), pattern, preview))
 

@@ -40,8 +40,9 @@ from checklib import emit, exc_reason, label, line, read_var, run
 
 NAME = "palace-secret-drawers"
 WINDOW_HOURS = 24
-PLACEHOLDER = re.compile(r"\[redacted ([a-z]+)(?: sha256:[0-9a-f]{8})?\]")
-HASHED_SQL = r"\[redacted ([a-z]+) sha256:([0-9a-f]{8})\]"
+# A kind may be several words ("[redacted vault listed]"); one-word-only patterns reported those as "unknown".
+PLACEHOLDER = re.compile(r"\[redacted ([a-z]+(?: [a-z]+)*)(?: sha256:[0-9a-f]{8})?\]")
+HASHED_SQL = r"\[redacted ([a-z]+(?: [a-z]+)*) sha256:([0-9a-f]{8})\]"
 TABLES = ("mempalace_drawers", "mempalace_private_drawers")
 
 
@@ -57,12 +58,13 @@ def filed(stamp: str | None) -> dt.datetime | None:
 
 
 def ignored(spec: str) -> set[tuple[str, str]]:
-    """``kind:sha8`` items (space separated) → {(kind, sha8)}; anything else is skipped."""
+    """``kind:sha8`` items (space separated) → {(kind, sha8)}; anything else is skipped. A multi-word
+    kind is written with underscores (``vault_listed:sha8`` for "vault listed"), since spaces separate items."""
     out = set()
     for item in spec.split():
         kind, _, digest = item.partition(":")
-        if re.fullmatch(r"[a-z]+", kind) and re.fullmatch(r"[0-9a-f]{8}", digest):
-            out.add((kind, digest))
+        if re.fullmatch(r"[a-z]+(?:_[a-z]+)*", kind) and re.fullmatch(r"[0-9a-f]{8}", digest):
+            out.add((kind.replace("_", " "), digest))
     return out
 
 
