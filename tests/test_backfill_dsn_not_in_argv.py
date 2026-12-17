@@ -998,7 +998,35 @@ class TestRecordDbErrorKeepsNoSecret(unittest.TestCase):
         self.assertEqual(db_errors.DB_ERROR_LOG[-1][2], "connection refused")
 
 
+# Status caches that a refactor of the status handler may add (the off-the-event-loop rework names these). A
+# cached answer would skip the connect this test is about, so each one present is cleared before and after.
+_STATUS_CACHES = (
+    "_STATUS_COUNTS",
+    "_STATUS_BREAKDOWN",
+    "_STATUS_LOOKUPS",
+    "_status_cache",
+    "_status_inflight",
+    "_status_refresh",
+)
+
+
+def _clear_status_caches():
+    for name in _STATUS_CACHES:
+        cache = getattr(backfill_routes, name, None)
+        if cache is not None and hasattr(cache, "clear"):
+            cache.clear()
+
+
 class TestTheStatusHandlerRecordsNoSecret(_RouteCase):
+    """The guard for the status connect's ``secrets=``: driven through the handler, not a helper, so it
+    still reaches the connect wherever it moves (a worker thread, a shared ``_status_connect``). It fails
+    if that connect records the raw error."""
+
+    def setUp(self):
+        super().setUp()
+        _clear_status_caches()
+        self.addCleanup(_clear_status_caches)
+
     async def test_a_connect_error_quoting_the_dsn_is_recorded_without_it(self):
         db_errors.DB_ERROR_LOG.clear()
         self.addCleanup(db_errors.DB_ERROR_LOG.clear)
