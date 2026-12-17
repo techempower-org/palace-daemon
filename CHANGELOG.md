@@ -17,6 +17,13 @@
   - **DB-error preview:** a secret straddling the cut is fully replaced, and the status handler records a connect error quoting the DSN without it.
   - **The failing-marker end-to-end test** kills and awaits any child a route started while its patches are still on.
 
+### Fixed — *the secret-drawers check names multi-word redaction kinds*
+
+`scripts/checks/secret_drawers.py` matched placeholders with a one-word kind (`[a-z]+`), so every
+`[redacted vault listed]` was reported as kind "unknown". `PLACEHOLDER` and the SQL pattern
+`HASHED_SQL` now take kinds of one or more lowercase words (`[a-z]+(?: [a-z]+)*`). The ignore list
+(`kind:sha8` items, space-separated) writes a multi-word kind with underscores: `vault_listed:<sha8>`.
+
 ### Security — *the backfill child gets the Postgres DSN in its environment, not in argv*
 
 - **`POST /backfill-age` no longer passes `--dsn <DSN>` to `mempalace.backfill_age`.** argv is readable by every local user through `/proc/<pid>/cmdline` and `ps`, and the DSN carries the database password. The child now gets it as `MEMPALACE_POSTGRES_DSN` in its environment.
