@@ -23,7 +23,9 @@ import window_routes
 
 try:  # absent on a tree from before it; the tests that need it then fail on behaviour, not at import
     import bg_cache
-except ImportError:  # pragma: no cover
+except ModuleNotFoundError as exc:  # pragma: no cover
+    if exc.name != "bg_cache":  # only bg_cache itself may be missing; any other import error is real
+        raise
     bg_cache = None
 
 
@@ -59,7 +61,10 @@ class _Conn:
                     owner.pages += 1
                 owner.enter()
                 try:
-                    time.sleep(owner.delay)
+                    if owner.gate is not None:
+                        owner.gate.wait(10)  # held until the test releases it (bounded)
+                    else:
+                        time.sleep(owner.delay)
                 finally:
                     owner.leave()
 
@@ -78,6 +83,7 @@ class _Palace:
     def __init__(self, delay=0.0, missing=7):
         self.delay, self.missing, self.counts, self.pages = delay, missing, 0, 0
         self.fail = None
+        self.gate = None  # a threading.Event: when set here, every query waits on it instead of sleeping
         self.running = self.most_running = 0
         self._lock = threading.Lock()
 
@@ -114,6 +120,14 @@ BUDGET = 0.5
 
 def _within(aw, timeout=15.0):
     return asyncio.wait_for(aw, timeout)
+
+
+async def _until(ready, what, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not ready():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"not reached within {timeout} s: {what}")
+        await asyncio.sleep(0.01)
 
 
 async def _slots_freed(timeout=5.0):
@@ -308,10 +322,16 @@ class TestTheListingQueueIsBounded(_Case):
         self.assertEqual((await self._window(since=None, before=None))["count"], 1)
 
     async def test_cancelling_one_queued_listing_frees_its_slot_and_it_never_runs(self):
-        self.palace.delay = 0.2
+        # The two workers are held on a gate, so the fifth listing is provably still queued when it is cancelled.
+        self.palace.gate = threading.Event()
         calls = [asyncio.create_task(self._window(since=None, before=None)) for _ in range(5)]
-        await asyncio.sleep(0.05)  # 2 running, 3 queued
-        calls[-1].cancel()
+        try:
+            await _until(lambda: self.palace.running == 2 and window_routes._PAGES.admitted() == 5,
+                         "2 queries running and 5 listings admitted")
+            calls[-1].cancel()
+            await _until(calls[-1].done, "the cancelled listing finished")
+        finally:
+            self.palace.gate.set()
         results = await _within(asyncio.gather(*calls, return_exceptions=True))
         self.assertIsInstance(results[-1], asyncio.CancelledError)
         self.assertEqual(sum(isinstance(r, dict) for r in results), 4)

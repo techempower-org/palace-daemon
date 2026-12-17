@@ -25,7 +25,9 @@ import main
 
 try:  # absent on a tree from before it; the tests that need it then fail on behaviour, not at import
     import bg_cache
-except ImportError:  # pragma: no cover
+except ModuleNotFoundError as exc:  # pragma: no cover
+    if exc.name != "bg_cache":  # only bg_cache itself may be missing; any other import error is real
+        raise
     bg_cache = None
 
 # A fake, made per run (the repo's convention), so no literal looks like a credential to a scanner.
