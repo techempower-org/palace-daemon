@@ -34,6 +34,7 @@ non-circular (search_routes.py imports search_models the same way).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -90,13 +91,18 @@ async def _backfill_takes_env_dsn(env: dict) -> bool:
             stderr=asyncio.subprocess.DEVNULL,
             env=env,
         )
+        # The probe is killed if still running and always awaited, on every way out: a timeout, an error,
+        # or the request being cancelled mid-probe.
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), _PROBE_TIMEOUT_S)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             _log().warning("backfill-age: the mempalace capability probe timed out")
             return False
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            await proc.wait()
         if proc.returncode != 0:
             _log().warning("backfill-age: the mempalace capability probe exited %s", proc.returncode)
             return False

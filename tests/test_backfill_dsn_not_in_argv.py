@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.parse
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -119,6 +120,9 @@ class _RouteCase(unittest.IsolatedAsyncioTestCase):
 
 
 class TestBackfillDsnNotInArgv(_RouteCase):
+    # Percent-encoded, so the decoded spelling differs from the raw one and is checked on its own.
+    DSN_PASSWORD_SUFFIX = "%2Fq%40"
+
     async def _run(self):
         await self._start()
         await _wait_done()
@@ -137,8 +141,10 @@ class TestBackfillDsnNotInArgv(_RouteCase):
         self.assertTrue(argv, "the stand-in printed no argv")
         echoed = [line[4:] for line in backfill_routes._backfill_state["output_lines"] if line.startswith("arg=")]
         self.assertEqual(argv, echoed, "the hex decoding is right (nothing secret here, so nothing was replaced)")
+        decoded = urllib.parse.unquote(self.password)
+        self.assertNotEqual(decoded, self.password)
         for a in argv:
-            for secret in (self.dsn, self.password, urllib.parse.unquote(self.password)):
+            for secret in (self.dsn, self.password, decoded):
                 self.assertNotIn(secret, a)
         self.assertFalse([a for a in argv if a.startswith("--dsn")])
 
@@ -496,6 +502,31 @@ exec sleep 30
 """
 
 
+class _FakeProbe:
+    """A probe process that never answers until it is killed. Records kill() and an awaited wait()."""
+
+    pid = -1
+
+    def __init__(self):
+        self.returncode = None
+        self.killed = False
+        self.waited = False
+        self._dead = asyncio.Event()
+
+    async def communicate(self, *args, **kw):
+        await asyncio.sleep(3600)
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+        self._dead.set()
+
+    async def wait(self):
+        await self._dead.wait()
+        self.waited = True
+        return self.returncode
+
+
 class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
     """(Review round 2) A probe that times out, or cannot be launched, gives 503 and no backfill."""
 
@@ -547,6 +578,20 @@ class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(self.dsn, shown)
         return text
 
+    async def test_a_hanging_probe_is_killed_awaited_and_refused_within_the_bound(self):
+        fake = _FakeProbe()
+
+        async def probe(*args, **kw):
+            return fake
+
+        started = time.monotonic()
+        with patch.object(backfill_routes, "_PROBE_TIMEOUT_S", 0.3):
+            text = await asyncio.wait_for(self._refused(probe), 3.0)
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertIn("capability probe timed out", text)
+        self.assertTrue(fake.killed, "the probe was not killed")
+        self.assertTrue(fake.waited, "the probe was not awaited")
+
     async def test_a_probe_that_hangs_times_out_is_reaped_and_refused(self):
         real_spawn = asyncio.create_subprocess_exec
 
@@ -555,8 +600,10 @@ class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
             self.probes.append(proc)
             return proc
 
+        started = time.monotonic()
         with patch.object(backfill_routes, "_PROBE_TIMEOUT_S", 0.3):
-            text = await self._refused(probe)
+            text = await asyncio.wait_for(self._refused(probe), 3.0)
+        self.assertLess(time.monotonic() - started, 3.0)
         self.assertIn("capability probe timed out", text)
         self.assertEqual(len(self.probes), 1)
         self.assertIsNotNone(self.probes[0].returncode, "the timed-out probe was not reaped")
@@ -564,11 +611,40 @@ class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
             os.kill(self.probes[0].pid, 0)
 
     async def test_a_probe_that_cannot_be_launched_is_refused(self):
-        async def probe(*args, **kw):
-            raise OSError(f"cannot launch the probe for {self.dsn}")
+        for error in (OSError, RuntimeError):
+            with self.subTest(error.__name__):
 
-        text = await self._refused(probe)
-        self.assertIn("capability probe failed: OSError", text)
+                async def probe(*args, error=error, **kw):
+                    raise error(f"cannot launch the probe for {self.dsn}")
+
+                text = await self._refused(probe)
+                self.assertIn(f"capability probe failed: {error.__name__}", text)
+
+    async def test_cancelling_the_request_mid_probe_kills_and_awaits_the_probe(self):
+        fake = _FakeProbe()
+        started = asyncio.Event()
+
+        async def spawn(*args, **kw):
+            if "-c" not in args:
+                self.backfills.append(args)
+                raise RuntimeError("must not spawn the backfill")
+            started.set()
+            return fake
+
+        request = MagicMock()
+        request.app.state.active_mines = set()
+        with patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            task = asyncio.create_task(backfill_routes.backfill_age(request, BackfillAgeBody(), None))
+            await asyncio.wait_for(started.wait(), 3.0)
+            await asyncio.sleep(0.05)  # into communicate()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3.0)
+        self.assertTrue(fake.killed, "the probe was not killed")
+        self.assertTrue(fake.waited, "the probe was not awaited")
+        self.assertEqual(self.backfills, [])
+        self.assertFalse(backfill_routes._backfill_state["in_progress"])
+        self.assertFalse(backfill_routes._backfill_lock.locked())
 
 
 if __name__ == "__main__":
