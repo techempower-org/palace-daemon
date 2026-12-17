@@ -2420,14 +2420,15 @@ async def _run_fast_intercept(tool, fast_fn, origin: str):
 
 def _fast_failure_envelope(request_id, tool, exc: BaseException) -> dict:
     """JSON-RPC error for a failed fast intercept: names the cause, no fallback."""
-    kind = "statement timeout" if _instruments.is_statement_timeout(exc) else type(exc).__name__
+    # The kind only, never str(exc): a driver error's message can quote the DSN.
+    kind = "statement timeout" if _instruments.is_statement_timeout(exc) else _class_only_errors.class_name(exc)
     return {
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {
             "code": -32004,
             "message": (
-                f"{tool}: fast path failed ({kind}: {str(exc)[:200]}); not falling back "
+                f"{tool}: fast path failed ({kind}); not falling back "
                 "to the full-corpus scan (palace-daemon #323). Retry shortly."
             ),
         },
@@ -3177,7 +3178,7 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
             envelope = {
                 "jsonrpc": "2.0",
                 "id": body.get("id"),
-                "error": {"code": -32000, "message": f"internal error: {e}"},
+                "error": {"code": -32000, "message": f"internal error ({_class_only_errors.class_name(e)})"},
             }
             return JSONResponse(content=envelope)
 
@@ -3527,7 +3528,8 @@ async def list_drawers(
             _log.warning("/list fast path failed (%s); 503, not the full-drawer tool (#323)", e)
             raise HTTPException(
                 status_code=503,
-                detail=f"/list fast path failed ({str(e)[:200]}); not falling back to the "
+                # The class only, never str(e): a driver error's message can quote the DSN.
+                detail=f"/list fast path failed ({_class_only_errors.class_name(e)}); not falling back to the "
                 "full-drawer tool (palace-daemon #323). Retry shortly.",
             )
     args: dict = {"limit": int(limit), "offset": int(offset)}
@@ -4184,7 +4186,8 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
         try:
             kg = KnowledgeGraphAGE(dsn=dsn)
         except _construct_excs as e:
-            return None, ("postgres-error", f"postgres connect failed: {e}")
+            # A connect error can quote the DSN: the class only.
+            return None, ("postgres-error", f"postgres connect failed ({_class_only_errors.class_name(e)})")
         try:
             # Enforce read-only at the transaction layer. AGE writes go
             # through ``SELECT * FROM cypher(...)`` so the daemon can't
@@ -4236,7 +4239,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                 rows = kg._run_cypher(cypher_for_age, params={}, fetch=True)
             except _read_only_excs as e:
                 kg._conn.rollback()
-                return None, ("read-only", str(e))
+                return None, ("read-only", _class_only_errors.redacted(str(e), lambda: dsn))
             except _oom_excs as e:
                 # Postgres shared memory exhausted — typically from an
                 # unbounded MATCH that materializes too much agtype before
@@ -4247,14 +4250,14 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("shared-memory-exhausted", str(e))
+                return None, ("shared-memory-exhausted", _class_only_errors.redacted(str(e), lambda: dsn))
             except _timeout_excs as e:
                 # statement_timeout hit — Cypher took longer than allowed.
                 try:
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("timeout", str(e))
+                return None, ("timeout", _class_only_errors.redacted(str(e), lambda: dsn))
             except _bad_query_excs as e:
                 # Caller-supplied Cypher has a syntax / schema mismatch.
                 # 400 is more honest than 500 for these.
@@ -4262,7 +4265,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("bad-query", str(e))
+                return None, ("bad-query", _class_only_errors.redacted(str(e), lambda: dsn))
             except _generic_excs as e:
                 # Any other postgres-side failure (connection dropped,
                 # transaction aborted from an earlier error, etc.).
@@ -4270,7 +4273,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("postgres-error", str(e))
+                return None, ("postgres-error", _class_only_errors.class_name(e))
             aliases = kg._extract_return_aliases(cypher_for_age)
             unwrap = kg._unwrap_agtype
             shaped = []

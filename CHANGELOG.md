@@ -134,6 +134,27 @@ A driver error's message can quote the DSN, password included. About 40 places l
 - **The five DB-error records without secrets** (the MCP fast paths' status, taxonomy and list connects, the list query, and `/graph`'s wings-and-rooms connect) now pass `secrets=`.
 - Tests: `tests/test_log_redaction.py` sends real failures through `lastResort`, a root handler as FlashRank's `basicConfig(INFO)` leaves it, uvicorn's formatters (passwords `0`, `s`, `200` and `HTTP/1.1`, and a template that is not a string) and a parent logger's handler, formatters that name `%(args)s` and `%(name)s`, and checks each of the five ring records.
 
+### Security — *a driver error's message reaches no response body*
+
+Follow-up to the class-only middleware: nine answers still copied an exception's message into what the caller receives, and a psycopg/psycopg2 message can quote the DSN and its password. Each now names the class with a fixed text. Status codes and JSON-RPC codes are unchanged: callers branch on the code, not the text.
+
+| Where | Was | Now |
+|---|---|---|
+| `/mcp` daemon-native tool, generic failure (-32000) | `internal error: {e}` | `internal error (<Class>)` |
+| `postgres.connect_postgres` (-32004 on `/mcp`) | `postgres connection failed: {e}` | `postgres connection failed (<Class>)` |
+| `wake_up` tool (-32000) | `wake_up failed: {e}` | `wake_up failed (<Class>)` |
+| failed fast intercept (-32004) | `fast path failed (<kind>: {str(exc)[:200]})` | `fast path failed (<kind>)` |
+| `/list` fast path (503) | `/list fast path failed ({str(e)[:200]})` | `/list fast path failed (<Class>)` |
+| `/cypher` connect failure (502) | `postgres connect failed: {e}` | `postgres connect failed (<Class>)` |
+| `/cypher` generic driver error (502) | `str(e)` | `<Class>` |
+| novelty result `reason` | `<Class>: {e}` | `<Class>` |
+| structural stats `modularity_note` | `modularity computation failed: {e}` | `modularity computation failed (<Class>)` |
+
+- `/cypher`'s server-side kinds (read-only 403, bad-query 400, timeout 504, shared-memory 507) keep the server's message, because the caller fixes the query from it. It comes from the server, not the connection string, and the DSN and its password are replaced in it as defense in depth (`class_only_errors.redacted`).
+- `status_snapshot`: the `SnapshotUnavailable` a cold caller raises now carries the class only (it carried `Type: message`); the warnings keep the full text for now.
+- The tests that pinned the old pass-through (`test_cypher_read_only`, `test_daemon_native_tools`, `test_fast_list`, `test_mcp_fast_intercept`) now assert the message is absent and the class present.
+- Tests: `tests/test_class_only_response_bodies.py`, one per kind of site, each with a driver error quoting a per-run fake DSN and password. All eleven fail on the previous code; one perturbation per site turns its test red.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:

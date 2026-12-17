@@ -40,6 +40,13 @@ class SnapshotUnavailable(RuntimeError):
     """No snapshot exists, and the computation this request waited for failed."""
 
 
+def _class_text(e: BaseException) -> str:
+    """The class name only (``class_only_errors.class_name``: total, a plain identifier or ``Exception``)."""
+    import class_only_errors
+
+    return class_only_errors.class_name(e)
+
+
 def _error_text(e: BaseException) -> str:
     """``Type: message``, at most 300 characters. Total: whatever the exception (or its class, or
     its metaclass) does when read or formatted, this returns a str and never raises, so neither
@@ -130,7 +137,9 @@ class SnapshotCache:
             return value, 0.0
 
     def _record_failure(self, e: Exception) -> None:
-        text = _error_text(e)  # formatted outside the lock; never raises
+        # The class only: this text goes into the SnapshotUnavailable a cold caller raises, which can reach
+        # a response, and a driver error's message can quote the DSN. The warnings keep _error_text.
+        text = _class_text(e)  # never raises
         with self._lock:
             self._done += 1
             self._last_error = text
