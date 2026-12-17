@@ -129,15 +129,18 @@ class TestHealthDuringASlowStatus(_Fixture):
         with patch.object(main, "_postgres_memcg_status", return_value=None):
             t0 = time.monotonic()
             status = asyncio.create_task(self._status())
+            # A /health sent 50 ms into the status call. On a blocked loop it cannot even be sent until the
+            # status call lets go, so its wait is counted from when it was due, not from when it started.
             await asyncio.sleep(0.05)
             await asyncio.wait_for(main.health(), timeout=10)
-            health_done = time.monotonic() - t0
-            # Positive control: the status call really was slow and still running when /health answered.
-            self.assertFalse(status.done(), "the status call was not slow; the test proves nothing")
+            waited = time.monotonic() - (t0 + 0.05)
+            status_running = not status.done()
             body = await status
+        self.assertLess(waited, 0.2, f"/health waited {waited:.2f} s behind the status call")
+        # Positive control: the status call really was slow, and still running when /health answered.
+        self.assertTrue(status_running, "the status call was not slow; the test proves nothing")
         self.assertGreaterEqual(time.monotonic() - t0, 1.4)
         self.assertEqual(body["total_drawers"], 100)
-        self.assertLess(health_done, 0.25, f"/health waited {health_done:.2f} s behind the status call")
 
 
 class TestHealthDoesNotWaitOnTheMemcgProbe(_Fixture):
