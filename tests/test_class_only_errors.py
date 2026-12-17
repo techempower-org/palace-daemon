@@ -279,6 +279,52 @@ class TestWhatAClassHandlerWouldMiss(_Case):
         self.assert_no_secret(response)
         self.assertEqual(response.json()["error_class"], "Exception")
 
+    def test_a_class_whose_name_cannot_be_read_still_answers_by_class(self):
+        password = self.password
+
+        class _NamelessMeta(type):
+            def __getattribute__(cls, name):
+                if name == "__name__":
+                    raise ValueError("no name")
+                return super().__getattribute__(name)
+
+        class _Nameless(Exception, metaclass=_NamelessMeta):
+            pass
+
+        def route():
+            raise _Nameless(f"secret {password}")
+
+        response = self.get(_app_with(route), "/r")
+        self.assertEqual(response.status_code, 500)
+        self.assert_no_secret(response)
+        self.assertEqual(response.json()["error_class"], "Exception")
+        self.assertFalse(any("Exception in ASGI application" in t for t in self.capture.texts))
+
+    def test_class_name_is_total(self):
+        class _Meta(type):
+            def __getattribute__(cls, name):
+                if name == "__name__":
+                    raise ValueError("no name")
+                return super().__getattribute__(name)
+
+        class _Nameless(Exception, metaclass=_Meta):
+            pass
+
+        self.assertEqual(class_only_errors.class_name(_Nameless()), "Exception")
+
+    def test_a_failure_while_describing_the_error_still_answers_500_and_logs_no_secret(self):
+        dsn = self.dsn
+
+        def route():
+            raise _driver_error(dsn)
+
+        with patch.object(class_only_errors, "log_failure", side_effect=RuntimeError("describe failed")):
+            response = self.get(_app_with(route), "/r")
+        self.assertEqual(response.status_code, 500)
+        self.assert_no_secret(response)
+        self.assertFalse(any("Exception in ASGI application" in t for t in self.capture.texts))
+        self.assertTrue(any("could not be described" in t for t in self.capture.texts), self.capture.texts)
+
     def test_an_error_after_the_response_started_logs_no_secret(self):
         dsn = self.dsn
 

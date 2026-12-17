@@ -60,8 +60,12 @@ def _driver_classes() -> tuple:
 def class_name(exc: BaseException) -> str:
     """The exception's class name when it is a plain identifier of at most 64 characters, else ``Exception``.
 
-    A class built at run time can be given any name, the message included."""
-    name = type(exc).__name__
+    A class built at run time can be given any name, the message included. Total: a class whose name
+    cannot even be read (a metaclass that raises) gives ``Exception`` too."""
+    try:
+        name = type(exc).__name__
+    except Exception:  # noqa: BLE001 - whatever the class does, this answers
+        return "Exception"
     if isinstance(name, str) and name.isidentifier() and len(name) <= _NAME_MAX:
         return name
     return "Exception"
@@ -167,9 +171,13 @@ class ClassOnlyErrors:
         try:
             await self.app(scope, receive, _send)
         except Exception as exc:  # noqa: BLE001 - the point: nothing escapes to the server's traceback
-            name = class_name(exc)
-            log_failure(exc, scope.get("method", ""), _route(scope))
-            record_driver_error(exc, self.dsn)
+            name = "Exception"
+            try:
+                name = class_name(exc)
+                log_failure(exc, scope.get("method", ""), _route(scope))
+                record_driver_error(exc, self.dsn)
+            except Exception:  # noqa: BLE001 - describing the failure must not raise out of here either
+                _log.error("an exception escaped a route and could not be described")
             if started:
                 # Too late for a status: the response is cut short and the server closes it.
                 return
