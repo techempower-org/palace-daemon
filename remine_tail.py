@@ -165,6 +165,9 @@ def select(
         if not witness_differs(rec, st):
             continue
         counters["stale"] += 1
+        if _stat.S_ISLNK(st.st_mode):  # never a target, whatever its age: the miner skips symlinks
+            counters["skipped"]["excluded"] += 1
+            continue
         if now - st.st_mtime < cfg.quiet_s:
             counters["skipped"]["quiet"] += 1
             continue
@@ -175,9 +178,6 @@ def select(
                 counters["skipped"]["backoff"] += 1
                 continue
             ps.backoff.pop(key, None)
-        if _stat.S_ISLNK(st.st_mode):
-            counters["skipped"]["excluded"] += 1
-            continue
         if problem(path, mode) is not None:
             counters["skipped"]["excluded"] += 1
             continue
