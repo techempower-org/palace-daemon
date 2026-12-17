@@ -110,24 +110,51 @@ _REDACTED = "[REDACTED]"
 
 
 def _dsn_secrets(dsn: str) -> list[str]:
-    """The strings to scrub from what the route stores, returns or logs: the DSN, and its password raw and
-    percent-decoded. Parsed by hand, since the DSN that most needs it is one the driver cannot parse (a
-    malformed percent-escape makes the driver quote the password). Longest first."""
-    found = {dsn}
-    for pattern in (
-        r"^[a-z][a-z0-9+.-]*://[^:/?#@]*:([^@/?#]*)@",
-        r"(?:^|\s)password\s*=\s*('(?:[^'\\]|\\.)*'|\S+)",
-    ):
-        m = re.search(pattern, dsn, re.IGNORECASE)
-        if m and m.group(1):
-            raw = m.group(1).strip("'")
-            found.update({raw, urllib.parse.unquote(raw)})
-    return sorted((x for x in found if x), key=len, reverse=True)
+    """The strings to scrub from output: the DSN first, then every spelling of its password.
+
+    Parsed by hand rather than by the driver, because the DSN that most needs it is one the driver
+    cannot parse: a malformed percent-escape makes libpq quote the password, or part of it. Covered:
+    the URI userinfo (everything between ``user:`` and the last ``@``, which can only over-reach),
+    every ``password=`` in a URI query, and a key/value ``password=`` (quoted or bare). Each is kept
+    raw, percent-decoded and unescaped.
+    """
+    found: set[str] = set()
+    scheme = re.match(r"[a-z][a-z0-9+.-]*://", dsn, re.IGNORECASE)
+    if scheme:
+        rest = dsn[scheme.end() :]
+        if "@" in rest:
+            userinfo = rest.rsplit("@", 1)[0]
+            if ":" in userinfo:
+                found.add(userinfo.split(":", 1)[1])
+        found.update(re.findall(r"[?&]password=([^&#]*)", rest, re.IGNORECASE))
+    else:
+        for m in re.finditer(r"(?:^|\s)password\s*=\s*('(?:[^'\\]|\\.)*'|\S+)", dsn, re.IGNORECASE):
+            value = m.group(1)
+            if value.startswith("'") and value.endswith("'") and len(value) >= 2:
+                value = value[1:-1]
+            found.update({value, re.sub(r"\\(.)", r"\1", value)})
+    spellings = {s for raw in found if raw for s in (raw, urllib.parse.unquote(raw)) if s}
+    return [dsn, *sorted(spellings - {dsn}, key=len, reverse=True)]
+
+
+# A driver can quote only part of a malformed password, so any piece of it this long is scrubbed too.
+_MIN_SECRET_FRAGMENT = 4
 
 
 def _redact(text: str, secrets: list[str]) -> str:
-    for secret in secrets:
+    """Replace the DSN and each password spelling, then any piece of a password at least
+    ``_MIN_SECRET_FRAGMENT`` characters long. ``secrets`` is ``_dsn_secrets``' list: the DSN first,
+    whose pieces are left alone (they include ordinary words such as the scheme and the host)."""
+    for secret in sorted(secrets, key=len, reverse=True):
         text = text.replace(secret, _REDACTED)
+    for password in secrets[1:]:
+        if not any(password[i : i + _MIN_SECRET_FRAGMENT] in text for i in range(len(password) - _MIN_SECRET_FRAGMENT + 1)):
+            continue
+        for size in range(len(password) - 1, _MIN_SECRET_FRAGMENT - 1, -1):
+            for start in range(len(password) - size + 1):
+                piece = password[start : start + size]
+                if piece in text:
+                    text = text.replace(piece, _REDACTED)
     return text
 
 

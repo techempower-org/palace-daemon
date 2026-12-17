@@ -233,6 +233,50 @@ class TestChildOutputIsRedacted(_RouteCase):
         self._assert_secret_absent(error)
 
 
+class TestPartialAndQueryPasswords(_RouteCase):
+    """Review: a driver can quote only part of a malformed password, and the password can be a query parameter."""
+
+    def _assert_no_piece(self, password, text):
+        pieces = {password[i : i + 4] for i in range(len(password) - 3)}
+        leaked = [p for p in pieces if p in text]
+        self.assertFalse(leaked, f"{len(leaked)} four-character pieces of the password are in the output")
+
+    async def test_a_child_line_quoting_part_of_the_password_is_scrubbed(self):
+        self._write_script(
+            "#!/bin/sh\n" + f"echo {shlex.quote('invalid percent-encoded token: ' + self.password[3:15])} >&2\n" + "exit 3\n"
+        )
+        await self._start()
+        await _wait_done()
+        lines = "\n".join(backfill_routes._backfill_state["output_lines"])
+        self.assertIn("invalid percent-encoded token", lines)
+        self._assert_no_piece(self.password, lines)
+
+    async def test_a_query_string_password_is_scrubbed_from_the_status_warning(self):
+        password = "FAKE-" + secrets.token_hex(8) + "%zz" + secrets.token_hex(3)
+        main._mp.MempalaceConfig.return_value.postgres_dsn = f"postgresql://u@h/db?password={password}&sslmode=x"
+        driver = _broken_driver(f'invalid percent-encoded token: "{password}"')
+        with self.assertLogs("palace-daemon", level="WARNING") as logs, patch.dict(sys.modules, {"psycopg2": driver}):
+            await backfill_routes.backfill_age_status(None, None)
+        text = "\n".join(logs.output)
+        self.assertIn("[REDACTED]", text)
+        self._assert_no_piece(password, text)
+
+    def test_query_passwords_are_found_every_time_they_appear(self):
+        first, second = secrets.token_hex(6), secrets.token_hex(6)
+        found = backfill_routes._dsn_secrets(f"postgresql://u@h/db?password=FAKE-{first}&x=1&password=FAKE%2D{second}")
+        self.assertIn(f"FAKE-{first}", found)
+        self.assertIn(f"FAKE%2D{second}", found)
+        self.assertIn(f"FAKE-{second}", found)
+
+    def test_a_password_with_reserved_characters_is_taken_up_to_the_last_at(self):
+        secret = secrets.token_hex(6)
+        self.assertIn(f"FAKE/{secret}@x", backfill_routes._dsn_secrets(f"postgresql://u:FAKE/{secret}@x@h/db"))
+
+    def test_pieces_of_the_dsn_outside_the_password_are_left_alone(self):
+        text = "could not connect to postgresql server at host h"
+        self.assertEqual(backfill_routes._redact(text, backfill_routes._dsn_secrets(self.dsn)), text)
+
+
 class TestAHangingChildIsRedactedWhileItRuns(_RouteCase):
     SCRIPT = HANGING
 
