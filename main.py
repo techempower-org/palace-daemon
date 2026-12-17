@@ -2575,6 +2575,7 @@ _TRUTHY_FLAG = frozenset({"1", "true", "yes", "on"})
 from canaries import newest_mempalace_mtime as _newest_mempalace_mtime  # noqa: E402
 from canaries import log_mempalace_canary as _log_mempalace_canary  # noqa: E402
 from canaries import postgres_memcg_status as _postgres_memcg_status  # noqa: E402
+import bg_cache as _bg_cache  # noqa: E402
 from canaries import log_postgres_memcg_canary as _log_postgres_memcg_canary  # noqa: E402
 
 
@@ -3162,6 +3163,43 @@ async def api_version():
         headers={"Cache-Control": "no-store"})
 
 
+# ── /health's postgres memcg reading, kept off the request path ──────────────
+#
+# One `docker stats` call per PALACE_MEMCG_TTL_S (30 s), on its own one-thread pool so the 1-2 s call
+# never holds one of the four fast-pool workers /health and the fast routes share. /health returns the
+# last reading (it carries its own `probed_at`) and, when that is older than the TTL, starts one refresh
+# without waiting for it. A failed probe is remembered as None for the TTL too, so a docker that is down
+# is not asked again on every request.
+_PROBE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="palace-probe")
+_memcg_cache: dict = {"at": None, "value": None}
+_memcg_task: "asyncio.Future | None" = None
+
+
+def _memcg_store(fut) -> None:
+    if fut.cancelled():
+        return
+    exc = fut.exception()
+    if exc is not None:
+        # The class only: the text of a subprocess failure is not ours to print.
+        _log.warning("/health: memcg probe raised %s", type(exc).__name__)
+    _memcg_cache["value"] = None if exc is not None else fut.result()
+    _memcg_cache["at"] = _time.monotonic()
+
+
+def _memcg_snapshot() -> "dict | None":
+    """The last memcg reading; starts one background refresh when it is older than the TTL."""
+    global _memcg_task
+    at = _memcg_cache["at"]
+    ttl = _bg_cache.env_seconds("PALACE_MEMCG_TTL_S", 30.0)  # unreadable, NaN, inf or < 0: 30 s
+    stale = at is None or ttl <= 0 or _time.monotonic() - at >= ttl
+    loop = asyncio.get_running_loop()
+    idle = _memcg_task is None or _memcg_task.done() or _memcg_task.get_loop() is not loop
+    if stale and idle:
+        _memcg_task = loop.run_in_executor(_PROBE_EXECUTOR, _postgres_memcg_status)
+        _memcg_task.add_done_callback(_memcg_store)
+    return _memcg_cache["value"]
+
+
 @app.get("/health")
 async def health():
     # Bypass semaphores — health must respond even when all slots are busy.
@@ -3188,11 +3226,14 @@ async def health():
     # observability data but don't drive the HTTP code.
     status = "ok" if palace_ok else "degraded"
     # #97 observability hooks: db_errors counter + postgres memcg pressure.
-    # Both are cheap (deque scan + one docker-stats fork bounded at 2s).
     # If the memcg probe fails (docker down, container missing) we omit
-    # the field rather than degrading /health's status.
+    # the field rather than degrading /health's status. The probe is served
+    # from a cache refreshed in the background (_memcg_snapshot): `docker
+    # stats --no-stream` takes 1-2 s here, not the ~50 ms once assumed, and
+    # /health waited for it on every call (measured 2026-12-17: /health
+    # 1.99 s, three of three).
     db_errors = _db_errors_summary(window_s=300.0)
-    memcg = await loop.run_in_executor(_FAST_EXECUTOR, _postgres_memcg_status)
+    memcg = _memcg_snapshot()
     payload = {
         "status": status, "daemon": "palace-daemon", "version": VERSION,
         "palace": result, **cl,
