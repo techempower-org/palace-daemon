@@ -95,15 +95,50 @@ def _make_window_executor() -> _futures.ThreadPoolExecutor:
 
 _WINDOW_EXECUTOR = _make_window_executor()
 
+# Page queries (the listings themselves, not the cached count) admitted to that pool: the ones running
+# plus PAGE_QUEUE_PER_WORKER waiting per worker. One more gets 503 with Retry-After instead of a place at
+# the back of an unbounded queue. A slot is freed when its query ends, or when it is dropped before it
+# starts because its caller went away.
+PAGE_QUEUE_PER_WORKER = 4
+RETRY_AFTER_S = 10
+
+
+def _make_page_admission(executor: _futures.ThreadPoolExecutor) -> bg_cache.Admission:
+    return bg_cache.Admission(executor._max_workers * (1 + PAGE_QUEUE_PER_WORKER))
+
+
+_PAGES = _make_page_admission(_WINDOW_EXECUTOR)
+
 # The count of drawers with no filed_at changes only when drawers are filed without one, so it is kept
 # PALACE_WINDOW_MISSING_TTL_S (300 s) per wing, at most 64 wings; freshness, single-flight and failure
-# rules are bg_cache's. Requests are authenticated, but a wing is any string, hence the bound. A
-# failure is logged by class only.
+# rules are bg_cache's. Requests are authenticated, but a wing is any string, hence the bounds: at most
+# 64 wings kept and 8 counts in flight. A count refused for that reason, with no value young enough to
+# serve, is reported as unavailable (None) rather than failing the listing. A failure is logged by class
+# only.
 _MISSING = bg_cache.TtlCache("window no-filed_at count refresh")
 
 
-async def _query(sql: str, params: list) -> list:
-    return await asyncio.get_running_loop().run_in_executor(_WINDOW_EXECUTOR, _run, sql, params)
+async def _query(sql: str, params: list, admit: bool = True) -> list:
+    """Run on the window pool. A page query (``admit``) needs a slot; the count's refreshes are bounded
+    by ``_MISSING`` instead.
+
+    A driver exception propagates as before, so as on ``main`` its text reaches the server's request
+    traceback (uvicorn's error log), not the client; it is not redacted here."""
+    if admit and not _PAGES.try_enter():
+        raise HTTPException(
+            status_code=503,
+            detail="too many listings queued; retry shortly",
+            headers={"Retry-After": str(RETRY_AFTER_S)},
+        )
+    try:
+        job = _WINDOW_EXECUTOR.submit(_run, sql, params)
+    except BaseException:
+        if admit:
+            _PAGES.leave()
+        raise
+    if admit:
+        job.add_done_callback(lambda _job: _PAGES.leave())
+    return await asyncio.wrap_future(job)
 
 
 async def _count_missing(wing: Optional[str]) -> "tuple[int, float]":
@@ -111,7 +146,7 @@ async def _count_missing(wing: Optional[str]) -> "tuple[int, float]":
 
     async def read() -> int:
         csql, cparams = wq.count_missing_filed_at_sql(wing=wing)
-        found = await _query(csql, cparams)
+        found = await _query(csql, cparams, admit=False)
         return int(found[0][0]) if found else 0
 
     return await _MISSING.get(wing or "", read, ttl=bg_cache.env_seconds("PALACE_WINDOW_MISSING_TTL_S", 300.0))
@@ -181,8 +216,11 @@ async def window(
 
     excluded, excluded_age = 0, None
     if since or before:
-        excluded, age = await _count_missing(wing)
-        excluded_age = round(age, 1)
+        try:
+            excluded, age = await _count_missing(wing)
+            excluded_age = round(age, 1)
+        except bg_cache.Busy:
+            excluded = None  # unavailable: too many counts in flight and none young enough to serve
 
     return {
         "drawers": drawers,
@@ -199,6 +237,7 @@ async def window(
         "ordering": wq.DEFAULT_ORDERING,
         "excluded_no_filed_at": excluded,
         # How old that count is (it is cached); None when no bound is active and nothing was counted.
+        # With a bound active, ``excluded_no_filed_at`` is None when the count was unavailable.
         "excluded_no_filed_at_age_s": excluded_age,
     }
 

@@ -586,7 +586,11 @@ async def backfill_age_status(
             # the backfill cursor snapshot are the dominant cause on a healthy
             # palace; a next run picks them up. Non-zero `pre_run_unmarked`
             # means rows the run could not mark — investigate daemon logs.
-            # Its own cache and TTL: the anti-join reads every drawer.
+            # Its own cache, TTL and read (so not the same transaction snapshot as the counts): the
+            # anti-join reads every drawer. If it fails, or is refused because too many reads are in
+            # flight, the response keeps the counts and progress and leaves out the three breakdown
+            # fields. The failure is not logged here: the refresh logged it, redacted and at most once
+            # per TTL, and logging it again here would log it once per waiting caller.
             try:
                 (unprocessed, reason_codes), breakdown_age = await _STATUS_BREAKDOWN.get(
                     dsn, lambda: asyncio.to_thread(_status_read_breakdown, dsn),
@@ -595,10 +599,8 @@ async def backfill_age_status(
                 result["unprocessed_drawers"] = unprocessed
                 result["unprocessed_reason_codes"] = reason_codes
                 result["breakdown_age_s"] = round(breakdown_age, 1)
-            except Exception as exc:
-                logging.getLogger("palace-daemon").warning(
-                    "backfill-age/status breakdown failed: %s", _redact(str(exc), _dsn_secrets(dsn))
-                )
+            except Exception:
+                pass
 
             # Not cached: an external worker starting or stopping should show at the next poll. So
             # `workers` is sampled now while the counts above are up to `counts_age_s` old.
@@ -608,9 +610,11 @@ async def backfill_age_status(
                 result["workers"] = workers
     except Exception as exc:
         # Before a DSN is known there is nothing to replace, and the failure (say, the config lookup)
-        # could still quote one: log the class only.
-        message = _redact(str(exc), _dsn_secrets(dsn)) if dsn else type(exc).__name__
-        logging.getLogger("palace-daemon").warning("backfill-age/status enrichment failed: %s", message)
+        # could still quote one: log the class only. Callers that joined one failed read share its
+        # exception, so it is logged once, not once per caller.
+        if _STATUS_REPORTED.first(exc):
+            message = _redact(str(exc), _dsn_secrets(dsn)) if dsn else type(exc).__name__
+            logging.getLogger("palace-daemon").warning("backfill-age/status enrichment failed: %s", message)
 
     return result
 
@@ -632,6 +636,8 @@ _STATUS_COUNTS = bg_cache.TtlCache("backfill-age/status counts refresh", _redact
 _STATUS_BREAKDOWN = bg_cache.TtlCache("backfill-age/status breakdown refresh", _redact_for_dsn)
 # The DSN lookup and pgrep: single-flight, never cached. Their failures are logged by class only.
 _STATUS_LOOKUPS = bg_cache.SingleFlight("backfill-age/status lookup")
+# The handler's own failure line, once per shared failure.
+_STATUS_REPORTED = bg_cache.ReportOnce()
 
 
 def _status_dsn(mp) -> "str | None":

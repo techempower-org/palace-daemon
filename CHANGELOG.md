@@ -10,18 +10,24 @@
   - Past its TTL an entry is still served at once, with its age, while one refresh runs behind it. Past three TTLs a poll waits for a fresh read instead, so counts that keep failing to refresh are not served forever.
   - A failed read is not cached, and the connection is now closed.
   - The response gains `counts_age_s` and `breakdown_age_s`. The two TTLs are independent, and `0` turns either cache off.
+  - The counts and the breakdown are now separate reads, so they no longer come from one transaction snapshot; each carries its own age.
+  - If the breakdown fails, the response keeps the counts and progress and leaves out `unprocessed_drawers`, `unprocessed_reason_codes` and `breakdown_age_s`. The failure is logged once by its refresh, not once per waiting poll.
   - `workers` is sampled on every poll, so it can be newer than the counts beside it.
 - **`/health` waited for `docker stats --no-stream` on every call.** That call takes 1–2 s on the production host, so `/health` took 1.99 s and held one of the four fast-pool workers each time.
   - The memcg reading is now refreshed at most once per `PALACE_MEMCG_TTL_S` (30 s), on its own one-thread pool, and `/health` never awaits it.
   - `postgres_memcg` carries its `probed_at`. It is omitted until the first reading lands, as it already was on a probe failure.
 - **`GET /window` and `GET /source` ran their queries on the event loop.** On the production palace a bounded `/window` is two parallel sequential scans of about 8.4 s each: the page, and the count of drawers with no `filed_at` (nothing indexes `metadata->>'filed_at'`). Measured on 2026-12-17, every bounded call took 18.4–19.3 s, and the whole daemon waited for it.
   - Both routes now query on their own pool (`PALACE_WINDOW_WORKERS`, 2 by default, 1–8), so a burst of listings queues there.
-  - The no-`filed_at` count is cached per wing for `PALACE_WINDOW_MISSING_TTL_S` (300 s), with the same rules as the status counts, for at most 64 wings. That halves a bounded `/window`. The response gains `excluded_no_filed_at_age_s`.
+  - That queue is bounded: page queries running plus 4 waiting per worker (10 by default). One more gets `503` with `Retry-After: 10`. A slot is freed when its query ends, or when the query is dropped before it starts because its caller went away.
+  - The no-`filed_at` count is cached per wing for `PALACE_WINDOW_MISSING_TTL_S` (300 s), with the same rules as the status counts, for at most 64 wings. That halves a bounded `/window`. The response gains `excluded_no_filed_at_age_s`. When a count is refused at the in-flight limit (below) and none is young enough to serve, `excluded_no_filed_at` is `null` and the listing still answers.
   - The page scan itself needs an index on `filed_at`, which is not part of this change.
+  - Unchanged from before: a driver exception on `/window` or `/source` is not caught by the route, so its text can reach the server's request traceback in the daemon's error log (not the client). It is not redacted there.
 - **Shared rules (`bg_cache.py`).**
   - One read per key at a time, in a worker thread.
-  - A read outlives a caller that disconnects, and its failure is always logged by the daemon: redacted, at most once per key per TTL (30 s at least). Nothing is left for asyncio to print raw.
-  - Every new `PALACE_*` number that is unreadable, NaN, infinite or negative falls back to its default, so bad input can neither stop the daemon from starting nor make a cache permanent.
+  - At most 8 distinct keys are read at once per cache. A read for one more key is refused, not queued: a caller holding a value inside three TTLs gets that value with its age; one without gets the refusal. A running read is never evicted.
+  - A read outlives a caller that disconnects, and its failure is always logged by the daemon: redacted, at most once per key per TTL (30 s at least) while the key is among the last 64 that failed. Nothing is left for asyncio to print raw.
+  - Callers that joined one failed read share its exception, and the status handler logs it once, not once per caller.
+  - Durations (`PALACE_*_TTL_S`) that are unreadable, NaN, infinite or negative fall back to their default, so bad input can neither stop the daemon from starting nor make a cache permanent. `PALACE_WINDOW_WORKERS` falls back to its default when unreadable, NaN, infinite or fractional, and is otherwise clamped to 1–8, so a negative value means 1.
 - Tests: `tests/test_status_off_loop.py`, `tests/test_window_off_loop.py`, `tests/test_bg_cache.py`.
 
 ### Fixed — *backfill hardening after the DSN change: the DSN replaced in the DB-error preview, a bounded and cancellation-safe probe*

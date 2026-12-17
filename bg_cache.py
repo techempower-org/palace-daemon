@@ -13,11 +13,19 @@ what they read. The rules they share live here, in one place:
 - **Freshness.** A value is fresh for its TTL. From one TTL to ``STALE_FACTOR`` TTLs it is served at
   once while one refresh runs behind it. Past that a caller waits for a fresh read and gets its failure
   if it fails, so a value that keeps failing to refresh is not served forever.
-- **Bounds.** A TTL of 0 means no cache. The number of keys is bounded (least recently used goes
-  first), and a finished read's task is dropped at once.
-- **Configuration.** ``PALACE_*`` numbers go through :func:`env_seconds` and :func:`env_int`. Anything
-  non-numeric, NaN, infinite or negative falls back to the default, so bad input can neither crash an
-  import nor make a cache permanent.
+- **Bounds.** A TTL of 0 means no cache. Kept values are bounded at ``MAX_KEYS`` (least recently used
+  goes first), and a finished read's task is dropped at once. Reads in flight are bounded too: at most
+  ``MAX_ACTIVE`` distinct keys at a time. A read for one more key is refused with :class:`Busy`, not
+  queued, and a running read is never evicted (that would let a second read of its key start). A caller
+  holding a value inside ``STALE_FACTOR`` TTLs gets that value instead of the refusal.
+- **Failure logs** are kept per key for the same ``MAX_KEYS`` keys, so "once per key per TTL" holds while
+  a key is among the last ``MAX_KEYS`` that failed; a key pushed out logs again at its next failure, still
+  through the redactor.
+- **Configuration.** ``PALACE_*`` numbers go through :func:`env_seconds` and :func:`env_int`.
+  :func:`env_seconds` turns anything non-numeric, NaN, infinite or negative into the default, so bad input
+  can neither crash an import nor make a cache permanent. :func:`env_int` turns anything non-numeric,
+  NaN, infinite or fractional into the default and clamps the rest, negatives included, into its range
+  (``-3`` workers is the minimum, 1).
 """
 
 from __future__ import annotations
@@ -26,6 +34,7 @@ import asyncio
 import logging
 import math
 import os
+import threading
 import time
 from collections import OrderedDict
 from typing import Any, Awaitable, Callable, Hashable, Optional
@@ -34,7 +43,18 @@ _log = logging.getLogger("palace-daemon")
 
 STALE_FACTOR = 3.0
 MAX_KEYS = 64
+MAX_ACTIVE = 8
 MIN_LOG_INTERVAL_S = 30.0
+
+
+def _now() -> float:
+    # One clock for every freshness and log-interval decision, so a test can drive it. Not asyncio's: a
+    # test that moved that one would stall its own event loop.
+    return time.monotonic()
+
+
+class Busy(Exception):
+    """Refused: ``MAX_ACTIVE`` reads are already in flight. Retry shortly."""
 
 
 def env_seconds(name: str, default: float) -> float:
@@ -52,7 +72,8 @@ def env_seconds(name: str, default: float) -> float:
 
 
 def env_int(name: str, default: int, lo: int, hi: int) -> int:
-    """A whole number from the environment, clamped to ``lo..hi``; anything unreadable is ``default``."""
+    """A whole number from the environment, clamped to ``lo..hi`` (a negative one too, to ``lo``);
+    anything non-numeric, NaN, infinite or fractional is ``default``."""
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
@@ -105,7 +126,7 @@ class _FailureLog:
         self._last: "OrderedDict[Hashable, float]" = OrderedDict()
 
     def __call__(self, key: Hashable, exc: BaseException, every_s: float) -> None:
-        now = time.monotonic()
+        now = _now()
         last = self._last.get(key)
         if last is not None and now - last < max(every_s, MIN_LOG_INTERVAL_S):
             return
@@ -123,19 +144,70 @@ class _FailureLog:
         self._last.clear()
 
 
+class ReportOnce:
+    """Callers that join one failed read all get the same exception object: report it once, not once per
+    caller. The last ``keep`` reported exceptions are held, so an id cannot be reused while it is here."""
+
+    def __init__(self, keep: int = 16):
+        self.keep = keep
+        self._seen: "OrderedDict[int, BaseException]" = OrderedDict()
+
+    def first(self, exc: BaseException) -> bool:
+        if self._seen.get(id(exc)) is exc:
+            return False
+        self._seen[id(exc)] = exc
+        while len(self._seen) > self.keep:
+            self._seen.popitem(last=False)
+        return True
+
+    def clear(self) -> None:
+        self._seen.clear()
+
+
+class Admission:
+    """A thread-safe count of admitted jobs, refused past ``limit``. ``leave`` may run in any thread."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self._n = 0
+        self._lock = threading.Lock()
+
+    def try_enter(self) -> bool:
+        with self._lock:
+            if self._n >= self.limit:
+                return False
+            self._n += 1
+            return True
+
+    def leave(self) -> None:
+        with self._lock:
+            self._n = max(0, self._n - 1)
+
+    def admitted(self) -> int:
+        return self._n
+
+
 class SingleFlight:
-    """``fn(*args)`` in a worker thread, at most one run per key; callers join the run in flight."""
+    """``fn(*args)`` in a worker thread, at most one run per key; callers join the run in flight.
+
+    At most ``max_active`` keys run at once; :meth:`start` for one more raises :class:`Busy`."""
 
     def __init__(self, what: str, redact: Optional[Callable[[Hashable, BaseException], str]] = None,
-                 max_keys: int = MAX_KEYS):
+                 max_keys: int = MAX_KEYS, max_active: int = MAX_ACTIVE):
         self._tasks: dict = {}
+        self.max_active = max_active
         self._fail = _FailureLog(what, redact or class_only, max_keys)
+
+    def _running(self, loop) -> int:
+        return sum(1 for t in self._tasks.values() if not t.done() and t.get_loop() is loop)
 
     def start(self, key: Hashable, make: Callable[[], Awaitable], log_every_s: float = 0.0) -> "asyncio.Task":
         loop = asyncio.get_running_loop()
         task = self._tasks.get(key)
         # A task from another event loop (a test's, now closed) can never finish here.
         if task is None or task.done() or task.get_loop() is not loop:
+            if self._running(loop) >= self.max_active:
+                raise Busy(f"{self.max_active} reads in flight")
             task = loop.create_task(make())
             self._tasks[key] = task
             task.add_done_callback(lambda t, k=key, e=log_every_s: self._settle(k, t, e))
@@ -165,28 +237,36 @@ class TtlCache:
     """A per-key value read by a single-flight refresh; see the module docstring for the rules."""
 
     def __init__(self, what: str, redact: Optional[Callable[[Hashable, BaseException], str]] = None,
-                 max_keys: int = MAX_KEYS):
+                 max_keys: int = MAX_KEYS, max_active: int = MAX_ACTIVE):
         self.max_keys = max_keys
         self._entries: "OrderedDict[Hashable, tuple[float, Any]]" = OrderedDict()
-        self._flight = SingleFlight(what, redact, max_keys)
+        self._flight = SingleFlight(what, redact, max_keys, max_active)
 
     async def get(self, key: Hashable, read: Callable[[], Awaitable], ttl: float) -> "tuple[Any, float]":
-        """``(value, age_s)`` for ``key``. ``read()`` makes the awaitable that reads it afresh."""
-        now = time.monotonic()
+        """``(value, age_s)`` for ``key``. ``read()`` makes the awaitable that reads it afresh.
+
+        Raises :class:`Busy` when a fresh read is needed and ``MAX_ACTIVE`` reads are in flight."""
+        now = _now()
         entry = self._entries.get(key)
         age = None if entry is None else now - entry[0]
         if entry is not None and ttl > 0 and age < ttl:
             self._entries.move_to_end(key)
             return entry[1], age
-        task = self._flight.start(key, lambda: self._refresh(key, read), log_every_s=ttl)
-        if entry is not None and ttl > 0 and age < STALE_FACTOR * ttl:
+        servable = entry is not None and ttl > 0 and age < STALE_FACTOR * ttl
+        try:
+            task = self._flight.start(key, lambda: self._refresh(key, read), log_every_s=ttl)
+        except Busy:
+            if servable:
+                return entry[1], age  # stale, and no room to refresh it now: the next call tries again
+            raise
+        if servable:
             return entry[1], age  # stale: served at once; the refresh lands for the next call
         value = await join(task)
-        return value, time.monotonic() - self._entries[key][0] if key in self._entries else 0.0
+        return value, _now() - self._entries[key][0] if key in self._entries else 0.0
 
     async def _refresh(self, key: Hashable, read: Callable[[], Awaitable]) -> Any:
         value = await read()
-        self._entries[key] = (time.monotonic(), value)
+        self._entries[key] = (_now(), value)
         self._entries.move_to_end(key)
         while len(self._entries) > self.max_keys:
             self._entries.popitem(last=False)

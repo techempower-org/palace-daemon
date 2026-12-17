@@ -12,9 +12,13 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 
+from fastapi import HTTPException
+
+import bg_cache
 import main
 import window_routes
 
@@ -218,12 +222,60 @@ class TestMissingCount(_Case):
         self.assertEqual(in_flight, 0)
 
     async def test_past_three_ttls_a_failing_count_is_not_hidden_behind_an_old_one(self):
-        with patch.dict(os.environ, {"PALACE_WINDOW_MISSING_TTL_S": "0.3"}):
+        clock = types.SimpleNamespace(t=0.0)
+        with patch.dict(os.environ, {"PALACE_WINDOW_MISSING_TTL_S": "0.3"}), \
+                patch.object(bg_cache, "_now", lambda: clock.t):
             await self._window()
-            await asyncio.sleep(1.2)
+            clock.t = 0.9  # 3 x TTL, on bg_cache's clock rather than a real sleep
             self.palace.fail = RuntimeError("count failed")
-            with self.assertRaises(RuntimeError):
+            with self.assertLogs("palace-daemon", level="WARNING"), self.assertRaises(RuntimeError):
                 await self._window()
+
+    async def test_with_the_count_refused_at_the_cap_the_listing_still_answers(self):
+        refused = getattr(bg_cache, "Busy", RuntimeError)
+
+        async def busy(*a, **k):
+            raise refused("8 reads in flight")
+
+        with patch.object(window_routes._MISSING, "get", busy):
+            try:
+                body = await self._window(wing="w-new")
+            except Exception as exc:
+                self.fail(f"the listing failed with the count refused: {type(exc).__name__}")
+        self.assertEqual(body["count"], 1)
+        self.assertIsNone(body["excluded_no_filed_at"])
+        self.assertIsNone(body["excluded_no_filed_at_age_s"])
+
+
+class TestTheListingQueueIsBounded(_Case):
+    """At most 2 running + 4 waiting per worker page queries are admitted; one more gets a 503."""
+
+    async def test_past_the_bound_a_listing_gets_503_with_retry_after(self):
+        self.palace.delay = 0.3
+        results = await asyncio.gather(*(self._window(since=None, before=None) for _ in range(13)),
+                                       return_exceptions=True)
+        refused = [r for r in results if isinstance(r, HTTPException)]
+        self.assertEqual(len(refused), 3, f"{len(refused)} of 13 refused")
+        self.assertEqual(window_routes._PAGES.limit, 10)
+        self.assertTrue(all(r.status_code == 503 and r.headers.get("Retry-After") for r in refused))
+        self.assertEqual(sum(isinstance(r, dict) for r in results), 10)
+        self.assertEqual(window_routes._PAGES.admitted(), 0)
+        self.assertEqual((await self._window(since=None, before=None))["count"], 1)
+
+    async def test_a_listing_whose_caller_goes_away_frees_its_slot(self):
+        self.palace.delay = 0.2
+        calls = [asyncio.create_task(self._window(since=None, before=None)) for _ in range(10)]
+        await asyncio.sleep(0.05)
+        self.assertEqual(window_routes._PAGES.admitted(), 10)
+        for c in calls:
+            c.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+        deadline = time.monotonic() + 5
+        while window_routes._PAGES.admitted() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        self.assertEqual(window_routes._PAGES.admitted(), 0)
+        # Cancelled before they started, the queued ones never ran.
+        self.assertLess(self.palace.pages, 10)
 
     async def test_listings_run_two_at_a_time_by_default(self):
         self.assertEqual(window_routes._WINDOW_EXECUTOR._max_workers, 2)

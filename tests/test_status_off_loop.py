@@ -21,6 +21,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import backfill_routes
+import bg_cache
 import main
 
 # A fake, made per run (the repo's convention), so no literal looks like a credential to a scanner.
@@ -90,7 +91,7 @@ class _Driver:
 
 def _reset_caches():
     # getattr throughout: on a tree without these caches the tests must still run, and fail on behaviour.
-    for name in ("_STATUS_COUNTS", "_STATUS_BREAKDOWN", "_STATUS_LOOKUPS",
+    for name in ("_STATUS_COUNTS", "_STATUS_BREAKDOWN", "_STATUS_LOOKUPS", "_STATUS_REPORTED",
                  "_status_cache", "_status_refresh", "_status_inflight"):
         cache = getattr(backfill_routes, name, None)
         if cache is not None:
@@ -98,6 +99,16 @@ def _reset_caches():
     if hasattr(main, "_memcg_cache"):
         main._memcg_cache.update({"at": None, "value": None})
         main._memcg_task = None
+
+
+class _Clock:
+    """bg_cache's clock, moved by hand, so TTL boundaries do not depend on how fast the runner is."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
 
 
 def _in_flight(name):
@@ -134,6 +145,13 @@ class _Fixture(unittest.IsolatedAsyncioTestCase):
 
     async def _status(self):
         return await backfill_routes.backfill_age_status(None, None)
+
+    def _clock(self):
+        clock = _Clock()
+        p = patch.object(bg_cache, "_now", clock)
+        p.start()
+        self.addCleanup(p.stop)
+        return clock
 
     async def _health_while(self, coro):
         """Start ``coro``, send /health 50 ms in; return (how long /health waited from when it was due,
@@ -262,9 +280,10 @@ class TestStatusCache(_Fixture):
 
     async def test_a_breakdown_ttl_shorter_than_the_counts_ttl_is_honoured(self):
         env = {"PALACE_BACKFILL_STATUS_TTL_S": "60", "PALACE_BACKFILL_BREAKDOWN_TTL_S": "0.3"}
+        clock = self._clock()
         with patch.dict(os.environ, env):
             await self._status()
-            await asyncio.sleep(1.2)  # past 3 x its TTL: the next poll waits for a fresh breakdown
+            clock.t = 0.9  # 3 x its TTL: the next poll waits for a fresh breakdown
             await self._status()
         self.assertEqual((self.driver.count_reads, self.driver.breakdowns), (1, 2))
 
@@ -285,15 +304,16 @@ class TestStatusCache(_Fixture):
         self.assertTrue(all(b["total_drawers"] == 100 for b in bodies))
 
     async def test_a_stale_entry_is_served_at_once_and_refreshed_behind(self):
+        clock = self._clock()
         with patch.dict(os.environ, {"PALACE_BACKFILL_STATUS_TTL_S": "0.5"}):
             first = await self._status()
-            await asyncio.sleep(1.0)  # 2 x TTL: stale, still inside 3 x TTL
+            clock.t = 1.0  # 2 x TTL: stale, still inside 3 x TTL
             self.driver.delay = 0.6
             t0 = time.monotonic()
             stale = await self._status()
             self.assertLess(time.monotonic() - t0, BUDGET, "a stale entry waited for its refresh")
             self.assertEqual(stale["checkpointed_drawers"], first["checkpointed_drawers"])
-            self.assertGreaterEqual(stale["counts_age_s"], 0.9)
+            self.assertEqual(stale["counts_age_s"], 1.0)
             while _in_flight("_STATUS_COUNTS"):
                 await asyncio.sleep(0.05)
             self.driver.delay = 0.0
@@ -302,9 +322,10 @@ class TestStatusCache(_Fixture):
         self.assertEqual(self.driver.breakdowns, 1)  # the breakdown's own TTL held
 
     async def test_past_three_ttls_a_failing_refresh_is_not_hidden_behind_old_counts(self):
+        clock = self._clock()
         with patch.dict(os.environ, {"PALACE_BACKFILL_STATUS_TTL_S": "0.3"}):
             await self._status()
-            await asyncio.sleep(1.2)  # past 3 x TTL
+            clock.t = 0.9  # 3 x TTL
             self.driver.fail = self.driver.OperationalError("connection refused")
             with self.assertLogs("palace-daemon", level="WARNING"):
                 body = await self._status()
@@ -320,17 +341,44 @@ class TestStatusCache(_Fixture):
         self.assertEqual(second["total_drawers"], 100)
 
     async def test_repeated_refresh_failures_are_logged_once_per_interval(self):
+        clock = self._clock()
         with patch.dict(os.environ, {"PALACE_BACKFILL_STATUS_TTL_S": "0.2"}):
             await self._status()
             self.driver.fail = self.driver.OperationalError("connection refused")
             with self.assertLogs("palace-daemon", level="WARNING") as logs:
-                for _ in range(3):
-                    await asyncio.sleep(0.25)  # stale: each poll starts a refresh that fails
+                for t in (0.2, 0.4, 0.55):
+                    clock.t = t  # stale, inside 3 x TTL: each poll is served and starts a refresh that fails
                     await self._status()
                     while _in_flight("_STATUS_COUNTS"):
                         await asyncio.sleep(0.02)
-        refresh_logs = [line for line in logs.output if "counts refresh failed" in line]
-        self.assertEqual(len(refresh_logs), 1, logs.output)
+        # Every status warning counts, the handler's own included, not only the refresh's.
+        self.assertEqual(len(logs.output), 1, logs.output)
+        self.assertIn("counts refresh failed", logs.output[0])
+
+    async def test_a_failed_breakdown_with_20_waiting_callers_logs_one_warning(self):
+        def failing_breakdown(dsn):
+            time.sleep(0.1)
+            raise self.driver.OperationalError(f"anti-join failed on {dsn}")
+
+        with patch.object(backfill_routes, "_status_read_breakdown", failing_breakdown), \
+                self.assertLogs("palace-daemon", level="WARNING") as logs:
+            bodies = await asyncio.gather(*(self._status() for _ in range(20)))
+        self.assertEqual(len(logs.output), 1, logs.output)
+        self.assertIn("breakdown refresh failed", logs.output[0])
+        self.assertNotIn(PASSWORD, logs.output[0])
+        # The counts and progress stay; the breakdown fields are left out.
+        self.assertTrue(all(b["total_drawers"] == 100 and "progress_pct" in b for b in bodies))
+        self.assertTrue(all("unprocessed_drawers" not in b and "breakdown_age_s" not in b for b in bodies))
+
+    async def test_callers_sharing_a_failed_counts_read_log_it_once_per_place(self):
+        self.driver.delay = 0.1
+        self.driver.fail = self.driver.OperationalError(f"could not connect: {DSN}")
+        with self.assertLogs("palace-daemon", level="WARNING") as logs:
+            await asyncio.gather(*(self._status() for _ in range(20)))
+        self.assertEqual(sum("counts refresh failed" in line for line in logs.output), 1, logs.output)
+        self.assertEqual(sum("enrichment failed" in line for line in logs.output), 1, logs.output)
+        self.assertEqual(len(logs.output), 2, logs.output)
+        self.assertFalse([line for line in logs.output if PASSWORD in line])
 
     async def test_the_connection_is_closed(self):
         await self._status()
