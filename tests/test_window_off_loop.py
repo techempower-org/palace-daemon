@@ -18,9 +18,13 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-import bg_cache
 import main
 import window_routes
+
+try:  # absent on a tree from before it; the tests that need it then fail on behaviour, not at import
+    import bg_cache
+except ImportError:  # pragma: no cover
+    bg_cache = None
 
 
 class _Conn:
@@ -224,7 +228,7 @@ class TestMissingCount(_Case):
     async def test_past_three_ttls_a_failing_count_is_not_hidden_behind_an_old_one(self):
         clock = types.SimpleNamespace(t=0.0)
         with patch.dict(os.environ, {"PALACE_WINDOW_MISSING_TTL_S": "0.3"}), \
-                patch.object(bg_cache, "_now", lambda: clock.t):
+                patch.object(bg_cache, "_now", lambda: clock.t, create=True):
             await self._window()
             clock.t = 0.9  # 3 x TTL, on bg_cache's clock rather than a real sleep
             self.palace.fail = RuntimeError("count failed")

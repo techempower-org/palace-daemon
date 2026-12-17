@@ -21,8 +21,12 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import backfill_routes
-import bg_cache
 import main
+
+try:  # absent on a tree from before it; the tests that need it then fail on behaviour, not at import
+    import bg_cache
+except ImportError:  # pragma: no cover
+    bg_cache = None
 
 # A fake, made per run (the repo's convention), so no literal looks like a credential to a scanner.
 PASSWORD = "FAKE-" + secrets.token_hex(8)
@@ -148,7 +152,7 @@ class _Fixture(unittest.IsolatedAsyncioTestCase):
 
     def _clock(self):
         clock = _Clock()
-        p = patch.object(bg_cache, "_now", clock)
+        p = patch.object(bg_cache, "_now", clock, create=True)
         p.start()
         self.addCleanup(p.stop)
         return clock

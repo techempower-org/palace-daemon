@@ -172,7 +172,8 @@ class TestAdmission(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.reads["a"], 1)  # no refresh started past the cap
             clock.t = 30.0  # 3 x TTL: nothing young enough to serve
             with self.assertRaises(bg_cache.Busy):
-                await cache.get("a", lambda: self._blocked("a"), ttl=10)
+                # Bounded: without the cap this call would join a read that waits on the gate.
+                await asyncio.wait_for(cache.get("a", lambda: self._blocked("a"), ttl=10), timeout=2)
             self.gate.set()
             await asyncio.gather(*calls)
 
