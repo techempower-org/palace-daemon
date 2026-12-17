@@ -35,7 +35,7 @@ from search_models import BackfillAgeBody
 STANDIN = """#!/bin/sh
 for a in "$0" "$@"; do echo "arg=$a"; printf 'arghex=%s\\n' "$(printf %s "$a" | od -An -v -tx1 | tr -d ' \\n')"; done
 env | cut -d= -f1 | sed 's/^/envname=/'
-env | grep -E '^PG[A-Z]*=' | sed 's/^/pgvalue=/'
+cat /proc/$$/environ > "$(dirname "$0")/child.env"
 printf 'dsn_sha=%s\\n' "$(printf %s "${MEMPALACE_POSTGRES_DSN:-}" | sha256sum | cut -d' ' -f1)"
 """
 
@@ -74,7 +74,7 @@ class _RouteCase(unittest.IsolatedAsyncioTestCase):
         mp = MagicMock()
         mp._config.backend = "postgres"
         mp.MempalaceConfig.return_value.postgres_dsn = self.dsn
-        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN" and not k.startswith("PG")}
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
         env["PALACE_MINE_LOW_PRIORITY"] = "0"  # this test is about argv and env, not priority
         self._patches = [
             patch.dict(os.environ, env, clear=True),
@@ -157,72 +157,51 @@ class TestBackfillDsnNotInArgv(_RouteCase):
         _argv, _names, sha = await self._run()
         self.assertEqual(sha, hashlib.sha256(self.dsn.encode()).hexdigest())
 
-    async def test_an_unrelated_secret_and_import_controls_do_not_reach_the_child(self):
+    def _child_env(self):
+        raw = pathlib.Path(self.tmp.name, "child.env").read_bytes()
+        return dict(item.split("=", 1) for item in raw.decode().split("\0") if item)
+
+    async def test_the_childs_environment_is_the_daemons_plus_the_dsn(self):
+        """Review round 5: the child inherits the daemon's whole environment, as before this change, plus the
+        DSN. Nothing is dropped, so no deployment setting is lost; the daemon's own environment is unchanged."""
         os.environ["FAKE_SERVICE_TOKEN"] = "FAKE-" + secrets.token_hex(8)
-        os.environ["PYTHONPATH"] = self.tmp.name
-        os.environ["PYTHONSTARTUP"] = os.path.join(self.tmp.name, "x.py")
         before = dict(os.environ)
 
-        _argv, names, _sha = await self._run()
+        await self._run()
 
-        self.assertIn("MEMPALACE_POSTGRES_DSN", names)
-        self.assertIn("PATH", names, "the allowlist still passes what a child needs")
-        for name in ("FAKE_SERVICE_TOKEN", "PYTHONPATH", "PYTHONSTARTUP"):
-            self.assertNotIn(name, names)
+        self.assertEqual(self._child_env(), {**before, "MEMPALACE_POSTGRES_DSN": self.dsn})
         self.assertEqual(dict(os.environ), before, "the daemon's own environment is unchanged")
         self.assertNotIn("MEMPALACE_POSTGRES_DSN", os.environ)
 
-    async def test_libpq_security_settings_reach_the_child_but_no_password_setting_does(self):
-        """Review: the allowlist dropped PGSSLMODE and friends, a TLS downgrade for a deployment that
-        enforces TLS through them. Every approved setting passes with its value unchanged; password
-        settings and unrelated credentials do not."""
-        approved = (
-            "PGSSLMODE",
-            "PGREQUIRESSL",
-            "PGSSLROOTCERT",
-            "PGSSLCERT",
-            "PGSSLKEY",
-            "PGSSLCRL",
-            "PGSSLCRLDIR",
-            "PGSSLMINPROTOCOLVERSION",
-            "PGSSLMAXPROTOCOLVERSION",
-            "PGSSLNEGOTIATION",
-            "PGSSLSNI",
-            "PGGSSENCMODE",
-            "PGREQUIREAUTH",
-            "PGCHANNELBINDING",
-        )
-        wanted = {name: f"fake-{name.lower()}-{secrets.token_hex(4)}" for name in approved}
-        refused = {
-            "PGPASSWORD": "FAKE-" + secrets.token_hex(8),
-            "PGPASSFILE": os.path.join(self.tmp.name, "pgpass"),
-            "PGSSLPASSWORD": "FAKE-" + secrets.token_hex(8),
-            "FAKE_SERVICE_TOKEN": "FAKE-" + secrets.token_hex(8),
+    async def test_tls_and_service_settings_reach_the_child(self):
+        """Rounds 3 to 5 found TLS settings an allowlist dropped: libpq's PG* settings, a service, and
+        OpenSSL's trust locations for sslrootcert=system. Each arrives with its value."""
+        seeded = {
+            "PGSSLMODE": "verify-full",
+            "PGSSLROOTCERT": "system",
+            "SSL_CERT_FILE": os.path.join(self.tmp.name, "ca.pem"),
+            "SSL_CERT_DIR": os.path.join(self.tmp.name, "certs"),
+            "PGSERVICE": "fake-service",
+            "PGSERVICEFILE": os.path.join(self.tmp.name, "pg_service.conf"),
         }
-        os.environ.update(wanted)
-        os.environ.update(refused)
+        os.environ.update(seeded)
 
-        _argv, names, _sha = await self._run()
+        await self._run()
 
-        values = dict(
-            line[len("pgvalue=") :].split("=", 1)
-            for line in backfill_routes._backfill_state["output_lines"]
-            if line.startswith("pgvalue=")
-        )
-        self.assertEqual(values, wanted)
-        for name in refused:
-            self.assertNotIn(name, names)
-        self.assertNotIn("PGSSLMODE", main._mine_child_env({}), "the mine children's allowlist is unchanged")
+        child = self._child_env()
+        for name, value in seeded.items():
+            self.assertEqual(child.get(name), value, name)
 
-    async def test_the_probe_gets_the_childs_environment_without_the_dsn(self):
+    async def test_the_probe_gets_the_daemons_environment_without_the_dsn(self):
         os.environ["MEMPALACE_POSTGRES_DSN"] = self.dsn  # the daemon's own copy must not reach the probe either
+        os.environ["SSL_CERT_FILE"] = os.path.join(self.tmp.name, "ca.pem")
+        before = dict(os.environ)
         probe = AsyncMock(return_value=True)
         with patch.object(backfill_routes, "_backfill_takes_env_dsn", new=probe):
             await self._run()
         (env,), _kw = probe.call_args
-        self.assertNotIn("MEMPALACE_POSTGRES_DSN", env)
+        self.assertEqual(env, {k: v for k, v in before.items() if k != "MEMPALACE_POSTGRES_DSN"})
         self.assertNotIn(self.dsn, "".join(env.values()))
-        self.assertIn("PATH", env)
 
     async def test_an_old_mempalace_gets_a_refusal_not_the_argv_form(self):
         request = MagicMock()
@@ -241,90 +220,6 @@ class TestBackfillDsnNotInArgv(_RouteCase):
         self.assertIsNotNone(raised, "the route started a backfill instead of refusing")
         self.assertEqual(raised.status_code, 503)
         self._assert_secret_absent(str(raised.detail))
-
-
-class TestALibpqServiceIsRefused(_RouteCase):
-    """Review round 4: a libpq service can carry TLS settings (and a password). It is not passed on, and
-    dropping it would downgrade TLS, so the route refuses it before starting any process."""
-
-    async def _assert_refused(self):
-        spawned = []
-
-        async def spawn(*args, **kw):
-            spawned.append(args)
-            raise RuntimeError("must not start any process")
-
-        request = MagicMock()
-        request.app.state.active_mines = self.active
-        with (
-            patch("asyncio.create_subprocess_exec", side_effect=spawn),
-            self.assertLogs("palace-daemon", level="WARNING") as logs,
-        ):
-            with self.assertRaises(backfill_routes.HTTPException) as raised:
-                await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
-            for _ in range(5):
-                await asyncio.sleep(0)
-        self.assertEqual(raised.exception.status_code, 503)
-        self.assertEqual(
-            raised.exception.detail,
-            "libpq service configuration is not supported for /backfill-age; put TLS options in the DSN",
-        )
-        self.assertEqual(spawned, [], "no probe and no backfill")
-        self.assertFalse(backfill_routes._backfill_state["in_progress"])
-        for shown in (str(raised.exception.detail), "\n".join(logs.output)):
-            self._assert_secret_absent(shown)
-        return "\n".join(logs.output)
-
-    async def test_a_service_in_the_daemons_environment_is_refused(self):
-        for name, value in (("PGSERVICE", "fake-service"), ("PGSERVICEFILE", os.path.join(self.tmp.name, "svc"))):
-            with self.subTest(name), patch.dict(os.environ, {name: value}):
-                self.assertIn("service is configured in the environment", await self._assert_refused())
-
-    async def test_a_service_in_the_dsn_is_refused(self):
-        p = self.password
-        for dsn in (
-            f"host=h user=u password={p} service=fake",
-            f"host=h password='{p}'service=fake",
-            f"service = fake password={p}",
-            f"host=h password={p} servicefile=/f",
-            f"postgresql://u:{p}@h/db?service=fake",
-            f"postgresql://u:{p}@h/db?sslmode=disable&%73ervice=fake",
-            f"postgres://u:{p}@h/db?servicefile=/f",
-            f"host=h password='{p}",  # libpq cannot parse it: refused, fail closed
-        ):
-            with self.subTest(dsn=dsn.replace(p, "<password>")):
-                main._mp.MempalaceConfig.return_value.postgres_dsn = dsn
-                self.dsn = dsn
-                self.assertIn("service is configured in the DSN", await self._assert_refused())
-
-    def test_service_detection_follows_libpq(self):
-        """libpq is the oracle where it can parse the DSN; where it cannot, the route refuses."""
-        try:
-            from psycopg.conninfo import conninfo_to_dict
-        except ImportError:
-            self.skipTest("psycopg not installed")
-        p = "FAKE-" + secrets.token_hex(4)
-        dsns = [
-            f"host=h password={p}",
-            f"host=h service=s password={p}",
-            f"host=h password='{p}'service=s",
-            f"host=h password={p}\\ service=s",
-            f"host=h password='{p} service=s'",
-            f"host=h\tservice=s",
-            f"host=h\u00a0service=s",
-            f"postgresql://u:{p}@h/db",
-            f"postgresql://u:{p}@h/db?service=s",
-            f"postgresql://u:{p}@h/db?%73ervice=s",
-            f"postgresql://u:{p}?service=s@h/db",
-            f"postgresql://u@h/db?application_name=service",
-        ]
-        for dsn in dsns:
-            with self.subTest(case=dsns.index(dsn)):
-                oracle = "service" in conninfo_to_dict(dsn)
-                self.assertEqual(backfill_routes._dsn_may_name_a_service(dsn), oracle)
-        for dsn in (f"host=h password='{p}", "host", f"host=h servicefile=/f", "postgresql://h/db?servicefile=/f"):
-            with self.subTest(dsn=dsn.replace(p, "<password>")):
-                self.assertTrue(backfill_routes._dsn_may_name_a_service(dsn))
 
 
 class TestChildOutputIsRedacted(_RouteCase):
@@ -434,12 +329,22 @@ class TestPasswordSpellingsFollowLibpq(_RouteCase):
             f"postgresql://u@h/db?%70assword={a}%20{b}",
             f"host=h password={a}\\ {b}",
             f"host=h password='{a} \\' {b}'",
+            f"host='h'password='{a}'",
+            f"postgresql://u:x?y@h/db?password={a}",
         ]
         for dsn in dsns:
             with self.subTest(case=dsns.index(dsn)):
                 password = conninfo_to_dict(dsn).get("password")
                 self.assertTrue(password, "the oracle found a password")
                 self.assertIn(password, backfill_routes._dsn_secrets(dsn))
+
+    def test_a_password_after_a_quoted_value_and_a_query_after_a_question_mark_in_the_userinfo(self):
+        """Review round 5: a key/value keyword may follow a quoted value directly, and a URI query starts after
+        the userinfo, which may itself hold a '?'."""
+        p = "FAKE-" + secrets.token_hex(6)
+        for dsn in (f"host='h'password='{p}'", f"postgresql://u:abc?x@h/db?password={p}"):
+            with self.subTest(dsn=dsn.replace(p, "<password>")):
+                self.assertIn(p, backfill_routes._dsn_secrets(dsn))
 
     def test_a_fragment_of_the_password_is_not_matched(self):
         """Exact replacement only: no partial matching, so ordinary diagnostics survive intact."""
@@ -572,6 +477,45 @@ class TestTheProbeAsksTheInterpreterTheChildRuns(_VenvCase):
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
+class TestPythonVariablesDoNotSteerTheChild(_VenvCase):
+    """Review round 5: the child inherits the daemon's environment, so -I is what keeps PYTHON* variables
+    from steering its imports. End to end, through the route, with a real interpreter."""
+
+    async def test_a_pythonpath_shadow_and_a_pythonstartup_have_no_effect(self):
+        _write_package(self.site, GOOD)
+        shadow = os.path.join(self.tmp.name, "pythonpath")
+        _write_package(shadow, SHADOW)
+        marker = os.path.join(self.tmp.name, "startup-ran")
+        startup = os.path.join(self.tmp.name, "startup.py")
+        pathlib.Path(startup).write_text(f"open({marker!r}, 'w').close()\n")
+        dsn = "postgresql://u:FAKE-" + secrets.token_hex(8) + "@h/db"
+        mp = MagicMock()
+        mp._config.backend = "postgres"
+        mp.MempalaceConfig.return_value.postgres_dsn = dsn
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
+        env.update(PYTHONPATH=shadow, PYTHONSTARTUP=startup, PALACE_MINE_LOW_PRIORITY="0")
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(main, "_check_auth", return_value=None),
+            patch.object(main, "_mp", mp),
+            patch.object(backfill_routes.sys, "executable", self.python),
+        ):
+            backfill_routes._backfill_state.clear()
+            backfill_routes._backfill_state["in_progress"] = False
+            request = MagicMock()
+            request.app.state.active_mines = set()
+            out = await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
+            self.assertEqual(out["status"], "started", "the probe read the shadow package")
+            await _wait_done()
+        lines = backfill_routes._backfill_state.get("output_lines", [])
+        self.assertIn("ran=installed", lines)
+        self.assertNotIn("ran=shadow", lines)
+        self.assertFalse(os.path.exists(marker), "PYTHONSTARTUP ran")
+        backfill_routes._backfill_state.clear()
+        backfill_routes._backfill_state["in_progress"] = False
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
 class TestTheRouteRefusesWithoutSpawningWhenTheProbeFails(_VenvCase):
     """End to end: a failing probe gives 503, starts no backfill and shows no secret."""
 
@@ -581,7 +525,7 @@ class TestTheRouteRefusesWithoutSpawningWhenTheProbeFails(_VenvCase):
         mp = MagicMock()
         mp._config.backend = "postgres"
         mp.MempalaceConfig.return_value.postgres_dsn = dsn
-        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN" and not k.startswith("PG")}
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
         sources = {
             "missing": "X = 1\n",
             "mismatched": 'DSN_ENV = "OTHER"\n',
@@ -668,7 +612,7 @@ class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
         mp = MagicMock()
         mp._config.backend = "postgres"
         mp.MempalaceConfig.return_value.postgres_dsn = self.dsn
-        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN" and not k.startswith("PG")}
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
         for patcher in (
             patch.dict(os.environ, env, clear=True),
             patch.object(main, "_check_auth", return_value=None),

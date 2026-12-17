@@ -54,96 +54,6 @@ router = APIRouter()
 # The environment name mempalace.backfill_age reads the DSN from when --dsn is absent.
 _BACKFILL_DSN_ENV = "MEMPALACE_POSTGRES_DSN"
 
-# libpq's connection-security settings. The mine children's allowlist drops every PG* variable, but a
-# deployment can enforce TLS or the auth method through these (PGSSLMODE when the DSN has no sslmode), and
-# without them libpq falls back to its defaults (sslmode=prefer). So the backfill child gets those present
-# in the daemon's environment, values unchanged. PGSSLCERT and PGSSLKEY locate the client certificate and
-# its private key: approved locators, passed on as the daemon has them. Never PGPASSWORD, PGPASSFILE or
-# PGSSLPASSWORD: they are, or point at, a password.
-_LIBPQ_SECURITY_ENV = (
-    "PGSSLMODE",
-    "PGREQUIRESSL",
-    "PGSSLROOTCERT",
-    "PGSSLCERT",
-    "PGSSLKEY",
-    "PGSSLCRL",
-    "PGSSLCRLDIR",
-    "PGSSLMINPROTOCOLVERSION",
-    "PGSSLMAXPROTOCOLVERSION",
-    "PGSSLNEGOTIATION",
-    "PGSSLSNI",
-    "PGGSSENCMODE",
-    "PGREQUIREAUTH",
-    "PGCHANNELBINDING",
-)
-
-# A libpq service (PGSERVICE / PGSERVICEFILE, or a service key in the DSN) can carry TLS settings, and also a
-# password, so it is neither passed on nor dropped: dropping it would downgrade TLS. The route refuses it.
-_LIBPQ_SERVICE_ENV = ("PGSERVICE", "PGSERVICEFILE")
-_LIBPQ_SERVICE_KEYS = frozenset({"service", "servicefile"})
-_LIBPQ_SERVICE_REFUSAL = "libpq service configuration is not supported for /backfill-age; put TLS options in the DSN"
-_CONNINFO_SPACE = " \t\n\v\f\r"  # C isspace(), as libpq uses it
-
-
-def _conninfo_keys(dsn: str) -> list[str] | None:
-    """The keywords of a key/value DSN, tokenized as libpq does; None when libpq could not parse it.
-
-    A value is quoted (backslash escapes, ends at the closing quote, and the next keyword may follow it
-    directly) or bare (backslash escapes, ends at whitespace)."""
-    keys: list[str] = []
-    i, n = 0, len(dsn)
-    while i < n:
-        if dsn[i] in _CONNINFO_SPACE:
-            i += 1
-            continue
-        start = i
-        while i < n and dsn[i] not in _CONNINFO_SPACE and dsn[i] != "=":
-            i += 1
-        keys.append(dsn[start:i])
-        while i < n and dsn[i] in _CONNINFO_SPACE:
-            i += 1
-        if i >= n or dsn[i] != "=":
-            return None
-        i += 1
-        while i < n and dsn[i] in _CONNINFO_SPACE:
-            i += 1
-        if i < n and dsn[i] == "'":
-            i += 1
-            while i < n and dsn[i] != "'":
-                i += 2 if dsn[i] == "\\" else 1
-            if i >= n:
-                return None
-            i += 1
-        else:
-            while i < n and dsn[i] not in _CONNINFO_SPACE:
-                i += 2 if dsn[i] == "\\" else 1
-    return keys
-
-
-def _dsn_may_name_a_service(dsn: str) -> bool:
-    """True when the DSN names a libpq service or service file, or cannot be parsed by libpq's rules.
-
-    Fails closed: keys are compared case-insensitively (libpq is case-sensitive), and in a URI the query
-    starts after the userinfo, which ends at the first ``@`` and never crosses a ``/``."""
-    uri = re.match(r"postgres(?:ql)?://", dsn, re.IGNORECASE)
-    if uri:
-        rest = dsn[uri.end() :]
-        userinfo = re.match(r"[^@/]*@", rest)
-        if userinfo:
-            rest = rest[userinfo.end() :]
-        query = rest.partition("?")[2]
-        keys = []
-        for pair in query.split("&") if query else []:
-            key, sep, _value = pair.partition("=")
-            if not sep:
-                return True
-            keys.append(urllib.parse.unquote(key))
-    else:
-        keys = _conninfo_keys(dsn)
-        if keys is None:
-            return True
-    return any(key.lower() in _LIBPQ_SERVICE_KEYS for key in keys)
-
 # Isolated mode for the backfill child and its probe: no current directory or script directory on sys.path,
 # no PYTHON* variables, no user site-packages. The daemon runs from its own checkout, where a plain
 # ``python -m`` would put that directory first and a ``mempalace`` package there would shadow the installed
@@ -211,33 +121,82 @@ async def _backfill_takes_env_dsn(env: dict) -> bool:
 _REDACTED = "[REDACTED]"
 
 
+_CONNINFO_SPACE = " \t\n\v\f\r"  # C isspace(), as libpq uses it
+
+
+def _conninfo_pairs(dsn: str) -> list[tuple[str, str, str]]:
+    """``(keyword, raw value, value)`` for each setting of a key/value DSN, tokenized as libpq does.
+
+    A value is quoted (it ends at the closing quote, and the next keyword may follow it directly) or bare
+    (it ends at whitespace); a backslash escapes the next character in both. Tokenizing stops at the first
+    syntax error; an unterminated quoted value is kept as far as it goes."""
+    pairs: list[tuple[str, str, str]] = []
+    i, n = 0, len(dsn)
+    while i < n:
+        if dsn[i] in _CONNINFO_SPACE:
+            i += 1
+            continue
+        start = i
+        while i < n and dsn[i] not in _CONNINFO_SPACE and dsn[i] != "=":
+            i += 1
+        key = dsn[start:i]
+        while i < n and dsn[i] in _CONNINFO_SPACE:
+            i += 1
+        if i >= n or dsn[i] != "=":
+            break
+        i += 1
+        while i < n and dsn[i] in _CONNINFO_SPACE:
+            i += 1
+        quoted = i < n and dsn[i] == "'"
+        if quoted:
+            i += 1
+        start, chars = i, []
+        while i < n and (dsn[i] != "'" if quoted else dsn[i] not in _CONNINFO_SPACE):
+            if dsn[i] == "\\":
+                i += 1
+                if i < n:
+                    chars.append(dsn[i])
+                    i += 1
+                continue
+            chars.append(dsn[i])
+            i += 1
+        pairs.append((key, dsn[start:i], "".join(chars)))
+        if quoted:
+            if i >= n:
+                break
+            i += 1
+    return pairs
+
+
 def _dsn_secrets(dsn: str) -> list[str]:
     """The strings to replace in relayed output: the DSN first, then each spelling of its password.
 
-    Best-effort defense in depth: the child prints only an exception's class name on failure, so this
-    is not what keeps the password out of the status. Parsed by hand, following libpq's own rules,
-    because the DSN that most needs it is one the driver cannot parse (libpq quotes the password of a
-    malformed percent-escape): the URI userinfo ends at the first ``@`` and never crosses a ``/``;
-    a query key is percent-decoded before it is compared with ``password``; a key/value value is
-    quoted or bare, with backslash escapes. Each password is kept raw, percent-decoded and unescaped.
+    Best-effort defense in depth, not a guarantee: whole-DSN and password replacement, and no guarantee
+    for a spelling the output transforms further. The child prints only an exception's class name on
+    failure, so this is not what keeps the password out of the status. Parsed by hand, following libpq's
+    rules, because the DSN that most needs it is one the driver cannot parse (libpq quotes the password of
+    a malformed percent-escape): in a URI the userinfo ends at the first ``@`` and never crosses a ``/``,
+    and the query is read after it, with each key percent-decoded before it is compared with
+    ``password``; a key/value DSN is tokenized as libpq does (``_conninfo_pairs``). Each password is kept
+    raw, percent-decoded and unescaped.
     """
     found: set[str] = set()
     scheme = re.match(r"[a-z][a-z0-9+.-]*://", dsn, re.IGNORECASE)
     if scheme:
         rest = dsn[scheme.end() :]
         userinfo = re.match(r"([^@/]*)@", rest)
-        if userinfo and ":" in userinfo.group(1):
-            found.add(userinfo.group(1).split(":", 1)[1])
+        if userinfo:
+            if ":" in userinfo.group(1):
+                found.add(userinfo.group(1).split(":", 1)[1])
+            rest = rest[userinfo.end() :]
         for pair in rest.partition("?")[2].split("&"):
             key, sep, value = pair.partition("=")
             if sep and urllib.parse.unquote(key).lower() == "password":
                 found.add(value)
     else:
-        for m in re.finditer(r"(?:^|\s)password\s*=\s*('(?:[^'\\]|\\.)*'|(?:[^\s\\]|\\.)+)", dsn, re.IGNORECASE):
-            value = m.group(1)
-            if value.startswith("'") and value.endswith("'") and len(value) >= 2:
-                value = value[1:-1]
-            found.update({value, re.sub(r"\\(.)", r"\1", value)})
+        for key, raw, value in _conninfo_pairs(dsn):
+            if key.lower() == "password":
+                found.update({raw, value})
     spellings = {s for raw in found if raw for s in (raw, urllib.parse.unquote(raw)) if s}
     return [dsn, *sorted(spellings - {dsn}, key=len, reverse=True)]
 
@@ -294,25 +253,20 @@ async def backfill_age(
             dsn = cfg.postgres_dsn
         if not dsn:
             raise HTTPException(status_code=500, detail="no postgres DSN available")
-        service_env = any(name in os.environ for name in _LIBPQ_SERVICE_ENV)
-        if service_env or _dsn_may_name_a_service(dsn):
-            _log().warning(
-                "backfill-age: refused, a libpq service is configured in the %s",
-                "environment" if service_env else "DSN",
-            )
-            raise HTTPException(status_code=503, detail=_LIBPQ_SERVICE_REFUSAL)
 
         # palace-daemon#179 Option C: body fields (wing, skip_palace,
         # skip_entities, restart) already validated + wing-canonicalized
         # by BackfillAgeBody at parse time.
         # The DSN holds the database password, so it goes to the child in its
         # environment, never in argv: argv is readable by every local user
-        # through /proc/<pid>/cmdline and ps. A mempalace too old to read it
-        # from the environment gets a refusal, never the old --dsn form. The
-        # child's environment is the mine children's allowlist plus the DSN, so
-        # no other credential in the daemon's environment reaches it.
-        tls_env = {name: os.environ[name] for name in _LIBPQ_SECURITY_ENV if name in os.environ}
-        child_env = main._mine_child_env({**tls_env, _BACKFILL_DSN_ENV: dsn})
+        # through /proc/<pid>/cmdline and ps. Otherwise the child's environment
+        # is the daemon's, as it was before: it carries the deployment's libpq
+        # and TLS settings (PGSSLMODE, a service, SSL_CERT_FILE, ...), and a
+        # process of the same user can read it anyway. -I keeps PYTHON*
+        # variables from steering the child's imports. A mempalace too old to
+        # read the DSN from the environment gets a refusal, never the old --dsn
+        # form. The probe gets the same environment without the DSN.
+        child_env = {**os.environ, _BACKFILL_DSN_ENV: dsn}
         probe_env = {k: v for k, v in child_env.items() if k != _BACKFILL_DSN_ENV}
         if not await _backfill_takes_env_dsn(probe_env):
             raise HTTPException(
