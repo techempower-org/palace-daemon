@@ -35,6 +35,7 @@ from search_models import BackfillAgeBody
 STANDIN = """#!/bin/sh
 for a in "$0" "$@"; do echo "arg=$a"; printf 'arghex=%s\\n' "$(printf %s "$a" | od -An -v -tx1 | tr -d ' \\n')"; done
 env | cut -d= -f1 | sed 's/^/envname=/'
+env | grep -E '^PG(SSLMODE|SSLROOTCERT|REQUIREAUTH)=' | sed 's/^/pgvalue=/'
 printf 'dsn_sha=%s\\n' "$(printf %s "${MEMPALACE_POSTGRES_DSN:-}" | sha256sum | cut -d' ' -f1)"
 """
 
@@ -170,6 +171,37 @@ class TestBackfillDsnNotInArgv(_RouteCase):
             self.assertNotIn(name, names)
         self.assertEqual(dict(os.environ), before, "the daemon's own environment is unchanged")
         self.assertNotIn("MEMPALACE_POSTGRES_DSN", os.environ)
+
+    async def test_libpq_security_settings_reach_the_child_but_no_password_setting_does(self):
+        """Review: the allowlist dropped PGSSLMODE and friends, a TLS downgrade for a deployment that
+        enforces TLS through them. They pass through; password and service-file settings do not."""
+        wanted = {
+            "PGSSLMODE": "verify-full",
+            "PGSSLROOTCERT": os.path.join(self.tmp.name, "root.crt"),
+            "PGREQUIREAUTH": "scram-sha-256",
+        }
+        refused = {
+            "PGPASSWORD": "FAKE-" + secrets.token_hex(8),
+            "PGPASSFILE": os.path.join(self.tmp.name, "pgpass"),
+            "PGSSLPASSWORD": "FAKE-" + secrets.token_hex(8),
+            "PGSERVICE": "fake-service",
+            "PGSERVICEFILE": os.path.join(self.tmp.name, "pg_service.conf"),
+            "FAKE_SERVICE_TOKEN": "FAKE-" + secrets.token_hex(8),
+        }
+        os.environ.update(wanted)
+        os.environ.update(refused)
+
+        _argv, names, _sha = await self._run()
+
+        values = dict(
+            line[len("pgvalue=") :].split("=", 1)
+            for line in backfill_routes._backfill_state["output_lines"]
+            if line.startswith("pgvalue=")
+        )
+        self.assertEqual(values, wanted)
+        for name in refused:
+            self.assertNotIn(name, names)
+        self.assertNotIn("PGSSLMODE", main._mine_child_env({}), "the mine children's allowlist is unchanged")
 
     async def test_the_probe_gets_the_childs_environment_without_the_dsn(self):
         os.environ["MEMPALACE_POSTGRES_DSN"] = self.dsn  # the daemon's own copy must not reach the probe either

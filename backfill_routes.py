@@ -54,6 +54,27 @@ router = APIRouter()
 # The environment name mempalace.backfill_age reads the DSN from when --dsn is absent.
 _BACKFILL_DSN_ENV = "MEMPALACE_POSTGRES_DSN"
 
+# libpq's connection-security settings. The mine children's allowlist drops every PG* variable, but a
+# deployment can enforce TLS or the auth method through these (PGSSLMODE when the DSN has no sslmode), and
+# without them libpq falls back to its defaults (sslmode=prefer). So the backfill child gets those present
+# in the daemon's environment. Never PGPASSWORD, PGPASSFILE, PGSSLPASSWORD, PGSERVICE or PGSERVICEFILE:
+# they are, or can point at, a password (a service file can hold one).
+_LIBPQ_SECURITY_ENV = (
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "PGSSLCRL",
+    "PGSSLCRLDIR",
+    "PGSSLMINPROTOCOLVERSION",
+    "PGSSLMAXPROTOCOLVERSION",
+    "PGSSLNEGOTIATION",
+    "PGSSLSNI",
+    "PGGSSENCMODE",
+    "PGREQUIREAUTH",
+    "PGCHANNELBINDING",
+)
+
 # Isolated mode for the backfill child and its probe: no current directory or script directory on sys.path,
 # no PYTHON* variables, no user site-packages. The daemon runs from its own checkout, where a plain
 # ``python -m`` would put that directory first and a ``mempalace`` package there would shadow the installed
@@ -214,7 +235,8 @@ async def backfill_age(
         # from the environment gets a refusal, never the old --dsn form. The
         # child's environment is the mine children's allowlist plus the DSN, so
         # no other credential in the daemon's environment reaches it.
-        child_env = main._mine_child_env({_BACKFILL_DSN_ENV: dsn})
+        tls_env = {name: os.environ[name] for name in _LIBPQ_SECURITY_ENV if name in os.environ}
+        child_env = main._mine_child_env({**tls_env, _BACKFILL_DSN_ENV: dsn})
         probe_env = {k: v for k, v in child_env.items() if k != _BACKFILL_DSN_ENV}
         if not await _backfill_takes_env_dsn(probe_env):
             raise HTTPException(
