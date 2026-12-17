@@ -13,7 +13,11 @@
 - **`/health` waited for `docker stats --no-stream` on every call.** That call takes 1–2 s on the production host, so `/health` took 1.99 s and held one of the four fast-pool workers each time.
   - The memcg reading is now refreshed at most once per `PALACE_MEMCG_TTL_S` (30 s), on its own one-thread pool, and `/health` never awaits it.
   - `postgres_memcg` carries its `probed_at`. It is omitted until the first reading lands, as it already was on a probe failure.
-- Tests: `tests/test_status_off_loop.py`.
+- **`GET /window` and `GET /source` ran their queries on the event loop.** On the production palace a bounded `/window` is two parallel sequential scans of about 8.4 s each: the page, and the count of drawers with no `filed_at` (nothing indexes `metadata->>'filed_at'`). Measured on 2026-12-17, every bounded call took 18.4–19.3 s, and the whole daemon waited for it.
+  - Both routes now query on their own pool (`PALACE_WINDOW_WORKERS`, 2), so a burst of listings queues there.
+  - The no-`filed_at` count is cached per wing for `PALACE_WINDOW_MISSING_TTL_S` (300 s), with one refresh per wing behind a stale value. That halves a bounded `/window`.
+  - The page scan itself needs an index on `filed_at`, which is not part of this change.
+- Tests: `tests/test_status_off_loop.py`, `tests/test_window_off_loop.py`.
 
 ### Security — *the backfill child gets the Postgres DSN in its environment, not in argv*
 

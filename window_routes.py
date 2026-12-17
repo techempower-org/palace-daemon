@@ -32,6 +32,10 @@ ordering key in one function so that fix is a small diff here.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures as _futures
+import os
+import time as _time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -74,6 +78,60 @@ def _envelope(row) -> dict:
         "content_preview": doc[:200] + "..." if len(doc) > 200 else doc,
         "metadata": meta,
     }
+
+
+# Both routes read with synchronous psycopg2, and on the production palace a bounded /window is two
+# parallel sequential scans (no index covers metadata->>'filed_at'): the page and the count of drawers with
+# no filed_at, about 8.4 s each (measured 2026-12-17). They ran on the event loop, so every request the
+# daemon had, /health included, waited the whole ~18 s. They now run on their own small pool, so a burst
+# of listings queues there rather than holding the loop or the default pool other routes share.
+_WINDOW_EXECUTOR = _futures.ThreadPoolExecutor(
+    max_workers=max(1, int(os.environ.get("PALACE_WINDOW_WORKERS", "2") or 2)),
+    thread_name_prefix="palace-window",
+)
+
+# The count of drawers with no filed_at changes only when drawers are filed without one, so it is kept
+# PALACE_WINDOW_MISSING_TTL_S (300 s) per wing. Past that it is still served, with one refresh per wing
+# behind it; only a wing's first bounded call waits. 0 means no cache. A failed count is not cached.
+_missing_cache: dict = {}  # wing or "" -> (monotonic at, count)
+_missing_refresh: dict = {}  # wing or "" -> the one refresh in flight
+
+
+def _missing_ttl() -> float:
+    try:
+        value = float(os.environ.get("PALACE_WINDOW_MISSING_TTL_S", "300") or 300)
+    except ValueError:
+        return 300.0
+    return value if value == value and value >= 0 else 300.0
+
+
+async def _query(sql: str, params: list) -> list:
+    return await asyncio.get_running_loop().run_in_executor(_WINDOW_EXECUTOR, _run, sql, params)
+
+
+async def _count_missing(wing: Optional[str]) -> int:
+    key = wing or ""
+    ttl = _missing_ttl()
+    hit = _missing_cache.get(key)
+    if hit is not None and ttl > 0 and _time.monotonic() - hit[0] < ttl:
+        return hit[1]
+    task = _missing_refresh.get(key)
+    if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+
+        async def refresh() -> int:
+            csql, cparams = wq.count_missing_filed_at_sql(wing=wing)
+            found = await _query(csql, cparams)
+            value = int(found[0][0]) if found else 0
+            _missing_cache[key] = (_time.monotonic(), value)
+            return value
+
+        task = asyncio.ensure_future(refresh())
+        _missing_refresh[key] = task
+        if hit is not None and ttl > 0:
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())  # retrieved, so never "never retrieved"
+    if hit is not None and ttl > 0:
+        return hit[1]
+    return await asyncio.shield(task)
 
 
 def _run(sql: str, params: list) -> list:
@@ -130,7 +188,7 @@ async def window(
     except ValueError as exc:  # corrupt cursor, bad ordering/zone config
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    rows = _run(sql, params)
+    rows = await _query(sql, params)
     drawers = [_envelope(r) for r in rows]
 
     effective_limit = max(1, min(int(limit), wq.MAX_PAGE))
@@ -140,9 +198,7 @@ async def window(
 
     excluded = 0
     if since or before:
-        csql, cparams = wq.count_missing_filed_at_sql(wing=wing)
-        found = _run(csql, cparams)
-        excluded = int(found[0][0]) if found else 0
+        excluded = await _count_missing(wing)
 
     return {
         "drawers": drawers,
@@ -189,7 +245,7 @@ async def source(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    rows = _run(sql, params)
+    rows = await _query(sql, params)
     return {
         "drawers": [_envelope(r) for r in rows],
         "count": len(rows),
