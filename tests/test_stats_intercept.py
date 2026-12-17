@@ -131,7 +131,8 @@ class TestFallThroughIsPreserved(_Harness):
         with patch.object(main, "_fast_mcp_kg_stats_cached", side_effect=RuntimeError("pg down")):
             env = await asyncio.wait_for(main._call(_req("mempalace_kg_stats", 5)), 5.0)
         self.assertEqual(env["error"]["code"], -32004)
-        self.assertIn("pg down", env["error"]["message"])
+        self.assertNotIn("pg down", env["error"]["message"])  # the class only: a driver message can quote the DSN
+        self.assertIn("(RuntimeError)", env["error"]["message"])
         self.assertEqual(self.seen, [])
 
     async def test_flag_off_means_slow_path_for_everything(self):
