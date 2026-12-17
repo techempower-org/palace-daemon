@@ -292,8 +292,12 @@ async def backfill_age(
         proc = None
         active_mines = getattr(request.app.state, "active_mines", None)
         try:
+            # Same priority as every mine child: idle I/O class + nice 10 (main._low_priority;
+            # PALACE_MINE_LOW_PRIORITY=0 turns it off), so a backfill does not compete with /search
+            # for the disk. The environment is child_env above (the daemon's own plus the DSN), not
+            # the mine children's allowlist: an allowlist here drops TLS settings (see #402).
             proc = await asyncio.create_subprocess_exec(
-                *cmd,
+                *main._low_priority(cmd),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=child_env,
