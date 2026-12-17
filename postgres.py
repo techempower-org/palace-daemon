@@ -101,9 +101,12 @@ def connect_postgres(connect_timeout: int = 3):
     try:
         return psycopg2.connect(dsn, connect_timeout=connect_timeout)
     except psycopg2.OperationalError as e:
+        import class_only_errors
         import db_errors
-        db_errors.record_db_error(e)
+        db_errors.record_db_error(e, secrets=class_only_errors.dsn_secrets(lambda: dsn))
+        # The class only: this message is the /mcp JSON-RPC error text, and a driver
+        # error's message names the host, user and database, and can quote the DSN.
         raise _DaemonToolError(
             _RPC_BACKEND_DOWN,
-            f"postgres connection failed: {e}",
+            f"postgres connection failed ({class_only_errors.class_name(e)})",
         )

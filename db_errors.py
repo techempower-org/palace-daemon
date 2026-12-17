@@ -70,6 +70,10 @@ def classify_db_error(exc: BaseException) -> str:
     return "other"
 
 
+# Set on an exception once record_db_error has appended it.
+RECORDED_ATTR = "_palace_db_error_recorded"
+
+
 def record_db_error(exc: BaseException, secrets: "Iterable[str]" = ()) -> None:
     """Append a classified DB error to the ring buffer with a preview.
 
@@ -86,6 +90,10 @@ def record_db_error(exc: BaseException, secrets: "Iterable[str]" = ()) -> None:
     secret the error spells differently (re-encoded, escaped by the
     driver, or only partly quoted) is not covered unless that spelling is
     supplied too.
+
+    The exception is marked as recorded (``RECORDED_ATTR``), so a later catch-all
+    (``class_only_errors``) that finds the same error in a chain does not count it
+    twice. An exception that refuses the attribute is simply not marked.
     """
     import time
     pattern = classify_db_error(exc)
@@ -95,6 +103,10 @@ def record_db_error(exc: BaseException, secrets: "Iterable[str]" = ()) -> None:
     preview = text[:200]
     with DB_ERROR_LOG_LOCK:
         DB_ERROR_LOG.append((time.time(), pattern, preview))
+    try:
+        setattr(exc, RECORDED_ATTR, True)
+    except Exception:  # noqa: BLE001 - a class with __slots__, say: then it is just not marked
+        pass
 
 
 def db_errors_summary(window_s: float = 300.0) -> dict:

@@ -2335,7 +2335,7 @@ async def _run_fast_intercept(tool, fast_fn, origin: str):
         try:
             import psycopg2 as _ps2
             if isinstance(e, _ps2.OperationalError):
-                _record_db_error(e)
+                _record_db_error(e, secrets=_class_only_errors.dsn_secrets(_postgres_dsn))
         except Exception:
             pass
         _instruments.record_fast_failure(tool, e)
@@ -2994,6 +2994,14 @@ import instruments as _instruments  # noqa: E402
 
 app.add_middleware(_instruments.AuthRejectionCounter)
 
+# An exception that escapes a route is answered and logged by class name only: uvicorn's own traceback
+# would print the message, and a driver error can quote the DSN (class_only_errors.py says why this is a
+# middleware). Added last, so it is the outermost of the app's middleware; keep it after every other
+# add_middleware. The DSN is read when a failure is recorded, not here.
+import class_only_errors as _class_only_errors  # noqa: E402
+
+_class_only_errors.install(app, dsn=lambda: _postgres_dsn())
+
 # /status/fast is served from a stale-while-revalidate snapshot
 # (status_snapshot.py): its three full counts took 1.0-1.4 s and every
 # SessionStart asks for them. A finished mine marks it stale.
@@ -3081,7 +3089,7 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
             try:
                 import psycopg2 as _ps2
                 if isinstance(e, _ps2.OperationalError):
-                    _record_db_error(e)
+                    _record_db_error(e, secrets=_class_only_errors.dsn_secrets(_postgres_dsn))
             except Exception:
                 pass
             envelope = {
@@ -3868,7 +3876,7 @@ async def status_fast(x_api_key: str | None = Header(default=None)):
     try:
         payload, age = await loop.run_in_executor(_FAST_EXECUTOR, _STATUS_SNAPSHOT.get)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/status/fast"))
     if isinstance(payload, dict):
         # Past max_age_s the cache answers with its last good snapshot when a recount fails
         # (a slow query never makes this endpoint 500); the age and this flag say so.
@@ -3906,7 +3914,7 @@ async def status_source(path: str, x_api_key: str | None = Header(default=None))
             _SOURCE_EXECUTOR, _instruments.source_status, path, _connect
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/status/source"))
 
 
 # ── /mcp fast-intercept payloads (issue #49) ──────────────────────────────────
@@ -3964,7 +3972,7 @@ async def bm25_fast(
         try:
             conn = psycopg2.connect(dsn, connect_timeout=3)
         except psycopg2.OperationalError as e:
-            _record_db_error(e)
+            _record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
             raise
         with conn:
             with conn.cursor() as cur:
@@ -4015,7 +4023,7 @@ async def bm25_fast(
     try:
         return await loop.run_in_executor(_FAST_EXECUTOR, _query)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/search/fast"))
 
 
 # ── Postgres-native helper endpoints ────────────────────────────────
