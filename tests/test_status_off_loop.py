@@ -161,6 +161,19 @@ class TestHealthDoesNotWaitOnTheMemcgProbe(_Fixture):
         self.assertEqual(third["postgres_memcg"]["percent"], 0.17)
         self.assertEqual(len(calls), 1, "the probe ran again inside its TTL")
 
+    async def test_a_burst_of_health_calls_starts_one_probe(self):
+        calls = []
+
+        def slow_probe():
+            calls.append(1)
+            time.sleep(0.3)
+            return {"percent": 0.1, "probed_at": 1}
+
+        with patch.object(main, "_postgres_memcg_status", side_effect=slow_probe):
+            await asyncio.gather(*(main.health() for _ in range(20)))
+            await main._memcg_task
+        self.assertEqual(len(calls), 1)
+
     async def test_the_probe_runs_off_the_fast_pool(self):
         self.assertIsNot(main._PROBE_EXECUTOR, main._FAST_EXECUTOR)
         self.assertEqual(main._PROBE_EXECUTOR._max_workers, 1)
@@ -218,6 +231,29 @@ class TestStatusCache(_Fixture):
     async def test_the_connection_is_closed(self):
         await self._status()
         self.assertEqual(self.driver.closes, 1)
+
+    async def test_a_burst_of_polls_holds_one_thread_per_lookup(self):
+        """20 polls at once: one DSN lookup, one database read, one pgrep. Threads never pile up."""
+        self.driver.delay = 0.05
+        real_dsn = backfill_routes._status_dsn
+        dsn_calls = []
+
+        def slow_dsn(mp):
+            dsn_calls.append(1)
+            time.sleep(0.1)
+            return real_dsn(mp)
+
+        def slow_pgrep(*a, **k):
+            time.sleep(0.1)
+            return MagicMock(returncode=0, stdout="2\n")
+
+        self.pgrep.side_effect = slow_pgrep
+        with patch.object(backfill_routes, "_status_dsn", side_effect=slow_dsn):
+            bodies = await asyncio.gather(*(self._status() for _ in range(20)))
+        self.assertEqual(len(dsn_calls), 1)
+        self.assertEqual(self.driver.connects, 1)
+        self.assertEqual(self.pgrep.call_count, 1)
+        self.assertTrue(all(b["workers"] == 2 and b["total_drawers"] == 100 for b in bodies))
 
     async def test_pgrep_runs_off_the_loop_on_every_poll(self):
         await self._status()

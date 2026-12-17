@@ -567,7 +567,7 @@ async def backfill_age_status(
     # a /health sent during it waited up to 3.8 s). The counts are cached; see _status_counts.
     dsn = None
     try:
-        dsn = await asyncio.to_thread(_status_dsn, main._mp)
+        dsn = await _single_flight("dsn", _status_dsn, main._mp)
         if dsn:
             entry = await _status_counts(dsn)
             now = _time.monotonic()
@@ -590,7 +590,7 @@ async def backfill_age_status(
                 result["progress_pct"] = round(100 * checkpointed / total, 1)
 
             # Not cached: an external worker starting or stopping should show at the next poll.
-            workers = await asyncio.to_thread(_status_workers)
+            workers = await _single_flight("workers", _status_workers)
             if workers > 0:
                 result["in_progress"] = True
                 result["workers"] = workers
@@ -613,6 +613,21 @@ async def backfill_age_status(
 # fresh read (still in a thread). A failed refresh is never cached.
 _status_cache: dict[str, dict] = {}  # dsn -> {"at", "checkpointed", "total", "breakdown", "breakdown_at"}
 _status_refresh: dict[str, "asyncio.Task"] = {}
+_status_inflight: dict[str, "asyncio.Task"] = {}  # "dsn" / "workers" -> the one lookup in flight
+
+
+async def _single_flight(key: str, fn, *args):
+    """Run ``fn`` in a worker thread, or join the run of it already in flight.
+
+    A burst of polls therefore holds one thread per key, never one per poll. Nothing is kept once the
+    run ends: the next poll after it starts a fresh one. A caller that goes away (a dropped client)
+    leaves the run going for the others.
+    """
+    task = _status_inflight.get(key)
+    if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+        task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        _status_inflight[key] = task
+    return await asyncio.shield(task)
 
 
 def _status_ttl(name: str, default: float) -> float:
