@@ -12,10 +12,13 @@ Run with::
 from __future__ import annotations
 
 import asyncio
+import builtins
 import json
+import logging
 import os
 import secrets
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -36,7 +39,10 @@ except ImportError:  # pragma: no cover
     HAVE_DEPS = False
 
 if HAVE_DEPS:
+    import class_only_errors
     import daemon_tools
+    import db_errors
+    import fast_intercept
     import kg_reader
     import main
     import novelty
@@ -232,6 +238,188 @@ class TestPayloadFields(_Case):
         self.assertIs(first.exception, error)  # the caller that computed gets the error itself
         self.assertEqual(cache._last_error, "OperationalError")
         self.assert_no_secret(cache._last_error)
+
+
+class _Logs(logging.Handler):
+    """Every record on the loggers that could carry the failure, formatted with its traceback."""
+
+    NAMES = ("", "palace-daemon", "palace-daemon.errors", "uvicorn", "uvicorn.error", "main")
+
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.lines: list[str] = []
+        self.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
+
+    def emit(self, record):
+        self.lines.append(self.format(record))
+
+    def __enter__(self):
+        self._saved = []
+        for name in self.NAMES:
+            logger = logging.getLogger(name)
+            self._saved.append((logger, logger.level))
+            logger.addHandler(self)
+            logger.setLevel(logging.DEBUG)
+        return self
+
+    def __exit__(self, *_exc):
+        for logger, level in self._saved:
+            logger.removeHandler(self)
+            logger.setLevel(level)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+class TestTheRemainingSites(_Case):
+    """The second review's list: every site still passing ``str(e)`` to a client or a log."""
+
+    def call(self, tool: str):
+        request = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": tool, "arguments": {}}}
+        with _Logs() as logs:
+            envelope = asyncio.run(main._call(request))
+        self.assert_no_secret(json.dumps(envelope))
+        self.assert_no_secret(logs.text)
+        return envelope, logs
+
+    def test_an_upstream_tool_raising_answers_internal_by_class(self):
+        """main._call's first -32000: was ``str(e)``."""
+        with patch.object(main._mp, "handle_request", side_effect=self.driver_error()):
+            envelope, logs = self.call("mempalace_check_duplicate")
+        self.assertEqual(envelope["error"]["code"], -32000)
+        self.assertEqual(envelope["error"]["message"], "internal error (OperationalError)")
+        self.assertIn("POST /mcp failed: OperationalError", logs.text)
+
+    def test_an_hnsw_retry_raising_answers_internal_by_class(self):
+        """main._call's second -32000, after the tool answered (the HNSW auto-repair): was ``str(e)``."""
+        hnsw = {"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": "Internal error: Error finding id"}}
+
+        async def repair_fails():
+            raise self.driver_error()
+
+        with (
+            patch.object(main._mp, "handle_request", return_value=hnsw),
+            patch.object(main, "_auto_repair", repair_fails),
+        ):
+            envelope, _logs = self.call("mempalace_check_duplicate")
+        self.assertEqual(envelope["error"]["code"], -32000)
+        self.assertEqual(envelope["error"]["message"], "internal error (OperationalError)")
+
+    def test_a_daemon_native_tool_failure_logs_no_message(self):
+        """The native-tool path logged ``_log.exception``: the message and the traceback text."""
+        tool = next(iter(main._DAEMON_NATIVE_TOOLS))
+        with patch.dict(main._DAEMON_NATIVE_TOOLS, {tool: MagicMock(side_effect=self.driver_error())}), _Logs() as logs:
+            self.mcp_call(tool)
+        self.assert_no_secret(logs.text)
+        self.assertIn(f"POST /mcp {tool} failed: OperationalError", logs.text)
+
+    def test_a_connect_programming_error_answers_backend_down_by_class(self):
+        """connect_postgres caught OperationalError only; an unparseable DSN's ProgrammingError escaped."""
+        with (
+            patch("psycopg2.connect", side_effect=self.driver_error(psycopg2.ProgrammingError)),
+            self.assertRaises(postgres._DaemonToolError) as cm,
+        ):
+            postgres.connect_postgres()
+        self.assertEqual(cm.exception.code, postgres._RPC_BACKEND_DOWN)
+        self.assertEqual(str(cm.exception), "postgres connection failed (ProgrammingError)")
+
+    def test_a_failed_backup_answers_500_by_class(self):
+        """/backup: was ``Backup failed: {str(e)}``."""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = types.SimpleNamespace(palace_path=os.path.join(tmp, "palace"))
+            with (
+                patch.object(main._mp, "_config", config),
+                patch.object(main.sqlite3, "connect", side_effect=self.driver_error()),
+                _Logs() as logs,
+            ):
+                response = TestClient(main.app).post("/backup")
+        self.assertEqual(response.status_code, 500)
+        self.assert_no_secret(response.text)
+        self.assert_no_secret(logs.text)
+        self.assertEqual(response.json()["detail"], "Backup failed (OperationalError)")
+
+    def test_a_failed_repair_answers_500_by_class_and_logs_no_message(self):
+        """/repair: was ``repair failed: {e}``, after ``_log.exception``."""
+
+        async def warn_fails():
+            raise self.driver_error()
+
+        with patch.object(main, "_warn_if_hnsw_threads_unset", warn_fails), _Logs() as logs:
+            response = TestClient(main.app).post("/repair", json={"mode": "light"})
+        self.assertEqual(response.status_code, 500)
+        self.assert_no_secret(response.text)
+        self.assert_no_secret(logs.text)
+        self.assertEqual(response.json()["detail"], "repair failed (OperationalError)")
+        self.assertIn("POST /repair (light) failed: OperationalError", logs.text)
+
+    def test_a_missing_viz_template_answers_500_by_class(self):
+        """/viz: was ``viz template missing: {e}``; an OSError's message quotes the path."""
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, self.password, "viz.html")
+            with (
+                patch.object(main, "_VIZ_HTML_CACHE", None),
+                patch.object(main, "_VIZ_HTML_PATH", missing),
+                _Logs() as logs,
+            ):
+                response = TestClient(main.app).get("/viz")
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn(self.password, response.text)
+        self.assertNotIn(self.password, logs.text)
+        self.assertEqual(response.json()["detail"], "viz template missing (FileNotFoundError)")
+
+
+class TestTheRingRecordsAreRedacted(_Case):
+    """The DB-error ring buffer's previews: fast_intercept's four records and kg_reader's one."""
+
+    def records_after(self, run, raises: bool = True) -> list:
+        db_errors.DB_ERROR_LOG.clear()
+        if raises:
+            with self.assertRaises(psycopg2.Error):  # each site records, then raises the driver error again
+                run()
+        else:
+            run()  # kg_reader degrades: it records, then answers without the counts
+        return [preview for _t, _pattern, preview in db_errors.DB_ERROR_LOG]
+
+    def assert_recorded_redacted(self, previews: list):
+        self.assertTrue(previews, "nothing was recorded")
+        for preview in previews:
+            self.assert_no_secret(preview)
+            self.assertIn("[REDACTED]", preview)
+
+    def test_the_fast_status_connect_record_is_redacted(self):
+        with patch("psycopg2.connect", side_effect=self.driver_error()):
+            self.assert_recorded_redacted(self.records_after(fast_intercept.fast_status_payload))
+
+    def test_the_fast_taxonomy_connect_record_is_redacted(self):
+        with patch("psycopg2.connect", side_effect=self.driver_error()):
+            self.assert_recorded_redacted(self.records_after(fast_intercept.fast_mcp_get_taxonomy_payload))
+
+    def test_the_fast_list_connect_record_is_redacted(self):
+        with patch("psycopg2.connect", side_effect=self.driver_error()):
+            self.assert_recorded_redacted(self.records_after(fast_intercept.fast_list_payload))
+
+    def test_the_fast_list_query_record_is_redacted(self):
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value.execute.side_effect = self.driver_error(psycopg2.DatabaseError)
+        with patch("psycopg2.connect", return_value=conn):
+            self.assert_recorded_redacted(self.records_after(fast_intercept.fast_list_payload))
+
+    def test_the_kg_reader_connect_record_is_redacted(self):
+        with patch("psycopg2.connect", side_effect=self.driver_error()):
+            self.assert_recorded_redacted(self.records_after(kg_reader.read_wings_rooms_postgres, raises=False))
+
+
+class TestAnExceptionGroup(_Case):
+    def test_a_driver_error_inside_a_group_is_described_and_recorded_redacted(self):
+        """_chain walked cause and context only; a TaskGroup hands the route an ExceptionGroup."""
+        group = builtins.ExceptionGroup("tasks failed", [ValueError("other"), self.driver_error()])
+        self.assertIn("OperationalError", [class_only_errors.class_name(e) for e in class_only_errors._chain(group)])
+        db_errors.DB_ERROR_LOG.clear()
+        class_only_errors.record_driver_error(group, lambda: self.dsn)
+        previews = [preview for _t, _pattern, preview in db_errors.DB_ERROR_LOG]
+        self.assertEqual(len(previews), 1)
+        self.assert_no_secret(previews[0])
 
 
 if __name__ == "__main__":

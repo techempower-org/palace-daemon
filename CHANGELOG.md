@@ -136,12 +136,12 @@ A driver error's message can quote the DSN, password included. About 40 places l
 
 ### Security — *a driver error's message reaches no response body*
 
-Follow-up to the class-only middleware: nine answers still copied an exception's message into what the caller receives, and a psycopg/psycopg2 message can quote the DSN and its password. Each now names the class with a fixed text. Status codes and JSON-RPC codes are unchanged: callers branch on the code, not the text.
+Follow-up to the class-only middleware: thirteen answers still copied an exception's message into what the caller receives, and a psycopg/psycopg2 message can quote the DSN and its password. Each now names the class with a fixed text. Status codes and JSON-RPC codes are unchanged: callers branch on the code, not the text.
 
 | Where | Was | Now |
 |---|---|---|
 | `/mcp` daemon-native tool, generic failure (-32000) | `internal error: {e}` | `internal error (<Class>)` |
-| `postgres.connect_postgres` (-32004 on `/mcp`) | `postgres connection failed: {e}` | `postgres connection failed (<Class>)` |
+| `/mcp` tool call, an exception from the tool or from the HNSW auto-repair after it (-32000, two sites) | `str(e)` | `internal error (<Class>)` |
 | `wake_up` tool (-32000) | `wake_up failed: {e}` | `wake_up failed (<Class>)` |
 | failed fast intercept (-32004) | `fast path failed (<kind>: {str(exc)[:200]})` | `fast path failed (<kind>)` |
 | `/list` fast path (503) | `/list fast path failed ({str(e)[:200]})` | `/list fast path failed (<Class>)` |
@@ -149,9 +149,16 @@ Follow-up to the class-only middleware: nine answers still copied an exception's
 | `/cypher` generic driver error (502) | `str(e)` | `<Class>` |
 | novelty result `reason` | `<Class>: {e}` | `<Class>` |
 | structural stats `modularity_note` | `modularity computation failed: {e}` | `modularity computation failed (<Class>)` |
+| `POST /backup` (500) | `Backup failed: {str(e)}` | `Backup failed (<Class>)` |
+| `POST /repair` (500) | `repair failed: {e}` | `repair failed (<Class>)` |
+| `GET /viz`, template missing (500) | `viz template missing: {e}` | `viz template missing (<Class>)` |
 
 - `/cypher`'s server-side kinds (read-only 403, bad-query 400, timeout 504, shared-memory 507) keep the server's message, because the caller fixes the query from it. It comes from the server, not the connection string, and the DSN and its password are replaced in it as defense in depth (`class_only_errors.redacted`).
 - `status_snapshot`: the `SnapshotUnavailable` a cold caller raises now carries the class only (it carried `Type: message`); the warnings keep the full text for now.
+- **Logs:** the daemon-native tool failure and `/repair`'s failure logged with `_log.exception` (message and traceback text). They now log one class-only line like the middleware's: class, route, the chain's class names and where each was raised. The `/mcp` tool-call, `/backup` and `/viz` 500s log the same line.
+- **`postgres.connect_postgres`** catches every psycopg2 error, not only `OperationalError`: an unparseable DSN raises `ProgrammingError`, whose message can quote the DSN, and it escaped to the caller's log. It now records it redacted and answers `postgres connection failed (ProgrammingError)` (-32004).
+- **DB-error records:** the four in `fast_intercept` (fast status, taxonomy, list connect and list query) and the one in `kg_reader` now pass the DSN's secrets, like the others.
+- **Exception groups:** the class-only description walks an `ExceptionGroup`'s members as well as cause and context, so a driver error raised inside a `TaskGroup` is named, and recorded redacted.
 - The tests that pinned the old pass-through (`test_cypher_read_only`, `test_daemon_native_tools`, `test_fast_list`, `test_mcp_fast_intercept`) now assert the message is absent and the class present.
 - Tests: `tests/test_class_only_response_bodies.py`, one per kind of site, each with a driver error quoting a per-run fake DSN and password. All eleven fail on the previous code; one perturbation per site turns its test red.
 

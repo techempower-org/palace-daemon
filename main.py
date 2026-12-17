@@ -2607,7 +2607,11 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
                 },
             }
         except Exception as e:
-            return {"jsonrpc": "2.0", "id": request_dict.get("id"), "error": {"code": -32000, "message": str(e)}}
+            return {
+                "jsonrpc": "2.0",
+                "id": request_dict.get("id"),
+                "error": {"code": -32000, "message": f"internal error ({_class_only_errors.client_detail(e, 'POST', '/mcp')})"},
+            }
         finally:
             # A FINISHED concurrent future means the callable has returned, so
             # the slot is free now. _on_done alone could land AFTER this caller
@@ -2636,7 +2640,11 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
                     result["error"]["message"] += " (Daemon hint: HNSW error on write op — manual /reload may be needed)"
             return result or {}
         except Exception as e:
-            return {"jsonrpc": "2.0", "id": request_dict.get("id"), "error": {"code": -32000, "message": str(e)}}
+            return {
+                "jsonrpc": "2.0",
+                "id": request_dict.get("id"),
+                "error": {"code": -32000, "message": f"internal error ({_class_only_errors.client_detail(e, 'POST', '/mcp')})"},
+            }
 
 
 _TRUTHY_FLAG = frozenset({"1", "true", "yes", "on"})
@@ -3163,7 +3171,7 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
             }
             return JSONResponse(content=envelope)
         except Exception as e:
-            _log.exception("daemon-native %s failed", tool)
+            _class_only_errors.log_failure(e, "POST", f"/mcp {tool}")
             # If the underlying cause is a DB OperationalError (postgres
             # bouncing mid-query, not at connect time — _connect_postgres
             # already records connect-time errors), capture it for the
@@ -4734,7 +4742,10 @@ async def viz(
             with open(_VIZ_HTML_PATH, encoding="utf-8") as f:
                 _VIZ_HTML_CACHE = f.read()
         except OSError as e:
-            raise HTTPException(status_code=500, detail=f"viz template missing: {e}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"viz template missing ({_class_only_errors.client_detail(e, 'GET', '/viz')})",
+            )
     return HTMLResponse(content=_VIZ_HTML_CACHE)
 
 
@@ -4881,7 +4892,10 @@ async def create_backup(x_api_key: str | None = Header(default=None)):
         try:
             result = await loop.run_in_executor(None, _do_backup_and_verify)
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Backup failed: {str(e)}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Backup failed ({_class_only_errors.client_detail(e, 'POST', '/backup')})",
+            )
 
     # Derive overall status from verification results.
     ok = (
@@ -5411,12 +5425,12 @@ async def repair(request: Request, x_api_key: str | None = Header(default=None))
             await _warn_if_hnsw_threads_unset()
 
     except Exception as e:
-        _log.exception("repair (%s) failed", mode)
+        _class_only_errors.log_failure(e, "POST", f"/repair ({mode})")
         async with _repair_lock:
             _repair_state["in_progress"] = False
             _repair_state["mode"] = None
             _repair_state["started_at"] = None
-        raise HTTPException(status_code=500, detail=f"repair failed: {e}")
+        raise HTTPException(status_code=500, detail=f"repair failed ({_class_only_errors.class_name(e)})")
 
     # Clear the flag BEFORE draining so replayed silent-saves go direct,
     # not back into the queue.
