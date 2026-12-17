@@ -34,10 +34,14 @@ non-circular (search_routes.py imports search_models the same way).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
 import os
+import re
 import sys
 import time as _time
+import urllib.parse
 from typing import Any
 
 from fastapi import APIRouter, Body, Cookie, Header, HTTPException, Request
@@ -46,6 +50,164 @@ from db_errors import record_db_error as _record_db_error
 from search_models import BackfillAgeBody
 
 router = APIRouter()
+
+# The environment name mempalace.backfill_age reads the DSN from when --dsn is absent.
+_BACKFILL_DSN_ENV = "MEMPALACE_POSTGRES_DSN"
+
+# Isolated mode for the backfill child and its probe: no current directory or script directory on sys.path,
+# no PYTHON* variables, no user site-packages. The daemon runs from its own checkout, where a plain
+# ``python -m`` would put that directory first and a ``mempalace`` package there would shadow the installed
+# one. The probe and the child use the same interpreter, flags and environment, so they import the same module.
+_CHILD_PY_FLAGS = ("-I",)
+_PROBE_TIMEOUT_S = 60.0
+_PROBE_CODE = (
+    "import json, mempalace.backfill_age as m; "
+    "print(json.dumps({'dsn_env': getattr(m, 'DSN_ENV', None)}))"
+)
+
+
+def _log() -> logging.Logger:
+    return logging.getLogger("palace-daemon")
+
+
+async def _backfill_takes_env_dsn(env: dict) -> bool:
+    """Whether the mempalace.backfill_age the child will run reads the DSN from its environment.
+
+    Asked of a child started exactly as the backfill is (same interpreter, ``_CHILD_PY_FLAGS`` and
+    environment, without the DSN), not of this process's cached import, so it reflects the installed
+    version without a daemon restart. Every failure is a "no", and each is logged by kind: a launch error,
+    a crash, a non-zero exit, a timeout, stdout that is not exactly one JSON object, a missing or different
+    marker. The probe's stderr is discarded and only
+    the failure's kind is logged, so an import error that quotes a secret goes nowhere.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            *_CHILD_PY_FLAGS,
+            "-c",
+            _PROBE_CODE,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+        # The probe is killed if still running and always awaited, on every way out: a timeout, an error,
+        # or the request being cancelled mid-probe.
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), _PROBE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            _log().warning("backfill-age: the mempalace capability probe timed out")
+            return False
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            await proc.wait()
+        if proc.returncode != 0:
+            _log().warning("backfill-age: the mempalace capability probe exited %s", proc.returncode)
+            return False
+        # The whole stdout must be exactly one JSON object: output printed on import, before or
+        # after the probe's own line, is a failure, not something to skip past.
+        reply = json.loads(out.decode("utf-8"))
+        if isinstance(reply, dict) and reply.get("dsn_env") == _BACKFILL_DSN_ENV:
+            return True
+        _log().warning("backfill-age: the mempalace capability probe found no matching marker")
+        return False
+    except Exception as e:  # noqa: BLE001 -- the route reports any failure as a refusal
+        _log().warning("backfill-age: the mempalace capability probe failed: %s", type(e).__name__)
+        return False
+
+
+_REDACTED = "[REDACTED]"
+
+
+_CONNINFO_SPACE = " \t\n\v\f\r"  # C isspace(), as libpq uses it
+
+
+def _conninfo_pairs(dsn: str) -> list[tuple[str, str, str]]:
+    """``(keyword, raw value, value)`` for each setting of a key/value DSN, tokenized as libpq does.
+
+    A value is quoted (it ends at the closing quote, and the next keyword may follow it directly) or bare
+    (it ends at whitespace); a backslash escapes the next character in both. Tokenizing stops at the first
+    syntax error; an unterminated quoted value is kept as far as it goes."""
+    pairs: list[tuple[str, str, str]] = []
+    i, n = 0, len(dsn)
+    while i < n:
+        if dsn[i] in _CONNINFO_SPACE:
+            i += 1
+            continue
+        start = i
+        while i < n and dsn[i] not in _CONNINFO_SPACE and dsn[i] != "=":
+            i += 1
+        key = dsn[start:i]
+        while i < n and dsn[i] in _CONNINFO_SPACE:
+            i += 1
+        if i >= n or dsn[i] != "=":
+            break
+        i += 1
+        while i < n and dsn[i] in _CONNINFO_SPACE:
+            i += 1
+        quoted = i < n and dsn[i] == "'"
+        if quoted:
+            i += 1
+        start, chars = i, []
+        while i < n and (dsn[i] != "'" if quoted else dsn[i] not in _CONNINFO_SPACE):
+            if dsn[i] == "\\":
+                i += 1
+                if i < n:
+                    chars.append(dsn[i])
+                    i += 1
+                continue
+            chars.append(dsn[i])
+            i += 1
+        pairs.append((key, dsn[start:i], "".join(chars)))
+        if quoted:
+            if i >= n:
+                break
+            i += 1
+    return pairs
+
+
+def _dsn_secrets(dsn: str) -> list[str]:
+    """The strings to replace in relayed output: the DSN first, then each spelling of its password.
+
+    Best-effort defense in depth, not a guarantee: whole-DSN and password replacement, and no guarantee
+    for a spelling the output transforms further. The child prints only an exception's class name on
+    failure, so this is not what keeps the password out of the status. Parsed by hand, following libpq's
+    rules, because the DSN that most needs it is one the driver cannot parse (libpq quotes the password of
+    a malformed percent-escape): in a URI the userinfo ends at the first ``@`` and never crosses a ``/``,
+    and the query is read after it, with each key percent-decoded before it is compared with
+    ``password``; a key/value DSN is tokenized as libpq does (``_conninfo_pairs``). Each password is kept
+    raw, percent-decoded and unescaped.
+    """
+    found: set[str] = set()
+    scheme = re.match(r"[a-z][a-z0-9+.-]*://", dsn, re.IGNORECASE)
+    if scheme:
+        rest = dsn[scheme.end() :]
+        userinfo = re.match(r"([^@/]*)@", rest)
+        if userinfo:
+            if ":" in userinfo.group(1):
+                found.add(userinfo.group(1).split(":", 1)[1])
+            rest = rest[userinfo.end() :]
+        for pair in rest.partition("?")[2].split("&"):
+            key, sep, value = pair.partition("=")
+            if sep and urllib.parse.unquote(key).lower() == "password":
+                found.add(value)
+    else:
+        for key, raw, value in _conninfo_pairs(dsn):
+            if key.lower() == "password":
+                found.update({raw, value})
+    spellings = {s for raw in found if raw for s in (raw, urllib.parse.unquote(raw)) if s}
+    return [dsn, *sorted(spellings - {dsn}, key=len, reverse=True)]
+
+
+def _redact(text: str, secrets: list[str]) -> str:
+    """Replace each exact string in ``secrets``, longest first. No partial matching: a fragment scrub
+    is quadratic in the password's length and removes ordinary words from diagnostics."""
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, _REDACTED)
+    return text
+
 
 # Shared run-state for the at-most-one-at-a-time backfill subprocess.
 _backfill_state: dict[str, Any] = {"in_progress": False}
@@ -95,7 +257,24 @@ async def backfill_age(
         # palace-daemon#179 Option C: body fields (wing, skip_palace,
         # skip_entities, restart) already validated + wing-canonicalized
         # by BackfillAgeBody at parse time.
-        cmd = [sys.executable, "-m", "mempalace.backfill_age", "--dsn", dsn]
+        # The DSN holds the database password, so it goes to the child in its
+        # environment, never in argv: argv is readable by every local user
+        # through /proc/<pid>/cmdline and ps. Otherwise the child's environment
+        # is the daemon's, as it was before: it carries the deployment's libpq
+        # and TLS settings (PGSSLMODE, a service, SSL_CERT_FILE, ...), and a
+        # process of the same user can read it anyway. -I keeps PYTHON*
+        # variables from steering the child's imports. A mempalace too old to
+        # read the DSN from the environment gets a refusal, never the old --dsn
+        # form. The probe gets the same environment without the DSN.
+        child_env = {**os.environ, _BACKFILL_DSN_ENV: dsn}
+        probe_env = {k: v for k, v in child_env.items() if k != _BACKFILL_DSN_ENV}
+        if not await _backfill_takes_env_dsn(probe_env):
+            raise HTTPException(
+                status_code=503,
+                detail="the installed mempalace cannot take the DSN from its environment; upgrade mempalace",
+            )
+        secrets = _dsn_secrets(dsn)
+        cmd = [sys.executable, *_CHILD_PY_FLAGS, "-m", "mempalace.backfill_age"]
         if body.wing:
             cmd += ["--wing", body.wing]
         if body.skip_palace:
@@ -117,20 +296,22 @@ async def backfill_age(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                env=child_env,
             )
             # Track for lifespan shutdown cleanup (#136 problem B). Same set
             # the auto-mine + /mine paths use.
             if active_mines is not None:
                 active_mines.add(proc)
             async for line in proc.stdout:
-                decoded = line.decode().rstrip()
+                # The child's output reaches /backfill-age/status; a driver error in it can quote the DSN.
+                decoded = _redact(line.decode("utf-8", "replace").rstrip(), secrets)
                 _backfill_state.setdefault("output_lines", []).append(decoded)
                 if len(_backfill_state["output_lines"]) > 200:
                     _backfill_state["output_lines"] = _backfill_state["output_lines"][-100:]
             await proc.wait()
             _backfill_state["returncode"] = proc.returncode
         except Exception as e:
-            _backfill_state["error"] = str(e)
+            _backfill_state["error"] = _redact(f"{type(e).__name__}: {e}", secrets)
         finally:
             if proc is not None and active_mines is not None:
                 active_mines.discard(proc)
@@ -310,6 +491,7 @@ async def backfill_age_status(
     if _backfill_state.get("error"):
         result["error"] = _backfill_state["error"]
 
+    dsn = None
     try:
         import psycopg2, subprocess as _sp
         dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(main._mp.MempalaceConfig(), "postgres_dsn", None)
@@ -357,7 +539,10 @@ async def backfill_age_status(
                 result["in_progress"] = True
                 result["workers"] = workers
     except Exception as exc:
-        logging.getLogger("palace-daemon").warning("backfill-age/status enrichment failed: %s", exc)
+        # Before a DSN is known there is nothing to replace, and the failure (say, the config lookup)
+        # could still quote one: log the class only.
+        message = _redact(str(exc), _dsn_secrets(dsn)) if dsn else type(exc).__name__
+        logging.getLogger("palace-daemon").warning("backfill-age/status enrichment failed: %s", message)
 
     return result
 
