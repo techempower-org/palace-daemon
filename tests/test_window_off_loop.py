@@ -112,6 +112,18 @@ def _cached_wings():
 BUDGET = 0.5
 
 
+def _within(aw, timeout=15.0):
+    return asyncio.wait_for(aw, timeout)
+
+
+async def _slots_freed(timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while window_routes._PAGES.admitted():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{window_routes._PAGES.admitted()} listing slots still held after {timeout} s")
+        await asyncio.sleep(0.02)
+
+
 class _Case(unittest.IsolatedAsyncioTestCase):
     delay = 0.0
 
@@ -214,7 +226,7 @@ class TestMissingCount(_Case):
 
     async def test_a_burst_of_first_calls_shares_one_count(self):
         self.palace.delay = 0.05
-        bodies = await asyncio.gather(*(self._window() for _ in range(8)))
+        bodies = await _within(asyncio.gather(*(self._window() for _ in range(8))))
         self.assertEqual(self.palace.counts, 1)
         self.assertTrue(all(b["excluded_no_filed_at"] == 7 for b in bodies))
 
@@ -256,8 +268,8 @@ class TestTheListingQueueIsBounded(_Case):
 
     async def test_past_the_bound_a_listing_gets_503_with_retry_after(self):
         self.palace.delay = 0.3
-        results = await asyncio.gather(*(self._window(since=None, before=None) for _ in range(13)),
-                                       return_exceptions=True)
+        results = await _within(asyncio.gather(*(self._window(since=None, before=None) for _ in range(13)),
+                                               return_exceptions=True))
         refused = [r for r in results if isinstance(r, HTTPException)]
         self.assertEqual(len(refused), 3, f"{len(refused)} of 13 refused")
         self.assertEqual(window_routes._PAGES.limit, 10)
@@ -273,19 +285,45 @@ class TestTheListingQueueIsBounded(_Case):
         self.assertEqual(window_routes._PAGES.admitted(), 10)
         for c in calls:
             c.cancel()
-        await asyncio.gather(*calls, return_exceptions=True)
-        deadline = time.monotonic() + 5
-        while window_routes._PAGES.admitted() and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
-        self.assertEqual(window_routes._PAGES.admitted(), 0)
+        await _within(asyncio.gather(*calls, return_exceptions=True))
+        await _slots_freed()
         # Cancelled before they started, the queued ones never ran.
         self.assertLess(self.palace.pages, 10)
+
+    async def test_a_submission_that_fails_frees_its_slot(self):
+        with patch.object(window_routes._WINDOW_EXECUTOR, "submit", side_effect=RuntimeError("pool shut down")):
+            with self.assertRaises(RuntimeError):
+                await self._window(since=None, before=None)
+        self.assertEqual(window_routes._PAGES.admitted(), 0)
+        self.assertEqual((await self._window(since=None, before=None))["count"], 1)
+
+    async def test_a_page_query_that_raises_frees_its_slot(self):
+        def broken(sql, params):
+            raise RuntimeError("statement timeout")
+
+        with patch.object(window_routes, "_run", broken):
+            with self.assertRaises(RuntimeError):
+                await self._window(since=None, before=None)
+        await _slots_freed()
+        self.assertEqual((await self._window(since=None, before=None))["count"], 1)
+
+    async def test_cancelling_one_queued_listing_frees_its_slot_and_it_never_runs(self):
+        self.palace.delay = 0.2
+        calls = [asyncio.create_task(self._window(since=None, before=None)) for _ in range(5)]
+        await asyncio.sleep(0.05)  # 2 running, 3 queued
+        calls[-1].cancel()
+        results = await _within(asyncio.gather(*calls, return_exceptions=True))
+        self.assertIsInstance(results[-1], asyncio.CancelledError)
+        self.assertEqual(sum(isinstance(r, dict) for r in results), 4)
+        await _slots_freed()
+        self.assertEqual(self.palace.pages, 4)
+        self.assertEqual((await self._window(since=None, before=None))["count"], 1)
 
     async def test_listings_run_two_at_a_time_by_default(self):
         self.assertEqual(window_routes._WINDOW_EXECUTOR._max_workers, 2)
         self.assertIsNot(window_routes._WINDOW_EXECUTOR, main._FAST_EXECUTOR)
         self.palace.delay = 0.3
-        await asyncio.gather(*(self._window(since=None, before=None) for _ in range(6)))
+        await _within(asyncio.gather(*(self._window(since=None, before=None) for _ in range(6))))
         self.assertEqual(self.palace.most_running, 2)
 
     def test_bad_worker_values_fall_back_or_clamp(self):

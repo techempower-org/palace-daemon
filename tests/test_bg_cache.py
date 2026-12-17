@@ -35,9 +35,17 @@ class _Clock:
         return self.t
 
 
-async def _settled(cache):
+async def _settled(cache, timeout=5.0):
+    # A real-clock bound (bg_cache's clock may be the hand-moved one): a regression fails, never hangs.
+    deadline = time.monotonic() + timeout
     while cache.in_flight():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{cache.in_flight()} reads still in flight after {timeout} s")
         await asyncio.sleep(0)
+
+
+def _within(aw, timeout=10.0):
+    return asyncio.wait_for(aw, timeout)
 
 
 class TestTtlCache(unittest.IsolatedAsyncioTestCase):
@@ -138,7 +146,7 @@ class TestAdmission(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.reads), 8)
         self.assertEqual(bg_cache.MAX_ACTIVE, 8)
         self.gate.set()
-        results = await asyncio.gather(*calls, return_exceptions=True)
+        results = await _within(asyncio.gather(*calls, return_exceptions=True))
         busy = [r for r in results if isinstance(r, bg_cache.Busy)]
         self.assertEqual((len(busy), len(results) - len(busy)), (12, 8))
         self.assertEqual(cache.in_flight(), 0)
@@ -153,7 +161,7 @@ class TestAdmission(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual(cache.in_flight(), 5)  # past max_keys: running reads are all still held
         self.gate.set()
-        await asyncio.gather(*calls, again)
+        await _within(asyncio.gather(*calls, again))
         self.assertEqual(self.reads, {k: 1 for k in range(5)})
         self.assertEqual(len(cache), 2)
 
@@ -175,7 +183,7 @@ class TestAdmission(unittest.IsolatedAsyncioTestCase):
                 # Bounded: without the cap this call would join a read that waits on the gate.
                 await asyncio.wait_for(cache.get("a", lambda: self._blocked("a"), ttl=10), timeout=2)
             self.gate.set()
-            await asyncio.gather(*calls)
+            await _within(asyncio.gather(*calls))
 
     async def test_failure_logging_stays_redacted_through_lru_churn(self):
         secret = "FAKE-" + secrets.token_hex(8)
@@ -222,7 +230,7 @@ class TestSingleFlight(unittest.IsolatedAsyncioTestCase):
             return 5
 
         flight = bg_cache.SingleFlight("t")
-        results = await asyncio.gather(*(flight.run("k", work) for _ in range(10)))
+        results = await _within(asyncio.gather(*(flight.run("k", work) for _ in range(10))))
         self.assertEqual(results, [5] * 10)
         self.assertEqual(len(calls), 1)
         self.assertEqual(flight.in_flight(), 0)

@@ -115,6 +115,19 @@ class _Clock:
         return self.t
 
 
+def _within(aw, timeout=15.0):
+    return asyncio.wait_for(aw, timeout)
+
+
+async def _idle(name, timeout=10.0):
+    """Wait, on the real clock and for at most ``timeout`` s, until ``name`` has no read in flight."""
+    deadline = time.monotonic() + timeout
+    while _in_flight(name):
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{name}: a read still in flight after {timeout} s")
+        await asyncio.sleep(0.02)
+
+
 def _in_flight(name):
     cache = getattr(backfill_routes, name, None)
     return cache.in_flight() if cache is not None and hasattr(cache, "in_flight") else 0
@@ -227,7 +240,7 @@ class TestHealthDoesNotWaitOnTheMemcgProbe(_Fixture):
             return {"percent": 0.1, "probed_at": 1}
 
         with patch.object(main, "_postgres_memcg_status", side_effect=slow_probe):
-            await asyncio.gather(*(main.health() for _ in range(20)))
+            await _within(asyncio.gather(*(main.health() for _ in range(20))))
             await main._memcg_task
         self.assertEqual(len(calls), 1)
 
@@ -303,7 +316,7 @@ class TestStatusCache(_Fixture):
 
     async def test_concurrent_first_polls_share_one_read(self):
         self.driver.delay = 0.1
-        bodies = await asyncio.gather(*(self._status() for _ in range(5)))
+        bodies = await _within(asyncio.gather(*(self._status() for _ in range(5))))
         self.assertEqual((self.driver.count_reads, self.driver.breakdowns), (1, 1))
         self.assertTrue(all(b["total_drawers"] == 100 for b in bodies))
 
@@ -318,8 +331,7 @@ class TestStatusCache(_Fixture):
             self.assertLess(time.monotonic() - t0, BUDGET, "a stale entry waited for its refresh")
             self.assertEqual(stale["checkpointed_drawers"], first["checkpointed_drawers"])
             self.assertEqual(stale["counts_age_s"], 1.0)
-            while _in_flight("_STATUS_COUNTS"):
-                await asyncio.sleep(0.05)
+            await _idle("_STATUS_COUNTS")
             self.driver.delay = 0.0
             fresh = await self._status()
         self.assertEqual(fresh["checkpointed_drawers"], first["checkpointed_drawers"] + 1)
@@ -353,8 +365,7 @@ class TestStatusCache(_Fixture):
                 for t in (0.2, 0.4, 0.55):
                     clock.t = t  # stale, inside 3 x TTL: each poll is served and starts a refresh that fails
                     await self._status()
-                    while _in_flight("_STATUS_COUNTS"):
-                        await asyncio.sleep(0.02)
+                    await _idle("_STATUS_COUNTS")
         # Every status warning counts, the handler's own included, not only the refresh's.
         self.assertEqual(len(logs.output), 1, logs.output)
         self.assertIn("counts refresh failed", logs.output[0])
@@ -366,7 +377,7 @@ class TestStatusCache(_Fixture):
 
         with patch.object(backfill_routes, "_status_read_breakdown", failing_breakdown), \
                 self.assertLogs("palace-daemon", level="WARNING") as logs:
-            bodies = await asyncio.gather(*(self._status() for _ in range(20)))
+            bodies = await _within(asyncio.gather(*(self._status() for _ in range(20))))
         self.assertEqual(len(logs.output), 1, logs.output)
         self.assertIn("breakdown refresh failed", logs.output[0])
         self.assertNotIn(PASSWORD, logs.output[0])
@@ -378,7 +389,7 @@ class TestStatusCache(_Fixture):
         self.driver.delay = 0.1
         self.driver.fail = self.driver.OperationalError(f"could not connect: {DSN}")
         with self.assertLogs("palace-daemon", level="WARNING") as logs:
-            await asyncio.gather(*(self._status() for _ in range(20)))
+            await _within(asyncio.gather(*(self._status() for _ in range(20))))
         self.assertEqual(sum("counts refresh failed" in line for line in logs.output), 1, logs.output)
         self.assertEqual(sum("enrichment failed" in line for line in logs.output), 1, logs.output)
         self.assertEqual(len(logs.output), 2, logs.output)
@@ -405,7 +416,7 @@ class TestStatusCache(_Fixture):
 
         self.pgrep.side_effect = slow_pgrep
         with patch.object(backfill_routes, "_status_dsn", side_effect=slow_dsn):
-            bodies = await asyncio.gather(*(self._status() for _ in range(20)))
+            bodies = await _within(asyncio.gather(*(self._status() for _ in range(20))))
         self.assertEqual(len(dsn_calls), 1)
         self.assertEqual((self.driver.count_reads, self.driver.breakdowns), (1, 1))
         self.assertEqual(self.pgrep.call_count, 1)
