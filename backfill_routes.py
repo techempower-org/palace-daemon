@@ -57,10 +57,12 @@ _BACKFILL_DSN_ENV = "MEMPALACE_POSTGRES_DSN"
 # libpq's connection-security settings. The mine children's allowlist drops every PG* variable, but a
 # deployment can enforce TLS or the auth method through these (PGSSLMODE when the DSN has no sslmode), and
 # without them libpq falls back to its defaults (sslmode=prefer). So the backfill child gets those present
-# in the daemon's environment. Never PGPASSWORD, PGPASSFILE, PGSSLPASSWORD, PGSERVICE or PGSERVICEFILE:
-# they are, or can point at, a password (a service file can hold one).
+# in the daemon's environment, values unchanged. PGSSLCERT and PGSSLKEY locate the client certificate and
+# its private key: approved locators, passed on as the daemon has them. Never PGPASSWORD, PGPASSFILE or
+# PGSSLPASSWORD: they are, or point at, a password.
 _LIBPQ_SECURITY_ENV = (
     "PGSSLMODE",
+    "PGREQUIRESSL",
     "PGSSLROOTCERT",
     "PGSSLCERT",
     "PGSSLKEY",
@@ -74,6 +76,73 @@ _LIBPQ_SECURITY_ENV = (
     "PGREQUIREAUTH",
     "PGCHANNELBINDING",
 )
+
+# A libpq service (PGSERVICE / PGSERVICEFILE, or a service key in the DSN) can carry TLS settings, and also a
+# password, so it is neither passed on nor dropped: dropping it would downgrade TLS. The route refuses it.
+_LIBPQ_SERVICE_ENV = ("PGSERVICE", "PGSERVICEFILE")
+_LIBPQ_SERVICE_KEYS = frozenset({"service", "servicefile"})
+_LIBPQ_SERVICE_REFUSAL = "libpq service configuration is not supported for /backfill-age; put TLS options in the DSN"
+_CONNINFO_SPACE = " \t\n\v\f\r"  # C isspace(), as libpq uses it
+
+
+def _conninfo_keys(dsn: str) -> list[str] | None:
+    """The keywords of a key/value DSN, tokenized as libpq does; None when libpq could not parse it.
+
+    A value is quoted (backslash escapes, ends at the closing quote, and the next keyword may follow it
+    directly) or bare (backslash escapes, ends at whitespace)."""
+    keys: list[str] = []
+    i, n = 0, len(dsn)
+    while i < n:
+        if dsn[i] in _CONNINFO_SPACE:
+            i += 1
+            continue
+        start = i
+        while i < n and dsn[i] not in _CONNINFO_SPACE and dsn[i] != "=":
+            i += 1
+        keys.append(dsn[start:i])
+        while i < n and dsn[i] in _CONNINFO_SPACE:
+            i += 1
+        if i >= n or dsn[i] != "=":
+            return None
+        i += 1
+        while i < n and dsn[i] in _CONNINFO_SPACE:
+            i += 1
+        if i < n and dsn[i] == "'":
+            i += 1
+            while i < n and dsn[i] != "'":
+                i += 2 if dsn[i] == "\\" else 1
+            if i >= n:
+                return None
+            i += 1
+        else:
+            while i < n and dsn[i] not in _CONNINFO_SPACE:
+                i += 2 if dsn[i] == "\\" else 1
+    return keys
+
+
+def _dsn_may_name_a_service(dsn: str) -> bool:
+    """True when the DSN names a libpq service or service file, or cannot be parsed by libpq's rules.
+
+    Fails closed: keys are compared case-insensitively (libpq is case-sensitive), and in a URI the query
+    starts after the userinfo, which ends at the first ``@`` and never crosses a ``/``."""
+    uri = re.match(r"postgres(?:ql)?://", dsn, re.IGNORECASE)
+    if uri:
+        rest = dsn[uri.end() :]
+        userinfo = re.match(r"[^@/]*@", rest)
+        if userinfo:
+            rest = rest[userinfo.end() :]
+        query = rest.partition("?")[2]
+        keys = []
+        for pair in query.split("&") if query else []:
+            key, sep, _value = pair.partition("=")
+            if not sep:
+                return True
+            keys.append(urllib.parse.unquote(key))
+    else:
+        keys = _conninfo_keys(dsn)
+        if keys is None:
+            return True
+    return any(key.lower() in _LIBPQ_SERVICE_KEYS for key in keys)
 
 # Isolated mode for the backfill child and its probe: no current directory or script directory on sys.path,
 # no PYTHON* variables, no user site-packages. The daemon runs from its own checkout, where a plain
@@ -225,6 +294,13 @@ async def backfill_age(
             dsn = cfg.postgres_dsn
         if not dsn:
             raise HTTPException(status_code=500, detail="no postgres DSN available")
+        service_env = any(name in os.environ for name in _LIBPQ_SERVICE_ENV)
+        if service_env or _dsn_may_name_a_service(dsn):
+            _log().warning(
+                "backfill-age: refused, a libpq service is configured in the %s",
+                "environment" if service_env else "DSN",
+            )
+            raise HTTPException(status_code=503, detail=_LIBPQ_SERVICE_REFUSAL)
 
         # palace-daemon#179 Option C: body fields (wing, skip_palace,
         # skip_entities, restart) already validated + wing-canonicalized

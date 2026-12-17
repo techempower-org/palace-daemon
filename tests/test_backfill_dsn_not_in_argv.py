@@ -35,7 +35,7 @@ from search_models import BackfillAgeBody
 STANDIN = """#!/bin/sh
 for a in "$0" "$@"; do echo "arg=$a"; printf 'arghex=%s\\n' "$(printf %s "$a" | od -An -v -tx1 | tr -d ' \\n')"; done
 env | cut -d= -f1 | sed 's/^/envname=/'
-env | grep -E '^PG(SSLMODE|SSLROOTCERT|REQUIREAUTH)=' | sed 's/^/pgvalue=/'
+env | grep -E '^PG[A-Z]*=' | sed 's/^/pgvalue=/'
 printf 'dsn_sha=%s\\n' "$(printf %s "${MEMPALACE_POSTGRES_DSN:-}" | sha256sum | cut -d' ' -f1)"
 """
 
@@ -74,7 +74,7 @@ class _RouteCase(unittest.IsolatedAsyncioTestCase):
         mp = MagicMock()
         mp._config.backend = "postgres"
         mp.MempalaceConfig.return_value.postgres_dsn = self.dsn
-        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN" and not k.startswith("PG")}
         env["PALACE_MINE_LOW_PRIORITY"] = "0"  # this test is about argv and env, not priority
         self._patches = [
             patch.dict(os.environ, env, clear=True),
@@ -174,18 +174,29 @@ class TestBackfillDsnNotInArgv(_RouteCase):
 
     async def test_libpq_security_settings_reach_the_child_but_no_password_setting_does(self):
         """Review: the allowlist dropped PGSSLMODE and friends, a TLS downgrade for a deployment that
-        enforces TLS through them. They pass through; password and service-file settings do not."""
-        wanted = {
-            "PGSSLMODE": "verify-full",
-            "PGSSLROOTCERT": os.path.join(self.tmp.name, "root.crt"),
-            "PGREQUIREAUTH": "scram-sha-256",
-        }
+        enforces TLS through them. Every approved setting passes with its value unchanged; password
+        settings and unrelated credentials do not."""
+        approved = (
+            "PGSSLMODE",
+            "PGREQUIRESSL",
+            "PGSSLROOTCERT",
+            "PGSSLCERT",
+            "PGSSLKEY",
+            "PGSSLCRL",
+            "PGSSLCRLDIR",
+            "PGSSLMINPROTOCOLVERSION",
+            "PGSSLMAXPROTOCOLVERSION",
+            "PGSSLNEGOTIATION",
+            "PGSSLSNI",
+            "PGGSSENCMODE",
+            "PGREQUIREAUTH",
+            "PGCHANNELBINDING",
+        )
+        wanted = {name: f"fake-{name.lower()}-{secrets.token_hex(4)}" for name in approved}
         refused = {
             "PGPASSWORD": "FAKE-" + secrets.token_hex(8),
             "PGPASSFILE": os.path.join(self.tmp.name, "pgpass"),
             "PGSSLPASSWORD": "FAKE-" + secrets.token_hex(8),
-            "PGSERVICE": "fake-service",
-            "PGSERVICEFILE": os.path.join(self.tmp.name, "pg_service.conf"),
             "FAKE_SERVICE_TOKEN": "FAKE-" + secrets.token_hex(8),
         }
         os.environ.update(wanted)
@@ -230,6 +241,90 @@ class TestBackfillDsnNotInArgv(_RouteCase):
         self.assertIsNotNone(raised, "the route started a backfill instead of refusing")
         self.assertEqual(raised.status_code, 503)
         self._assert_secret_absent(str(raised.detail))
+
+
+class TestALibpqServiceIsRefused(_RouteCase):
+    """Review round 4: a libpq service can carry TLS settings (and a password). It is not passed on, and
+    dropping it would downgrade TLS, so the route refuses it before starting any process."""
+
+    async def _assert_refused(self):
+        spawned = []
+
+        async def spawn(*args, **kw):
+            spawned.append(args)
+            raise RuntimeError("must not start any process")
+
+        request = MagicMock()
+        request.app.state.active_mines = self.active
+        with (
+            patch("asyncio.create_subprocess_exec", side_effect=spawn),
+            self.assertLogs("palace-daemon", level="WARNING") as logs,
+        ):
+            with self.assertRaises(backfill_routes.HTTPException) as raised:
+                await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
+            for _ in range(5):
+                await asyncio.sleep(0)
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(
+            raised.exception.detail,
+            "libpq service configuration is not supported for /backfill-age; put TLS options in the DSN",
+        )
+        self.assertEqual(spawned, [], "no probe and no backfill")
+        self.assertFalse(backfill_routes._backfill_state["in_progress"])
+        for shown in (str(raised.exception.detail), "\n".join(logs.output)):
+            self._assert_secret_absent(shown)
+        return "\n".join(logs.output)
+
+    async def test_a_service_in_the_daemons_environment_is_refused(self):
+        for name, value in (("PGSERVICE", "fake-service"), ("PGSERVICEFILE", os.path.join(self.tmp.name, "svc"))):
+            with self.subTest(name), patch.dict(os.environ, {name: value}):
+                self.assertIn("service is configured in the environment", await self._assert_refused())
+
+    async def test_a_service_in_the_dsn_is_refused(self):
+        p = self.password
+        for dsn in (
+            f"host=h user=u password={p} service=fake",
+            f"host=h password='{p}'service=fake",
+            f"service = fake password={p}",
+            f"host=h password={p} servicefile=/f",
+            f"postgresql://u:{p}@h/db?service=fake",
+            f"postgresql://u:{p}@h/db?sslmode=disable&%73ervice=fake",
+            f"postgres://u:{p}@h/db?servicefile=/f",
+            f"host=h password='{p}",  # libpq cannot parse it: refused, fail closed
+        ):
+            with self.subTest(dsn=dsn.replace(p, "<password>")):
+                main._mp.MempalaceConfig.return_value.postgres_dsn = dsn
+                self.dsn = dsn
+                self.assertIn("service is configured in the DSN", await self._assert_refused())
+
+    def test_service_detection_follows_libpq(self):
+        """libpq is the oracle where it can parse the DSN; where it cannot, the route refuses."""
+        try:
+            from psycopg.conninfo import conninfo_to_dict
+        except ImportError:
+            self.skipTest("psycopg not installed")
+        p = "FAKE-" + secrets.token_hex(4)
+        dsns = [
+            f"host=h password={p}",
+            f"host=h service=s password={p}",
+            f"host=h password='{p}'service=s",
+            f"host=h password={p}\\ service=s",
+            f"host=h password='{p} service=s'",
+            f"host=h\tservice=s",
+            f"host=h\u00a0service=s",
+            f"postgresql://u:{p}@h/db",
+            f"postgresql://u:{p}@h/db?service=s",
+            f"postgresql://u:{p}@h/db?%73ervice=s",
+            f"postgresql://u:{p}?service=s@h/db",
+            f"postgresql://u@h/db?application_name=service",
+        ]
+        for dsn in dsns:
+            with self.subTest(case=dsns.index(dsn)):
+                oracle = "service" in conninfo_to_dict(dsn)
+                self.assertEqual(backfill_routes._dsn_may_name_a_service(dsn), oracle)
+        for dsn in (f"host=h password='{p}", "host", f"host=h servicefile=/f", "postgresql://h/db?servicefile=/f"):
+            with self.subTest(dsn=dsn.replace(p, "<password>")):
+                self.assertTrue(backfill_routes._dsn_may_name_a_service(dsn))
 
 
 class TestChildOutputIsRedacted(_RouteCase):
@@ -486,7 +581,7 @@ class TestTheRouteRefusesWithoutSpawningWhenTheProbeFails(_VenvCase):
         mp = MagicMock()
         mp._config.backend = "postgres"
         mp.MempalaceConfig.return_value.postgres_dsn = dsn
-        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN" and not k.startswith("PG")}
         sources = {
             "missing": "X = 1\n",
             "mismatched": 'DSN_ENV = "OTHER"\n',
@@ -573,7 +668,7 @@ class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
         mp = MagicMock()
         mp._config.backend = "postgres"
         mp.MempalaceConfig.return_value.postgres_dsn = self.dsn
-        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN" and not k.startswith("PG")}
         for patcher in (
             patch.dict(os.environ, env, clear=True),
             patch.object(main, "_check_auth", return_value=None),
@@ -598,9 +693,12 @@ class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
         with (
             patch("asyncio.create_subprocess_exec", side_effect=spawn),
             self.assertLogs("palace-daemon", level="WARNING") as logs,
-            self.assertRaises(backfill_routes.HTTPException) as raised,
         ):
-            await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
+            with self.assertRaises(backfill_routes.HTTPException) as raised:
+                await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
+            # A backfill scheduled as a task before the refusal would start here, still under the patch.
+            for _ in range(5):
+                await asyncio.sleep(0)
         self.assertEqual(raised.exception.status_code, 503)
         self.assertEqual(self.backfills, [])
         self.assertFalse(backfill_routes._backfill_state["in_progress"])
