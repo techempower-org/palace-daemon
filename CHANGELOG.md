@@ -5,7 +5,7 @@
 ### Security — *the backfill child gets the Postgres DSN in its environment, not in argv*
 
 - **`POST /backfill-age` no longer passes `--dsn <DSN>` to `mempalace.backfill_age`.** argv is readable by every local user through `/proc/<pid>/cmdline` and `ps`, and the DSN carries the database password. The child now gets it as `MEMPALACE_POSTGRES_DSN` in its environment.
-  - This needs a mempalace whose `backfill_age` reads that variable (it exposes `DSN_ENV`). With an older mempalace the route refuses with 503 and starts nothing; it never falls back to the argv form. The check runs per request, so upgrading mempalace needs no daemon restart.
+  - This needs a mempalace whose `backfill_age` reads that variable (it exposes `DSN_ENV`). With an older mempalace the route refuses with 503 and starts nothing; it never falls back to the argv form. Python caches the imported module, so after upgrading mempalace the daemon needs its usual restart before the route stops refusing.
   - Operator scripts that take `--dsn` by hand (`scripts/bench_window.py`, `scripts/canonical_migration.py`) are unchanged.
 - Tests: `tests/test_backfill_dsn_not_in_argv.py` starts a real child through the route handler, with a fake DSN that reaches the route through the config, not the daemon's environment. A stand-in prints its argv and a SHA-256 of the DSN in its environment, never the value. The tests check that no argv element holds the DSN or its password, that the child's DSN matches, that an old mempalace gets a refusal and no spawn, and that the version probe reads the installed module.
 

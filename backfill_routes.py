@@ -53,7 +53,8 @@ _BACKFILL_DSN_ENV = "MEMPALACE_POSTGRES_DSN"
 
 def _backfill_takes_env_dsn() -> bool:
     """Whether the installed mempalace.backfill_age reads the DSN from its environment (it names
-    ``DSN_ENV`` from that version on). Checked per request, so an upgrade needs no daemon restart."""
+    ``DSN_ENV`` from that version on). Python caches the module after the first import, so after a mempalace
+    upgrade the daemon needs its usual restart before this sees the new version; until then the route refuses."""
     try:
         from mempalace import backfill_age
     except Exception as e:  # noqa: BLE001 -- the route reports it as a refusal
