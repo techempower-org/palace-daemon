@@ -74,8 +74,9 @@ async def _backfill_takes_env_dsn(env: dict) -> bool:
 
     Asked of a child started exactly as the backfill is (same interpreter, ``_CHILD_PY_FLAGS`` and
     environment, without the DSN), not of this process's cached import, so it reflects the installed
-    version without a daemon restart. Every failure is a "no": a crash, a non-zero exit, a timeout, output
-    that is not the expected JSON, a missing or different marker. The probe's stderr is discarded and only
+    version without a daemon restart. Every failure is a "no", and each is logged by kind: a launch error,
+    a crash, a non-zero exit, a timeout, stdout that is not exactly one JSON object, a missing or different
+    marker. The probe's stderr is discarded and only
     the failure's kind is logged, so an import error that quotes a secret goes nowhere.
     """
     try:
@@ -99,8 +100,13 @@ async def _backfill_takes_env_dsn(env: dict) -> bool:
         if proc.returncode != 0:
             _log().warning("backfill-age: the mempalace capability probe exited %s", proc.returncode)
             return False
-        lines = out.decode("utf-8", "replace").strip().splitlines()
-        return bool(lines) and json.loads(lines[-1]).get("dsn_env") == _BACKFILL_DSN_ENV
+        # The whole stdout must be exactly one JSON object: output printed on import, before or
+        # after the probe's own line, is a failure, not something to skip past.
+        reply = json.loads(out.decode("utf-8"))
+        if isinstance(reply, dict) and reply.get("dsn_env") == _BACKFILL_DSN_ENV:
+            return True
+        _log().warning("backfill-age: the mempalace capability probe found no matching marker")
+        return False
     except Exception as e:  # noqa: BLE001 -- the route reports any failure as a refusal
         _log().warning("backfill-age: the mempalace capability probe failed: %s", type(e).__name__)
         return False
@@ -475,7 +481,9 @@ async def backfill_age_status(
                 result["in_progress"] = True
                 result["workers"] = workers
     except Exception as exc:
-        message = _redact(str(exc), _dsn_secrets(dsn)) if dsn else str(exc)
+        # Before a DSN is known there is nothing to replace, and the failure (say, the config lookup)
+        # could still quote one: log the class only.
+        message = _redact(str(exc), _dsn_secrets(dsn)) if dsn else type(exc).__name__
         logging.getLogger("palace-daemon").warning("backfill-age/status enrichment failed: %s", message)
 
     return result

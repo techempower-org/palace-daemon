@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import backfill_routes
@@ -31,7 +32,7 @@ import main
 from search_models import BackfillAgeBody
 
 STANDIN = """#!/bin/sh
-for a in "$0" "$@"; do echo "arg=$a"; done
+for a in "$0" "$@"; do echo "arg=$a"; printf 'arghex=%s\\n' "$(printf %s "$a" | od -An -v -tx1 | tr -d ' \\n')"; done
 env | cut -d= -f1 | sed 's/^/envname=/'
 printf 'dsn_sha=%s\\n' "$(printf %s "${MEMPALACE_POSTGRES_DSN:-}" | sha256sum | cut -d' ' -f1)"
 """
@@ -124,7 +125,9 @@ class TestBackfillDsnNotInArgv(_RouteCase):
         state = backfill_routes._backfill_state
         self.assertEqual(state.get("returncode"), 0, "stand-in child failed")
         lines = state.get("output_lines", [])
-        argv = [line[4:] for line in lines if line.startswith("arg=")]
+        # Read from the hex lines: relay replacement cannot touch a secret that is hex-encoded, so this
+        # is the argv the child received, not what survived redaction.
+        argv = [bytes.fromhex(line[7:]).decode() for line in lines if line.startswith("arghex=")]
         names = {line[8:] for line in lines if line.startswith("envname=")}
         sha = next(line[8:] for line in lines if line.startswith("dsn_sha="))
         return argv, names, sha
@@ -132,9 +135,12 @@ class TestBackfillDsnNotInArgv(_RouteCase):
     async def test_no_argv_element_holds_the_dsn_or_its_password(self):
         argv, _names, _sha = await self._run()
         self.assertTrue(argv, "the stand-in printed no argv")
+        echoed = [line[4:] for line in backfill_routes._backfill_state["output_lines"] if line.startswith("arg=")]
+        self.assertEqual(argv, echoed, "the hex decoding is right (nothing secret here, so nothing was replaced)")
         for a in argv:
-            self._assert_secret_absent(a)
-        self.assertNotIn("--dsn", argv)
+            for secret in (self.dsn, self.password, urllib.parse.unquote(self.password)):
+                self.assertNotIn(secret, a)
+        self.assertFalse([a for a in argv if a.startswith("--dsn")])
 
     async def test_the_child_runs_in_isolated_mode(self):
         argv, _names, _sha = await self._run()
@@ -251,6 +257,14 @@ class TestPasswordSpellingsFollowLibpq(_RouteCase):
         text = "\n".join(logs.output)
         self.assertIn("[REDACTED]", text)
         self._assert_no_piece(password, text)
+
+    async def test_a_config_lookup_that_quotes_a_password_logs_only_its_class(self):
+        main._mp.MempalaceConfig.side_effect = RuntimeError(f"cannot read the config: password {self.password}")
+        with self.assertLogs("palace-daemon", level="WARNING") as logs:
+            await backfill_routes.backfill_age_status(None, None)
+        text = "\n".join(logs.output)
+        self.assertIn("enrichment failed: RuntimeError", text)
+        self._assert_secret_absent(text)
 
     def test_query_passwords_are_found_every_time_they_appear(self):
         first, second = secrets.token_hex(6), secrets.token_hex(6)
@@ -395,6 +409,12 @@ class TestTheProbeAsksTheInterpreterTheChildRuns(_VenvCase):
         source = GOOD + "import atexit\natexit.register(print, 'not json')\n"
         self.assertFalse(await self._probe(source))
 
+    async def test_output_printed_before_the_json_is_a_no(self):
+        """The whole stdout must be exactly one JSON object: a module that prints on import fails."""
+        with self.assertLogs("palace-daemon", level="WARNING") as logs:
+            self.assertFalse(await self._probe("print('noise on import')\n" + GOOD))
+        self.assertIn("capability probe failed: JSONDecodeError", "\n".join(logs.output))
+
     async def test_a_package_in_the_working_directory_shadows_neither_probe_nor_child(self):
         """The daemon runs from its checkout; ``python -m`` without -I puts that directory first."""
         _write_package(self.site, GOOD)
@@ -459,16 +479,96 @@ class TestTheRouteRefusesWithoutSpawningWhenTheProbeFails(_VenvCase):
                 request = MagicMock()
                 request.app.state.active_mines = set()
                 with self.assertLogs("palace-daemon", level="WARNING") as logs:
-                    logging.getLogger("palace-daemon").warning("probe case %s", name)
                     with self.assertRaises(backfill_routes.HTTPException) as raised:
                         await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
                 await asyncio.sleep(0.1)
                 self.assertEqual(raised.exception.status_code, 503)
                 self.assertEqual(spawned, [])
                 self.assertFalse(backfill_routes._backfill_state["in_progress"])
+                self.assertIn("capability probe", "\n".join(logs.output), "the probe logged its own refusal")
                 for text in (str(raised.exception.detail), "\n".join(logs.output)):
                     self.assertNotIn(password, text)
                     self.assertNotIn(dsn, text)
+
+
+HANGING_PROBE = """#!/bin/sh
+exec sleep 30
+"""
+
+
+class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
+    """(Review round 2) A probe that times out, or cannot be launched, gives 503 and no backfill."""
+
+    async def asyncSetUp(self):
+        self.password = "FAKE-" + secrets.token_hex(12)
+        self.dsn = f"postgresql://u:{self.password}@h/db"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.hanging = os.path.join(self.tmp.name, "hanging.sh")
+        pathlib.Path(self.hanging).write_text(HANGING_PROBE)
+        os.chmod(self.hanging, stat.S_IRWXU)
+        mp = MagicMock()
+        mp._config.backend = "postgres"
+        mp.MempalaceConfig.return_value.postgres_dsn = self.dsn
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
+        for patcher in (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(main, "_check_auth", return_value=None),
+            patch.object(main, "_mp", mp),
+            patch.object(backfill_routes.sys, "executable", self.hanging),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        backfill_routes._backfill_state.clear()
+        backfill_routes._backfill_state["in_progress"] = False
+        self.backfills, self.probes = [], []
+
+    async def _refused(self, probe_spawn):
+        async def spawn(*args, **kw):
+            if "-c" not in args:
+                self.backfills.append(args)
+                raise RuntimeError("must not spawn the backfill")
+            return await probe_spawn(*args, **kw)
+
+        request = MagicMock()
+        request.app.state.active_mines = set()
+        with (
+            patch("asyncio.create_subprocess_exec", side_effect=spawn),
+            self.assertLogs("palace-daemon", level="WARNING") as logs,
+            self.assertRaises(backfill_routes.HTTPException) as raised,
+        ):
+            await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(self.backfills, [])
+        self.assertFalse(backfill_routes._backfill_state["in_progress"])
+        text = "\n".join(logs.output)
+        for shown in (str(raised.exception.detail), text):
+            self.assertNotIn(self.password, shown)
+            self.assertNotIn(self.dsn, shown)
+        return text
+
+    async def test_a_probe_that_hangs_times_out_is_reaped_and_refused(self):
+        real_spawn = asyncio.create_subprocess_exec
+
+        async def probe(*args, **kw):
+            proc = await real_spawn(*args, **kw)
+            self.probes.append(proc)
+            return proc
+
+        with patch.object(backfill_routes, "_PROBE_TIMEOUT_S", 0.3):
+            text = await self._refused(probe)
+        self.assertIn("capability probe timed out", text)
+        self.assertEqual(len(self.probes), 1)
+        self.assertIsNotNone(self.probes[0].returncode, "the timed-out probe was not reaped")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(self.probes[0].pid, 0)
+
+    async def test_a_probe_that_cannot_be_launched_is_refused(self):
+        async def probe(*args, **kw):
+            raise OSError(f"cannot launch the probe for {self.dsn}")
+
+        text = await self._refused(probe)
+        self.assertIn("capability probe failed: OSError", text)
 
 
 if __name__ == "__main__":
