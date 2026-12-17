@@ -47,6 +47,21 @@ from search_models import BackfillAgeBody
 
 router = APIRouter()
 
+# The environment name mempalace.backfill_age reads the DSN from when --dsn is absent.
+_BACKFILL_DSN_ENV = "MEMPALACE_POSTGRES_DSN"
+
+
+def _backfill_takes_env_dsn() -> bool:
+    """Whether the installed mempalace.backfill_age reads the DSN from its environment (it names
+    ``DSN_ENV`` from that version on). Checked per request, so an upgrade needs no daemon restart."""
+    try:
+        from mempalace import backfill_age
+    except Exception as e:  # noqa: BLE001 -- the route reports it as a refusal
+        logging.warning("backfill-age: mempalace.backfill_age failed to import: %s", type(e).__name__)
+        return False
+    return getattr(backfill_age, "DSN_ENV", None) == _BACKFILL_DSN_ENV
+
+
 # Shared run-state for the at-most-one-at-a-time backfill subprocess.
 _backfill_state: dict[str, Any] = {"in_progress": False}
 _backfill_lock = asyncio.Lock()
@@ -95,7 +110,16 @@ async def backfill_age(
         # palace-daemon#179 Option C: body fields (wing, skip_palace,
         # skip_entities, restart) already validated + wing-canonicalized
         # by BackfillAgeBody at parse time.
-        cmd = [sys.executable, "-m", "mempalace.backfill_age", "--dsn", dsn]
+        # The DSN holds the database password, so it goes to the child in its
+        # environment, never in argv: argv is readable by every local user
+        # through /proc/<pid>/cmdline and ps. A mempalace too old to read it
+        # from the environment gets a refusal, never the old --dsn form.
+        if not _backfill_takes_env_dsn():
+            raise HTTPException(
+                status_code=503,
+                detail="the installed mempalace cannot take the DSN from its environment; upgrade mempalace",
+            )
+        cmd = [sys.executable, "-m", "mempalace.backfill_age"]
         if body.wing:
             cmd += ["--wing", body.wing]
         if body.skip_palace:
@@ -117,6 +141,7 @@ async def backfill_age(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                env={**os.environ, _BACKFILL_DSN_ENV: dsn},
             )
             # Track for lifespan shutdown cleanup (#136 problem B). Same set
             # the auto-mine + /mine paths use.

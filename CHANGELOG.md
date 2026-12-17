@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Security — *the backfill child gets the Postgres DSN in its environment, not in argv*
+
+- **`POST /backfill-age` no longer passes `--dsn <DSN>` to `mempalace.backfill_age`.** argv is readable by every local user through `/proc/<pid>/cmdline` and `ps`, and the DSN carries the database password. The child now gets it as `MEMPALACE_POSTGRES_DSN` in its environment.
+  - This needs a mempalace whose `backfill_age` reads that variable (it exposes `DSN_ENV`). With an older mempalace the route refuses with 503 and starts nothing; it never falls back to the argv form. The check runs per request, so upgrading mempalace needs no daemon restart.
+  - Operator scripts that take `--dsn` by hand (`scripts/bench_window.py`, `scripts/canonical_migration.py`) are unchanged.
+- Tests: `tests/test_backfill_dsn_not_in_argv.py` starts a real child through the route handler, with a fake DSN that reaches the route through the config, not the daemon's environment. A stand-in prints its argv and a SHA-256 of the DSN in its environment, never the value. The tests check that no argv element holds the DSN or its password, that the child's DSN matches, that an old mempalace gets a refusal and no spawn, and that the version probe reads the installed module.
+
 ### Fixed — *a fresh install resolves `tokenizers` below 1.0*
 
 - **`requirements.txt` pins `tokenizers<1.0`.** tokenizers 1.0.0 (released 2026-12-15) has no `Tokenizer.enable_truncation`, which chromadb 1.5.9's built-in ONNX embedder calls, so the first CI run that resolved it errored in `tests.test_chromadb_metadata_recovery`. The production venv runs 0.23.1. Lift the pin when chromadb supports tokenizers 1.x.
