@@ -561,50 +561,36 @@ async def backfill_age_status(
     if _backfill_state.get("error"):
         result["error"] = _backfill_state["error"]
 
+    # Everything below blocks (a config read, a connect, two counts, an anti-join over every drawer, a
+    # pgrep), so none of it runs on the event loop: it used to, and while it ran every other request
+    # waited, /health and searches included (measured 2026-12-17 under backfill load: status 0.4-3.1 s,
+    # a /health sent during it waited up to 3.8 s). The counts are cached; see _status_counts.
     dsn = None
     try:
-        import psycopg2, subprocess as _sp
-        dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(main._mp.MempalaceConfig(), "postgres_dsn", None)
+        dsn = await asyncio.to_thread(_status_dsn, main._mp)
         if dsn:
-            # #110: record OperationalError on connect before allowing the outer
-            # except to swallow it for graceful degradation.
-            try:
-                _bf_conn = psycopg2.connect(dsn, connect_timeout=5)
-            except psycopg2.OperationalError as e:
-                _record_db_error(e, secrets=_dsn_secrets(dsn))
-                raise
-            with _bf_conn as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SET LOCAL statement_timeout = '5s'; "
-                        "SELECT COUNT(*) FROM mempalace_kg_backfill_state WHERE phase = 'drawer'"
-                    )
-                    checkpointed = cur.fetchone()[0]
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SET LOCAL statement_timeout = '5s'; "
-                        "SELECT COUNT(*) FROM mempalace_drawers"
-                    )
-                    total = cur.fetchone()[0]
-                unprocessed, reason_codes = _backfill_unprocessed_breakdown(conn)
+            entry = await _status_counts(dsn)
+            now = _time.monotonic()
+            checkpointed, total = entry["checkpointed"], entry["total"]
             result["checkpointed_drawers"] = checkpointed
             result["total_drawers"] = total
+            result["counts_age_s"] = round(now - entry["at"], 1)
             # Drawers that exist in `mempalace_drawers` but have no `drawer`
             # row in `mempalace_kg_backfill_state`. Categorized by metadata
             # `filed_at` vs the run window: drawers ingested during or after
             # the backfill cursor snapshot are the dominant cause on a healthy
             # palace; a next run picks them up. Non-zero `pre_run_unmarked`
             # means rows the run could not mark — investigate daemon logs.
-            result["unprocessed_drawers"] = unprocessed
-            result["unprocessed_reason_codes"] = reason_codes
+            if entry.get("breakdown") is not None:
+                unprocessed, reason_codes = entry["breakdown"]
+                result["unprocessed_drawers"] = unprocessed
+                result["unprocessed_reason_codes"] = reason_codes
+                result["breakdown_age_s"] = round(now - entry["breakdown_at"], 1)
             if total > 0:
                 result["progress_pct"] = round(100 * checkpointed / total, 1)
 
-            proc = _sp.run(
-                ["pgrep", "-fc", "mempalace.backfill_age"],
-                capture_output=True, text=True, timeout=3,
-            )
-            workers = int(proc.stdout.strip()) if proc.returncode == 0 else 0
+            # Not cached: an external worker starting or stopping should show at the next poll.
+            workers = await asyncio.to_thread(_status_workers)
             if workers > 0:
                 result["in_progress"] = True
                 result["workers"] = workers
@@ -615,6 +601,130 @@ async def backfill_age_status(
         logging.getLogger("palace-daemon").warning("backfill-age/status enrichment failed: %s", message)
 
     return result
+
+
+# ── /backfill-age/status: blocking work off the event loop, behind a cache ────
+#
+# The counts change slowly and the anti-join reads every drawer (1.85M rows, a 10 s cap), so a poller
+# must not pay for them on every request. Counts are kept PALACE_BACKFILL_STATUS_TTL_S (30 s), the
+# unprocessed breakdown PALACE_BACKFILL_BREAKDOWN_TTL_S (300 s). Past its TTL an entry is still served
+# at once, with its age, while ONE refresh per DSN runs in a worker thread; only the first call, with
+# nothing to serve, waits, and it waits in a thread. A TTL of 0 means no cache: every call waits for a
+# fresh read (still in a thread). A failed refresh is never cached.
+_status_cache: dict[str, dict] = {}  # dsn -> {"at", "checkpointed", "total", "breakdown", "breakdown_at"}
+_status_refresh: dict[str, "asyncio.Task"] = {}
+
+
+def _status_ttl(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if value != value or value in (float("inf"), float("-inf")):
+        return default
+    return max(0.0, value)
+
+
+def _status_dsn(mp) -> "str | None":
+    """The DSN the status reads with (a config read, so it runs in a worker thread)."""
+    return os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(mp.MempalaceConfig(), "postgres_dsn", None)
+
+
+def _status_db_read(dsn: str, want_breakdown: bool) -> dict:
+    """The status's database work, in a worker thread. Raises on any failure."""
+    import psycopg2
+
+    # #110: record OperationalError on connect before the caller's except swallows it for graceful
+    # degradation.
+    try:
+        conn = psycopg2.connect(dsn, connect_timeout=5)
+    except psycopg2.OperationalError as e:
+        _record_db_error(e)
+        raise
+    try:
+        # `with conn` scopes a transaction; it does not close the connection, so that is done below.
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SET LOCAL statement_timeout = '5s'; "
+                    "SELECT COUNT(*) FROM mempalace_kg_backfill_state WHERE phase = 'drawer'"
+                )
+                checkpointed = cur.fetchone()[0]
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SET LOCAL statement_timeout = '5s'; "
+                    "SELECT COUNT(*) FROM mempalace_drawers"
+                )
+                total = cur.fetchone()[0]
+            breakdown = _backfill_unprocessed_breakdown(conn) if want_breakdown else None
+    finally:
+        close = getattr(conn, "close", None)
+        if callable(close):
+            close()
+    return {"checkpointed": checkpointed, "total": total, "breakdown": breakdown}
+
+
+def _status_workers() -> int:
+    """Backfill workers on this host, launched by the daemon or by hand (a pgrep, in a worker thread)."""
+    import subprocess as _sp
+
+    proc = _sp.run(
+        ["pgrep", "-fc", "mempalace.backfill_age"],
+        capture_output=True, text=True, timeout=3,
+    )
+    return int(proc.stdout.strip()) if proc.returncode == 0 else 0
+
+
+async def _status_refresh_once(dsn: str, want_breakdown: bool) -> dict:
+    read = await asyncio.to_thread(_status_db_read, dsn, want_breakdown)
+    now = _time.monotonic()
+    old = _status_cache.get(dsn) or {}
+    entry = {"at": now, "checkpointed": read["checkpointed"], "total": read["total"],
+             "breakdown": old.get("breakdown"), "breakdown_at": old.get("breakdown_at")}
+    if read["breakdown"] is not None:
+        entry["breakdown"], entry["breakdown_at"] = read["breakdown"], now
+    _status_cache[dsn] = entry
+    return entry
+
+
+def _log_background_refresh(task: "asyncio.Task", dsn: str) -> None:
+    """A refresh nobody awaited still has its failure logged, redacted like the handler's own."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logging.getLogger("palace-daemon").warning(
+            "backfill-age/status refresh failed: %s", _redact(str(exc), _dsn_secrets(dsn))
+        )
+
+
+async def _status_counts(dsn: str) -> dict:
+    """The cached counts for ``dsn``; see the block comment above for when this waits."""
+    counts_ttl = _status_ttl("PALACE_BACKFILL_STATUS_TTL_S", 30.0)
+    breakdown_ttl = _status_ttl("PALACE_BACKFILL_BREAKDOWN_TTL_S", 300.0)
+    now = _time.monotonic()
+    entry = _status_cache.get(dsn)
+    if entry is not None and counts_ttl > 0 and now - entry["at"] < counts_ttl:
+        return entry
+    task = _status_refresh.get(dsn)
+    # A task left by another event loop (a test's, now closed) can never finish here.
+    if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+        want_breakdown = (
+            entry is None
+            or entry.get("breakdown") is None
+            or breakdown_ttl <= 0
+            or now - entry["breakdown_at"] >= breakdown_ttl
+        )
+        task = asyncio.ensure_future(_status_refresh_once(dsn, want_breakdown))
+        _status_refresh[dsn] = task
+        if entry is not None and counts_ttl > 0:
+            task.add_done_callback(lambda t: _log_background_refresh(t, dsn))
+    if entry is not None and counts_ttl > 0:
+        return entry  # stale, served at once; the refresh lands for the next poll
+    return await asyncio.shield(task)
 
 
 def _backfill_unprocessed_breakdown(conn) -> tuple[int, dict[str, int]]:
