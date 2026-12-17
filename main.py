@@ -892,7 +892,7 @@ def _low_priority(cmd: list[str]) -> list[str]:
     mine of a 20k-chunk transcript ran while the NVMe was 80-90% busy, and
     realm.db on the same disk held a write lock for 16.7 s. At best-effort
     ``-c2 -n7`` they still read 30-48 MB/s with io PSI at 50-60% (2026-12-12
-    09:25), so they run in the idle class. Only the mine children: the daemon's
+    09:25), so they run in the idle class. Only the mine and backfill children (backfill_routes): the daemon's
     own /search and API reads stay best-effort. On familiar (kernel 7.0, read
     2026-12-12) every disk runs mq-deadline, which honours the class and, with
     ``prio_aging_expire`` = 10000 ms, promotes an idle request that has waited
