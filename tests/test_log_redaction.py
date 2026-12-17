@@ -165,6 +165,21 @@ class TestLogLinesThroughRealHandlers(unittest.TestCase):
         self.assertIn('127.0.0.1:4567 - "GET /health HTTP/1.1" 200', out.getvalue())
         self.assertEqual(err.getvalue(), "")  # no logging error
 
+    def test_an_access_record_with_a_secret_in_its_path_keeps_its_args(self):
+        """A secret in a request path is redacted inside ``args``: the access line is still written."""
+        import uvicorn.logging
+
+        fmt = uvicorn.logging.AccessFormatter(
+            '%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False
+        )
+        args = ("127.0.0.1:4567", "GET", "/probe?x=pw%2Fs3cr3t-af33", "1.1", 200)
+        with patch.dict(os.environ, ENV), _handler_on("uvicorn.access", fmt, logging.INFO) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', *args)
+        self.assertIn('127.0.0.1:4567 - "GET /probe?x=[REDACTED] HTTP/1.1" 200', out.getvalue())
+        self.assertNotIn(PW_MARK, out.getvalue())
+        self.assertEqual(err.getvalue(), "")  # no logging error
+
     def test_a_record_without_a_secret_keeps_its_message_and_args(self):
         with patch.dict(os.environ, ENV), \
                 _handler_on("palace-daemon.af3312e5-plain", logging.Formatter("%(message)s")) as out:
@@ -223,6 +238,15 @@ class TestTheFactory(unittest.TestCase):
             logging.getLogger("af3312e5.bad").warning("%d", "x")  # must not raise
         self.assertEqual(out.getvalue(), "")
         self.assertIn("--- Logging error ---", err.getvalue())
+
+    def test_string_args_are_redacted_in_place_and_others_flatten(self):
+        log_redaction.install(lambda: DSN)
+        record = self._make("connect %s as %s", (DSN, "palace"))
+        self.assertEqual((record.msg, record.args), ("connect %s as %s", ("[REDACTED]", "palace")))
+        record = self._make("connect failed: %s", (_driver_error(),))  # the secret is in an exception's text
+        self.assertEqual(record.args, ())
+        self.assertNotIn(PW_MARK, record.msg)
+        self.assertIn("connect failed: connection to server failed", record.msg)
 
     def test_stack_info_is_redacted(self):
         log_redaction.install(lambda: DSN)
@@ -290,6 +314,10 @@ class TestTheFactory(unittest.TestCase):
         self.assertEqual(uri, "connect failed: postgresql://palace:[REDACTED]@db.invalid:5432/palace")
         self.assertEqual(kv, "connect failed: host=db.invalid password=[REDACTED] dbname=palace")
         self.assertEqual(plain.args, access)
+        at = self._make("dsn %s", ("postgresql://palace:s3cr3t-af33@tail-af33@db.invalid:5432/palace",)).getMessage()
+        self.assertEqual(at, "dsn postgresql://palace:[REDACTED]@db.invalid:5432/palace")  # a raw "@" in it
+        escaped = self._make("host=db.invalid password=s3cr3t-af33\\ tail-af33 dbname=palace").getMessage()
+        self.assertEqual(escaped, "host=db.invalid password=[REDACTED] dbname=palace")  # an escaped space
         self.assertIn("DSN lookup failed (RuntimeError)", warned.getvalue())
         self.assertNotIn(PW_MARK, warned.getvalue())
         self.clock[0] += 61  # a good build replaces the patterns with the exact list

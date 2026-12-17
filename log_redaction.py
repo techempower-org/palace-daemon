@@ -17,7 +17,9 @@ Why a record factory (``logging.setLogRecordFactory``) and not a filter or a new
 
 What it changes, and only when a secret is actually present:
 
-- the message: the formatted text replaces ``msg``, and ``args`` becomes ``()``;
+- the message: the template and each string argument are redacted in place, keeping ``args`` (uvicorn's
+  access formatter unpacks them); if a secret still shows (one formatted from an exception, say), the
+  formatted text replaces ``msg`` and ``args`` becomes ``()``;
 - the traceback: ``exc_text`` is set to the redacted traceback, which every ``Formatter`` uses as is;
 - ``stack_info``.
 
@@ -71,8 +73,11 @@ _now = time.monotonic  # tests patch this
 # never sees one part without the others
 _cache: dict = {"entry": ((), float("-inf"), False)}
 
-_URI_PASSWORD = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^:@/\s]*:)[^@\s]+@", re.IGNORECASE)
-_KV_PASSWORD = re.compile(r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s'"]+)""", re.IGNORECASE)
+# The password runs to the LAST "@" of the token (a raw "@" in a password must not leave its tail showing);
+# a key/value value may hold backslash escapes (a backslash and a space is one space). Over-redacting here
+# is the safe side.
+_URI_PASSWORD = re.compile(r"""(\b[a-z][a-z0-9+.-]*://[^:@/\s'"]*:)[^\s'"]*@""", re.IGNORECASE)
+_KV_PASSWORD = re.compile(r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:[^\s'"\\]|\\.)+)""", re.IGNORECASE)
 _REDACTED = "[REDACTED]"
 
 
@@ -127,11 +132,31 @@ def _by_pattern(text: str) -> str:
     return _KV_PASSWORD.sub(r"\1" + _REDACTED, _URI_PASSWORD.sub(r"\1" + _REDACTED + "@", text))
 
 
+def _redact_message(record: logging.LogRecord, redact: Callable[[str], str], flat: str) -> None:
+    """Redact the message, keeping ``msg`` and ``args`` apart when that is enough.
+
+    uvicorn's access formatter unpacks ``record.args`` (client, method, path, version, status), so a
+    secret in a request path must not turn the record into a flat string. The template and each string
+    argument are redacted in place; if the result still shows a secret (one formatted from a non-string
+    argument, an exception say), the record falls back to the redacted flat text with no arguments."""
+    msg, args = record.msg, record.args
+    if isinstance(args, tuple) and isinstance(msg, str):
+        record.msg = redact(msg)
+        record.args = tuple(redact(a) if isinstance(a, str) else a for a in args)
+        try:
+            kept = record.getMessage()
+        except Exception:  # noqa: BLE001 - a redacted argument no longer fits the template
+            kept = None
+        if kept is not None and redact(kept) == kept:
+            return
+    record.msg, record.args = flat, ()
+
+
 def _scrub(record: logging.LogRecord, redact: Callable[[str], str]) -> None:
     message = record.getMessage()  # if this raises, the factory returns the record untouched
     redacted = redact(message)
     if redacted != message:
-        record.msg, record.args = redacted, ()
+        _redact_message(record, redact, redacted)
     if record.exc_info and not record.exc_text:
         text = logging.Formatter().formatException(record.exc_info)
         redacted = redact(text)
