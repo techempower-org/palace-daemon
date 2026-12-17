@@ -16,6 +16,8 @@ import io
 import logging
 import os
 import sys
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -191,7 +193,7 @@ class TestTheFactory(unittest.TestCase):
         self.saved = logging.getLogRecordFactory()
         self.addCleanup(logging.setLogRecordFactory, self.saved)
         logging.setLogRecordFactory(logging.LogRecord)
-        log_redaction._cache["entry"] = ((), float("-inf"))
+        log_redaction._cache["entry"] = ((), float("-inf"), False)
         self.clock = [1000.0]
         patcher = patch.object(log_redaction, "_now", lambda: self.clock[0])
         patcher.start()
@@ -236,13 +238,63 @@ class TestTheFactory(unittest.TestCase):
             logging.getLogger("af3312e5.provider").warning("config lookup failed")
             return DSN
 
-        log_redaction.install(provider)
         with _handler_on("af3312e5.provider", logging.Formatter("%(message)s")) as inner, \
                 _handler_on("af3312e5.outer", logging.Formatter("%(message)s")) as outer:
+            log_redaction.install(provider)
+            self.clock[0] += 61  # the next record refreshes the list, and the provider logs while it does
             logging.getLogger("af3312e5.outer").warning("connect failed: %s", DRIVER_TEXT)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(inner.getvalue(), "config lookup failed\n")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(inner.getvalue(), "config lookup failed\n" * 2)
         self.assertNotIn(PW_MARK, outer.getvalue())
+
+    def test_a_record_made_while_another_thread_builds_the_list_is_redacted(self):
+        """Thread A's record starts a rebuild whose provider blocks; thread B logs meanwhile."""
+        armed, entered, release = [False], threading.Event(), threading.Event()
+
+        def provider():
+            if armed[0]:
+                entered.set()
+                release.wait(10)
+            return DSN
+
+        log_redaction.install(provider)
+        armed[0] = True
+        self.clock[0] += 61  # A's record finds the list due
+        seen = {}
+        a = threading.Thread(target=lambda: seen.update(a=self._make("thread A: %s", (DSN,)).getMessage()))
+        a.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not entered.is_set() and a.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(entered.is_set(), "thread A never started the rebuild")
+            b = self._make("thread B: %s", (DSN,)).getMessage()
+        finally:
+            release.set()
+            a.join(10)
+        self.assertNotIn(PW_MARK, b)
+        self.assertIn("thread B: [REDACTED]", b)
+        self.assertNotIn(PW_MARK, seen["a"])
+
+    def test_with_no_good_list_a_failed_provider_falls_back_to_patterns(self):
+        def broken():
+            raise RuntimeError(f"config broke: {DSN}")
+
+        answers = [broken, lambda: DSN]
+        with _handler_on("palace-daemon.log_redaction", logging.Formatter("%(message)s")) as warned:
+            log_redaction.install(lambda: answers.pop(0)())
+        uri = self._make("connect failed: %s", (DSN,)).getMessage()
+        kv = self._make("connect failed: host=db.invalid password=pw-s3cr3t-af33 dbname=palace").getMessage()
+        access = ("127.0.0.1:4567", "GET", "/health", "1.1", 200)
+        plain = self._make('%s - "%s %s HTTP/%s" %d', access)
+        self.assertEqual(uri, "connect failed: postgresql://palace:[REDACTED]@db.invalid:5432/palace")
+        self.assertEqual(kv, "connect failed: host=db.invalid password=[REDACTED] dbname=palace")
+        self.assertEqual(plain.args, access)
+        self.assertIn("DSN lookup failed (RuntimeError)", warned.getvalue())
+        self.assertNotIn(PW_MARK, warned.getvalue())
+        self.clock[0] += 61  # a good build replaces the patterns with the exact list
+        self.assertNotIn(PW_MARK, self._make("bare %s", (PASSWORD,)).getMessage())
+        self.assertEqual(answers, [])
 
     def test_installing_twice_wraps_once(self):
         first = log_redaction.install(lambda: None)
@@ -284,12 +336,11 @@ class TestTheFactory(unittest.TestCase):
 
         answers = [lambda: DSN, broken, lambda: None]
         log_redaction.install(lambda: answers.pop(0)())
-        self._make("loads the list")
         with _handler_on("palace-daemon.log_redaction", logging.Formatter("%(message)s")) as warned:
             self.clock[0] += 61
-            failed = self._make("after a failed rebuild: %s", (DSN,))
+            failed = self._make("after a failed rebuild: %s", (PASSWORD,))  # the bare password: only the list has it
             self.clock[0] += 61
-            empty = self._make("after a rebuild with no DSN: %s", (DSN,))
+            empty = self._make("after a rebuild with no DSN: %s", (PASSWORD,))
         self.assertNotIn(PW_MARK, failed.getMessage())
         self.assertNotIn(PW_MARK, empty.getMessage())
         self.assertEqual(answers, [])
