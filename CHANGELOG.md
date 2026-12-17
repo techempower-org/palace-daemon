@@ -2,20 +2,20 @@
 
 ## Unreleased
 
-### Fixed — *backfill hardening after the DSN change: no secret in the DB-error preview, a bounded and cancellation-safe probe*
+### Fixed — *backfill hardening after the DSN change: the DSN replaced in the DB-error preview, a bounded and cancellation-safe probe*
 
-- **DB-error preview:** `record_db_error` takes the secrets to replace, and `/backfill-age`'s two `psycopg2.connect` failure paths pass the DSN and its password spellings. They are replaced before the 200-character cut, so a cut cannot leave a piece of one. The preview is kept in memory only; nothing returns it today.
+- **DB-error preview:** `record_db_error` takes the secrets to replace, and `/backfill-age`'s two `psycopg2.connect` failure paths pass the DSN and its password spellings. They are replaced before the 200-character cut, so a cut cannot leave a piece of one. This is exact replacement of the strings supplied: a spelling the driver re-encodes, escapes or only partly quotes is not covered. The preview is kept in memory only; nothing returns it today.
 - **Probe output is capped:** the capability probe's stdout is read in chunks and refused past 64 KiB ("printed too much"), so a misbehaving module cannot make the daemon buffer output until the timeout.
-- **Probe reaping survives a second cancel:** the killed probe's exit is awaited behind `asyncio.shield`, even if the request is cancelled again while it is being reaped; the cancel is re-raised afterwards.
+- **Probe reaping is drained, bounded and survives a second cancel:** the killed probe's leftover stdout is read and discarded while its exit is awaited, since asyncio's `wait()` also waits for the pipe, and a pipe paused with a full buffer (the reader stopped at the cap, or was cancelled) never reaches EOF. The reap is bounded at 10 s; past that the probe's pipes are closed and the kind is logged. It runs behind `asyncio.shield`, so a second cancel during the reap does not abandon it; the cancel is re-raised afterwards.
 - Tests (`tests/test_backfill_dsn_not_in_argv.py`):
   - **Side files:** the stand-in child writes its argv and environment to files instead of relaying them, so the route's 200/100-line output trim cannot hide them. A test with 400 extra variables covers it.
   - **`sitecustomize`:** a `sitecustomize` on `PYTHONPATH` never runs in the probe or the child. It replaces the `PYTHONSTARTUP` check, which proved nothing under `-m`.
-  - **Probe cap:** output over the cap is refused at the cap, not the timeout; output just under it is read whole.
+  - **Probe cap:** output over the cap is refused at the cap, not the timeout; output just under it is read whole. A probe whose stdout is paused with a full buffer when the reader gives up is still reaped within the bound; one whose grandchild holds stdout open is cut off at the reap bound, with its pipes closed.
   - **Cancellation:**
     - a second cancel during the reap still awaits the probe;
-    - a sweep cancels a real probe across its launch (0 to 40 event-loop turns and 5 to 200 ms), and no child is left behind, running or zombie.
+    - a smoke test (Linux, /proc) cancels a real probe across its launch (0 to 40 event-loop turns and 5 to 200 ms), and no child is left behind, running or zombie.
   - **DB-error preview:** a secret straddling the cut is fully replaced, and the status handler records a connect error quoting the DSN without it.
-  - **The failing-marker end-to-end test** kills and awaits any child a route started while its patches are still on.
+  - **The failing-marker end-to-end test** kills and awaits any child a route started while its patches are still on, in a `finally`, so a failed assertion cannot skip it.
 
 ### Fixed — *the secret-drawers check names multi-word redaction kinds*
 

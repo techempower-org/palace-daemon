@@ -82,6 +82,10 @@ def record_db_error(exc: BaseException, secrets: "Iterable[str]" = ()) -> None:
     has them) are replaced with ``[REDACTED]`` before truncation, longest
     first: a driver error can quote a DSN it could not parse, and a cut
     made first could leave a piece of a secret that no longer matches.
+    This is exact replacement of the strings supplied, nothing more: a
+    secret the error spells differently (re-encoded, escaped by the
+    driver, or only partly quoted) is not covered unless that spelling is
+    supplied too.
     """
     import time
     pattern = classify_db_error(exc)

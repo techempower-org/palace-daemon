@@ -62,6 +62,9 @@ _CHILD_PY_FLAGS = ("-I",)
 _PROBE_TIMEOUT_S = 60.0
 # The probe prints one small JSON object. More than this is a failure, and the daemon stops reading.
 _PROBE_MAX_STDOUT = 64 * 1024
+# The killed probe's leftover stdout is drained and its exit awaited for at most this long. Past it (a
+# grandchild holding the pipe open, say) the pipes are closed instead and the kind is logged.
+_REAP_TIMEOUT_S = 10.0
 _PROBE_CODE = (
     "import json, mempalace.backfill_age as m; "
     "print(json.dumps({'dsn_env': getattr(m, 'DSN_ENV', None)}))"
@@ -92,15 +95,39 @@ async def _read_probe(proc) -> bytes:
     return b"".join(chunks)
 
 
+async def _drain_and_wait(proc) -> None:
+    """Read and discard what is left on the probe's stdout, then await its exit.
+
+    asyncio's ``wait()`` resolves only once every pipe has disconnected as well as the process having
+    exited, and a pipe whose reading is paused (its buffer full, because the reader gave up at the cap or
+    was cancelled) never sees EOF. Draining resumes reading, so the pipe reaches EOF once the probe is dead.
+    """
+    if proc.stdout is not None:
+        while await proc.stdout.read(65536):
+            pass
+    await proc.wait()
+
+
 async def _reap(proc) -> None:
-    """Await the (killed) probe's exit even if this task is cancelled again meanwhile; then re-raise."""
-    waiting = asyncio.ensure_future(proc.wait())
+    """Drain and await the (killed) probe, for at most ``_REAP_TIMEOUT_S``, even if this task is cancelled
+    again meanwhile; then re-raise the cancel. Past the bound the probe's pipes are closed and the kind of
+    failure is logged, so cleanup never holds the request (and its lock) for longer than that."""
+    job = asyncio.ensure_future(asyncio.wait_for(_drain_and_wait(proc), _REAP_TIMEOUT_S))
     cancelled = False
-    while not waiting.done():
+    while not job.done():
         try:
-            await asyncio.shield(waiting)
+            await asyncio.shield(job)
         except asyncio.CancelledError:
             cancelled = True
+        except Exception:  # noqa: BLE001 -- read from the finished job below
+            pass
+    failure = None if job.cancelled() else job.exception()
+    if failure is not None:
+        _log().warning("backfill-age: the mempalace capability probe was not reaped: %s", type(failure).__name__)
+        # Closing the subprocess transport closes its pipes (and kills the process if it is still running).
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            transport.close()
     if cancelled:
         raise asyncio.CancelledError()
 
@@ -126,8 +153,9 @@ async def _backfill_takes_env_dsn(env: dict) -> bool:
             stderr=asyncio.subprocess.DEVNULL,
             env=env,
         )
-        # The probe is killed if still running and always awaited, on every way out: a timeout, an error,
-        # or the request being cancelled mid-probe, even if it is cancelled again while being reaped.
+        # The probe is killed if still running and always reaped (its stdout drained, its exit awaited, for at
+        # most _REAP_TIMEOUT_S), on every way out: a timeout, stdout over the cap, an error, or the request
+        # being cancelled mid-probe, even if it is cancelled again while being reaped.
         try:
             out = await asyncio.wait_for(_read_probe(proc), _PROBE_TIMEOUT_S)
         except asyncio.TimeoutError:

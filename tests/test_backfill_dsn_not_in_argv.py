@@ -20,6 +20,7 @@ import pathlib
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -63,6 +64,8 @@ def _broken_driver(message):
     driver.connect.side_effect = ValueError(message)
     return driver
 
+
+_HAS_PROCFS = sys.platform.startswith("linux") and os.path.isdir("/proc/self")
 
 class _RouteCase(unittest.IsolatedAsyncioTestCase):
     """The real route handler with the interpreter replaced by a stand-in script."""
@@ -599,16 +602,19 @@ class TestTheRouteRefusesWithoutSpawningWhenTheProbeFails(_VenvCase):
                 request = MagicMock()
                 active = set()
                 request.app.state.active_mines = active
-                with self.assertLogs("palace-daemon", level="WARNING") as logs:
-                    with self.assertRaises(backfill_routes.HTTPException) as raised:
-                        await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
-                await asyncio.sleep(0.1)
-                # A route that spawned anyway must not leave its child running past these patches: an older
-                # head that did so hung the whole run once the patches came off.
-                for proc in list(active):
-                    if proc.returncode is None:
-                        proc.kill()
-                await _wait_done()
+                try:
+                    with self.assertLogs("palace-daemon", level="WARNING") as logs:
+                        with self.assertRaises(backfill_routes.HTTPException) as raised:
+                            await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
+                finally:
+                    # A route that spawned anyway must not leave its child running past these patches, even
+                    # when the assertion above fails: an older head that did so hung the whole run once the
+                    # patches came off.
+                    await asyncio.sleep(0.1)
+                    for proc in list(active):
+                        if proc.returncode is None:
+                            proc.kill()
+                    await _wait_done()
                 self.assertEqual(raised.exception.status_code, 503)
                 self.assertEqual(spawned, [])
                 self.assertFalse(backfill_routes._backfill_state["in_progress"])
@@ -624,8 +630,14 @@ exec sleep 30
 
 
 class _HangingStdout:
+    """Nothing to read until the fake probe is killed; then EOF, as a real pipe gives once its writer dies."""
+
+    def __init__(self, dead: asyncio.Event):
+        self._dead = dead
+
     async def read(self, n=-1):
-        await asyncio.sleep(3600)
+        await self._dead.wait()
+        return b""
 
 
 class _FakeProbe:
@@ -638,8 +650,8 @@ class _FakeProbe:
         self.returncode = None
         self.killed = False
         self.waited = False
-        self.stdout = _HangingStdout()
         self._dead = asyncio.Event()
+        self.stdout = _HangingStdout(self._dead)
         self.release = asyncio.Event()
         if not hold_reap:
             self.release.set()
@@ -796,24 +808,28 @@ class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
         request.app.state.active_mines = set()
         with patch("asyncio.create_subprocess_exec", side_effect=spawn):
             task = asyncio.create_task(backfill_routes.backfill_age(request, BackfillAgeBody(), None))
-            await asyncio.wait_for(started.wait(), 3.0)
-            await asyncio.sleep(0.05)
-            task.cancel()
-            await asyncio.sleep(0.05)  # killed; now awaiting its exit
-            self.assertTrue(fake.killed)
-            task.cancel()
-            await asyncio.sleep(0.05)
-            self.assertFalse(task.done(), "a second cancel abandoned the reap")
-            fake.release.set()
+            try:
+                await asyncio.wait_for(started.wait(), 3.0)
+                await asyncio.sleep(0.05)
+                task.cancel()
+                await asyncio.sleep(0.05)  # killed; now awaiting its exit
+                self.assertTrue(fake.killed)
+                task.cancel()
+                await asyncio.sleep(0.05)
+                self.assertFalse(task.done(), "a second cancel abandoned the reap")
+            finally:
+                # A failed assertion above must not leave the deliberately blocked reap behind.
+                fake.release.set()
             with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 3.0)
         self.assertTrue(fake.waited, "the probe was not awaited")
         self.assertFalse(backfill_routes._backfill_lock.locked())
 
+    @unittest.skipUnless(_HAS_PROCFS, "reads this process's children from /proc")
     async def test_cancelling_at_any_point_of_the_probe_launch_leaves_no_process(self):
-        """A real probe, cancelled after a sweep of event-loop turns and short delays: across process
-        creation, the transport's setup and the read. Afterwards this process has no new child, running or
-        zombie, and the lock and state are clean."""
+        """A smoke test, not a proof of every launch race: a real probe, cancelled after a sample of
+        event-loop turns and short delays, across process creation, the transport's setup and the read.
+        Afterwards this process has no new child, running or zombie, and the lock and state are clean."""
         probe = os.path.join(self.tmp.name, "recording.sh")
         pathlib.Path(probe).write_text(PID_RECORDING_PROBE)
         os.chmod(probe, stat.S_IRWXU)
@@ -840,6 +856,109 @@ class TestTheProbeFailsClosed(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(backfill_routes._backfill_lock.locked())
         self.assertFalse(backfill_routes._backfill_state["in_progress"])
 
+
+class TestTheProbeReapIsDrainedAndBounded(_VenvCase):
+    """(Review round 1 of the follow-ups) asyncio's ``wait()`` also waits for the stdout pipe. A pipe paused
+    with a full buffer when the reader gives up never reaches EOF, and a grandchild can hold it open: the
+    reap must still end, within its bound, with no child left behind."""
+
+    def setUp(self):
+        self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+    async def _route_bounded(self, bound, before_cleanup=None):
+        """Run the probe; return (result, seconds, the probe processes). If it is still pending after ``bound`` seconds, fail, after
+        closing every probe's pipes so the stuck reap can end and the run goes on."""
+        procs = []
+        real_spawn = asyncio.create_subprocess_exec
+
+        async def spawn(*args, **kw):
+            proc = await real_spawn(*args, **kw)
+            procs.append(proc)
+            return proc
+
+        started = time.monotonic()
+        with patch.object(backfill_routes.sys, "executable", self.python), patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            task = asyncio.ensure_future(backfill_routes._backfill_takes_env_dsn(self.env))
+            done, _ = await asyncio.wait({task}, timeout=bound)
+            if not done:
+                # Free the stuck reap so the run goes on: whatever holds the pipe open first, then drain it
+                # (which resumes a paused pipe), then close it.
+                if before_cleanup is not None:
+                    before_cleanup()
+                for proc in procs:
+                    if proc.returncode is None:
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(_drain(proc.stdout), 3)
+                    proc._transport.close()
+                await asyncio.wait({task}, timeout=5)
+                self.fail(f"the probe was still being reaped after {bound} s")
+        return task.result(), time.monotonic() - started, procs
+
+    @unittest.skipUnless(_HAS_PROCFS, "reads this process's children from /proc")
+    async def test_a_probe_whose_stdout_is_paused_at_the_cap_is_still_reaped(self):
+        # 64 MiB, then it hangs. The reader below gives up past the cap only after the transport has had time
+        # to fill its buffer and pause reading, which a fast reader otherwise races past.
+        _write_package(self.site, "import sys, time\nfor _ in range(1024):\n    sys.stdout.write('x' * 65536)\nsys.stdout.flush()\ntime.sleep(60)\n")
+        real_read = backfill_routes._read_probe
+
+        async def slow_reader(proc):
+            size = 0
+            while size <= backfill_routes._PROBE_MAX_STDOUT:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    return await real_read(proc)
+                size += len(chunk)
+            await asyncio.sleep(0.5)  # the transport reads on, past its high-water mark, and pauses
+            raise backfill_routes._ProbeOutputTooLarge()
+
+        before = _children()
+        with patch.object(backfill_routes, "_read_probe", slow_reader), self.assertLogs("palace-daemon", level="WARNING") as logs:
+            result, took, procs = await self._route_bounded(8.0)
+        self.assertFalse(result)
+        self.assertLess(took, 5.0, "reaped by draining, not by the reap bound")
+        self.assertIn("capability probe printed too much", "\n".join(logs.output))
+        self.assertNotIn("not reaped", "\n".join(logs.output))
+        self.assertIsNotNone(procs[0].returncode)
+        await asyncio.sleep(0.2)
+        self.assertEqual(_children() - before, set(), "a probe is left behind (running or a zombie)")
+
+    @unittest.skipUnless(_HAS_PROCFS, "reads this process's children from /proc")
+    async def test_a_grandchild_holding_stdout_open_is_cut_off_at_the_reap_bound(self):
+        pid_file = os.path.join(self.tmp.name, "grandchild.pid")
+        _write_package(
+            self.site,
+            "import subprocess, sys, time\n"
+            # The grandchild inherits stdout and keeps it open; killing the probe does not end the pipe.
+            f"g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({pid_file!r}, 'w').write(str(g.pid))\n"
+            "for _ in range(1024):\n    sys.stdout.write('x' * 65536)\n"
+            "sys.stdout.flush()\ntime.sleep(60)\n",
+        )
+        def kill_grandchild():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(pathlib.Path(pid_file).read_text()), signal.SIGKILL)
+
+        before = _children()
+        try:
+            with patch.object(backfill_routes, "_REAP_TIMEOUT_S", 1.0), self.assertLogs("palace-daemon", level="WARNING") as logs:
+                result, took, procs = await self._route_bounded(8.0, before_cleanup=kill_grandchild)
+        finally:
+            kill_grandchild()
+        self.assertFalse(result)
+        self.assertLess(took, 5.0)
+        text = "\n".join(logs.output)
+        self.assertIn("capability probe printed too much", text)
+        self.assertIn("capability probe was not reaped: TimeoutError", text)
+        self.assertTrue(procs[0]._transport.is_closing(), "the probe's pipes were not closed")
+        await asyncio.sleep(0.2)
+        self.assertEqual(_children() - before, set(), "the probe is left behind (running or a zombie)")
+
+
+
+async def _drain(stream):
+    while await stream.read(65536):
+        pass
 
 def _children() -> set[int]:
     """This process's child processes, zombies included, from /proc."""
@@ -885,8 +1004,9 @@ class TestTheStatusHandlerRecordsNoSecret(_RouteCase):
         self.addCleanup(db_errors.DB_ERROR_LOG.clear)
         driver = MagicMock(OperationalError=type("OperationalError", (Exception,), {}))
         driver.connect.side_effect = driver.OperationalError(f'invalid dsn: "{self.dsn}" (password {self.password})')
-        with patch.dict(sys.modules, {"psycopg2": driver}), self.assertLogs("palace-daemon", level="WARNING"):
+        with patch.dict(sys.modules, {"psycopg2": driver}), self.assertLogs("palace-daemon", level="WARNING") as logs:
             await backfill_routes.backfill_age_status(None, None)
+        self._assert_secret_absent("\n".join(logs.output))
         self.assertTrue(db_errors.DB_ERROR_LOG, "the connect error was recorded")
         preview = db_errors.DB_ERROR_LOG[-1][2]
         self.assertIn("[REDACTED]", preview)
