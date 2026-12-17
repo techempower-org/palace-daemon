@@ -57,7 +57,7 @@ def _backfill_takes_env_dsn() -> bool:
     try:
         from mempalace import backfill_age
     except Exception as e:  # noqa: BLE001 -- the route reports it as a refusal
-        logging.warning("backfill-age: mempalace.backfill_age failed to import: %s", type(e).__name__)
+        logging.getLogger("palace-daemon").warning("backfill-age: mempalace.backfill_age failed to import: %s", type(e).__name__)
         return False
     return getattr(backfill_age, "DSN_ENV", None) == _BACKFILL_DSN_ENV
 
