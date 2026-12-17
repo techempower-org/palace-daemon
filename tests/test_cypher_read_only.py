@@ -224,7 +224,8 @@ class TestCypherStructuredErrors(unittest.TestCase):
         err = self._run_with_error(psycopg2.Error("connection reset"))
         self.assertEqual(err.status_code, 502)
         self.assertEqual(err.detail["error"], "postgres-error")
-        self.assertIn("connection reset", err.detail["postgres"])
+        self.assertNotIn("connection reset", err.detail["postgres"])  # the class only: a driver message can quote the DSN
+        self.assertEqual(err.detail["postgres"], "Error")
 
 
 class TestCypherStructuredErrorsPsycopg3(unittest.TestCase):
@@ -326,7 +327,8 @@ class TestCypherStructuredErrorsPsycopg3(unittest.TestCase):
         err = self._run_with_error(pg.Error("connection lost"))
         self.assertEqual(err.status_code, 502)
         self.assertEqual(err.detail["error"], "postgres-error")
-        self.assertIn("connection lost", err.detail["postgres"])
+        self.assertNotIn("connection lost", err.detail["postgres"])  # the class only: a driver message can quote the DSN
+        self.assertEqual(err.detail["postgres"], "Error")
 
     def test_psycopg3_read_only_returns_403(self):
         """v3 ReadOnlySqlTransaction must still hit the 403 path —
@@ -386,7 +388,8 @@ class TestCypherConstructorErrors(unittest.TestCase):
         )
         self.assertEqual(err.status_code, 502)
         self.assertEqual(err.detail["error"], "postgres-error")
-        self.assertIn("connection refused", err.detail["postgres"])
+        self.assertNotIn("connection refused", err.detail["postgres"])  # the class only: a driver message can quote the DSN
+        self.assertEqual(err.detail["postgres"], "postgres connect failed (OperationalError)")
 
     def test_psycopg3_constructor_error_mapped(self):
         """psycopg.OperationalError at construct → 502 postgres-error
@@ -400,7 +403,8 @@ class TestCypherConstructorErrors(unittest.TestCase):
         )
         self.assertEqual(err.status_code, 502)
         self.assertEqual(err.detail["error"], "postgres-error")
-        self.assertIn("network unreachable", err.detail["postgres"])
+        self.assertNotIn("network unreachable", err.detail["postgres"])  # the class only: a driver message can quote the DSN
+        self.assertEqual(err.detail["postgres"], "postgres connect failed (OperationalError)")
 
 
 if __name__ == "__main__":

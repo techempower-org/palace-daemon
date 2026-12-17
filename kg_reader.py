@@ -40,6 +40,8 @@ import logging
 import os
 import sqlite3
 
+import class_only_errors
+
 
 # ── Declared ontology (SME Category 8) ───────────────────────────────────────
 #
@@ -674,7 +676,7 @@ def compute_structural_stats(
             stats["modularity"] = float(modularity(sub, communities))
             stats["modularity_communities"] = len(communities)
         except Exception as e:  # pragma: no cover - networkx variance
-            stats["modularity_note"] = f"modularity computation failed: {e}"
+            stats["modularity_note"] = f"modularity computation failed ({class_only_errors.class_name(e)})"
             _log.warning("compute_structural_stats: modularity failed: %s", e)
 
     return stats

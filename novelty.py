@@ -45,6 +45,8 @@ import logging
 import os
 from typing import Any
 
+import class_only_errors
+
 _log = logging.getLogger("palace-daemon.novelty")
 
 _DEFAULT_WINDOW = 20
@@ -288,5 +290,5 @@ async def compute_novelty_for_write(
             "enabled": True,
             "novelty_score": 1.0,
             "status": "failed",
-            "reason": f"{type(e).__name__}: {e}",
+            "reason": class_only_errors.class_name(e),
         }

@@ -137,6 +137,16 @@ def client_detail(exc: BaseException, method: str, route: str) -> str:
     return class_name(exc)
 
 
+def redacted(text: str, dsn: Callable[[], str | None]) -> str:
+    """``text`` with the DSN and each spelling of its password replaced by ``[REDACTED]``, longest first.
+
+    For a message worth keeping that does not come from the connection string (a server-side error such as
+    a Cypher syntax error): defense in depth, exact replacement only, like ``record_db_error``."""
+    for secret in sorted((s for s in dsn_secrets(dsn) if s), key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    return text
+
+
 def dsn_secrets(dsn: Callable[[], str | None]) -> list:
     """The DSN and each spelling of its password, for ``record_db_error(..., secrets=)``; [] if unreadable."""
     try:

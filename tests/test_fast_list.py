@@ -93,7 +93,8 @@ class TestListRouteFastPath(unittest.IsolatedAsyncioTestCase):
                 await main.list_drawers(wing=None, room=None, limit=5, offset=0,
                                         x_api_key=None)
         self.assertEqual(cm.exception.status_code, 503)
-        self.assertIn("pg down", cm.exception.detail)
+        self.assertNotIn("pg down", cm.exception.detail)  # the class only: a driver message can quote the DSN
+        self.assertIn("(RuntimeError)", cm.exception.detail)
         slow.assert_not_awaited()
 
     async def test_route_honors_intercept_kill_switch(self):
@@ -152,7 +153,8 @@ class TestMcpListIntercept(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertEqual(body["error"]["code"], -32004)
-        self.assertIn("pg down", body["error"]["message"])
+        self.assertNotIn("pg down", body["error"]["message"])  # the class only: a driver message can quote the DSN
+        self.assertIn("(RuntimeError)", body["error"]["message"])
         slow.assert_not_awaited()
 
 
