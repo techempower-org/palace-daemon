@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Security — *an exception that escapes a route is answered and logged by class name only*
+
+A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:
+
+- **An exception that escaped a route** (for example a driver error from `GET /window`) reached uvicorn, which logs "Exception in ASGI application" with the full traceback, message included.
+- **`/status/fast`, `/status/source` and `/search/fast`** answered their own 500 with `detail=str(e)`, so the message went into the response body.
+
+Changes:
+
+- **`class_only_errors.py`, a pure ASGI middleware**, the outermost of the app's middleware. It catches every `Exception` that the app's own handlers left and answers `500 {"detail": "Internal Server Error", "error_class": "<class>"}`. It logs one line on `palace-daemon.errors` with the method, the route template, the class names of the exception chain and where each was raised (file, line, function), and never a message, argument or traceback text. A driver error anywhere in the chain is recorded in the DB-error ring buffer with the DSN and its password replaced. The exception is not raised again, so uvicorn has nothing to log.
+  - **Why not `@app.exception_handler`:** Starlette installs a handler keyed on `Exception` in `ServerErrorMiddleware`, which raises the exception again after the handler's response, so uvicorn still logs the traceback. A handler keyed on the driver classes matches only the outermost class, so a wrapper raised `from` a driver error still printed the driver's message in the chained traceback.
+  - **The cost:** a failure that is not a DB error is logged without its message too; the frame locations say where it was raised.
+  - A class name is used only when it is a plain identifier of at most 64 characters (a class made at run time can be named anything), else `Exception`.
+  - An error after the response has started cannot change the status: it is logged the same way and the response is cut short.
+- **The three routes' own 500s** now carry the class name (`{"detail": "OperationalError"}`) and log the same line.
+- **The DB-error records on the fast paths** (`/search/fast`'s connect, the MCP fast path and the daemon-native tools) now pass the DSN's secrets, as the backfill's do.
+- **Unchanged:** `HTTPException` answers (the routes' 400s, 422s and 503s keep their messages), streaming responses, and the error counts.
+- Tests: `tests/test_class_only_errors.py` starts a real uvicorn server in a thread (lifespan off) and sends real requests. It captures every log record (root and uvicorn loggers) and looks for a per-run fake password and the fake DSN in each formatted record, traceback text included, and in each response body. It fails on the previous `main.py`: the `/window` traceback and the three bodies carry the secret.
+
 ### Fixed — *`/backfill-age/status` and `/health` no longer stall every other request*
 
 - **`GET /backfill-age/status` did its database work on the event loop**: the DSN lookup, a connect, two counts over 1.85M drawers, an anti-join over all of them (10 s cap) and a `pgrep`. While it ran, every other request waited. Measured on 2026-12-17 under backfill load, status took 0.4–3.1 s, and a `/health` sent during it waited up to 3.8 s.
