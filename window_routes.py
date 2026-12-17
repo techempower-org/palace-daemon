@@ -34,12 +34,11 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures as _futures
-import os
-import time as _time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
+import bg_cache
 import rooms as _rooms
 import window_query as wq
 from postgres import connect_postgres
@@ -85,53 +84,37 @@ def _envelope(row) -> dict:
 # no filed_at, about 8.4 s each (measured 2026-12-17). They ran on the event loop, so every request the
 # daemon had, /health included, waited the whole ~18 s. They now run on their own small pool, so a burst
 # of listings queues there rather than holding the loop or the default pool other routes share.
-_WINDOW_EXECUTOR = _futures.ThreadPoolExecutor(
-    max_workers=max(1, int(os.environ.get("PALACE_WINDOW_WORKERS", "2") or 2)),
-    thread_name_prefix="palace-window",
-)
+WINDOW_WORKERS_DEFAULT = 2
+
+
+def _make_window_executor() -> _futures.ThreadPoolExecutor:
+    # PALACE_WINDOW_WORKERS: 1..8, 2 by default; anything unreadable is the default (bg_cache.env_int).
+    workers = bg_cache.env_int("PALACE_WINDOW_WORKERS", WINDOW_WORKERS_DEFAULT, 1, 8)
+    return _futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="palace-window")
+
+
+_WINDOW_EXECUTOR = _make_window_executor()
 
 # The count of drawers with no filed_at changes only when drawers are filed without one, so it is kept
-# PALACE_WINDOW_MISSING_TTL_S (300 s) per wing. Past that it is still served, with one refresh per wing
-# behind it; only a wing's first bounded call waits. 0 means no cache. A failed count is not cached.
-_missing_cache: dict = {}  # wing or "" -> (monotonic at, count)
-_missing_refresh: dict = {}  # wing or "" -> the one refresh in flight
-
-
-def _missing_ttl() -> float:
-    try:
-        value = float(os.environ.get("PALACE_WINDOW_MISSING_TTL_S", "300") or 300)
-    except ValueError:
-        return 300.0
-    return value if value == value and value >= 0 else 300.0
+# PALACE_WINDOW_MISSING_TTL_S (300 s) per wing, at most 64 wings; freshness, single-flight and failure
+# rules are bg_cache's. Requests are authenticated, but a wing is any string, hence the bound. A
+# failure is logged by class only.
+_MISSING = bg_cache.TtlCache("window no-filed_at count refresh")
 
 
 async def _query(sql: str, params: list) -> list:
     return await asyncio.get_running_loop().run_in_executor(_WINDOW_EXECUTOR, _run, sql, params)
 
 
-async def _count_missing(wing: Optional[str]) -> int:
-    key = wing or ""
-    ttl = _missing_ttl()
-    hit = _missing_cache.get(key)
-    if hit is not None and ttl > 0 and _time.monotonic() - hit[0] < ttl:
-        return hit[1]
-    task = _missing_refresh.get(key)
-    if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+async def _count_missing(wing: Optional[str]) -> "tuple[int, float]":
+    """(count of drawers with no filed_at in ``wing``, age of that count in seconds)."""
 
-        async def refresh() -> int:
-            csql, cparams = wq.count_missing_filed_at_sql(wing=wing)
-            found = await _query(csql, cparams)
-            value = int(found[0][0]) if found else 0
-            _missing_cache[key] = (_time.monotonic(), value)
-            return value
+    async def read() -> int:
+        csql, cparams = wq.count_missing_filed_at_sql(wing=wing)
+        found = await _query(csql, cparams)
+        return int(found[0][0]) if found else 0
 
-        task = asyncio.ensure_future(refresh())
-        _missing_refresh[key] = task
-        if hit is not None and ttl > 0:
-            task.add_done_callback(lambda t: t.cancelled() or t.exception())  # retrieved, so never "never retrieved"
-    if hit is not None and ttl > 0:
-        return hit[1]
-    return await asyncio.shield(task)
+    return await _MISSING.get(wing or "", read, ttl=bg_cache.env_seconds("PALACE_WINDOW_MISSING_TTL_S", 300.0))
 
 
 def _run(sql: str, params: list) -> list:
@@ -196,9 +179,10 @@ async def window(
     if len(rows) == effective_limit and rows:
         next_cursor = wq.encode_cursor(rows[-1][5], rows[-1][0])
 
-    excluded = 0
+    excluded, excluded_age = 0, None
     if since or before:
-        excluded = await _count_missing(wing)
+        excluded, age = await _count_missing(wing)
+        excluded_age = round(age, 1)
 
     return {
         "drawers": drawers,
@@ -214,6 +198,8 @@ async def window(
         # which answer it got rather than infer it from the version.
         "ordering": wq.DEFAULT_ORDERING,
         "excluded_no_filed_at": excluded,
+        # How old that count is (it is cached); None when no bound is active and nothing was counted.
+        "excluded_no_filed_at_age_s": excluded_age,
     }
 
 

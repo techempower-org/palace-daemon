@@ -44,6 +44,8 @@ import time as _time
 import urllib.parse
 from typing import Any
 
+import bg_cache
+
 from fastapi import APIRouter, Body, Cookie, Header, HTTPException, Request
 
 from db_errors import record_db_error as _record_db_error
@@ -564,33 +566,43 @@ async def backfill_age_status(
     # Everything below blocks (a config read, a connect, two counts, an anti-join over every drawer, a
     # pgrep), so none of it runs on the event loop: it used to, and while it ran every other request
     # waited, /health and searches included (measured 2026-12-17 under backfill load: status 0.4-3.1 s,
-    # a /health sent during it waited up to 3.8 s). The counts are cached; see _status_counts.
+    # a /health sent during it waited up to 3.8 s). The counts are cached; see _STATUS_COUNTS.
     dsn = None
     try:
-        dsn = await _single_flight("dsn", _status_dsn, main._mp)
+        dsn = await _STATUS_LOOKUPS.run("dsn", _status_dsn, main._mp)
         if dsn:
-            entry = await _status_counts(dsn)
-            now = _time.monotonic()
-            checkpointed, total = entry["checkpointed"], entry["total"]
+            (checkpointed, total), counts_age = await _STATUS_COUNTS.get(
+                dsn, lambda: asyncio.to_thread(_status_read_counts, dsn),
+                ttl=bg_cache.env_seconds("PALACE_BACKFILL_STATUS_TTL_S", 30.0),
+            )
             result["checkpointed_drawers"] = checkpointed
             result["total_drawers"] = total
-            result["counts_age_s"] = round(now - entry["at"], 1)
+            result["counts_age_s"] = round(counts_age, 1)
+            if total > 0:
+                result["progress_pct"] = round(100 * checkpointed / total, 1)
             # Drawers that exist in `mempalace_drawers` but have no `drawer`
             # row in `mempalace_kg_backfill_state`. Categorized by metadata
             # `filed_at` vs the run window: drawers ingested during or after
             # the backfill cursor snapshot are the dominant cause on a healthy
             # palace; a next run picks them up. Non-zero `pre_run_unmarked`
             # means rows the run could not mark — investigate daemon logs.
-            if entry.get("breakdown") is not None:
-                unprocessed, reason_codes = entry["breakdown"]
+            # Its own cache and TTL: the anti-join reads every drawer.
+            try:
+                (unprocessed, reason_codes), breakdown_age = await _STATUS_BREAKDOWN.get(
+                    dsn, lambda: asyncio.to_thread(_status_read_breakdown, dsn),
+                    ttl=bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TTL_S", 300.0),
+                )
                 result["unprocessed_drawers"] = unprocessed
                 result["unprocessed_reason_codes"] = reason_codes
-                result["breakdown_age_s"] = round(now - entry["breakdown_at"], 1)
-            if total > 0:
-                result["progress_pct"] = round(100 * checkpointed / total, 1)
+                result["breakdown_age_s"] = round(breakdown_age, 1)
+            except Exception as exc:
+                logging.getLogger("palace-daemon").warning(
+                    "backfill-age/status breakdown failed: %s", _redact(str(exc), _dsn_secrets(dsn))
+                )
 
-            # Not cached: an external worker starting or stopping should show at the next poll.
-            workers = await _single_flight("workers", _status_workers)
+            # Not cached: an external worker starting or stopping should show at the next poll. So
+            # `workers` is sampled now while the counts above are up to `counts_age_s` old.
+            workers = await _STATUS_LOOKUPS.run("workers", _status_workers)
             if workers > 0:
                 result["in_progress"] = True
                 result["workers"] = workers
@@ -606,41 +618,20 @@ async def backfill_age_status(
 # ── /backfill-age/status: blocking work off the event loop, behind a cache ────
 #
 # The counts change slowly and the anti-join reads every drawer (1.85M rows, a 10 s cap), so a poller
-# must not pay for them on every request. Counts are kept PALACE_BACKFILL_STATUS_TTL_S (30 s), the
-# unprocessed breakdown PALACE_BACKFILL_BREAKDOWN_TTL_S (300 s). Past its TTL an entry is still served
-# at once, with its age, while ONE refresh per DSN runs in a worker thread; only the first call, with
-# nothing to serve, waits, and it waits in a thread. A TTL of 0 means no cache: every call waits for a
-# fresh read (still in a thread). A failed refresh is never cached.
-_status_cache: dict[str, dict] = {}  # dsn -> {"at", "checkpointed", "total", "breakdown", "breakdown_at"}
-_status_refresh: dict[str, "asyncio.Task"] = {}
-_status_inflight: dict[str, "asyncio.Task"] = {}  # "dsn" / "workers" -> the one lookup in flight
+# must not pay for them on every request. The counts are kept PALACE_BACKFILL_STATUS_TTL_S (30 s) and the
+# unprocessed breakdown, separately, PALACE_BACKFILL_BREAKDOWN_TTL_S (300 s); 0 turns either off. The
+# freshness, single-flight, bound and failure rules are bg_cache's. A failure's text can quote the DSN,
+# so the cache logs it through the same redaction as the handler.
 
 
-async def _single_flight(key: str, fn, *args):
-    """Run ``fn`` in a worker thread, or join the run of it already in flight.
-
-    A burst of polls therefore holds one thread per key, never one per poll. Nothing is kept once the
-    run ends: the next poll after it starts a fresh one. A caller that goes away (a dropped client)
-    leaves the run going for the others.
-    """
-    task = _status_inflight.get(key)
-    if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
-        task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
-        _status_inflight[key] = task
-    return await asyncio.shield(task)
+def _redact_for_dsn(dsn, exc: BaseException) -> str:
+    return _redact(str(exc), _dsn_secrets(dsn)) if dsn else type(exc).__name__
 
 
-def _status_ttl(name: str, default: float) -> float:
-    raw = (os.environ.get(name) or "").strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        return default
-    if value != value or value in (float("inf"), float("-inf")):
-        return default
-    return max(0.0, value)
+_STATUS_COUNTS = bg_cache.TtlCache("backfill-age/status counts refresh", _redact_for_dsn)
+_STATUS_BREAKDOWN = bg_cache.TtlCache("backfill-age/status breakdown refresh", _redact_for_dsn)
+# The DSN lookup and pgrep: single-flight, never cached. Their failures are logged by class only.
+_STATUS_LOOKUPS = bg_cache.SingleFlight("backfill-age/status lookup")
 
 
 def _status_dsn(mp) -> "str | None":
@@ -648,17 +639,27 @@ def _status_dsn(mp) -> "str | None":
     return os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(mp.MempalaceConfig(), "postgres_dsn", None)
 
 
-def _status_db_read(dsn: str, want_breakdown: bool) -> dict:
-    """The status's database work, in a worker thread. Raises on any failure."""
+def _status_connect(dsn: str):
     import psycopg2
 
     # #110: record OperationalError on connect before the caller's except swallows it for graceful
     # degradation.
     try:
-        conn = psycopg2.connect(dsn, connect_timeout=5)
+        return psycopg2.connect(dsn, connect_timeout=5)
     except psycopg2.OperationalError as e:
         _record_db_error(e)
         raise
+
+
+def _close(conn) -> None:
+    close = getattr(conn, "close", None)
+    if callable(close):
+        close()
+
+
+def _status_read_counts(dsn: str) -> "tuple[int, int]":
+    """(checkpointed, total), in a worker thread. Raises on any failure."""
+    conn = _status_connect(dsn)
     try:
         # `with conn` scopes a transaction; it does not close the connection, so that is done below.
         with conn:
@@ -674,12 +675,19 @@ def _status_db_read(dsn: str, want_breakdown: bool) -> dict:
                     "SELECT COUNT(*) FROM mempalace_drawers"
                 )
                 total = cur.fetchone()[0]
-            breakdown = _backfill_unprocessed_breakdown(conn) if want_breakdown else None
     finally:
-        close = getattr(conn, "close", None)
-        if callable(close):
-            close()
-    return {"checkpointed": checkpointed, "total": total, "breakdown": breakdown}
+        _close(conn)
+    return checkpointed, total
+
+
+def _status_read_breakdown(dsn: str) -> "tuple[int, dict[str, int]]":
+    """The unprocessed breakdown, in a worker thread. Raises on any failure."""
+    conn = _status_connect(dsn)
+    try:
+        with conn:
+            return _backfill_unprocessed_breakdown(conn)
+    finally:
+        _close(conn)
 
 
 def _status_workers() -> int:
@@ -691,55 +699,6 @@ def _status_workers() -> int:
         capture_output=True, text=True, timeout=3,
     )
     return int(proc.stdout.strip()) if proc.returncode == 0 else 0
-
-
-async def _status_refresh_once(dsn: str, want_breakdown: bool) -> dict:
-    read = await asyncio.to_thread(_status_db_read, dsn, want_breakdown)
-    now = _time.monotonic()
-    old = _status_cache.get(dsn) or {}
-    entry = {"at": now, "checkpointed": read["checkpointed"], "total": read["total"],
-             "breakdown": old.get("breakdown"), "breakdown_at": old.get("breakdown_at")}
-    if read["breakdown"] is not None:
-        entry["breakdown"], entry["breakdown_at"] = read["breakdown"], now
-    _status_cache[dsn] = entry
-    return entry
-
-
-def _log_background_refresh(task: "asyncio.Task", dsn: str) -> None:
-    """A refresh nobody awaited still has its failure logged, redacted like the handler's own."""
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logging.getLogger("palace-daemon").warning(
-            "backfill-age/status refresh failed: %s", _redact(str(exc), _dsn_secrets(dsn))
-        )
-
-
-async def _status_counts(dsn: str) -> dict:
-    """The cached counts for ``dsn``; see the block comment above for when this waits."""
-    counts_ttl = _status_ttl("PALACE_BACKFILL_STATUS_TTL_S", 30.0)
-    breakdown_ttl = _status_ttl("PALACE_BACKFILL_BREAKDOWN_TTL_S", 300.0)
-    now = _time.monotonic()
-    entry = _status_cache.get(dsn)
-    if entry is not None and counts_ttl > 0 and now - entry["at"] < counts_ttl:
-        return entry
-    task = _status_refresh.get(dsn)
-    # A task left by another event loop (a test's, now closed) can never finish here.
-    if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
-        want_breakdown = (
-            entry is None
-            or entry.get("breakdown") is None
-            or breakdown_ttl <= 0
-            or now - entry["breakdown_at"] >= breakdown_ttl
-        )
-        task = asyncio.ensure_future(_status_refresh_once(dsn, want_breakdown))
-        _status_refresh[dsn] = task
-        if entry is not None and counts_ttl > 0:
-            task.add_done_callback(lambda t: _log_background_refresh(t, dsn))
-    if entry is not None and counts_ttl > 0:
-        return entry  # stale, served at once; the refresh lands for the next poll
-    return await asyncio.shield(task)
 
 
 def _backfill_unprocessed_breakdown(conn) -> tuple[int, dict[str, int]]:

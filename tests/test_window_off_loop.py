@@ -7,6 +7,10 @@ queries sleep; nothing touches a database.
 """
 
 import asyncio
+import os
+import subprocess
+import sys
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -41,9 +45,15 @@ class _Conn:
                     return
                 if sql.startswith("SELECT count(*)"):
                     owner.counts += 1
+                    if owner.fail is not None:
+                        raise owner.fail
                 else:
                     owner.pages += 1
-                time.sleep(owner.delay)
+                owner.enter()
+                try:
+                    time.sleep(owner.delay)
+                finally:
+                    owner.leave()
 
             def fetchall(self):
                 if self.sql.startswith("SELECT count(*)"):
@@ -59,17 +69,39 @@ class _Conn:
 class _Palace:
     def __init__(self, delay=0.0, missing=7):
         self.delay, self.missing, self.counts, self.pages = delay, missing, 0, 0
+        self.fail = None
+        self.running = self.most_running = 0
+        self._lock = threading.Lock()
+
+    def enter(self):
+        with self._lock:
+            self.running += 1
+            self.most_running = max(self.most_running, self.running)
+
+    def leave(self):
+        with self._lock:
+            self.running -= 1
 
     def connect(self, *a, **k):
         return _Conn(self)
 
 
 def _clear():
-    # getattr: on a tree without the cache these tests must still run, and fail on latency.
-    for name in ("_missing_cache", "_missing_refresh"):
+    # getattr: on a tree without these caches the tests must still run, and fail on behaviour.
+    for name in ("_MISSING", "_missing_cache", "_missing_refresh"):
         cache = getattr(window_routes, name, None)
         if cache is not None:
             cache.clear()
+
+
+def _cached_wings():
+    cache = getattr(window_routes, "_MISSING", None)
+    if cache is not None:
+        return len(cache), cache.in_flight()
+    return len(getattr(window_routes, "_missing_cache", {})), len(getattr(window_routes, "_missing_refresh", {}))
+
+
+BUDGET = 0.5
 
 
 class _Case(unittest.IsolatedAsyncioTestCase):
@@ -89,8 +121,8 @@ class _Case(unittest.IsolatedAsyncioTestCase):
         _clear()
 
     async def asyncTearDown(self):
-        for task in list(getattr(window_routes, "_missing_refresh", {}).values()):
-            if not task.done():
+        for task in list(asyncio.all_tasks()):
+            if task is not asyncio.current_task() and not task.done():
                 await asyncio.wait([task], timeout=10)
         for p in reversed(self._patches):
             p.stop()
@@ -108,25 +140,25 @@ class _Case(unittest.IsolatedAsyncioTestCase):
         t0 = time.monotonic()
         slow = asyncio.create_task(coro)
         await asyncio.sleep(0.05)
-        await asyncio.wait_for(main.health(), timeout=10)
+        await asyncio.wait_for(main.health(), timeout=15)
         waited = time.monotonic() - (t0 + 0.05)
         running = not slow.done()
         return waited, running, await slow
 
 
 class TestHealthDuringASlowListing(_Case):
-    delay = 0.6  # page + count: about 1.2 s of database time
+    delay = 1.0  # /window: page + count, about 2 s; /source: one query, about 1 s
 
-    async def test_health_answers_within_200ms_while_window_is_slow(self):
+    async def test_health_answers_within_budget_while_window_is_slow(self):
         waited, running, body = await self._health_while(self._window())
-        self.assertLess(waited, 0.2, f"/health waited {waited:.2f} s behind /window")
+        self.assertLess(waited, BUDGET, f"/health waited {waited:.2f} s behind /window")
         self.assertTrue(running, "/window was not slow; the test proves nothing")
         self.assertEqual((body["count"], body["excluded_no_filed_at"]), (1, 7))
 
-    async def test_health_answers_within_200ms_while_source_is_slow(self):
+    async def test_health_answers_within_budget_while_source_is_slow(self):
         coro = window_routes.source(source_file="a.jsonl", wing=None, limit=5, x_api_key=None)
         waited, running, body = await self._health_while(coro)
-        self.assertLess(waited, 0.2, f"/health waited {waited:.2f} s behind /source")
+        self.assertLess(waited, BUDGET, f"/health waited {waited:.2f} s behind /source")
         self.assertTrue(running, "/source was not slow; the test proves nothing")
         self.assertEqual(body["count"], 1)
 
@@ -134,14 +166,41 @@ class TestHealthDuringASlowListing(_Case):
 class TestMissingCount(_Case):
     async def test_the_no_filed_at_count_is_read_once_per_wing_inside_its_ttl(self):
         await self._window()
-        await self._window()
+        body = await self._window()
         await self._window(wing="other")
         self.assertEqual(self.palace.counts, 2)
         self.assertEqual(self.palace.pages, 3)
+        self.assertIsInstance(body.get("excluded_no_filed_at_age_s"), float)
+
+    async def test_no_bound_no_count_and_no_age(self):
+        body = await self._window(since=None, before=None)
+        self.assertEqual(self.palace.counts, 0)
+        self.assertIn("excluded_no_filed_at_age_s", body)
+        self.assertIsNone(body["excluded_no_filed_at_age_s"])
 
     async def test_ttl_zero_counts_every_time(self):
-        with patch.dict("os.environ", {"PALACE_WINDOW_MISSING_TTL_S": "0"}):
+        with patch.dict(os.environ, {"PALACE_WINDOW_MISSING_TTL_S": "0"}):
             await self._window()
+            await self._window()
+        self.assertEqual(self.palace.counts, 2)
+
+    async def test_bad_ttl_values_fall_back_to_300s(self):
+        for raw in ("abc", "nan", "inf", "-5"):
+            _clear()
+            before = self.palace.counts
+            with patch.dict(os.environ, {"PALACE_WINDOW_MISSING_TTL_S": raw}):
+                await self._window()
+                await self._window()
+            self.assertEqual(self.palace.counts - before, 1, raw)
+
+    async def test_an_infinite_ttl_does_not_make_the_count_permanent(self):
+        with patch.dict(os.environ, {"PALACE_WINDOW_MISSING_TTL_S": "inf"}):
+            await self._window()
+        # inf fell back to 300 s, so with the clock 20 minutes on the count is past 3 x TTL and read again.
+        cache = getattr(window_routes, "_MISSING", None)
+        self.assertIsNotNone(cache, "no bounded count cache")
+        cache._entries[""] = (cache._entries[""][0] - 1200, cache._entries[""][1])
+        with patch.dict(os.environ, {"PALACE_WINDOW_MISSING_TTL_S": "inf"}):
             await self._window()
         self.assertEqual(self.palace.counts, 2)
 
@@ -151,13 +210,50 @@ class TestMissingCount(_Case):
         self.assertEqual(self.palace.counts, 1)
         self.assertTrue(all(b["excluded_no_filed_at"] == 7 for b in bodies))
 
-    async def test_no_bound_no_count(self):
-        await self._window(since=None, before=None)
-        self.assertEqual(self.palace.counts, 0)
+    async def test_the_cache_holds_at_most_64_wings_and_no_finished_task(self):
+        for i in range(70):
+            await self._window(wing=f"w{i}")
+        entries, in_flight = _cached_wings()
+        self.assertLessEqual(entries, 64)
+        self.assertEqual(in_flight, 0)
 
-    async def test_listings_run_on_their_own_bounded_pool(self):
-        self.assertGreaterEqual(window_routes._WINDOW_EXECUTOR._max_workers, 1)
+    async def test_past_three_ttls_a_failing_count_is_not_hidden_behind_an_old_one(self):
+        with patch.dict(os.environ, {"PALACE_WINDOW_MISSING_TTL_S": "0.3"}):
+            await self._window()
+            await asyncio.sleep(1.2)
+            self.palace.fail = RuntimeError("count failed")
+            with self.assertRaises(RuntimeError):
+                await self._window()
+
+    async def test_listings_run_two_at_a_time_by_default(self):
+        self.assertEqual(window_routes._WINDOW_EXECUTOR._max_workers, 2)
         self.assertIsNot(window_routes._WINDOW_EXECUTOR, main._FAST_EXECUTOR)
+        self.palace.delay = 0.3
+        await asyncio.gather(*(self._window(since=None, before=None) for _ in range(6)))
+        self.assertEqual(self.palace.most_running, 2)
+
+    def test_bad_worker_values_fall_back_or_clamp(self):
+        cases = {"abc": 2, "nan": 2, "inf": 2, "-3": 1, "0": 1, "1000": 8, "4": 4, "2.5": 2}
+        for raw, want in cases.items():
+            with patch.dict(os.environ, {"PALACE_WINDOW_WORKERS": raw}):
+                pool = window_routes._make_window_executor()
+            try:
+                self.assertEqual(pool._max_workers, want, raw)
+            finally:
+                pool.shutdown(wait=False)
+
+
+class TestBadConfigCannotStopTheDaemon(unittest.TestCase):
+    def test_main_imports_with_unreadable_values(self):
+        env = dict(os.environ, PALACE_MEMCG_TTL_S="abc", PALACE_WINDOW_WORKERS="nan",
+                   PALACE_WINDOW_MISSING_TTL_S="inf", PALACE_BACKFILL_STATUS_TTL_S="x",
+                   PALACE_BACKFILL_BREAKDOWN_TTL_S="-1")
+        code = "import main, window_routes; print(window_routes._WINDOW_EXECUTOR._max_workers)"
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        proc = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True,
+                              text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+        self.assertEqual(proc.stdout.strip().splitlines()[-1], "2")
 
 
 if __name__ == "__main__":

@@ -7,17 +7,22 @@
 - **`GET /backfill-age/status` did its database work on the event loop**: the DSN lookup, a connect, two counts over 1.85M drawers, an anti-join over all of them (10 s cap) and a `pgrep`. While it ran, every other request waited. Measured on 2026-12-17 under backfill load, status took 0.4–3.1 s, and a `/health` sent during it waited up to 3.8 s.
   - All of that work now runs in worker threads.
   - The counts are cached for `PALACE_BACKFILL_STATUS_TTL_S` (30 s) and the unprocessed breakdown for `PALACE_BACKFILL_BREAKDOWN_TTL_S` (300 s).
-  - A stale entry is served at once, with its age, while one refresh per DSN runs behind it. Only the first poll waits, and it waits in a thread.
+  - Past its TTL an entry is still served at once, with its age, while one refresh runs behind it. Past three TTLs a poll waits for a fresh read instead, so counts that keep failing to refresh are not served forever.
   - A failed read is not cached, and the connection is now closed.
-  - The response gains `counts_age_s` and `breakdown_age_s`. `0` turns either cache off.
+  - The response gains `counts_age_s` and `breakdown_age_s`. The two TTLs are independent, and `0` turns either cache off.
+  - `workers` is sampled on every poll, so it can be newer than the counts beside it.
 - **`/health` waited for `docker stats --no-stream` on every call.** That call takes 1–2 s on the production host, so `/health` took 1.99 s and held one of the four fast-pool workers each time.
   - The memcg reading is now refreshed at most once per `PALACE_MEMCG_TTL_S` (30 s), on its own one-thread pool, and `/health` never awaits it.
   - `postgres_memcg` carries its `probed_at`. It is omitted until the first reading lands, as it already was on a probe failure.
 - **`GET /window` and `GET /source` ran their queries on the event loop.** On the production palace a bounded `/window` is two parallel sequential scans of about 8.4 s each: the page, and the count of drawers with no `filed_at` (nothing indexes `metadata->>'filed_at'`). Measured on 2026-12-17, every bounded call took 18.4–19.3 s, and the whole daemon waited for it.
-  - Both routes now query on their own pool (`PALACE_WINDOW_WORKERS`, 2), so a burst of listings queues there.
-  - The no-`filed_at` count is cached per wing for `PALACE_WINDOW_MISSING_TTL_S` (300 s), with one refresh per wing behind a stale value. That halves a bounded `/window`.
+  - Both routes now query on their own pool (`PALACE_WINDOW_WORKERS`, 2 by default, 1–8), so a burst of listings queues there.
+  - The no-`filed_at` count is cached per wing for `PALACE_WINDOW_MISSING_TTL_S` (300 s), with the same rules as the status counts, for at most 64 wings. That halves a bounded `/window`. The response gains `excluded_no_filed_at_age_s`.
   - The page scan itself needs an index on `filed_at`, which is not part of this change.
-- Tests: `tests/test_status_off_loop.py`, `tests/test_window_off_loop.py`.
+- **Shared rules (`bg_cache.py`).**
+  - One read per key at a time, in a worker thread.
+  - A read outlives a caller that disconnects, and its failure is always logged by the daemon: redacted, at most once per key per TTL (30 s at least). Nothing is left for asyncio to print raw.
+  - Every new `PALACE_*` number that is unreadable, NaN, infinite or negative falls back to its default, so bad input can neither stop the daemon from starting nor make a cache permanent.
+- Tests: `tests/test_status_off_loop.py`, `tests/test_window_off_loop.py`, `tests/test_bg_cache.py`.
 
 ### Security — *the backfill child gets the Postgres DSN in its environment, not in argv*
 

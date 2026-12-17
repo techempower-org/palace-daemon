@@ -107,10 +107,8 @@ class _RouteCase(unittest.TestCase):
         # The no-filed_at count is cached per wing; each case brings its own fake palace.
         import window_routes
 
-        window_routes._missing_cache.clear()
-        window_routes._missing_refresh.clear()
-        self.addCleanup(window_routes._missing_cache.clear)
-        self.addCleanup(window_routes._missing_refresh.clear)
+        window_routes._MISSING.clear()
+        self.addCleanup(window_routes._MISSING.clear)
         return TestClient(main.app)
 
 

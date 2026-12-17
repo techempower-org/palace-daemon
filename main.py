@@ -2575,6 +2575,7 @@ _TRUTHY_FLAG = frozenset({"1", "true", "yes", "on"})
 from canaries import newest_mempalace_mtime as _newest_mempalace_mtime  # noqa: E402
 from canaries import log_mempalace_canary as _log_mempalace_canary  # noqa: E402
 from canaries import postgres_memcg_status as _postgres_memcg_status  # noqa: E402
+import bg_cache as _bg_cache  # noqa: E402
 from canaries import log_postgres_memcg_canary as _log_postgres_memcg_canary  # noqa: E402
 
 
@@ -3169,7 +3170,6 @@ async def api_version():
 # last reading (it carries its own `probed_at`) and, when that is older than the TTL, starts one refresh
 # without waiting for it. A failed probe is remembered as None for the TTL too, so a docker that is down
 # is not asked again on every request.
-PALACE_MEMCG_TTL_S = float(os.getenv("PALACE_MEMCG_TTL_S", "30"))
 _PROBE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="palace-probe")
 _memcg_cache: dict = {"at": None, "value": None}
 _memcg_task: "asyncio.Future | None" = None
@@ -3180,7 +3180,8 @@ def _memcg_store(fut) -> None:
         return
     exc = fut.exception()
     if exc is not None:
-        _log.warning("/health: memcg probe raised: %s", exc)
+        # The class only: the text of a subprocess failure is not ours to print.
+        _log.warning("/health: memcg probe raised %s", type(exc).__name__)
     _memcg_cache["value"] = None if exc is not None else fut.result()
     _memcg_cache["at"] = _time.monotonic()
 
@@ -3189,7 +3190,8 @@ def _memcg_snapshot() -> "dict | None":
     """The last memcg reading; starts one background refresh when it is older than the TTL."""
     global _memcg_task
     at = _memcg_cache["at"]
-    stale = at is None or PALACE_MEMCG_TTL_S <= 0 or _time.monotonic() - at >= PALACE_MEMCG_TTL_S
+    ttl = _bg_cache.env_seconds("PALACE_MEMCG_TTL_S", 30.0)  # unreadable, NaN, inf or < 0: 30 s
+    stale = at is None or ttl <= 0 or _time.monotonic() - at >= ttl
     loop = asyncio.get_running_loop()
     idle = _memcg_task is None or _memcg_task.done() or _memcg_task.get_loop() is not loop
     if stale and idle:
