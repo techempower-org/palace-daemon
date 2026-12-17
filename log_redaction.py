@@ -77,7 +77,7 @@ _cache: dict = {"entry": ((), float("-inf"), False)}
 # password must not leave any of it showing);
 # a key/value value may hold backslash escapes (a backslash and a space is one space). Over-redacting here
 # is the safe side.
-_URI_PASSWORD = re.compile(r"""(\b[a-z][a-z0-9+.-]*://[^:@/\s'"]*:)\S*@""", re.IGNORECASE)
+_URI_PASSWORD = re.compile(r"""(\b[a-z][a-z0-9+.-]*://[^:@/\s]*:)\S*@""", re.IGNORECASE)
 _KV_PASSWORD = re.compile(r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:[^\s'"\\]|\\.)+)""", re.IGNORECASE)
 _REDACTED = "[REDACTED]"
 
