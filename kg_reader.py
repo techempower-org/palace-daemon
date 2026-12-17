@@ -40,6 +40,8 @@ import logging
 import os
 import sqlite3
 
+import class_only_errors as _class_only_errors
+
 
 # ── Declared ontology (SME Category 8) ───────────────────────────────────────
 #
@@ -126,7 +128,7 @@ def read_wings_rooms_postgres() -> tuple[dict[str, int], list[dict]]:
             conn = psycopg2.connect(dsn, connect_timeout=5)
         except psycopg2.OperationalError as e:
             import db_errors
-            db_errors.record_db_error(e)
+            db_errors.record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
             raise
         with conn:
             with conn.cursor() as cur:
