@@ -72,12 +72,23 @@ def class_name(exc: BaseException) -> str:
 
 
 def _chain(exc: BaseException) -> list:
-    """The exception, then its cause or context, and so on, without cycles, at most ``_CHAIN_MAX``."""
+    """The exception, then its cause or context, and the members of an exception group, breadth first,
+    without cycles, at most ``_CHAIN_MAX``. A driver error raised inside a ``TaskGroup`` reaches the route
+    as a member of an ``ExceptionGroup``, so the group's members are part of what is described and
+    recorded."""
     out: list = []
-    cur: BaseException | None = exc
-    while cur is not None and len(out) < _CHAIN_MAX and not any(cur is seen for seen in out):
+    queue: list = [exc]
+    while queue and len(out) < _CHAIN_MAX:
+        cur = queue.pop(0)
+        if not isinstance(cur, BaseException) or any(cur is seen for seen in out):
+            continue
         out.append(cur)
-        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        nxt = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        if nxt is not None:
+            queue.append(nxt)
+        members = getattr(cur, "exceptions", None)  # ExceptionGroup and BaseExceptionGroup
+        if isinstance(members, (tuple, list)):
+            queue.extend(members)
     return out
 
 
