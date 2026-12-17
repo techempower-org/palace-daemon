@@ -316,6 +316,9 @@ class TestTheFactory(unittest.TestCase):
         self.assertEqual(plain.args, access)
         at = self._make("dsn %s", ("postgresql://palace:s3cr3t-af33@tail-af33@db.invalid:5432/palace",)).getMessage()
         self.assertEqual(at, "dsn postgresql://palace:[REDACTED]@db.invalid:5432/palace")  # a raw "@" in it
+        for pw in ("s3cr3t'af33", "s3cr3t'af33@tail-af33", 's3cr3t"af33'):  # quotes in it, with or without "@"
+            quoted = self._make("dsn %s", (f"postgresql://palace:{pw}@db.invalid:5432/palace",)).getMessage()
+            self.assertEqual(quoted, "dsn postgresql://palace:[REDACTED]@db.invalid:5432/palace", pw)
         escaped = self._make("host=db.invalid password=s3cr3t-af33\\ tail-af33 dbname=palace").getMessage()
         self.assertEqual(escaped, "host=db.invalid password=[REDACTED] dbname=palace")  # an escaped space
         self.assertIn("DSN lookup failed (RuntimeError)", warned.getvalue())

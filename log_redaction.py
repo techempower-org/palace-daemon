@@ -73,10 +73,11 @@ _now = time.monotonic  # tests patch this
 # never sees one part without the others
 _cache: dict = {"entry": ((), float("-inf"), False)}
 
-# The password runs to the LAST "@" of the token (a raw "@" in a password must not leave its tail showing);
+# The password runs to the LAST "@" of the whitespace-delimited token, quotes included (a raw "@" or "'" in a
+# password must not leave any of it showing);
 # a key/value value may hold backslash escapes (a backslash and a space is one space). Over-redacting here
 # is the safe side.
-_URI_PASSWORD = re.compile(r"""(\b[a-z][a-z0-9+.-]*://[^:@/\s'"]*:)[^\s'"]*@""", re.IGNORECASE)
+_URI_PASSWORD = re.compile(r"""(\b[a-z][a-z0-9+.-]*://[^:@/\s'"]*:)\S*@""", re.IGNORECASE)
 _KV_PASSWORD = re.compile(r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:[^\s'"\\]|\\.)+)""", re.IGNORECASE)
 _REDACTED = "[REDACTED]"
 
