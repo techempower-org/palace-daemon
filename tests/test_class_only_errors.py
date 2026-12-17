@@ -159,6 +159,20 @@ class TestADriverErrorThatEscapesARoute(_Case):
         self.assertIn("[REDACTED]", preview)
         self.assertNotIn(self.password, preview)
 
+    def test_window_through_the_real_connect_is_recorded_once_and_redacted(self):
+        """In production /window connects through postgres.connect_postgres, which records the driver
+        error itself and raises it wrapped (with the message) in _DaemonToolError."""
+        with patch("psycopg2.connect", side_effect=_driver_error(self.dsn)):
+            response = self.get(main.app, "/window")
+        self.assertEqual(response.status_code, 500)
+        self.assert_no_secret(response)
+        self.assertEqual(response.json()["error_class"], "_DaemonToolError")
+        self.assertTrue(any("chain: _DaemonToolError <- OperationalError" in t for t in self.capture.texts))
+        entries = self.new_ring_entries()
+        self.assertEqual(len(entries), 1, "one failure, one record")
+        self.assertIn("[REDACTED]", entries[0][2])
+        self.assertNotIn(self.password, entries[0][2])
+
     def test_the_middleware_is_the_outermost(self):
         self.assertIs(main.app.user_middleware[0].cls, class_only_errors.ClassOnlyErrors)
 

@@ -91,7 +91,8 @@ def _route(scope) -> str:
 def record_driver_error(exc: BaseException, dsn: Callable[[], str | None]) -> None:
     """Record the first driver error in the chain, with the DSN and its password replaced.
 
-    Nothing is recorded when the DSN cannot be read: the preview would then carry the message unredacted.
+    Not when that error was already recorded where it was caught (``db_errors.RECORDED_ATTR``): one
+    failure, one count.
     """
     drivers = _driver_classes()
     if not drivers:
@@ -101,7 +102,10 @@ def record_driver_error(exc: BaseException, dsn: Callable[[], str | None]) -> No
         return
     try:
         from backfill_routes import _dsn_secrets
-        from db_errors import record_db_error
+        from db_errors import RECORDED_ATTR, record_db_error
+
+        if getattr(driver, RECORDED_ATTR, False):
+            return  # the code that caught it first (postgres.connect_postgres, say) recorded it
 
         value = dsn()
         record_db_error(driver, secrets=_dsn_secrets(value) if value else ())
