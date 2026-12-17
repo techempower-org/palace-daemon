@@ -233,25 +233,16 @@ class TestChildOutputIsRedacted(_RouteCase):
         self._assert_secret_absent(error)
 
 
-class TestPartialAndQueryPasswords(_RouteCase):
-    """Review: a driver can quote only part of a malformed password, and the password can be a query parameter."""
+class TestPasswordSpellingsFollowLibpq(_RouteCase):
+    """Relayed output is cleaned by exact replacement only (best-effort defense in depth). The password
+    is found by libpq's own rules, and libpq itself is the oracle where it can parse the DSN."""
 
     def _assert_no_piece(self, password, text):
         pieces = {password[i : i + 4] for i in range(len(password) - 3)}
         leaked = [p for p in pieces if p in text]
         self.assertFalse(leaked, f"{len(leaked)} four-character pieces of the password are in the output")
 
-    async def test_a_child_line_quoting_part_of_the_password_is_scrubbed(self):
-        self._write_script(
-            "#!/bin/sh\n" + f"echo {shlex.quote('invalid percent-encoded token: ' + self.password[3:15])} >&2\n" + "exit 3\n"
-        )
-        await self._start()
-        await _wait_done()
-        lines = "\n".join(backfill_routes._backfill_state["output_lines"])
-        self.assertIn("invalid percent-encoded token", lines)
-        self._assert_no_piece(self.password, lines)
-
-    async def test_a_query_string_password_is_scrubbed_from_the_status_warning(self):
+    async def test_a_query_string_password_is_replaced_in_the_status_warning(self):
         password = "FAKE-" + secrets.token_hex(8) + "%zz" + secrets.token_hex(3)
         main._mp.MempalaceConfig.return_value.postgres_dsn = f"postgresql://u@h/db?password={password}&sslmode=x"
         driver = _broken_driver(f'invalid percent-encoded token: "{password}"')
@@ -268,13 +259,46 @@ class TestPartialAndQueryPasswords(_RouteCase):
         self.assertIn(f"FAKE%2D{second}", found)
         self.assertIn(f"FAKE-{second}", found)
 
-    def test_a_password_with_reserved_characters_is_taken_up_to_the_last_at(self):
-        secret = secrets.token_hex(6)
-        self.assertIn(f"FAKE/{secret}@x", backfill_routes._dsn_secrets(f"postgresql://u:FAKE/{secret}@x@h/db"))
+    def test_a_percent_encoded_query_key_is_recognised(self):
+        secret = "FAKE-" + secrets.token_hex(6)
+        self.assertIn(secret, backfill_routes._dsn_secrets(f"postgresql://u@h/db?%70assword={secret}"))
 
-    def test_pieces_of_the_dsn_outside_the_password_are_left_alone(self):
+    def test_the_userinfo_ends_at_the_first_at_and_never_crosses_a_slash(self):
+        secret = "FAKE-" + secrets.token_hex(4)
+        self.assertIn(secret, backfill_routes._dsn_secrets(f"postgresql://u:{secret}@h/db?application_name=x@y"))
+        self.assertIn(secret, backfill_routes._dsn_secrets(f"postgresql://u:{secret}@other@h/db"))
+
+    def test_a_key_value_password_with_an_escaped_space_is_found_whole(self):
+        a, b = "FAKE-" + secrets.token_hex(4), secrets.token_hex(4)
+        self.assertIn(f"{a} {b}", backfill_routes._dsn_secrets(f"host=h password={a}\\ {b} dbname=d"))
+
+    def test_libpq_agrees_wherever_it_can_parse_the_dsn(self):
+        try:
+            from psycopg.conninfo import conninfo_to_dict
+        except ImportError:
+            self.skipTest("psycopg not installed")
+        a, b = "FAKE-" + secrets.token_hex(4), secrets.token_hex(4)
+        dsns = [
+            f"postgresql://u:{a}@h/db",
+            f"postgresql://u:{a}%2F{b}@h/db",
+            f"postgresql://u:{a}@h/db?application_name=x@y",
+            f"postgresql://u:{a}@{b}@h/db",
+            f"postgresql://u@h/db?password={a}",
+            f"postgresql://u@h/db?%70assword={a}%20{b}",
+            f"host=h password={a}\\ {b}",
+            f"host=h password='{a} \\' {b}'",
+        ]
+        for dsn in dsns:
+            with self.subTest(case=dsns.index(dsn)):
+                password = conninfo_to_dict(dsn).get("password")
+                self.assertTrue(password, "the oracle found a password")
+                self.assertIn(password, backfill_routes._dsn_secrets(dsn))
+
+    def test_a_fragment_of_the_password_is_not_matched(self):
+        """Exact replacement only: no partial matching, so ordinary diagnostics survive intact."""
         text = "could not connect to postgresql server at host h"
         self.assertEqual(backfill_routes._redact(text, backfill_routes._dsn_secrets(self.dsn)), text)
+        self.assertEqual(backfill_routes._redact(self.password[2:9], [self.dsn, self.password]), self.password[2:9])
 
 
 class TestAHangingChildIsRedactedWhileItRuns(_RouteCase):
