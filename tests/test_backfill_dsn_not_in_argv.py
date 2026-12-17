@@ -2,22 +2,29 @@
 
 argv is readable by every local user through /proc/<pid>/cmdline and ps, and a DSN carries the database
 password. A real child is started through the real route handler; a stand-in executable takes the
-interpreter's place and prints its argv and a SHA-256 of the DSN it got in its environment (never the
-value). The DSN is a fake built at run time and reaches the route through the config, not the daemon's
-environment, so a child that merely inherited the daemon's environment would get none.
+interpreter's place and prints its argv, the names in its environment and a SHA-256 of the DSN it got
+(never the value). The DSN is a fake built at run time and reaches the route through the config, not the
+daemon's environment, so a child that merely inherited the daemon's environment would get none.
+
+The capability probe is tested against a real interpreter from a throwaway virtualenv whose site-packages
+holds a fake ``mempalace``, so what the probe reports and what the child runs come from a real import.
 """
 
 import asyncio
+import glob
 import hashlib
+import logging
 import os
 import pathlib
 import secrets
+import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import backfill_routes
 import main
@@ -25,19 +32,42 @@ from search_models import BackfillAgeBody
 
 STANDIN = """#!/bin/sh
 for a in "$0" "$@"; do echo "arg=$a"; done
+env | cut -d= -f1 | sed 's/^/envname=/'
 printf 'dsn_sha=%s\\n' "$(printf %s "${MEMPALACE_POSTGRES_DSN:-}" | sha256sum | cut -d' ' -f1)"
 """
 
+# A child that prints the DSN and then hangs until it is killed.
+HANGING = """#!/bin/sh
+echo "still connecting to $MEMPALACE_POSTGRES_DSN"
+exec sleep 30
+"""
 
-@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("sha256sum"), "Linux with sha256sum only")
-class TestBackfillDsnNotInArgv(unittest.IsolatedAsyncioTestCase):
+
+async def _wait_done():
+    for _ in range(200):
+        if not backfill_routes._backfill_state.get("in_progress"):
+            return
+        await asyncio.sleep(0.05)
+
+
+def _broken_driver(message):
+    driver = MagicMock(OperationalError=type("OperationalError", (Exception,), {}))
+    driver.connect.side_effect = ValueError(message)
+    return driver
+
+
+class _RouteCase(unittest.IsolatedAsyncioTestCase):
+    """The real route handler with the interpreter replaced by a stand-in script."""
+
+    SCRIPT = STANDIN
+    DSN_PASSWORD_SUFFIX = ""
+
     async def asyncSetUp(self):
-        self.password = "FAKE-" + secrets.token_hex(12)
+        self.password = "FAKE-" + secrets.token_hex(12) + self.DSN_PASSWORD_SUFFIX
         self.dsn = f"postgresql://u:{self.password}@h/db"
         self.tmp = tempfile.TemporaryDirectory()
         self.standin = os.path.join(self.tmp.name, "standin.sh")
-        pathlib.Path(self.standin).write_text(STANDIN)
-        os.chmod(self.standin, stat.S_IRWXU)
+        self._write_script(self.SCRIPT)
         mp = MagicMock()
         mp._config.backend = "postgres"
         mp.MempalaceConfig.return_value.postgres_dsn = self.dsn
@@ -46,63 +76,105 @@ class TestBackfillDsnNotInArgv(unittest.IsolatedAsyncioTestCase):
         self._patches = [
             patch.dict(os.environ, env, clear=True),
             patch.object(main, "_check_auth", return_value=None),
+            patch.object(main, "_check_viz_auth", return_value=None),
             patch.object(main, "_mp", mp),
             patch.object(backfill_routes.sys, "executable", self.standin),
-            patch.object(backfill_routes, "_backfill_takes_env_dsn", return_value=True, create=True),
+            patch.object(backfill_routes, "_backfill_takes_env_dsn", new=AsyncMock(return_value=True)),
         ]
         for p in self._patches:
             p.start()
         backfill_routes._backfill_state.clear()
         backfill_routes._backfill_state["in_progress"] = False
+        self.active = set()
+
+    def _write_script(self, text):
+        pathlib.Path(self.standin).write_text(text)
+        os.chmod(self.standin, stat.S_IRWXU)
 
     async def asyncTearDown(self):
         # A backfill a test started must end while the stand-in is still patched in: otherwise it would
         # start the real mempalace.backfill_age against the fake DSN after teardown.
-        for _ in range(200):
-            if not backfill_routes._backfill_state.get("in_progress"):
-                break
-            await asyncio.sleep(0.05)
+        for proc in list(self.active):
+            if proc.returncode is None:
+                proc.kill()
+        await _wait_done()
         for p in reversed(self._patches):
             p.stop()
         backfill_routes._backfill_state.clear()
         backfill_routes._backfill_state["in_progress"] = False
         self.tmp.cleanup()
 
-    async def _run(self, wing=None):
+    async def _start(self, wing=None):
         request = MagicMock()
-        request.app.state.active_mines = set()
+        request.app.state.active_mines = self.active
         out = await backfill_routes.backfill_age(request, BackfillAgeBody(wing=wing) if wing else BackfillAgeBody(), None)
         self.assertEqual(out["status"], "started")
-        self.assertNotIn(self.password, repr(out))
-        for _ in range(200):
-            if not backfill_routes._backfill_state.get("in_progress"):
-                break
-            await asyncio.sleep(0.05)
+        self._assert_secret_absent(repr(out))
+        return out
+
+    def _assert_secret_absent(self, text):
+        self.assertNotIn(self.password, text)
+        self.assertNotIn(self.dsn, text)
+
+
+class TestBackfillDsnNotInArgv(_RouteCase):
+    async def _run(self):
+        await self._start()
+        await _wait_done()
         state = backfill_routes._backfill_state
         self.assertEqual(state.get("returncode"), 0, "stand-in child failed")
         lines = state.get("output_lines", [])
-        return [line[4:] for line in lines if line.startswith("arg=")], next(
-            line[8:] for line in lines if line.startswith("dsn_sha=")
-        )
+        argv = [line[4:] for line in lines if line.startswith("arg=")]
+        names = {line[8:] for line in lines if line.startswith("envname=")}
+        sha = next(line[8:] for line in lines if line.startswith("dsn_sha="))
+        return argv, names, sha
 
     async def test_no_argv_element_holds_the_dsn_or_its_password(self):
-        argv, _sha = await self._run()
+        argv, _names, _sha = await self._run()
         self.assertTrue(argv, "the stand-in printed no argv")
         for a in argv:
-            self.assertNotIn(self.password, a)
-            self.assertNotIn(self.dsn, a)
+            self._assert_secret_absent(a)
         self.assertNotIn("--dsn", argv)
 
+    async def test_the_child_runs_in_isolated_mode(self):
+        argv, _names, _sha = await self._run()
+        self.assertEqual(argv[1:4], ["-I", "-m", "mempalace.backfill_age"])
+
     async def test_the_child_gets_the_dsn_in_its_environment(self):
-        _argv, sha = await self._run()
+        _argv, _names, sha = await self._run()
         self.assertEqual(sha, hashlib.sha256(self.dsn.encode()).hexdigest())
+
+    async def test_an_unrelated_secret_and_import_controls_do_not_reach_the_child(self):
+        os.environ["FAKE_SERVICE_TOKEN"] = "FAKE-" + secrets.token_hex(8)
+        os.environ["PYTHONPATH"] = self.tmp.name
+        os.environ["PYTHONSTARTUP"] = os.path.join(self.tmp.name, "x.py")
+        before = dict(os.environ)
+
+        _argv, names, _sha = await self._run()
+
+        self.assertIn("MEMPALACE_POSTGRES_DSN", names)
+        self.assertIn("PATH", names, "the allowlist still passes what a child needs")
+        for name in ("FAKE_SERVICE_TOKEN", "PYTHONPATH", "PYTHONSTARTUP"):
+            self.assertNotIn(name, names)
+        self.assertEqual(dict(os.environ), before, "the daemon's own environment is unchanged")
+        self.assertNotIn("MEMPALACE_POSTGRES_DSN", os.environ)
+
+    async def test_the_probe_gets_the_childs_environment_without_the_dsn(self):
+        os.environ["MEMPALACE_POSTGRES_DSN"] = self.dsn  # the daemon's own copy must not reach the probe either
+        probe = AsyncMock(return_value=True)
+        with patch.object(backfill_routes, "_backfill_takes_env_dsn", new=probe):
+            await self._run()
+        (env,), _kw = probe.call_args
+        self.assertNotIn("MEMPALACE_POSTGRES_DSN", env)
+        self.assertNotIn(self.dsn, "".join(env.values()))
+        self.assertIn("PATH", env)
 
     async def test_an_old_mempalace_gets_a_refusal_not_the_argv_form(self):
         request = MagicMock()
         request.app.state.active_mines = set()
         raised = None
         with (
-            patch.object(backfill_routes, "_backfill_takes_env_dsn", return_value=False, create=True),
+            patch.object(backfill_routes, "_backfill_takes_env_dsn", new=AsyncMock(return_value=False)),
             patch("asyncio.create_subprocess_exec", side_effect=RuntimeError("must not spawn")) as spawn,
         ):
             try:
@@ -113,17 +185,222 @@ class TestBackfillDsnNotInArgv(unittest.IsolatedAsyncioTestCase):
         spawn.assert_not_called()
         self.assertIsNotNone(raised, "the route started a backfill instead of refusing")
         self.assertEqual(raised.status_code, 503)
-        self.assertNotIn(self.password, str(raised.detail))
+        self._assert_secret_absent(str(raised.detail))
 
 
-class TestTakesEnvDsnProbe(unittest.TestCase):
-    def test_it_reads_the_installed_backfill_age(self):
-        fake = MagicMock(DSN_ENV="MEMPALACE_POSTGRES_DSN")
-        with patch.dict(sys.modules, {"mempalace.backfill_age": fake}), patch("mempalace.backfill_age", fake, create=True):
-            self.assertTrue(backfill_routes._backfill_takes_env_dsn())
-        old = MagicMock(spec=[])  # no DSN_ENV: a mempalace from before the env fallback
-        with patch.dict(sys.modules, {"mempalace.backfill_age": old}), patch("mempalace.backfill_age", old, create=True):
-            self.assertFalse(backfill_routes._backfill_takes_env_dsn())
+class TestChildOutputIsRedacted(_RouteCase):
+    """The child's output reaches /backfill-age/status. A driver error in it can quote the DSN."""
+
+    DSN_PASSWORD_SUFFIX = "%41z"  # percent-decodes to "Az"
+
+    async def test_stdout_stderr_and_a_failed_exit_are_redacted_in_state_status_and_logs(self):
+        decoded = self.password.replace("%41", "A")
+        self._write_script(
+            "#!/bin/sh\n"
+            'echo "connecting to $MEMPALACE_POSTGRES_DSN"\n'
+            f"echo {shlex.quote('invalid connection string near ' + self.password)} >&2\n"
+            f"echo {shlex.quote('auth failed for ' + decoded)} >&2\n"
+            "exit 3\n"
+        )
+        await self._start()
+        await _wait_done()
+
+        state = backfill_routes._backfill_state
+        self.assertEqual(state["returncode"], 3)
+        lines = "\n".join(state["output_lines"])
+        self.assertIn("connecting to [REDACTED]", lines)
+        self.assertIn("near [REDACTED]", lines)
+        self.assertIn("auth failed for [REDACTED]", lines)
+        self._assert_secret_absent(lines)
+        self.assertNotIn(decoded, lines)
+
+        driver = _broken_driver(f"invalid connection string near {self.password}")
+        with self.assertLogs("palace-daemon", level="WARNING") as logs, patch.dict(sys.modules, {"psycopg2": driver}):
+            status = await backfill_routes.backfill_age_status(None, None)
+        self.assertEqual(status["returncode"], 3)
+        self._assert_secret_absent(repr(status))
+        self.assertIn("[REDACTED]", "\n".join(status["recent_output"]))
+        self._assert_secret_absent("\n".join(logs.output))
+        self.assertIn("[REDACTED]", "\n".join(logs.output))
+
+    async def test_a_spawn_failure_that_quotes_the_dsn_is_redacted(self):
+        with patch("asyncio.create_subprocess_exec", side_effect=OSError(f"exec failed with {self.dsn}")):
+            await self._start()
+            await _wait_done()
+        error = backfill_routes._backfill_state["error"]
+        self.assertIn("OSError", error)
+        self.assertIn("[REDACTED]", error)
+        self._assert_secret_absent(error)
+
+
+class TestAHangingChildIsRedactedWhileItRuns(_RouteCase):
+    SCRIPT = HANGING
+
+    async def test_status_while_running_and_after_the_kill(self):
+        driver = _broken_driver("no database here")
+        with patch.dict(sys.modules, {"psycopg2": driver}), self.assertLogs("palace-daemon", level="WARNING"):
+            await self._start()
+            for _ in range(100):
+                if backfill_routes._backfill_state.get("output_lines"):
+                    break
+                await asyncio.sleep(0.05)
+            status = await backfill_routes.backfill_age_status(None, None)
+            self.assertTrue(status["in_progress"])
+            self.assertIn("still connecting to [REDACTED]", status["recent_output"])
+            self._assert_secret_absent(repr(status))
+
+            for proc in list(self.active):
+                proc.kill()  # what the daemon's shutdown does to a running backfill
+            await _wait_done()
+            status = await backfill_routes.backfill_age_status(None, None)
+        self.assertFalse(status["in_progress"])
+        self.assertNotEqual(status["returncode"], 0)
+        self._assert_secret_absent(repr(status))
+
+
+# ---------------------------------------------------------------------------
+# The capability probe, against a real interpreter and a real import
+# ---------------------------------------------------------------------------
+
+
+def _make_venv(root: str) -> tuple[str, str]:
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", root], check=True)
+    python = os.path.join(root, "bin", "python")
+    (site,) = glob.glob(os.path.join(root, "lib", "python*", "site-packages"))
+    return python, site
+
+
+def _write_package(base: str, backfill_age_source: str) -> None:
+    pkg = pathlib.Path(base, "mempalace")
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("")
+    (pkg / "backfill_age.py").write_text(backfill_age_source)
+    shutil.rmtree(pkg / "__pycache__", ignore_errors=True)
+
+
+GOOD = 'DSN_ENV = "MEMPALACE_POSTGRES_DSN"\nif __name__ == "__main__":\n    print("ran=installed")\n'
+SHADOW = 'DSN_ENV = "NOT_THE_INSTALLED_ONE"\nif __name__ == "__main__":\n    print("ran=shadow")\n'
+
+
+class _VenvCase(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.python, cls.site = _make_venv(os.path.join(cls.tmp.name, "venv"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
+class TestTheProbeAsksTheInterpreterTheChildRuns(_VenvCase):
+    def setUp(self):
+        self.password = "FAKE-" + secrets.token_hex(12)
+        self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        patcher = patch.object(backfill_routes.sys, "executable", self.python)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def _probe(self, source):
+        _write_package(self.site, source)
+        return await backfill_routes._backfill_takes_env_dsn(self.env)
+
+    async def test_the_marker_present_is_a_yes(self):
+        self.assertTrue(await self._probe(GOOD))
+
+    async def test_the_marker_missing_is_a_no(self):
+        self.assertFalse(await self._probe("X = 1\n"))
+
+    async def test_a_different_marker_is_a_no(self):
+        self.assertFalse(await self._probe('DSN_ENV = "SOME_OTHER_NAME"\n'))
+
+    async def test_a_marker_lookup_that_raises_is_a_no(self):
+        self.assertFalse(await self._probe("def __getattr__(name):\n    raise RuntimeError('lookup broke')\n"))
+
+    async def test_an_import_error_quoting_a_secret_is_a_no_and_logs_no_secret(self):
+        with self.assertLogs("palace-daemon", level="WARNING") as logs:
+            self.assertFalse(await self._probe(f"raise ImportError('cannot load with password {self.password}')\n"))
+        self.assertNotIn(self.password, "\n".join(logs.output))
+
+    async def test_output_that_is_not_the_expected_json_is_a_no(self):
+        source = GOOD + "import atexit\natexit.register(print, 'not json')\n"
+        self.assertFalse(await self._probe(source))
+
+    async def test_a_package_in_the_working_directory_shadows_neither_probe_nor_child(self):
+        """The daemon runs from its checkout; ``python -m`` without -I puts that directory first."""
+        _write_package(self.site, GOOD)
+        shadow_dir = os.path.join(self.tmp.name, "cwd")
+        _write_package(shadow_dir, SHADOW)
+        old_cwd = os.getcwd()
+        os.chdir(shadow_dir)
+        try:
+            self.assertTrue(await backfill_routes._backfill_takes_env_dsn(self.env), "the probe read the shadow package")
+            ran = await asyncio.to_thread(
+                subprocess.run,
+                [self.python, *backfill_routes._CHILD_PY_FLAGS, "-m", "mempalace.backfill_age"],
+                capture_output=True,
+                text=True,
+                env=self.env,
+                check=True,
+            )
+            ran = ran.stdout
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(ran.strip(), "ran=installed", "the child ran the shadow package")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
+class TestTheRouteRefusesWithoutSpawningWhenTheProbeFails(_VenvCase):
+    """End to end: a failing probe gives 503, starts no backfill and shows no secret."""
+
+    async def test_each_failing_marker_is_a_503_with_no_spawn(self):
+        password = "FAKE-" + secrets.token_hex(12)
+        dsn = f"postgresql://u:{password}@h/db"
+        mp = MagicMock()
+        mp._config.backend = "postgres"
+        mp.MempalaceConfig.return_value.postgres_dsn = dsn
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
+        sources = {
+            "missing": "X = 1\n",
+            "mismatched": 'DSN_ENV = "OTHER"\n',
+            "raising": "def __getattr__(name):\n    raise RuntimeError('x')\n",
+            "import-error": f"raise ImportError('password {password}')\n",
+        }
+        real_spawn = asyncio.create_subprocess_exec
+        spawned = []
+
+        async def spawn(*args, **kw):
+            if "-c" not in args:  # the probe may run; the backfill must not
+                spawned.append(args)
+                raise RuntimeError("must not spawn the backfill")
+            return await real_spawn(*args, **kw)
+
+        for name, source in sources.items():
+            with (
+                self.subTest(name),
+                patch.dict(os.environ, env, clear=True),
+                patch.object(main, "_check_auth", return_value=None),
+                patch.object(main, "_mp", mp),
+                patch.object(backfill_routes.sys, "executable", self.python),
+                patch("asyncio.create_subprocess_exec", side_effect=spawn),
+            ):
+                _write_package(self.site, source)
+                backfill_routes._backfill_state.clear()
+                backfill_routes._backfill_state["in_progress"] = False
+                request = MagicMock()
+                request.app.state.active_mines = set()
+                with self.assertLogs("palace-daemon", level="WARNING") as logs:
+                    logging.getLogger("palace-daemon").warning("probe case %s", name)
+                    with self.assertRaises(backfill_routes.HTTPException) as raised:
+                        await backfill_routes.backfill_age(request, BackfillAgeBody(), None)
+                await asyncio.sleep(0.1)
+                self.assertEqual(raised.exception.status_code, 503)
+                self.assertEqual(spawned, [])
+                self.assertFalse(backfill_routes._backfill_state["in_progress"])
+                for text in (str(raised.exception.detail), "\n".join(logs.output)):
+                    self.assertNotIn(password, text)
+                    self.assertNotIn(dsn, text)
 
 
 if __name__ == "__main__":

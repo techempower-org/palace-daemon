@@ -34,10 +34,13 @@ non-circular (search_routes.py imports search_models the same way).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import sys
 import time as _time
+import urllib.parse
 from typing import Any
 
 from fastapi import APIRouter, Body, Cookie, Header, HTTPException, Request
@@ -50,17 +53,82 @@ router = APIRouter()
 # The environment name mempalace.backfill_age reads the DSN from when --dsn is absent.
 _BACKFILL_DSN_ENV = "MEMPALACE_POSTGRES_DSN"
 
+# Isolated mode for the backfill child and its probe: no current directory or script directory on sys.path,
+# no PYTHON* variables, no user site-packages. The daemon runs from its own checkout, where a plain
+# ``python -m`` would put that directory first and a ``mempalace`` package there would shadow the installed
+# one. The probe and the child use the same interpreter, flags and environment, so they import the same module.
+_CHILD_PY_FLAGS = ("-I",)
+_PROBE_TIMEOUT_S = 60.0
+_PROBE_CODE = (
+    "import json, mempalace.backfill_age as m; "
+    "print(json.dumps({'dsn_env': getattr(m, 'DSN_ENV', None)}))"
+)
 
-def _backfill_takes_env_dsn() -> bool:
-    """Whether the installed mempalace.backfill_age reads the DSN from its environment (it names
-    ``DSN_ENV`` from that version on). Python caches the module after the first import, so after a mempalace
-    upgrade the daemon needs its usual restart before this sees the new version; until then the route refuses."""
+
+def _log() -> logging.Logger:
+    return logging.getLogger("palace-daemon")
+
+
+async def _backfill_takes_env_dsn(env: dict) -> bool:
+    """Whether the mempalace.backfill_age the child will run reads the DSN from its environment.
+
+    Asked of a child started exactly as the backfill is (same interpreter, ``_CHILD_PY_FLAGS`` and
+    environment, without the DSN), not of this process's cached import, so it reflects the installed
+    version without a daemon restart. Every failure is a "no": a crash, a non-zero exit, a timeout, output
+    that is not the expected JSON, a missing or different marker. The probe's stderr is discarded and only
+    the failure's kind is logged, so an import error that quotes a secret goes nowhere.
+    """
     try:
-        from mempalace import backfill_age
-    except Exception as e:  # noqa: BLE001 -- the route reports it as a refusal
-        logging.getLogger("palace-daemon").warning("backfill-age: mempalace.backfill_age failed to import: %s", type(e).__name__)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            *_CHILD_PY_FLAGS,
+            "-c",
+            _PROBE_CODE,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), _PROBE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            _log().warning("backfill-age: the mempalace capability probe timed out")
+            return False
+        if proc.returncode != 0:
+            _log().warning("backfill-age: the mempalace capability probe exited %s", proc.returncode)
+            return False
+        lines = out.decode("utf-8", "replace").strip().splitlines()
+        return bool(lines) and json.loads(lines[-1]).get("dsn_env") == _BACKFILL_DSN_ENV
+    except Exception as e:  # noqa: BLE001 -- the route reports any failure as a refusal
+        _log().warning("backfill-age: the mempalace capability probe failed: %s", type(e).__name__)
         return False
-    return getattr(backfill_age, "DSN_ENV", None) == _BACKFILL_DSN_ENV
+
+
+_REDACTED = "[REDACTED]"
+
+
+def _dsn_secrets(dsn: str) -> list[str]:
+    """The strings to scrub from what the route stores, returns or logs: the DSN, and its password raw and
+    percent-decoded. Parsed by hand, since the DSN that most needs it is one the driver cannot parse (a
+    malformed percent-escape makes the driver quote the password). Longest first."""
+    found = {dsn}
+    for pattern in (
+        r"^[a-z][a-z0-9+.-]*://[^:/?#@]*:([^@/?#]*)@",
+        r"(?:^|\s)password\s*=\s*('(?:[^'\\]|\\.)*'|\S+)",
+    ):
+        m = re.search(pattern, dsn, re.IGNORECASE)
+        if m and m.group(1):
+            raw = m.group(1).strip("'")
+            found.update({raw, urllib.parse.unquote(raw)})
+    return sorted((x for x in found if x), key=len, reverse=True)
+
+
+def _redact(text: str, secrets: list[str]) -> str:
+    for secret in secrets:
+        text = text.replace(secret, _REDACTED)
+    return text
 
 
 # Shared run-state for the at-most-one-at-a-time backfill subprocess.
@@ -114,13 +182,18 @@ async def backfill_age(
         # The DSN holds the database password, so it goes to the child in its
         # environment, never in argv: argv is readable by every local user
         # through /proc/<pid>/cmdline and ps. A mempalace too old to read it
-        # from the environment gets a refusal, never the old --dsn form.
-        if not _backfill_takes_env_dsn():
+        # from the environment gets a refusal, never the old --dsn form. The
+        # child's environment is the mine children's allowlist plus the DSN, so
+        # no other credential in the daemon's environment reaches it.
+        child_env = main._mine_child_env({_BACKFILL_DSN_ENV: dsn})
+        probe_env = {k: v for k, v in child_env.items() if k != _BACKFILL_DSN_ENV}
+        if not await _backfill_takes_env_dsn(probe_env):
             raise HTTPException(
                 status_code=503,
                 detail="the installed mempalace cannot take the DSN from its environment; upgrade mempalace",
             )
-        cmd = [sys.executable, "-m", "mempalace.backfill_age"]
+        secrets = _dsn_secrets(dsn)
+        cmd = [sys.executable, *_CHILD_PY_FLAGS, "-m", "mempalace.backfill_age"]
         if body.wing:
             cmd += ["--wing", body.wing]
         if body.skip_palace:
@@ -142,21 +215,22 @@ async def backfill_age(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env={**os.environ, _BACKFILL_DSN_ENV: dsn},
+                env=child_env,
             )
             # Track for lifespan shutdown cleanup (#136 problem B). Same set
             # the auto-mine + /mine paths use.
             if active_mines is not None:
                 active_mines.add(proc)
             async for line in proc.stdout:
-                decoded = line.decode().rstrip()
+                # The child's output reaches /backfill-age/status; a driver error in it can quote the DSN.
+                decoded = _redact(line.decode("utf-8", "replace").rstrip(), secrets)
                 _backfill_state.setdefault("output_lines", []).append(decoded)
                 if len(_backfill_state["output_lines"]) > 200:
                     _backfill_state["output_lines"] = _backfill_state["output_lines"][-100:]
             await proc.wait()
             _backfill_state["returncode"] = proc.returncode
         except Exception as e:
-            _backfill_state["error"] = str(e)
+            _backfill_state["error"] = _redact(f"{type(e).__name__}: {e}", secrets)
         finally:
             if proc is not None and active_mines is not None:
                 active_mines.discard(proc)
@@ -336,6 +410,7 @@ async def backfill_age_status(
     if _backfill_state.get("error"):
         result["error"] = _backfill_state["error"]
 
+    dsn = None
     try:
         import psycopg2, subprocess as _sp
         dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(main._mp.MempalaceConfig(), "postgres_dsn", None)
@@ -383,7 +458,8 @@ async def backfill_age_status(
                 result["in_progress"] = True
                 result["workers"] = workers
     except Exception as exc:
-        logging.getLogger("palace-daemon").warning("backfill-age/status enrichment failed: %s", exc)
+        message = _redact(str(exc), _dsn_secrets(dsn)) if dsn else str(exc)
+        logging.getLogger("palace-daemon").warning("backfill-age/status enrichment failed: %s", message)
 
     return result
 
