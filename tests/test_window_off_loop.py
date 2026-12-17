@@ -245,15 +245,22 @@ class TestMissingCount(_Case):
 
 class TestBadConfigCannotStopTheDaemon(unittest.TestCase):
     def test_main_imports_with_unreadable_values(self):
+        import tempfile
+
         env = dict(os.environ, PALACE_MEMCG_TTL_S="abc", PALACE_WINDOW_WORKERS="nan",
                    PALACE_WINDOW_MISSING_TTL_S="inf", PALACE_BACKFILL_STATUS_TTL_S="x",
                    PALACE_BACKFILL_BREAKDOWN_TTL_S="-1")
-        code = "import main, window_routes; print(window_routes._WINDOW_EXECUTOR._max_workers)"
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        proc = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True,
-                              text=True, timeout=120)
-        self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
-        self.assertEqual(proc.stdout.strip().splitlines()[-1], "2")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "workers")
+            # The answer goes to a file: importing main takes over stdout.
+            code = ("import sys, main, window_routes; "
+                    "open(sys.argv[1], 'w').write(str(window_routes._WINDOW_EXECUTOR._max_workers))")
+            proc = subprocess.run([sys.executable, "-c", code, out], cwd=root, env=env, capture_output=True,
+                                  text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+            with open(out) as f:
+                self.assertEqual(f.read(), "2")
 
 
 if __name__ == "__main__":

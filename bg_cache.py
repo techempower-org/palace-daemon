@@ -119,6 +119,9 @@ class _FailureLog:
             text = type(exc).__name__
         _log.warning("%s failed: %s", self.what, text)
 
+    def clear(self) -> None:
+        self._last.clear()
+
 
 class SingleFlight:
     """``fn(*args)`` in a worker thread, at most one run per key; callers join the run in flight."""
@@ -155,6 +158,7 @@ class SingleFlight:
 
     def clear(self) -> None:
         self._tasks.clear()
+        self._fail.clear()
 
 
 class TtlCache:
