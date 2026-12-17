@@ -319,6 +319,16 @@ class TestTheFactory(unittest.TestCase):
         for pw in ("s3cr3t'af33", "s3cr3t'af33@tail-af33", 's3cr3t"af33'):  # quotes in it, with or without "@"
             quoted = self._make("dsn %s", (f"postgresql://palace:{pw}@db.invalid:5432/palace",)).getMessage()
             self.assertEqual(quoted, "dsn postgresql://palace:[REDACTED]@db.invalid:5432/palace", pw)
+        for user in ("pal'ace", 'pal"ace'):  # quotes in the username
+            quoted = self._make("dsn %s", (f"postgresql://{user}:s3cr3t-af33@db.invalid:5432/palace",)).getMessage()
+            self.assertEqual(quoted, f"dsn postgresql://{user}:[REDACTED]@db.invalid:5432/palace", user)
+        base = "postgresql://palace:s3cr3t-af33@db.invalid:5432/palace"
+        query = self._make("dsn %s", (base + "?sslmode=require",)).getMessage()
+        self.assertEqual(query, "dsn postgresql://palace:[REDACTED]@db.invalid:5432/palace?sslmode=require")
+        # A query with its own "@": the match runs to that last "@", so the host and path are redacted too.
+        # Accepted over-redaction for a fallback; the password never shows.
+        query_at = self._make("dsn %s", (base + "?application_name=a@b",)).getMessage()
+        self.assertEqual(query_at, "dsn postgresql://palace:[REDACTED]@b")
         escaped = self._make("host=db.invalid password=s3cr3t-af33\\ tail-af33 dbname=palace").getMessage()
         self.assertEqual(escaped, "host=db.invalid password=[REDACTED] dbname=palace")  # an escaped space
         self.assertIn("DSN lookup failed (RuntimeError)", warned.getvalue())
