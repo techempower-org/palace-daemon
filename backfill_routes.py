@@ -647,7 +647,8 @@ def _status_connect(dsn: str):
     try:
         return psycopg2.connect(dsn, connect_timeout=5)
     except psycopg2.OperationalError as e:
-        _record_db_error(e)
+        # The preview kept for /health quotes the error, which can quote the DSN: replace it there too.
+        _record_db_error(e, secrets=_dsn_secrets(dsn))
         raise
 
 

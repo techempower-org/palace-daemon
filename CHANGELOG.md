@@ -24,6 +24,28 @@
   - Every new `PALACE_*` number that is unreadable, NaN, infinite or negative falls back to its default, so bad input can neither stop the daemon from starting nor make a cache permanent.
 - Tests: `tests/test_status_off_loop.py`, `tests/test_window_off_loop.py`, `tests/test_bg_cache.py`.
 
+### Fixed — *backfill hardening after the DSN change: the DSN replaced in the DB-error preview, a bounded and cancellation-safe probe*
+
+- **DB-error preview:** `record_db_error` takes the secrets to replace, and `/backfill-age`'s two `psycopg2.connect` failure paths pass the DSN and its password spellings. They are replaced before the 200-character cut, so a cut cannot leave a piece of one. This is exact replacement of the strings supplied: a spelling the driver re-encodes, escapes or only partly quotes is not covered. The preview is kept in memory only; nothing returns it today.
+- **Probe output is capped:** the capability probe's stdout is read in chunks and refused past 64 KiB ("printed too much"), so a misbehaving module cannot make the daemon buffer output until the timeout.
+- **Probe reaping is drained, bounded and survives a second cancel:** the killed probe's leftover stdout is read and discarded while its exit is awaited, since asyncio's `wait()` also waits for the pipe, and a pipe paused with a full buffer (the reader stopped at the cap, or was cancelled) never reaches EOF. The reap is bounded at 10 s; past that the probe's pipes are closed and the kind is logged. It runs behind `asyncio.shield`, so a second cancel during the reap does not abandon it; the cancel is re-raised afterwards.
+- Tests (`tests/test_backfill_dsn_not_in_argv.py`):
+  - **Side files:** the stand-in child writes its argv and environment to files instead of relaying them, so the route's 200/100-line output trim cannot hide them. A test with 400 extra variables covers it.
+  - **`sitecustomize`:** a `sitecustomize` on `PYTHONPATH` never runs in the probe or the child. It replaces the `PYTHONSTARTUP` check, which proved nothing under `-m`.
+  - **Probe cap:** output over the cap is refused at the cap, not the timeout; output just under it is read whole. A probe whose stdout is paused with a full buffer when the reader gives up is still reaped within the bound; one whose grandchild holds stdout open is cut off at the reap bound, with its pipes closed.
+  - **Cancellation:**
+    - a second cancel during the reap still awaits the probe;
+    - a smoke test (Linux, /proc) cancels a real probe across its launch (0 to 40 event-loop turns and 5 to 200 ms), and no child is left behind, running or zombie.
+  - **DB-error preview:** a secret straddling the cut is fully replaced, and the status handler records a connect error quoting the DSN without it.
+  - **The failing-marker end-to-end test** kills and awaits any child a route started while its patches are still on, in a `finally`, so a failed assertion cannot skip it.
+
+### Fixed — *the secret-drawers check names multi-word redaction kinds*
+
+`scripts/checks/secret_drawers.py` matched placeholders with a one-word kind (`[a-z]+`), so every
+`[redacted vault listed]` was reported as kind "unknown". `PLACEHOLDER` and the SQL pattern
+`HASHED_SQL` now take kinds of one or more lowercase words (`[a-z]+(?: [a-z]+)*`). The ignore list
+(`kind:sha8` items, space-separated) writes a multi-word kind with underscores: `vault_listed:<sha8>`.
+
 ### Security — *the backfill child gets the Postgres DSN in its environment, not in argv*
 
 - **`POST /backfill-age` no longer passes `--dsn <DSN>` to `mempalace.backfill_age`.** argv is readable by every local user through `/proc/<pid>/cmdline` and `ps`, and the DSN carries the database password. The child now gets it as `MEMPALACE_POSTGRES_DSN` in its environment.
@@ -85,7 +107,7 @@
   - Skipped: `~/.cache` probe launches, subagent transcripts, symlinks, Syncthing conflict copies, and files changed in the last hour.
   - A file mined with rc 0 is recorded by size and mtime (state 0600 in the unit's `StateDirectory`) and not posted again until it changes.
 - **Conflict copies are not sessions.** Measured 2026-12-10: the 5 files that looked share-only were `<id>.sync-conflict-*.jsonl` copies of one session already mined. 32 of their 45,754 records were missing from its main transcript; mining them would have re-filed the whole session five times. With them skipped, the share held no transcript the palace host lacks. The timer is the guard for the day a host's sync stops covering `~/.claude`.
-- Install on the production host: `install -m 0644 scripts/systemd/palace-share-mine.{service,timer} ~/.config/systemd/user/`, then `systemctl --user daemon-reload && systemctl --user enable --now palace-share-mine.timer`.
+- Install on the palace host: `install -m 0644 scripts/systemd/palace-share-mine.{service,timer} ~/.config/systemd/user/`, then `systemctl --user daemon-reload && systemctl --user enable --now palace-share-mine.timer`.
 
 ### Changed — *CHECK palace-nvme-endurance follows the replaced drive*
 
@@ -533,7 +555,7 @@ have silently deleted the typo protection instead of failing loudly.
 
 Every projects-mode mine recomputes the wing's derived graph after the drawers
 land — topic tunnels, hallways, entity tunnels — however few files changed.
-Measured on the production host: a 31-file (148 KB) memory sweep spent **29+ min of
+Measured on the palace host: a 31-file (148 KB) memory sweep spent **29+ min of
 CPU and 1.6–4.1 GB RSS** in that block, wrote zero drawers in that window, and
 held the exclusive mine lock throughout, with twelve more sweeps queued behind
 it. The cost scales with the wing (37K drawers), not with the change.
