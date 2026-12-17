@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Security — *log lines and DB-error records no longer carry the DSN or its password*
+
+A driver error's message can quote the DSN, password included. About 40 places log such an error with its message or traceback (`_log.warning("...: %s", e)`, `_log.exception(...)`), and five `record_db_error` calls kept its text in the DB-error ring buffer unredacted.
+
+- **`log_redaction.py`, a log record factory** (`logging.setLogRecordFactory`), installed once at import of `main`. Every record that is going to be emitted has the DSN and each spelling of its password replaced with `[REDACTED]`, in the message, the traceback (`exc_text`) and `stack_info`, before any filter or handler sees it.
+  - **It covers every path:** the daemon's loggers, whose WARNING and above reach `logging.lastResort` (stderr) because they have no handler; uvicorn's handlers; and any logger or handler added later.
+  - **Why not a filter:** a logger's filter does not see records propagated from a child, and `lastResort` is not on the root's handler list.
+  - **Nothing else changes:** no handler is added and no level is changed, so an INFO line that is dropped today is still dropped. A record with no secret in it is returned untouched (uvicorn's access formatter unpacks `record.args`). A record whose message cannot be formatted is left as it was, for logging's own error report. A record made while the factory runs (the DSN lookup can log) passes through, so it cannot recurse.
+  - **Limits:** exact replacement, as in `record_db_error`; a `LogRecord` built without a `Logger` is not covered (nothing in the daemon or uvicorn does that).
+- **The five DB-error records without secrets** (the MCP fast paths' status, taxonomy and list connects, the list query, and `/graph`'s wings-and-rooms connect) now pass `secrets=`.
+- Tests: `tests/test_log_redaction.py` sends real failures through `lastResort`, uvicorn's formatters and a parent logger's handler, and checks each of the five ring records.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:
