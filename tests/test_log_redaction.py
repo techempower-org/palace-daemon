@@ -90,6 +90,10 @@ def _driver_error():
 
 
 class TestLogLinesThroughRealHandlers(unittest.TestCase):
+    def setUp(self):
+        if log_redaction is not None:  # the needle list is cached for a minute: load this test's DSN now
+            log_redaction._invalidate()
+
     def test_a_route_local_warning_reaches_last_resort_redacted(self):
         """kg_reader's ``_log.warning("...: %s", e)`` on a failed connect, through lastResort."""
         with patch.dict(os.environ, ENV), patch("psycopg2.connect", side_effect=_driver_error()), \
@@ -187,7 +191,11 @@ class TestTheFactory(unittest.TestCase):
         self.saved = logging.getLogRecordFactory()
         self.addCleanup(logging.setLogRecordFactory, self.saved)
         logging.setLogRecordFactory(logging.LogRecord)
-        log_redaction._cache["entry"] = (None, ())
+        log_redaction._cache["entry"] = ((), float("-inf"))
+        self.clock = [1000.0]
+        patcher = patch.object(log_redaction, "_now", lambda: self.clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _make(self, msg, args=(), exc_info=None, sinfo=None):
         return logging.getLogRecordFactory()("af3312e5", logging.WARNING, __file__, 1, msg, args, exc_info,
@@ -244,18 +252,57 @@ class TestTheFactory(unittest.TestCase):
         self.assertIs(first.wrapped, logging.LogRecord)
         self.assertNotIn(PW_MARK, self._make("x %s", (DSN,)).getMessage())  # the second provider is used
 
-    def test_the_secrets_are_computed_once_per_dsn(self):
-        import backfill_routes
+    def test_a_thousand_records_in_one_ttl_call_the_provider_once(self):
+        calls = []
+        log_redaction.install(lambda: calls.append(1) or DSN)
+        for i in range(1000):
+            self.clock[0] += 0.05  # 50 s in all, inside one 60 s TTL
+            self.assertNotIn(PW_MARK, self._make("req %d %s", (i, DSN)).getMessage())
+        self.assertEqual(len(calls), 1)
 
-        log_redaction.install(lambda: os.environ.get("MEMPALACE_POSTGRES_DSN"))
-        with patch.object(backfill_routes, "_dsn_secrets", wraps=backfill_routes._dsn_secrets) as spy:
-            with patch.dict(os.environ, ENV):
-                for _ in range(20):
-                    self._make("x %s", (DSN,))
-            other = DSN.replace("db.invalid", "db2.invalid")
-            with patch.dict(os.environ, {"MEMPALACE_POSTGRES_DSN": other}):
-                self.assertNotIn(PW_MARK, self._make("x %s", (other,)).getMessage())
-        self.assertEqual(spy.call_count, 2)
+    def test_the_list_is_rebuilt_after_the_ttl(self):
+        dsns = [DSN, DSN.replace("af33", "af34")]
+        calls = []
+
+        def provider():
+            calls.append(1)
+            return dsns[len(calls) - 1]
+
+        log_redaction.install(provider)
+        self.assertNotIn(PW_MARK, self._make("x %s", (DSN,)).getMessage())
+        self.clock[0] += 30
+        self._make("inside the TTL")
+        self.assertEqual(len(calls), 1)
+        self.clock[0] += 31
+        record = self._make("x %s", (dsns[1],))
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("s3cr3t-af34", record.getMessage())
+
+    def test_a_failed_rebuild_keeps_the_last_good_list(self):
+        def broken():
+            raise RuntimeError(f"config broke: {DSN}")
+
+        answers = [lambda: DSN, broken, lambda: None]
+        log_redaction.install(lambda: answers.pop(0)())
+        self._make("loads the list")
+        with _handler_on("palace-daemon.log_redaction", logging.Formatter("%(message)s")) as warned:
+            self.clock[0] += 61
+            failed = self._make("after a failed rebuild: %s", (DSN,))
+            self.clock[0] += 61
+            empty = self._make("after a rebuild with no DSN: %s", (DSN,))
+        self.assertNotIn(PW_MARK, failed.getMessage())
+        self.assertNotIn(PW_MARK, empty.getMessage())
+        self.assertEqual(answers, [])
+        self.assertIn("DSN lookup failed (RuntimeError)", warned.getvalue())
+        self.assertNotIn(PW_MARK, warned.getvalue())
+        self.assertNotIn("config broke", warned.getvalue())
+
+    def test_needles_shorter_than_four_characters_are_not_used(self):
+        short = "postgresql://palace:ab1@db.invalid:5432/palace"
+        log_redaction.install(lambda: short)
+        record = self._make("tab1 and %s", ("ab1",))
+        self.assertEqual((record.msg, record.args), ("tab1 and %s", ("ab1",)))
+        self.assertEqual(self._make("dsn %s", (short,)).getMessage(), "dsn [REDACTED]")
 
     def test_no_dsn_means_records_are_untouched(self):
         log_redaction.install(lambda: None)
