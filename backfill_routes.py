@@ -60,6 +60,8 @@ _BACKFILL_DSN_ENV = "MEMPALACE_POSTGRES_DSN"
 # one. The probe and the child use the same interpreter, flags and environment, so they import the same module.
 _CHILD_PY_FLAGS = ("-I",)
 _PROBE_TIMEOUT_S = 60.0
+# The probe prints one small JSON object. More than this is a failure, and the daemon stops reading.
+_PROBE_MAX_STDOUT = 64 * 1024
 _PROBE_CODE = (
     "import json, mempalace.backfill_age as m; "
     "print(json.dumps({'dsn_env': getattr(m, 'DSN_ENV', None)}))"
@@ -70,14 +72,47 @@ def _log() -> logging.Logger:
     return logging.getLogger("palace-daemon")
 
 
+class _ProbeOutputTooLarge(Exception):
+    """The probe printed more than ``_PROBE_MAX_STDOUT`` bytes."""
+
+
+async def _read_probe(proc) -> bytes:
+    """The probe's whole stdout, read in chunks and given up past ``_PROBE_MAX_STDOUT``; then its exit."""
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        chunk = await proc.stdout.read(65536)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > _PROBE_MAX_STDOUT:
+            raise _ProbeOutputTooLarge()
+        chunks.append(chunk)
+    await proc.wait()
+    return b"".join(chunks)
+
+
+async def _reap(proc) -> None:
+    """Await the (killed) probe's exit even if this task is cancelled again meanwhile; then re-raise."""
+    waiting = asyncio.ensure_future(proc.wait())
+    cancelled = False
+    while not waiting.done():
+        try:
+            await asyncio.shield(waiting)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError()
+
+
 async def _backfill_takes_env_dsn(env: dict) -> bool:
     """Whether the mempalace.backfill_age the child will run reads the DSN from its environment.
 
     Asked of a child started exactly as the backfill is (same interpreter, ``_CHILD_PY_FLAGS`` and
     environment, without the DSN), not of this process's cached import, so it reflects the installed
     version without a daemon restart. Every failure is a "no", and each is logged by kind: a launch error,
-    a crash, a non-zero exit, a timeout, stdout that is not exactly one JSON object, a missing or different
-    marker. The probe's stderr is discarded and only
+    a crash, a non-zero exit, a timeout, stdout over ``_PROBE_MAX_STDOUT`` bytes, stdout that is not exactly
+    one JSON object, a missing or different marker. The probe's stderr is discarded and only
     the failure's kind is logged, so an import error that quotes a secret goes nowhere.
     """
     try:
@@ -92,17 +127,20 @@ async def _backfill_takes_env_dsn(env: dict) -> bool:
             env=env,
         )
         # The probe is killed if still running and always awaited, on every way out: a timeout, an error,
-        # or the request being cancelled mid-probe.
+        # or the request being cancelled mid-probe, even if it is cancelled again while being reaped.
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), _PROBE_TIMEOUT_S)
+            out = await asyncio.wait_for(_read_probe(proc), _PROBE_TIMEOUT_S)
         except asyncio.TimeoutError:
             _log().warning("backfill-age: the mempalace capability probe timed out")
+            return False
+        except _ProbeOutputTooLarge:
+            _log().warning("backfill-age: the mempalace capability probe printed too much")
             return False
         finally:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
-            await proc.wait()
+            await _reap(proc)
         if proc.returncode != 0:
             _log().warning("backfill-age: the mempalace capability probe exited %s", proc.returncode)
             return False
@@ -432,7 +470,7 @@ async def backfill_age_indexes(
             try:
                 conn = psycopg2.connect(dsn, connect_timeout=5)
             except psycopg2.OperationalError as e:
-                _record_db_error(e)
+                _record_db_error(e, secrets=_dsn_secrets(dsn))
                 raise
             # CONCURRENTLY forbids an open transaction; autocommit each DDL.
             conn.autocommit = True
@@ -505,7 +543,7 @@ async def backfill_age_status(
             try:
                 _bf_conn = psycopg2.connect(dsn, connect_timeout=5)
             except psycopg2.OperationalError as e:
-                _record_db_error(e)
+                _record_db_error(e, secrets=_dsn_secrets(dsn))
                 raise
             with _bf_conn as conn:
                 with conn.cursor() as cur:
