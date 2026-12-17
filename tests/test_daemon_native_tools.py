@@ -139,7 +139,8 @@ class TestConnectPostgres(_BaseTool):
             with self.assertRaises(main._DaemonToolError) as cm:
                 main._connect_postgres()
         self.assertEqual(cm.exception.code, main._RPC_BACKEND_DOWN)
-        self.assertIn("connection refused", str(cm.exception))
+        self.assertNotIn("connection refused", str(cm.exception))  # the class only: a driver message can quote the DSN
+        self.assertIn("(OperationalError)", str(cm.exception))
 
     def test_successful_connect_returns_conn(self):
         fake_conn = MagicMock()

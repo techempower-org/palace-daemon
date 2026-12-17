@@ -207,6 +207,37 @@ class TestARouteThatAnswersItsOwn500(_Case):
         self.assertNotIn(self.password, entries[0][2])
 
 
+class TestTheMcpBackendDownAnswer(_Case):
+    def test_a_connect_failure_in_a_daemon_native_tool_names_no_connection_detail(self):
+        """connect_postgres's _DaemonToolError text is the /mcp JSON-RPC error message: the class only."""
+        import postgres
+
+        tag = secrets.token_hex(4)
+        host, user, password, dbname = f"h-{tag}", f"u-{tag}", f"FAKE-{secrets.token_hex(8)}", f"db-{tag}"
+        dsn = f"postgresql://{user}:{password}@{host}/{dbname}"
+        error = psycopg2.OperationalError(
+            f'connection to server at "{host}" (10.0.0.1), port 5432 failed: FATAL:  password authentication '
+            f'failed for user "{user}" (database "{dbname}", dsn "{dsn}")'
+        )
+        tool = next(iter(main._DAEMON_NATIVE_TOOLS))
+        with (
+            patch.dict(os.environ, {"MEMPALACE_POSTGRES_DSN": dsn}),
+            patch.dict(main._DAEMON_NATIVE_TOOLS, {tool: lambda _args: postgres.connect_postgres()}),
+            patch("psycopg2.connect", side_effect=error),
+            _Server(main.app) as server,
+        ):
+            response = httpx.post(
+                server.url + "/mcp",
+                json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": tool, "arguments": {}}},
+                timeout=10,
+            )
+        for piece in (host, user, password, dbname, dsn):
+            self.assertNotIn(piece, response.text)
+        body = response.json()
+        self.assertEqual(body["error"]["code"], postgres._RPC_BACKEND_DOWN)
+        self.assertIn("OperationalError", body["error"]["message"])
+
+
 class TestTheAppsOwnAnswersAreUnchanged(_Case):
     def test_a_400_keeps_its_message(self):
         response = self.get(main.app, "/window?since=not-a-date")
