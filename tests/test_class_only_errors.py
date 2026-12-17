@@ -235,6 +235,26 @@ class TestWhatAClassHandlerWouldMiss(_Case):
         self.assertTrue(any("chain: RuntimeError <- OperationalError" in t for t in self.capture.texts))
         self.assertEqual(len(self.new_ring_entries()), 1)
 
+    def test_a_psycopg3_driver_error_is_handled_the_same_way(self):
+        try:
+            import psycopg
+        except ImportError:  # pragma: no cover - psycopg 3 is optional
+            self.skipTest("psycopg 3 not installed")
+        dsn = self.dsn
+
+        def route():
+            raise psycopg.OperationalError(f'connection failed: invalid connection string "{dsn}"')
+
+        response = self.get(_app_with(route), "/r")
+        self.assertEqual(response.status_code, 500)
+        self.assert_no_secret(response)
+        self.assertEqual(response.json()["error_class"], "OperationalError")
+        self.assert_logged_by_class("OperationalError", "/r")
+        entries = self.new_ring_entries()
+        self.assertEqual(len(entries), 1, entries)
+        self.assertIn("[REDACTED]", entries[0][2])
+        self.assertNotIn(self.password, entries[0][2])
+
     def test_a_class_named_after_its_message_is_not_named(self):
         password = self.password
 
