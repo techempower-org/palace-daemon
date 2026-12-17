@@ -449,6 +449,8 @@ function renderBackfill(backfill, graph) {
   const chkd = bf.checkpointed_drawers || 0;
   const tot  = bf.total_drawers || 0;
   const unproc = bf.unprocessed_drawers || 0;
+  // The breakdown is read in the background: until one is cached the daemon leaves it out and says so.
+  const unprocKnown = typeof bf.unprocessed_drawers === "number";
   const inProgress = !!bf.in_progress;
 
   const ageSection = el("div", { class: "bf-section" });
@@ -477,7 +479,9 @@ function renderBackfill(backfill, graph) {
   ));
   ageSection.appendChild(el("div", { class: "bf-row" },
     el("span", { class: "label" }, "unprocessed"),
-    el("span", { class: "value" + (unproc > 0 ? " warn" : "") }, unproc.toLocaleString())
+    unprocKnown
+      ? el("span", { class: "value" + (unproc > 0 ? " warn" : "") }, unproc.toLocaleString())
+      : el("span", { class: "value dim" }, bf.breakdown_pending ? "pending" : "—")
   ));
   ageSection.appendChild(el("div", { class: "bf-row" },
     el("span", { class: "label" }, "status"),

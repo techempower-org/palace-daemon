@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
+
+- The breakdown's anti-join reads every drawer. On a palace of 1.9M drawers (2.8 GB, larger than
+  `shared_buffers`) it took 16.6 s with a cold page cache, so it hit its 10 s statement timeout. That
+  failure was not cached, so every status call started the scan again and waited about 10 s for it.
+- Now a status call never waits for the breakdown. It answers at once with the cached breakdown, or,
+  while there is none (the first refresh still running, or the last one failed), without the three
+  breakdown fields and with `breakdown_pending: true`. Once a breakdown is cached, the fields come
+  back with `breakdown_pending: false`.
+- The refresh runs in the background, one at a time (single-flight), with its own statement timeout,
+  `PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S` (60 s).
+- A failed refresh is cached for `PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S` (60 s): no new scan starts
+  during that time, however many status calls arrive. The failure is logged by exception class only,
+  at most once per that interval (30 s at least).
+- `PALACE_BACKFILL_BREAKDOWN_TTL_S=0` now turns the breakdown off (no scan, no fields, no flag). It
+  used to read the breakdown on every call.
+- `bg_cache.TtlCache.peek()` is the new never-waiting read; `get()` is unchanged.
+- The viz page shows "pending" for unprocessed drawers while no breakdown is cached. It used to show 0.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:

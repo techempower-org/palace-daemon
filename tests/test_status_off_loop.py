@@ -15,6 +15,7 @@ import logging
 import os
 import secrets
 import sys
+import threading
 import time
 import types
 import unittest
@@ -43,6 +44,8 @@ class _Driver:
     def __init__(self, delay=0.0):
         self.delay = delay
         self.fail = None  # an exception to raise from connect, after ``delay``
+        self.fail_breakdown = False  # the anti-join raises (a statement timeout); the counts still work
+        self.on_execute = lambda sql: None  # sees every statement
         self.connects = self.closes = self.count_reads = self.breakdowns = 0
         self.module = types.ModuleType("psycopg2")
         self.module.connect = self.connect
@@ -65,8 +68,11 @@ class _Driver:
             def execute(self, sql, *a):
                 time.sleep(driver.delay)
                 self.sql = sql
+                driver.on_execute(sql)
                 if "WITH win" in sql:
                     driver.breakdowns += 1
+                    if driver.fail_breakdown:
+                        raise driver.OperationalError("canceling statement due to statement timeout")
                 elif "backfill_state" in sql:
                     driver.count_reads += 1
 
@@ -273,8 +279,11 @@ class TestHealthDoesNotWaitOnTheMemcgProbe(_Fixture):
 class TestStatusCache(_Fixture):
     async def test_a_second_poll_inside_the_ttl_reads_nothing(self):
         a = await self._status()
+        await _idle("_STATUS_BREAKDOWN")  # the breakdown is read behind the first poll
         b = await self._status()
         self.assertEqual((self.driver.count_reads, self.driver.breakdowns), (1, 1))
+        self.assertTrue(a["breakdown_pending"])
+        self.assertFalse(b["breakdown_pending"])
         self.assertEqual(a["checkpointed_drawers"], b["checkpointed_drawers"])
         self.assertEqual((b["unprocessed_drawers"], b["unprocessed_reason_codes"]),
                          (7, {"added_during_run": 3, "added_after_run": 1, "pre_run_unmarked": 2, "no_filed_at": 1}))
@@ -284,24 +293,31 @@ class TestStatusCache(_Fixture):
     async def test_counts_ttl_zero_reads_counts_every_time(self):
         with patch.dict(os.environ, {"PALACE_BACKFILL_STATUS_TTL_S": "0"}):
             await self._status()
+            await _idle("_STATUS_BREAKDOWN")
             await self._status()
         self.assertEqual(self.driver.count_reads, 2)
         self.assertEqual(self.driver.breakdowns, 1)  # its own TTL still holds
 
-    async def test_breakdown_ttl_zero_reads_the_breakdown_every_time(self):
+    async def test_breakdown_ttl_zero_turns_the_breakdown_off(self):
         with patch.dict(os.environ, {"PALACE_BACKFILL_BREAKDOWN_TTL_S": "0"}):
             await self._status()
-            await self._status()
-        self.assertEqual(self.driver.breakdowns, 2)
+            body = await self._status()
+        await _idle("_STATUS_BREAKDOWN")
+        self.assertEqual(self.driver.breakdowns, 0)
         self.assertEqual(self.driver.count_reads, 1)  # the counts' TTL still holds
+        for field in ("unprocessed_drawers", "breakdown_age_s", "breakdown_pending"):
+            self.assertNotIn(field, body)
 
     async def test_a_breakdown_ttl_shorter_than_the_counts_ttl_is_honoured(self):
         env = {"PALACE_BACKFILL_STATUS_TTL_S": "60", "PALACE_BACKFILL_BREAKDOWN_TTL_S": "0.3"}
         clock = self._clock()
         with patch.dict(os.environ, env):
             await self._status()
-            clock.t = 0.9  # 3 x its TTL: the next poll waits for a fresh breakdown
-            await self._status()
+            await _idle("_STATUS_BREAKDOWN")
+            clock.t = 0.9  # 3 x its TTL: too old to serve; the poll starts a refresh and does not wait
+            body = await self._status()
+            self.assertTrue(body["breakdown_pending"])
+            await _idle("_STATUS_BREAKDOWN")
         self.assertEqual((self.driver.count_reads, self.driver.breakdowns), (1, 2))
 
     async def test_bad_ttl_values_fall_back_to_the_defaults(self):
@@ -317,6 +333,7 @@ class TestStatusCache(_Fixture):
     async def test_concurrent_first_polls_share_one_read(self):
         self.driver.delay = 0.1
         bodies = await _within(asyncio.gather(*(self._status() for _ in range(5))))
+        await _idle("_STATUS_BREAKDOWN")
         self.assertEqual((self.driver.count_reads, self.driver.breakdowns), (1, 1))
         self.assertTrue(all(b["total_drawers"] == 100 for b in bodies))
 
@@ -324,6 +341,7 @@ class TestStatusCache(_Fixture):
         clock = self._clock()
         with patch.dict(os.environ, {"PALACE_BACKFILL_STATUS_TTL_S": "0.5"}):
             first = await self._status()
+            await _idle("_STATUS_BREAKDOWN")
             clock.t = 1.0  # 2 x TTL: stale, still inside 3 x TTL
             self.driver.delay = 0.6
             t0 = time.monotonic()
@@ -360,6 +378,7 @@ class TestStatusCache(_Fixture):
         clock = self._clock()
         with patch.dict(os.environ, {"PALACE_BACKFILL_STATUS_TTL_S": "0.2"}):
             await self._status()
+            await _idle("_STATUS_BREAKDOWN")  # the breakdown read behind it finishes before the failures
             self.driver.fail = self.driver.OperationalError("connection refused")
             with self.assertLogs("palace-daemon", level="WARNING") as logs:
                 for t in (0.2, 0.4, 0.55):
@@ -370,20 +389,27 @@ class TestStatusCache(_Fixture):
         self.assertEqual(len(logs.output), 1, logs.output)
         self.assertIn("counts refresh failed", logs.output[0])
 
-    async def test_a_failed_breakdown_with_20_waiting_callers_logs_one_warning(self):
+    async def test_a_failed_breakdown_with_20_callers_runs_once_and_logs_its_class_once(self):
+        calls = []
+
         def failing_breakdown(dsn):
+            calls.append(1)
             time.sleep(0.1)
             raise self.driver.OperationalError(f"anti-join failed on {dsn}")
 
         with patch.object(backfill_routes, "_status_read_breakdown", failing_breakdown), \
                 self.assertLogs("palace-daemon", level="WARNING") as logs:
             bodies = await _within(asyncio.gather(*(self._status() for _ in range(20))))
+            await _idle("_STATUS_BREAKDOWN")
+        self.assertEqual(len(calls), 1)
         self.assertEqual(len(logs.output), 1, logs.output)
-        self.assertIn("breakdown refresh failed", logs.output[0])
+        self.assertIn("breakdown refresh failed: OperationalError", logs.output[0])
+        self.assertNotIn("anti-join failed", logs.output[0])  # the class only
         self.assertNotIn(PASSWORD, logs.output[0])
-        # The counts and progress stay; the breakdown fields are left out.
+        # The counts and progress stay; the breakdown fields are left out, and the flag says so.
         self.assertTrue(all(b["total_drawers"] == 100 and "progress_pct" in b for b in bodies))
         self.assertTrue(all("unprocessed_drawers" not in b and "breakdown_age_s" not in b for b in bodies))
+        self.assertTrue(all(b["breakdown_pending"] for b in bodies))
 
     async def test_callers_sharing_a_failed_counts_read_log_it_once_per_place(self):
         self.driver.delay = 0.1
@@ -397,6 +423,7 @@ class TestStatusCache(_Fixture):
 
     async def test_the_connection_is_closed(self):
         await self._status()
+        await _idle("_STATUS_BREAKDOWN")
         self.assertEqual(self.driver.closes, self.driver.connects)
 
     async def test_a_burst_of_polls_holds_one_thread_per_lookup(self):
@@ -417,10 +444,128 @@ class TestStatusCache(_Fixture):
         self.pgrep.side_effect = slow_pgrep
         with patch.object(backfill_routes, "_status_dsn", side_effect=slow_dsn):
             bodies = await _within(asyncio.gather(*(self._status() for _ in range(20))))
+            await _idle("_STATUS_BREAKDOWN")
         self.assertEqual(len(dsn_calls), 1)
         self.assertEqual((self.driver.count_reads, self.driver.breakdowns), (1, 1))
         self.assertEqual(self.pgrep.call_count, 1)
         self.assertTrue(all(b["workers"] == 2 and b["total_drawers"] == 100 for b in bodies))
+
+
+class TestTheBreakdownIsNeverWaitedFor(_Fixture):
+    """The anti-join can take 16 s on a cold page cache: a status call must not wait for it."""
+
+    def _blocking_breakdown(self):
+        calls, started, release = [], threading.Event(), threading.Event()
+
+        def breakdown(dsn):
+            calls.append(1)
+            started.set()
+            release.wait(10)
+            return 7, {"no_filed_at": 7}
+
+        self.addCleanup(release.set)
+        return breakdown, calls, started, release
+
+    async def test_a_status_call_answers_at_once_while_the_breakdown_runs(self):
+        breakdown, calls, started, release = self._blocking_breakdown()
+        with patch.object(backfill_routes, "_status_read_breakdown", breakdown):
+            t0 = time.monotonic()
+            first = await _within(self._status())
+            waited = time.monotonic() - t0
+            self.assertTrue(started.wait(5), "the breakdown never started")
+            again = await _within(self._status())  # still running: joins nothing, starts nothing
+            release.set()
+            await _idle("_STATUS_BREAKDOWN")
+            after = await self._status()
+        self.assertLess(waited, 1.0, f"the status call waited {waited:.2f} s for the breakdown")
+        self.assertEqual(first["total_drawers"], 100)
+        for body in (first, again):
+            self.assertTrue(body["breakdown_pending"])
+            self.assertNotIn("unprocessed_drawers", body)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(after["breakdown_pending"])
+        self.assertEqual((after["unprocessed_drawers"], after["unprocessed_reason_codes"]), (7, {"no_filed_at": 7}))
+        self.assertIn("breakdown_age_s", after)
+
+    async def test_a_burst_while_the_breakdown_runs_starts_one_scan(self):
+        breakdown, calls, started, release = self._blocking_breakdown()
+        with patch.object(backfill_routes, "_status_read_breakdown", breakdown):
+            bodies = await _within(asyncio.gather(*(self._status() for _ in range(20))))
+            self.assertTrue(started.wait(5))
+            more = await _within(asyncio.gather(*(self._status() for _ in range(20))))
+            release.set()
+            await _idle("_STATUS_BREAKDOWN")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(all(b["breakdown_pending"] for b in bodies + more))
+
+    async def test_a_failing_breakdown_runs_once_per_failure_ttl(self):
+        clock = self._clock()
+        calls = []
+
+        def failing(dsn):
+            calls.append(1)
+            raise self.driver.OperationalError(f"canceling statement due to statement timeout on {dsn}")
+
+        with patch.object(backfill_routes, "_status_read_breakdown", failing), \
+                self.assertLogs("palace-daemon", level="WARNING") as logs:
+            for t in (0.0, 1.0, 10.0, 30.0, 59.0):  # inside the 60 s failure TTL
+                clock.t = t
+                body = await self._status()
+                await _idle("_STATUS_BREAKDOWN")
+                self.assertTrue(body["breakdown_pending"])
+            self.assertEqual(len(calls), 1)
+            clock.t = 60.0  # the failure TTL has run out: one more try
+            await self._status()
+            await _idle("_STATUS_BREAKDOWN")
+        self.assertEqual(len(calls), 2)
+        breakdown_lines = [line for line in logs.output if "breakdown refresh failed" in line]
+        self.assertEqual(len(breakdown_lines), 2, logs.output)  # once per failure TTL
+        self.assertTrue(all(line.endswith("OperationalError") for line in breakdown_lines), breakdown_lines)
+
+    async def test_the_failure_ttl_is_tunable(self):
+        clock = self._clock()
+        calls = []
+
+        def failing(dsn):
+            calls.append(1)
+            raise self.driver.OperationalError("timeout")
+
+        env = {"PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S": "5"}
+        with patch.dict(os.environ, env), patch.object(backfill_routes, "_status_read_breakdown", failing), \
+                self.assertLogs("palace-daemon", level="WARNING"):
+            for t in (0.0, 4.0, 5.0):
+                clock.t = t
+                await self._status()
+                await _idle("_STATUS_BREAKDOWN")
+        self.assertEqual(len(calls), 2)
+
+    async def test_a_success_after_a_failure_brings_the_fields_back(self):
+        clock = self._clock()
+        self.driver.fail_breakdown = True
+        with self.assertLogs("palace-daemon", level="WARNING"):
+            first = await self._status()
+            await _idle("_STATUS_BREAKDOWN")
+        self.driver.fail_breakdown = False
+        clock.t = 61.0
+        await self._status()  # starts the retry
+        await _idle("_STATUS_BREAKDOWN")
+        body = await self._status()
+        self.assertTrue(first["breakdown_pending"])
+        self.assertFalse(body["breakdown_pending"])
+        self.assertEqual(body["unprocessed_drawers"], 7)
+
+    async def test_the_scan_has_its_own_statement_timeout(self):
+        sqls = []
+        real_execute_hook = self.driver.on_execute
+        self.driver.on_execute = lambda sql: sqls.append(sql) or real_execute_hook(sql)
+        await self._status()
+        await _idle("_STATUS_BREAKDOWN")
+        with patch.dict(os.environ, {"PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S": "90"}):
+            backfill_routes._status_read_breakdown(DSN)
+        scans = [sql for sql in sqls if "WITH win" in sql]
+        self.assertEqual(len(scans), 2)
+        self.assertIn("statement_timeout = '60000ms'", scans[0])
+        self.assertIn("statement_timeout = '90000ms'", scans[1])
 
 
 class TestAFailureNobodyWaitsForIsConsumedAndRedacted(_Fixture):

@@ -587,20 +587,30 @@ async def backfill_age_status(
             # palace; a next run picks them up. Non-zero `pre_run_unmarked`
             # means rows the run could not mark — investigate daemon logs.
             # Its own cache, TTL and read (so not the same transaction snapshot as the counts): the
-            # anti-join reads every drawer. If it fails, or is refused because too many reads are in
-            # flight, the response keeps the counts and progress and leaves out the three breakdown
-            # fields. The failure is not logged here: the refresh logged it, redacted and at most once
-            # per TTL, and logging it again here would log it once per waiting caller.
-            try:
-                (unprocessed, reason_codes), breakdown_age = await _STATUS_BREAKDOWN.get(
-                    dsn, lambda: asyncio.to_thread(_status_read_breakdown, dsn),
-                    ttl=bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TTL_S", 300.0),
-                )
-                result["unprocessed_drawers"] = unprocessed
-                result["unprocessed_reason_codes"] = reason_codes
-                result["breakdown_age_s"] = round(breakdown_age, 1)
-            except Exception:
-                pass
+            # anti-join reads every drawer, and on a cold page cache it takes longer than a caller should
+            # wait (16.6 s measured on 1.9M drawers). So a status call never waits for it: it answers with
+            # what is cached, and while nothing is (the first refresh running, or the last one failed)
+            # it leaves out the three breakdown fields and says so with `breakdown_pending: true`. The
+            # refresh runs behind the call with its own statement timeout; a failed one is cached for
+            # PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S (60 s), so callers do not start a new scan on every
+            # request, and it is logged by class only, at most once per that interval.
+            # PALACE_BACKFILL_BREAKDOWN_TTL_S=0 turns the breakdown off: no scan, no fields, no flag.
+            breakdown_ttl = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TTL_S", 300.0)
+            if breakdown_ttl > 0:
+                read = lambda: asyncio.to_thread(_status_read_breakdown, dsn)  # noqa: E731
+                failure_ttl = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S", 60.0)
+                try:
+                    got = _STATUS_BREAKDOWN.peek(dsn, read, ttl=breakdown_ttl, failure_ttl=failure_ttl)
+                except Exception:
+                    got = None
+                if got is None:
+                    result["breakdown_pending"] = True
+                else:
+                    (unprocessed, reason_codes), breakdown_age = got
+                    result["unprocessed_drawers"] = unprocessed
+                    result["unprocessed_reason_codes"] = reason_codes
+                    result["breakdown_age_s"] = round(breakdown_age, 1)
+                    result["breakdown_pending"] = False
 
             # Not cached: an external worker starting or stopping should show at the next poll. So
             # `workers` is sampled now while the counts above are up to `counts_age_s` old.
@@ -621,11 +631,13 @@ async def backfill_age_status(
 
 # ── /backfill-age/status: blocking work off the event loop, behind a cache ────
 #
-# The counts change slowly and the anti-join reads every drawer (1.85M rows, a 10 s cap), so a poller
-# must not pay for them on every request. The counts are kept PALACE_BACKFILL_STATUS_TTL_S (30 s) and the
-# unprocessed breakdown, separately, PALACE_BACKFILL_BREAKDOWN_TTL_S (300 s); 0 turns either off. The
-# freshness, single-flight, bound and failure rules are bg_cache's. A failure's text can quote the DSN,
-# so the cache logs it through the same redaction as the handler.
+# The counts change slowly and the anti-join reads every drawer (1.9M rows), so a poller must not pay
+# for them on every request. The counts are kept PALACE_BACKFILL_STATUS_TTL_S (30 s); 0 means no cache.
+# The unprocessed breakdown is kept PALACE_BACKFILL_BREAKDOWN_TTL_S (300 s) and is never waited for (see
+# the handler); 0 turns it off. Its scan has its own statement timeout, PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S
+# (60 s). The freshness, single-flight, bound and failure rules are bg_cache's. A counts failure's text
+# can quote the DSN, so that cache logs it through the same redaction as the handler; the breakdown's is
+# logged by class only.
 
 
 def _redact_for_dsn(dsn, exc: BaseException) -> str:
@@ -633,7 +645,7 @@ def _redact_for_dsn(dsn, exc: BaseException) -> str:
 
 
 _STATUS_COUNTS = bg_cache.TtlCache("backfill-age/status counts refresh", _redact_for_dsn)
-_STATUS_BREAKDOWN = bg_cache.TtlCache("backfill-age/status breakdown refresh", _redact_for_dsn)
+_STATUS_BREAKDOWN = bg_cache.TtlCache("backfill-age/status breakdown refresh", bg_cache.class_only)
 # The DSN lookup and pgrep: single-flight, never cached. Their failures are logged by class only.
 _STATUS_LOOKUPS = bg_cache.SingleFlight("backfill-age/status lookup")
 # The handler's own failure line, once per shared failure.
@@ -689,10 +701,11 @@ def _status_read_counts(dsn: str) -> "tuple[int, int]":
 
 def _status_read_breakdown(dsn: str) -> "tuple[int, dict[str, int]]":
     """The unprocessed breakdown, in a worker thread. Raises on any failure."""
+    timeout_s = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S", 60.0)
     conn = _status_connect(dsn)
     try:
         with conn:
-            return _backfill_unprocessed_breakdown(conn)
+            return _backfill_unprocessed_breakdown(conn, timeout_s=timeout_s)
     finally:
         _close(conn)
 
@@ -708,7 +721,7 @@ def _status_workers() -> int:
     return int(proc.stdout.strip()) if proc.returncode == 0 else 0
 
 
-def _backfill_unprocessed_breakdown(conn) -> tuple[int, dict[str, int]]:
+def _backfill_unprocessed_breakdown(conn, timeout_s: float = 10.0) -> tuple[int, dict[str, int]]:
     """Bucket drawers missing from the AGE backfill checkpoint by why.
 
     Buckets keyed off the drawer's `metadata->>'filed_at'` versus the
@@ -724,10 +737,13 @@ def _backfill_unprocessed_breakdown(conn) -> tuple[int, dict[str, int]]:
 
     Returns (total_unprocessed, reason_codes). All-zero codes are omitted.
     Empty checkpoint table -> all rows are `pre_run_unmarked`.
+
+    ``timeout_s`` is the statement timeout (whole milliseconds, at least 1).
     """
+    timeout_ms = max(1, int(timeout_s * 1000))
     with conn.cursor() as cur:
         cur.execute(
-            "SET LOCAL statement_timeout = '10s'; "
+            f"SET LOCAL statement_timeout = '{timeout_ms}ms'; "
             "WITH win AS ("
             "  SELECT MIN(completed_at) AS run_start, MAX(completed_at) AS run_end "
             "  FROM mempalace_kg_backfill_state WHERE phase = 'drawer'"
