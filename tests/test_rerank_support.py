@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import sys
@@ -32,6 +33,35 @@ def _complete_model(root: Path, model: str = _MODEL) -> Path:
 
 
 class TestRerankModelStatus(unittest.TestCase):
+    def test_a_complete_model_in_a_cache_the_loader_refuses_is_unavailable(self):
+        # The loader refuses a cache with group or other bits, or a symlink: the live tests must skip there,
+        # not run and fail on a load that is refused.
+        with tempfile.TemporaryDirectory() as tmp:
+            opened = Path(tmp) / "open"
+            opened.mkdir()
+            _complete_model(opened)
+            os.chmod(opened, 0o755)
+            link = Path(tmp) / "link"
+            private = Path(tmp) / "private"
+            private.mkdir(mode=0o700)
+            _complete_model(private)
+            link.symlink_to(private)
+            for cache in (opened, link):
+                with self.subTest(cache=cache.name):
+                    ok, why = rerank_model_status(cache_dir=str(cache), model=_MODEL)
+                    self.assertFalse(ok)
+                    self.assertIn("refuse", why)
+            # the control: the same complete model in a 0700 cache is available
+            self.assertTrue(rerank_model_status(cache_dir=str(private), model=_MODEL)[0])
+
+    def test_the_probe_never_creates_the_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "not" / "there"
+            with unittest.mock.patch.dict(os.environ, {"PALACE_RERANK_CACHE_DIR": str(missing)}):
+                ok, _why = rerank_model_status(model=_MODEL)
+            self.assertFalse(ok)
+            self.assertFalse(missing.parent.exists())
+
     def test_a_complete_cache_is_available(self):
         with tempfile.TemporaryDirectory() as tmp:
             _complete_model(Path(tmp))

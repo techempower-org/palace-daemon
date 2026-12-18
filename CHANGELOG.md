@@ -7,7 +7,10 @@
 `rerank.py` built `flashrank.Ranker` without a `cache_dir`, so FlashRank used its default, `/tmp`, which every user on the host can write to. Anyone there could replace the model files the daemon loads.
 
 - The ranker now gets `cache_dir=` `PALACE_RERANK_CACHE_DIR`, by default `~/.cache/palace-daemon/flashrank`. The directory is created with mode 0700, and so is its parent `~/.cache/palace-daemon` (the daemon's lock and restart history already live there with that mode).
-- A directory that already exists is used only if it is a real directory (not a symlink), owned by the daemon's user, with no group or other bits. Otherwise the load fails like any other: rerank is off, the reason is logged once and the load is not retried. The daemon never chmods an existing directory; the operator fixes it (`chmod 700`).
+- A directory that already exists is used only if it is a real directory (not a symlink), owned by the daemon's user, with no group or other bits.
+- Every directory above it, both as written and as resolved, must be owned by root or the daemon's user, and must not be writable by group or other unless it has the sticky bit, as `/tmp` does. From any other parent, another user could rename the checked directory and put their own in its place between the check and the load.
+- Otherwise the load fails like any other: rerank is off, the reason is logged once, and the load is not retried. The daemon never chmods anything. The operator fixes the directory, then restarts the daemon; the log line says so.
+- `rerank.check_cache_dir()` is the read-only check. The live-test probe uses it too, so a model in a cache the loader would refuse makes those tests skip rather than run and fail.
 - **Upgrading:** the model is not in the new directory yet. Either copy the existing one in (`install -d -m 700 ~/.cache/palace-daemon/flashrank`, then copy `/tmp/ms-marco-TinyBERT-L-2-v2` into it), or let FlashRank download it again on first use.
 - The live-rerank tests' probe (`tests/_rerank_support.py`) now looks in the same directory (`rerank.cache_dir_path()`), so it still asks whether the model `rerank.py` will load is present.
 - Tests: `tests/test_rerank_cache_dir.py` uses a stand-in `flashrank` (no network, no model). It covers:
