@@ -120,7 +120,7 @@ class TestBackfillChildPriority(unittest.IsolatedAsyncioTestCase):
         name = f"{__name__}.{type(self).__name__}.test_the_child_is_idle_and_niced_and_the_parent_is_unchanged"
         r = subprocess.run(["nice", "-n", "19", _PYTHON, "-m", "unittest", "-v", name],
                            cwd=pathlib.Path(__file__).resolve().parent.parent, capture_output=True, text=True,
-                           timeout=120)
+                           timeout=120, check=False)   # the returncode is asserted below, with the output
         out = r.stdout + r.stderr
         if "started in the idle class" in out:
             self.skipTest("the child interpreter started in the idle class (the whole test skips there)")
