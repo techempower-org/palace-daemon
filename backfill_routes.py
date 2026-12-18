@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time as _time
 import urllib.parse
 from typing import Any
@@ -704,10 +705,93 @@ def _status_read_breakdown(dsn: str) -> "tuple[int, dict[str, int]]":
     timeout_s = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S", 60.0)
     conn = _status_connect(dsn)
     try:
-        with conn:
-            return _backfill_unprocessed_breakdown(conn, timeout_s=timeout_s)
+        if not _STATUS_SCANS.add(conn):
+            raise RuntimeError("the daemon is stopping")
+        try:
+            with conn:
+                return _backfill_unprocessed_breakdown(conn, timeout_s=timeout_s)
+        finally:
+            _STATUS_SCANS.discard(conn)
     finally:
         _close(conn)
+
+
+class _Scans:
+    """The breakdown scans in flight, so the lifespan shutdown can cancel them.
+
+    A scan runs on an executor thread for up to its statement timeout (60 s), and interpreter exit joins
+    that thread: left alone, a scan that is running when a stop begins holds the process past systemd's
+    TimeoutStopSec (30 s), and the stop ends in a SIGKILL. :meth:`cancel_all` asks the server to cancel
+    each scan, which then ends at once with QueryCanceledError (the breakdown cache's negative TTL takes
+    that like any failure), and refuses scans that connect after it."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._conns: set = set()
+        self._stopping = False
+
+    def add(self, conn) -> bool:
+        with self._lock:
+            if self._stopping:
+                return False
+            self._conns.add(conn)
+            return True
+
+    def discard(self, conn) -> None:
+        with self._lock:
+            self._conns.discard(conn)
+
+    def cancel_all(self) -> int:
+        """Cancel every scan in flight; return how many cancel requests were sent. Never raises: a connection
+        that already finished or closed has nothing to cancel."""
+        with self._lock:
+            self._stopping = True
+            conns = list(self._conns)
+        sent = 0
+        for conn in conns:
+            cancel = getattr(conn, "cancel", None)
+            if not callable(cancel):
+                continue
+            try:
+                cancel()
+                sent += 1
+            except Exception:  # closed in the meantime (InterfaceError), or the request failed: nothing to stop
+                pass
+        return sent
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._conns)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._conns.clear()
+            self._stopping = False
+
+
+_STATUS_SCANS = _Scans()
+STOP_SCANS_DEADLINE_S = 3.0
+
+
+async def stop_breakdown_scans(deadline_s: float = STOP_SCANS_DEADLINE_S) -> bool:
+    """For the lifespan shutdown: cancel the breakdown scans in flight and wait, at most ``deadline_s``, until
+    none is left. True when none is left. Never raises.
+
+    The cancel requests go out on a daemon thread: a cancel opens its own connection to the server, and a
+    server that does not answer must not hold the stop (a daemon thread is never joined at exit)."""
+    if not len(_STATUS_SCANS):
+        _STATUS_SCANS.cancel_all()  # nothing running: only refuse scans that would start from now on
+        return True
+    threading.Thread(target=_STATUS_SCANS.cancel_all, name="breakdown-cancel", daemon=True).start()
+    deadline = _time.monotonic() + deadline_s
+    while len(_STATUS_SCANS):
+        if _time.monotonic() >= deadline:
+            logging.getLogger("palace-daemon").warning(
+                "backfill-age/status: %d breakdown scan(s) still running after %.0f s of shutdown",
+                len(_STATUS_SCANS), deadline_s)
+            return False
+        await asyncio.sleep(0.05)
+    return True
 
 
 def _status_workers() -> int:

@@ -2879,6 +2879,14 @@ async def lifespan(app: FastAPI):
             await asyncio.wait_for(wdog_task, timeout=3.0)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
+    # A /backfill-age/status breakdown scan runs on an executor thread with a 60 s statement timeout, and
+    # interpreter exit joins that thread: cancel it, so it cannot hold the stop past TimeoutStopSec.
+    try:
+        import backfill_routes as _backfill_routes_for_stop
+
+        await _backfill_routes_for_stop.stop_breakdown_scans()
+    except Exception as e:
+        logger.error("Error cancelling breakdown scans (non-fatal): %s", type(e).__name__)
     # The redact needle refresher is not stopped here: it is a daemon thread, so it never holds the process,
     # and a stop can wait behind a write-path vault fetch (xreview r2 on #355: a bounded await would still
     # leave that wait on an executor thread that interpreter exit joins).

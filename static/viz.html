@@ -481,7 +481,7 @@ function renderBackfill(backfill, graph) {
     el("span", { class: "label" }, "unprocessed"),
     unprocKnown
       ? el("span", { class: "value" + (unproc > 0 ? " warn" : "") }, unproc.toLocaleString())
-      : el("span", { class: "value dim" }, bf.breakdown_pending ? "pending" : "—")
+      : el("span", { class: "value dim" }, bf.breakdown_pending ? pendingLabel() : "—")
   ));
   ageSection.appendChild(el("div", { class: "bf-row" },
     el("span", { class: "label" }, "status"),
@@ -656,6 +656,32 @@ function renderKG(graph) {
   });
 }
 
+//------------------------------------------------------------------ pending breakdown follow-up
+// BEGIN pending-follow-up (tests/test_viz_pending_follow_up.py runs this block under node)
+// The unprocessed breakdown is computed in the background. While the daemon says it is pending, re-read
+// /backfill-age/status alone every PENDING_RETRY_MS, at most PENDING_MAX_TRIES times; after that the page
+// says "pending, refresh to update". A manual or auto refresh (loadAll) starts the count again.
+const PENDING_RETRY_MS = 5000;
+const PENDING_MAX_TRIES = 15;
+const pendingFollow = { timer: null, tries: 0 };
+
+function pendingLabel() {
+  return pendingFollow.tries >= PENDING_MAX_TRIES ? "pending, refresh to update" : "pending";
+}
+
+function followPending(backfill, graph) {
+  if (pendingFollow.timer !== null) { clearTimeout(pendingFollow.timer); pendingFollow.timer = null; }
+  if (!(backfill && backfill.breakdown_pending) || pendingFollow.tries >= PENDING_MAX_TRIES) return;
+  pendingFollow.timer = setTimeout(async () => {
+    pendingFollow.timer = null;
+    pendingFollow.tries += 1;
+    const next = await fetchJSON("/backfill-age/status").catch(() => null);
+    renderBackfill(next, graph);
+    followPending(next, graph);
+  }, PENDING_RETRY_MS);
+}
+// END pending-follow-up
+
 //------------------------------------------------------------------ load + refresh
 async function loadAll(retried) {
   try {
@@ -671,7 +697,9 @@ async function loadAll(retried) {
     renderWings(graph);
     renderTunnels(graph);
     renderKGStats(graph);
+    pendingFollow.tries = 0;
     renderBackfill(backfill, graph);
+    followPending(backfill, graph);
     renderHierarchy(graph);
     renderKG(graph);
   } catch (e) {

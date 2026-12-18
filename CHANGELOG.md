@@ -19,7 +19,13 @@
 - `PALACE_BACKFILL_BREAKDOWN_TTL_S=0` now turns the breakdown off (no scan, no fields, no flag). It
   used to read the breakdown on every call.
 - `bg_cache.TtlCache.peek()` is the new never-waiting read; `get()` is unchanged.
+- A stop does not wait for a running scan. The scan's executor thread is joined at exit, and its 60 s
+  timeout is longer than systemd's `TimeoutStopSec` (30 s). So the lifespan shutdown cancels every scan
+  in flight (`connection.cancel()`, sent from a daemon thread), waits at most 3 s for them to end, and
+  refuses any scan that connects after that. A cancelled scan is a failed refresh like any other.
 - The viz page shows "pending" for unprocessed drawers while no breakdown is cached. It used to show 0.
+  While the breakdown is pending it re-reads `/backfill-age/status` every 5 s, at most 15 times; after
+  that it shows "pending, refresh to update".
 
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 

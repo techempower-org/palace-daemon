@@ -41,10 +41,19 @@ class _Driver:
     class OperationalError(Exception):
         pass
 
+    class QueryCanceled(OperationalError):
+        pass
+
     def __init__(self, delay=0.0):
         self.delay = delay
         self.fail = None  # an exception to raise from connect, after ``delay``
         self.fail_breakdown = False  # the anti-join raises (a statement timeout); the counts still work
+        # block_breakdown: the anti-join blocks until the connection's cancel() (then raises QueryCanceled,
+        # as psycopg2 does), or for 8 s at most (then returns): a missing cancel fails a test by its deadline.
+        self.block_breakdown = False
+        self.scan_started = threading.Event()
+        self.cancelled = threading.Event()
+        self.cancels = 0
         self.on_execute = lambda sql: None  # sees every statement
         self.connects = self.closes = self.count_reads = self.breakdowns = 0
         self.module = types.ModuleType("psycopg2")
@@ -71,6 +80,10 @@ class _Driver:
                 driver.on_execute(sql)
                 if "WITH win" in sql:
                     driver.breakdowns += 1
+                    if driver.block_breakdown:
+                        driver.scan_started.set()
+                        if driver.cancelled.wait(8):
+                            raise driver.QueryCanceled("canceling statement due to user request")
                     if driver.fail_breakdown:
                         raise driver.OperationalError("canceling statement due to statement timeout")
                 elif "backfill_state" in sql:
@@ -93,6 +106,10 @@ class _Driver:
             def cursor(self):
                 return Cur()
 
+            def cancel(self):
+                driver.cancels += 1
+                driver.cancelled.set()
+
             def close(self):
                 driver.closes += 1
 
@@ -101,7 +118,7 @@ class _Driver:
 
 def _reset_caches():
     # getattr throughout: on a tree without these caches the tests must still run, and fail on behaviour.
-    for name in ("_STATUS_COUNTS", "_STATUS_BREAKDOWN", "_STATUS_LOOKUPS", "_STATUS_REPORTED",
+    for name in ("_STATUS_COUNTS", "_STATUS_BREAKDOWN", "_STATUS_LOOKUPS", "_STATUS_REPORTED", "_STATUS_SCANS",
                  "_status_cache", "_status_refresh", "_status_inflight"):
         cache = getattr(backfill_routes, name, None)
         if cache is not None:
@@ -566,6 +583,66 @@ class TestTheBreakdownIsNeverWaitedFor(_Fixture):
         self.assertEqual(len(scans), 2)
         self.assertIn("statement_timeout = '60000ms'", scans[0])
         self.assertIn("statement_timeout = '90000ms'", scans[1])
+
+
+class TestShutdownCancelsTheBreakdownScan(_Fixture):
+    """A scan runs on an executor thread that interpreter exit joins, for up to its 60 s statement timeout:
+    the lifespan shutdown must cancel it, or a stop waits past systemd's TimeoutStopSec (30 s)."""
+
+    async def test_a_running_scan_is_cancelled_and_the_stop_returns_well_inside_the_budget(self):
+        self.driver.block_breakdown = True
+        with self.assertLogs("palace-daemon", level="WARNING") as logs:
+            first = await self._status()
+            self.assertTrue(await asyncio.to_thread(self.driver.scan_started.wait, 5), "the scan never started")
+            t0 = time.monotonic()
+            stopped = await _within(backfill_routes.stop_breakdown_scans(deadline_s=3.0))
+            took = time.monotonic() - t0
+            await _idle("_STATUS_BREAKDOWN")
+            after = await self._status()  # the cancelled scan is a failure: the negative TTL holds a new one off
+            await _idle("_STATUS_BREAKDOWN")
+        self.assertTrue(first["breakdown_pending"])
+        self.assertTrue(stopped, "a scan was still running at the deadline")
+        self.assertLess(took, 2.0, f"the stop took {took:.2f} s")
+        self.assertEqual(self.driver.cancels, 1)
+        self.assertTrue(after["breakdown_pending"])
+        self.assertEqual(self.driver.breakdowns, 1)
+        self.assertEqual(self.driver.closes, self.driver.connects)
+        self.assertTrue(any("breakdown refresh failed: QueryCanceled" in line for line in logs.output), logs.output)
+
+    async def test_with_nothing_running_the_stop_returns_at_once(self):
+        t0 = time.monotonic()
+        self.assertTrue(await backfill_routes.stop_breakdown_scans(deadline_s=3.0))
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+    async def test_a_finished_scan_is_not_cancelled(self):
+        await self._status()
+        await _idle("_STATUS_BREAKDOWN")
+        self.assertEqual(len(backfill_routes._STATUS_SCANS), 0)
+        self.assertEqual(backfill_routes._STATUS_SCANS.cancel_all(), 0)
+        self.assertEqual(self.driver.cancels, 0)
+
+    def test_a_cancel_that_raises_or_a_connection_without_cancel_is_a_no_op(self):
+        class Closed:
+            def cancel(self):
+                raise RuntimeError("connection already closed")
+
+        scans = backfill_routes._Scans()
+        self.assertTrue(scans.add(Closed()))
+        self.assertTrue(scans.add(object()))  # never had a cancel to call
+        self.assertEqual(scans.cancel_all(), 0)  # and no exception
+
+    async def test_a_scan_that_connects_after_the_stop_is_refused(self):
+        self.assertTrue(await backfill_routes.stop_breakdown_scans(deadline_s=1.0))
+        with self.assertRaises(RuntimeError):
+            backfill_routes._status_read_breakdown(DSN)
+        self.assertEqual(self.driver.breakdowns, 0)
+        self.assertEqual(self.driver.closes, self.driver.connects)
+
+    def test_the_lifespan_shutdown_stops_the_scans(self):
+        import inspect
+
+        src = inspect.getsource(main.lifespan)
+        self.assertIn("stop_breakdown_scans()", src.split("    yield\n", 1)[1])
 
 
 class TestAFailureNobodyWaitsForIsConsumedAndRedacted(_Fixture):
