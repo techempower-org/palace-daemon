@@ -93,10 +93,10 @@ class TestRerankModelStatus(unittest.TestCase):
         ok, _why = rerank_model_status()
         if not ok:
             self.skipTest("no real model cached here to copy")
-        from flashrank.Ranker import default_cache_dir
+        from rerank import cache_dir_path
 
         with tempfile.TemporaryDirectory() as tmp:
             shutil.copytree(
-                Path(default_cache_dir) / _MODEL, Path(tmp) / _MODEL
+                cache_dir_path() / _MODEL, Path(tmp) / _MODEL
             )
             self.assertEqual(rerank_model_status(cache_dir=tmp, model=_MODEL)[0], True)

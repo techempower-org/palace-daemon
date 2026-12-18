@@ -18,13 +18,14 @@ directory from the code under test, so it cannot drift from what
 `rerank.py` will load:
 
 * model  — ``rerank._RERANK_MODEL`` (honours ``PALACE_RERANK_MODEL``)
-* cache  — ``flashrank.Ranker.default_cache_dir``, because ``rerank.py``
-  constructs ``Ranker()`` without a ``cache_dir`` and therefore gets that one
+* cache  — ``rerank.cache_dir_path()``, the directory ``rerank.py`` passes to
+  ``Ranker(cache_dir=...)`` (``PALACE_RERANK_CACHE_DIR``, else
+  ``~/.cache/palace-daemon/flashrank``). It used to be FlashRank's default,
+  ``/tmp``, shared with every user on the host.
 
-⚠️ That default is ``/tmp``, which on a tmpfs host is RAM and on a CI runner
-is empty at the start of every job. A live rerank test in CI therefore
-downloads the model every run by construction — see the PR for why the fix
-is to skip rather than to cache it.
+On a CI runner that directory is empty at the start of every job, so a live
+rerank test there would download the model every run — see the PR for why
+the fix is to skip rather than to cache it.
 """
 import os
 from pathlib import Path
@@ -50,9 +51,11 @@ def rerank_model_status(cache_dir=None, model=None):
 
     if cache_dir is None:
         try:
-            from flashrank.Ranker import default_cache_dir as cache_dir
+            from rerank import cache_dir_path
+
+            cache_dir = cache_dir_path()
         except Exception as exc:
-            return False, f"cannot resolve FlashRank's cache dir ({type(exc).__name__})"
+            return False, f"cannot resolve the rerank cache dir ({type(exc).__name__})"
 
     model_dir = Path(cache_dir) / model
     if not model_dir.is_dir():

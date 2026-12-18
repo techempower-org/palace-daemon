@@ -14,13 +14,23 @@ ranker raises mid-request, the original ordering is returned unchanged
 with a logged warning. The endpoint contract is preserved either way.
 
 Gated by ``PALACE_RERANK_ENABLED`` (default: ``"true"``).
+
+Model files: FlashRank's own default cache is ``/tmp``, shared with every
+user on the host, so a model there can be replaced by anyone who can write
+to it. The ranker is given its own directory instead,
+``PALACE_RERANK_CACHE_DIR`` (default ``~/.cache/palace-daemon/flashrank``),
+created mode 0700. A directory that already exists is used only if it is a
+real directory owned by the daemon's user with no group or other bits; else
+the load fails like any other (rerank off, logged once, not retried).
 """
 from __future__ import annotations
 
 import logging
 import os
+import stat
 import threading
 import time as _time
+from pathlib import Path
 from typing import Any
 
 _log = logging.getLogger("palace-daemon.rerank")
@@ -34,6 +44,44 @@ _ranker_lock = threading.Lock()
 _ranker_load_error: str | None = None
 _RERANK_MODEL = os.getenv("PALACE_RERANK_MODEL", "ms-marco-TinyBERT-L-2-v2")
 _RERANK_MAX_LENGTH = int(os.getenv("PALACE_RERANK_MAX_LENGTH", "512"))
+
+
+def cache_dir_path() -> Path:
+    """Where the ranker keeps its model: ``PALACE_RERANK_CACHE_DIR``, else
+    ``~/.cache/palace-daemon/flashrank``. Only resolves; see :func:`_ensure_cache_dir`."""
+    raw = os.getenv("PALACE_RERANK_CACHE_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".cache" / "palace-daemon" / "flashrank"
+
+
+class CacheDirError(RuntimeError):
+    """The model cache directory cannot be trusted (wrong owner, mode or type)."""
+
+
+def _ensure_cache_dir() -> str:
+    """Create the cache directory 0700 if it is missing; refuse one that is not ours alone.
+
+    The default's parent, ``~/.cache/palace-daemon``, is created 0700 too (the
+    daemon's lock and restart history live there). A directory that already
+    exists is never chmod-ed: a wrong mode or owner may be someone else's
+    doing, so it is reported for the operator to fix (``chmod 700``), and the
+    ranker is not loaded from it."""
+    path = cache_dir_path()
+    if not os.getenv("PALACE_RERANK_CACHE_DIR", "").strip():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise CacheDirError(f"rerank cache {path} is not a plain directory (a symlink or a file)")
+    if st.st_uid != os.geteuid():
+        raise CacheDirError(f"rerank cache {path} is owned by uid {st.st_uid}, not this daemon's uid {os.geteuid()}")
+    if st.st_mode & 0o077:
+        raise CacheDirError(
+            f"rerank cache {path} has mode {stat.S_IMODE(st.st_mode):04o}: group or other bits are set "
+            "(chmod 700 it, or point PALACE_RERANK_CACHE_DIR elsewhere)"
+        )
+    return str(path)
 
 
 def is_enabled() -> bool:
@@ -67,14 +115,16 @@ def _get_ranker():
             return None
         try:
             from flashrank import Ranker  # type: ignore[import-not-found]
+            cache_dir = _ensure_cache_dir()
             t0 = _time.monotonic()
             _ranker = Ranker(
                 model_name=_RERANK_MODEL,
+                cache_dir=cache_dir,
                 max_length=_RERANK_MAX_LENGTH,
             )
             _log.info(
-                "FlashRank loaded model=%s max_length=%d in %.0fms",
-                _RERANK_MODEL, _RERANK_MAX_LENGTH,
+                "FlashRank loaded model=%s max_length=%d from %s in %.0fms",
+                _RERANK_MODEL, _RERANK_MAX_LENGTH, cache_dir,
                 (_time.monotonic() - t0) * 1000.0,
             )
             return _ranker
