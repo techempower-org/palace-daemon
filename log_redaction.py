@@ -34,7 +34,8 @@ A record with no secret in it is returned untouched, ``args`` included: uvicorn'
 ``args``. The factory never raises, and it fails closed: if a record's message cannot be formatted (bad
 arguments, a ``__str__`` that raises), ``msg`` becomes a line naming the error's class and ``args`` becomes
 ``()``, so logging's own error report (which prints the arguments to stderr) never runs; if redaction
-itself fails, the message, traceback and stack are all withheld the same way.
+itself fails, the message, traceback and stack are all withheld the same way; if the record cannot even be
+built (the factory it wraps raises), a plain record with a class-only message stands in for it.
 
 The needle list (the DSN and each spelling of its password) is built at most once per ``TTL_S`` (60 s), not
 per record: uvicorn logs every request.
@@ -58,7 +59,9 @@ Limits:
 - The password is replaced at any length. A 1- to 3-character password also rewrites ordinary text that
   contains it; that is the safe side, and such a password is the thing to fix.
 - A new DSN is picked up within ``TTL_S``.
-- Not covered: a ``LogRecord`` built directly and passed to ``handler.handle()`` (it never passes through
+- Not covered: fields passed with ``extra=`` (``Logger.makeRecord`` adds them after the factory has run;
+  no daemon code passes ``extra=``, and a test fails if any starts to); a ``LogRecord`` built directly and
+  passed to ``handler.handle()`` (it never passes through
   the factory; nothing in the daemon or uvicorn does that); a record factory set after ``install`` that does
   not call the one it replaces; an argument whose ``__str__`` returns something different on each call
   (the record is checked on one rendering). Records made before ``install`` (``main`` installs it at
@@ -84,10 +87,13 @@ _cache: dict = {"entry": ((), float("-inf"), False)}
 
 # The password runs to the LAST "@" of the whitespace-delimited token, quotes included (a raw "@" or "'" in a
 # password must not leave any of it showing);
-# a key/value value may hold backslash escapes (a backslash and a space is one space). Over-redacting here
-# is the safe side.
+# a key/value value may hold backslash escapes (a backslash and a space is one space), and may be single- or
+# double-quoted; an unterminated quoted value runs to the end of the text. Over-redacting here is the safe side.
 _URI_PASSWORD = re.compile(r"""(\b[a-z][a-z0-9+.-]*://[^:@/\s]*:)\S*@""", re.IGNORECASE)
-_KV_PASSWORD = re.compile(r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:[^\s'"\\]|\\.)+)""", re.IGNORECASE)
+_KV_PASSWORD = re.compile(
+    r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*(?:'|$)|"(?:[^"\\]|\\.)*(?:"|$)|(?:[^\s'"\\]|\\.)+)""",
+    re.IGNORECASE | re.DOTALL,
+)
 _REDACTED = "[REDACTED]"
 
 
@@ -186,6 +192,17 @@ def _class_line(what: str, exc: BaseException) -> str:
     return f"[log {what}: {class_name(exc)}]"
 
 
+def _stand_in(args: tuple, kwargs: dict, exc: BaseException) -> logging.LogRecord:
+    """The record could not be built (a lone mapping argument whose truth test raises, say): a plain record
+    with the same logger name, level and place, a class-only message, and nothing else."""
+    line = _class_line("record not built", exc)
+    try:
+        name, level, pathname, lineno = args[:4]
+        return logging.LogRecord(name, level, pathname, lineno, line, (), None, kwargs.get("func"))
+    except Exception:  # noqa: BLE001 - even the name or level was unusable
+        return logging.LogRecord("palace-daemon.log_redaction", logging.ERROR, "", 0, line, (), None)
+
+
 def _withhold(record: logging.LogRecord, exc: BaseException) -> None:
     """Redaction failed: keep nothing that could hold a secret."""
     record.msg, record.args = _class_line("record withheld, redaction failed", exc), ()
@@ -250,7 +267,10 @@ def install(provider: Callable[[], Optional[str]]) -> Callable:
         _build(provider)
 
     def factory(*args, **kwargs):
-        record = current(*args, **kwargs)
+        try:
+            record = current(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - its text may quote an argument; fail closed
+            return _stand_in(args, kwargs, exc)
         try:
             needles, _failed = _current(factory.provider)
             _scrub(record, _redactor(needles))
