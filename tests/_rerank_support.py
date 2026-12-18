@@ -57,6 +57,18 @@ def rerank_model_status(cache_dir=None, model=None):
         except Exception as exc:
             return False, f"cannot resolve the rerank cache dir ({type(exc).__name__})"
 
+    # The loader refuses a cache that is not its own alone (rerank.check_cache_dir); a model there would make the
+    # live tests run and fail on a refused load. The check only reads: the probe never creates the cache.
+    if os.path.lexists(cache_dir):
+        try:
+            from rerank import CacheDirError, check_cache_dir
+        except Exception as exc:  # noqa: BLE001 -- any import failure means "cannot tell": skip
+            return False, f"cannot import the rerank cache check ({type(exc).__name__})"
+        try:
+            check_cache_dir(Path(cache_dir))
+        except CacheDirError as exc:
+            return False, f"the loader would refuse the rerank cache: {exc}"
+
     model_dir = Path(cache_dir) / model
     if not model_dir.is_dir():
         return False, (

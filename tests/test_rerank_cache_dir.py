@@ -123,14 +123,50 @@ class TestTheRerankCacheDir(unittest.TestCase):
                 self.assertEqual(self.flashrank.calls, [])
 
     def test_a_dir_owned_by_another_user_is_refused(self):
+        # Only the cache itself has another owner (as a chown by root would leave it); the directories above it
+        # are ours, so this is the cache's own owner check, not the one on its parents.
         want = self.base / "flashrank"
         want.mkdir(mode=0o700)
-        with patch("os.geteuid", return_value=os.geteuid() + 1), \
+        real_lstat = os.lstat
+        other = os.geteuid() + 1
+
+        def lstat(path, *a, **k):
+            st = real_lstat(path, *a, **k)
+            if os.fspath(path) == str(want):
+                fields = list(st)
+                fields[stat.ST_UID] = other
+                return os.stat_result(fields)
+            return st
+
+        with patch("os.lstat", lstat), \
                 self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
             got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
         self.assertIsNone(got)
         self.assertEqual(self.flashrank.calls, [])
-        self.assertIn("owned by uid", "\n".join(logs.output))
+        self.assertIn(f"{want} is owned by uid {other}", "\n".join(logs.output))
+
+    def test_a_parent_owned_by_another_user_is_refused(self):
+        parent = self.base / "theirs"
+        parent.mkdir(mode=0o755)
+        want = parent / "flashrank"
+        want.mkdir(mode=0o700)
+        real_stat = os.stat
+        other = os.geteuid() + 1
+
+        def fake_stat(path, *a, **k):
+            st = real_stat(path, *a, **k)
+            if os.fspath(path) == str(parent):
+                fields = list(st)
+                fields[stat.ST_UID] = other
+                return os.stat_result(fields)
+            return st
+
+        with patch("os.stat", fake_stat), \
+                self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
+            got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
+        self.assertIsNone(got)
+        self.assertEqual(self.flashrank.calls, [])
+        self.assertIn(f"{parent}, is owned by uid {other}", "\n".join(logs.output))
 
     def test_a_symlink_is_refused_even_to_a_0700_dir(self):
         real = self.base / "real"
@@ -141,6 +177,42 @@ class TestTheRerankCacheDir(unittest.TestCase):
             got = self._load({"PALACE_RERANK_CACHE_DIR": str(link)})
         self.assertIsNone(got)
         self.assertEqual(self.flashrank.calls, [])
+
+    def test_a_refusal_says_to_restart_after_the_fix(self):
+        # The failure is cached (not retried per request), so a chmod alone does not bring rerank back.
+        want = self.base / "open"
+        want.mkdir()
+        os.chmod(want, 0o755)
+        with self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
+            self.assertIsNone(self._load({"PALACE_RERANK_CACHE_DIR": str(want)}))
+        self.assertIn("restart", "\n".join(logs.output))
+
+    def test_a_parent_others_can_write_without_the_sticky_bit_is_refused(self):
+        # From such a parent another user can rename the checked directory and put their own in its place
+        # between the check and the load.
+        for mode in (0o777, 0o770, 0o757):
+            with self.subTest(mode=f"{mode:04o}"):
+                self._reset()
+                self.flashrank.calls.clear()
+                parent = self.base / f"parent-{mode:o}"
+                parent.mkdir()
+                os.chmod(parent, mode)
+                want = parent / "flashrank"
+                with self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
+                    got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
+                self.assertIsNone(got)
+                self.assertEqual(self.flashrank.calls, [])
+                self.assertIn(str(parent), "\n".join(logs.output))
+
+    def test_a_sticky_world_writable_parent_is_accepted(self):
+        # The sticky bit (as on /tmp) keeps other users from renaming an entry they do not own.
+        parent = self.base / "sticky"
+        parent.mkdir()
+        os.chmod(parent, 0o1777)
+        want = parent / "flashrank"
+        got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
+        self.assertIsNotNone(got, rerank._ranker_load_error)
+        self.assertEqual(self.flashrank.calls[0].get("cache_dir"), str(want))
 
     def test_the_live_test_probe_looks_where_the_ranker_loads_from(self):
         sys.path.insert(0, os.path.join(_ROOT, "tests"))

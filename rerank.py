@@ -20,8 +20,10 @@ user on the host, so a model there can be replaced by anyone who can write
 to it. The ranker is given its own directory instead,
 ``PALACE_RERANK_CACHE_DIR`` (default ``~/.cache/palace-daemon/flashrank``),
 created mode 0700. A directory that already exists is used only if it is a
-real directory owned by the daemon's user with no group or other bits; else
-the load fails like any other (rerank off, logged once, not retried).
+real directory owned by the daemon's user with no group or other bits, and
+only if no directory above it lets another user swap it (see
+:func:`check_cache_dir`); else the load fails like any other (rerank off,
+logged once, not retried until a restart).
 """
 from __future__ import annotations
 
@@ -56,31 +58,64 @@ def cache_dir_path() -> Path:
 
 
 class CacheDirError(RuntimeError):
-    """The model cache directory cannot be trusted (wrong owner, mode or type)."""
+    """The model cache directory cannot be trusted (wrong owner, mode or type, here or above it)."""
+
+
+# A refused cache is a cached load failure, so fixing the directory is not enough on its own.
+_AFTER_THE_FIX = "then restart the daemon: a failed load is not retried until a restart"
+
+
+def check_cache_dir(path: Path) -> None:
+    """Raise :class:`CacheDirError` unless ``path`` is safe to load the model from. Reads only.
+
+    ``path`` must be a plain directory (not a symlink), owned by the daemon's
+    euid, with no group or other bits. Every directory above it (both as
+    written and as resolved) must be owned by root or the daemon's euid and
+    not writable by group or other unless it has the sticky bit, as ``/tmp``
+    does: from any other parent, another user could rename the checked
+    directory and put their own in its place between this check and the load."""
+    euid = os.geteuid()
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise CacheDirError(
+            f"rerank cache {path} is not a plain directory (a symlink or a file); "
+            f"replace it with a directory, {_AFTER_THE_FIX}")
+    if st.st_uid != euid:
+        raise CacheDirError(
+            f"rerank cache {path} is owned by uid {st.st_uid}, not this daemon's uid {euid}; "
+            f"chown it or point PALACE_RERANK_CACHE_DIR elsewhere, {_AFTER_THE_FIX}")
+    if st.st_mode & 0o077:
+        raise CacheDirError(
+            f"rerank cache {path} has mode {stat.S_IMODE(st.st_mode):04o}: group or other bits are set; "
+            f"chmod 700 it or point PALACE_RERANK_CACHE_DIR elsewhere, {_AFTER_THE_FIX}")
+    above = set(Path(os.path.abspath(path)).parents) | set(Path(os.path.realpath(path.parent)).parents)
+    above.add(Path(os.path.realpath(path.parent)))
+    for parent in sorted(above, key=lambda p: len(p.parts)):
+        pst = os.stat(parent)
+        if pst.st_uid not in (0, euid):
+            raise CacheDirError(
+                f"rerank cache {path}: the directory above it, {parent}, is owned by uid {pst.st_uid} "
+                f"(not root or this daemon's uid {euid}), who could swap the cache; {_AFTER_THE_FIX} once it is moved")
+        if pst.st_mode & 0o022 and not pst.st_mode & stat.S_ISVTX:
+            raise CacheDirError(
+                f"rerank cache {path}: the directory above it, {parent}, has mode {stat.S_IMODE(pst.st_mode):04o}: "
+                f"others can write to it without the sticky bit, so they could swap the cache; "
+                f"chmod go-w it or point PALACE_RERANK_CACHE_DIR elsewhere, {_AFTER_THE_FIX}")
 
 
 def _ensure_cache_dir() -> str:
-    """Create the cache directory 0700 if it is missing; refuse one that is not ours alone.
+    """Create the cache directory 0700 if it is missing, then :func:`check_cache_dir` it.
 
     The default's parent, ``~/.cache/palace-daemon``, is created 0700 too (the
     daemon's lock and restart history live there). A directory that already
     exists is never chmod-ed: a wrong mode or owner may be someone else's
-    doing, so it is reported for the operator to fix (``chmod 700``), and the
-    ranker is not loaded from it."""
+    doing, so it is reported for the operator to fix, and the ranker is not
+    loaded from it."""
     path = cache_dir_path()
     if not os.getenv("PALACE_RERANK_CACHE_DIR", "").strip():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise CacheDirError(f"rerank cache {path} is not a plain directory (a symlink or a file)")
-    if st.st_uid != os.geteuid():
-        raise CacheDirError(f"rerank cache {path} is owned by uid {st.st_uid}, not this daemon's uid {os.geteuid()}")
-    if st.st_mode & 0o077:
-        raise CacheDirError(
-            f"rerank cache {path} has mode {stat.S_IMODE(st.st_mode):04o}: group or other bits are set "
-            "(chmod 700 it, or point PALACE_RERANK_CACHE_DIR elsewhere)"
-        )
+    check_cache_dir(path)
     return str(path)
 
 
