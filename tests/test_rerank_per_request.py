@@ -17,6 +17,7 @@ Run with::
 """
 import os
 import sys
+import types
 import unittest
 from unittest.mock import patch
 
@@ -40,15 +41,33 @@ class TestRerankPerRequestOverride(unittest.TestCase):
 
     def test_explicit_true_overrides_env_false(self):
         # Env disables globally, but the per-request True forces it on, so
-        # the function proceeds past the gate (status != the env-disabled
-        # early return). It may still skip/fail later if no model is
-        # installed — what we assert is the gate decision + source.
-        with patch.dict(os.environ, {"PALACE_RERANK_ENABLED": "false"}, clear=False):
+        # the function proceeds past the gate to the ranker. The ranker and
+        # flashrank's RerankRequest are stand-ins: past the gate the real
+        # path loads the model, and with an empty cache FlashRank downloads
+        # it from huggingface.co — a network call in a suite that promises
+        # none (daemon#273). The live tests cover the real model.
+        calls = []
+
+        class StubRanker:
+            def rerank(self, request):
+                calls.append(request)
+                return [{"id": 0, "score": 0.5}]
+
+        fake_flashrank = types.ModuleType("flashrank")
+        fake_flashrank.RerankRequest = lambda query, passages: {"query": query, "passages": passages}
+        with patch.dict(os.environ, {"PALACE_RERANK_ENABLED": "false"}, clear=False), \
+                patch.dict(sys.modules, {"flashrank": fake_flashrank}), \
+                patch.object(rerank, "_get_ranker", return_value=StubRanker()):
             out, info = rerank.rerank_hits("q", [{"text": "x"}], enabled=True)
         self.assertTrue(info["enabled"])
         self.assertEqual(info["enabled_source"], "per-request")
         # The env-disabled reason must NOT be present — we forced it on.
         self.assertNotEqual(info.get("reason"), "PALACE_RERANK_ENABLED=false")
+        # Past the gate: the ranker ran, once, on this query.
+        self.assertEqual(info["status"], "ok")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["query"], "q")
+        self.assertEqual(out[0]["rerank_score"], 0.5)
 
     def test_none_defers_to_env_enabled(self):
         with patch.dict(os.environ, {"PALACE_RERANK_ENABLED": "false"}, clear=False):
