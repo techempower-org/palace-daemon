@@ -598,7 +598,9 @@ async def backfill_age_status(
             # PALACE_BACKFILL_BREAKDOWN_TTL_S=0 turns the breakdown off: no scan, no fields, no flag.
             breakdown_ttl = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TTL_S", 300.0)
             if breakdown_ttl > 0:
-                read = lambda: asyncio.to_thread(_status_read_breakdown, dsn)  # noqa: E731
+                # On a daemon thread, not the default executor: interpreter exit joins an executor thread,
+                # so a scan that outlived the stop would hold the process (see stop_breakdown_scans).
+                read = lambda: _on_daemon_thread(_status_read_breakdown, dsn, name="breakdown-scan")  # noqa: E731
                 failure_ttl = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S", 60.0)
                 try:
                     got = _STATUS_BREAKDOWN.peek(dsn, read, ttl=breakdown_ttl, failure_ttl=failure_ttl)
@@ -658,13 +660,13 @@ def _status_dsn(mp) -> "str | None":
     return os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(mp.MempalaceConfig(), "postgres_dsn", None)
 
 
-def _status_connect(dsn: str):
+def _status_connect(dsn: str, connect_timeout: int = 5):
     import psycopg2
 
     # #110: record OperationalError on connect before the caller's except swallows it for graceful
     # degradation.
     try:
-        return psycopg2.connect(dsn, connect_timeout=5)
+        return psycopg2.connect(dsn, connect_timeout=connect_timeout)
     except psycopg2.OperationalError as e:
         # The preview kept for /health quotes the error, which can quote the DSN: replace it there too.
         _record_db_error(e, secrets=_dsn_secrets(dsn))
@@ -701,52 +703,107 @@ def _status_read_counts(dsn: str) -> "tuple[int, int]":
 
 
 def _status_read_breakdown(dsn: str) -> "tuple[int, dict[str, int]]":
-    """The unprocessed breakdown, in a worker thread. Raises on any failure."""
+    """The unprocessed breakdown, in a worker thread. Raises on any failure.
+
+    The scan holds a slot in ``_STATUS_SCANS`` from before its connect until its connection is closed, so a
+    stop sees it the whole time (see :class:`_Scans`)."""
     timeout_s = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S", 60.0)
-    conn = _status_connect(dsn)
+    slot = _STATUS_SCANS.open()
+    if slot is None:
+        raise RuntimeError("the daemon is stopping")
     try:
-        if not _STATUS_SCANS.add(conn):
-            raise RuntimeError("the daemon is stopping")
+        conn = _status_connect(dsn, connect_timeout=BREAKDOWN_CONNECT_TIMEOUT_S)
         try:
+            # Nothing between this check and the statement waits on the server: a stop that begins before it
+            # keeps the statement from being sent, and one that begins after it cancels the statement.
+            if not _STATUS_SCANS.start(slot, conn):
+                raise RuntimeError("the daemon is stopping")
             with conn:
                 return _backfill_unprocessed_breakdown(conn, timeout_s=timeout_s)
         finally:
-            _STATUS_SCANS.discard(conn)
+            _close(conn)
     finally:
-        _close(conn)
+        _STATUS_SCANS.close(slot)
+
+
+async def _on_daemon_thread(fn, *args, name: str):
+    """``fn(*args)`` on a new daemon thread; its result or exception, awaited. Interpreter exit never joins a
+    daemon thread, so a call that is still running when the daemon stops cannot hold the process. If the
+    awaiting task is cancelled, the call runs on and its result is dropped."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def settle(ok: bool, value) -> None:
+        if not future.done():
+            (future.set_result if ok else future.set_exception)(value)
+
+    def run() -> None:
+        outcome = (False, RuntimeError(f"{name}: the thread ended without a result"))
+        try:
+            outcome = (True, fn(*args))
+        except Exception as exc:  # noqa: BLE001 -- handed to the awaiting task, which raises it
+            outcome = (False, exc)
+        finally:
+            try:
+                loop.call_soon_threadsafe(settle, *outcome)
+            except RuntimeError:  # the loop is closed (the daemon is exiting): nobody waits for this result
+                pass
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return await future
 
 
 class _Scans:
-    """The breakdown scans in flight, so the lifespan shutdown can cancel them.
+    """The breakdown scans in flight, so the lifespan shutdown can stop them inside systemd's TimeoutStopSec.
 
-    A scan runs on an executor thread for up to its statement timeout (60 s), and interpreter exit joins
-    that thread: left alone, a scan that is running when a stop begins holds the process past systemd's
-    TimeoutStopSec (30 s), and the stop ends in a SIGKILL. :meth:`cancel_all` asks the server to cancel
-    each scan, which then ends at once with QueryCanceledError (the breakdown cache's negative TTL takes
-    that like any failure), and refuses scans that connect after it."""
+    A scan holds a slot from before its connect (:meth:`open`) until its connection is closed (:meth:`close`).
+    The slot is "connecting" until the scan is about to send its statement; :meth:`start` then marks it
+    "running", under the same lock as :meth:`stop`, and refuses once a stop has begun. So when a stop begins,
+    every scan is either not yet running, and never sends its statement, or running, and is cancelled.
+
+    PostgreSQL cancels only a statement that is running when the cancel arrives. A scan marked running may
+    not have reached the server yet, so the stop sends the cancel again every ``CANCEL_RESEND_S`` until the
+    scan is gone (:func:`stop_breakdown_scans`). A cancelled scan ends with QueryCanceledError, which the
+    breakdown cache's negative TTL takes like any failure."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._conns: set = set()
+        self._slots: dict = {}  # slot -> ("connecting", None) or ("running", conn)
+        self._next = 0
         self._stopping = False
 
-    def add(self, conn) -> bool:
+    def open(self) -> int | None:
+        """A slot for a scan about to connect, or None when a stop has begun (the scan must not start)."""
         with self._lock:
             if self._stopping:
+                return None
+            self._next += 1
+            self._slots[self._next] = ("connecting", None)
+            return self._next
+
+    def start(self, slot: int, conn) -> bool:
+        """Just before the scan sends its statement: mark it running. False when a stop has begun: the
+        statement must not be sent."""
+        with self._lock:
+            if self._stopping or slot not in self._slots:
                 return False
-            self._conns.add(conn)
+            self._slots[slot] = ("running", conn)
             return True
 
-    def discard(self, conn) -> None:
+    def close(self, slot: int) -> None:
         with self._lock:
-            self._conns.discard(conn)
+            self._slots.pop(slot, None)
 
-    def cancel_all(self) -> int:
-        """Cancel every scan in flight; return how many cancel requests were sent. Never raises: a connection
-        that already finished or closed has nothing to cancel."""
+    def stop(self) -> None:
+        """From now on no scan starts its statement, and no new scan opens a slot."""
         with self._lock:
             self._stopping = True
-            conns = list(self._conns)
+
+    def cancel_running(self) -> int:
+        """Send a cancel for every running scan; return how many were sent. Never raises: a connection that
+        already finished or closed has nothing to cancel."""
+        with self._lock:
+            conns = [conn for state, conn in self._slots.values() if state == "running"]
         sent = 0
         for conn in conns:
             cancel = getattr(conn, "cancel", None)
@@ -759,39 +816,60 @@ class _Scans:
                 pass
         return sent
 
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            states = [state for state, _ in self._slots.values()]
+        return {"connecting": states.count("connecting"), "running": states.count("running")}
+
     def __len__(self) -> int:
         with self._lock:
-            return len(self._conns)
+            return len(self._slots)
 
     def clear(self) -> None:
         with self._lock:
-            self._conns.clear()
+            self._slots.clear()
             self._stopping = False
 
 
 _STATUS_SCANS = _Scans()
 STOP_SCANS_DEADLINE_S = 3.0
+CANCEL_RESEND_S = 0.2
+# The breakdown's connect gives up inside the stop's deadline, so a stop rarely has to leave one behind. libpq
+# takes 2 s as its least and applies it per address tried; a connect that outlasts the stop still cannot hold
+# the exit, because the scan runs on a daemon thread.
+BREAKDOWN_CONNECT_TIMEOUT_S = 2
 
 
 async def stop_breakdown_scans(deadline_s: float = STOP_SCANS_DEADLINE_S) -> bool:
-    """For the lifespan shutdown: cancel the breakdown scans in flight and wait, at most ``deadline_s``, until
-    none is left. True when none is left. Never raises.
+    """For the lifespan shutdown: stop the breakdown scans and wait, at most ``deadline_s``, until none is
+    left, a scan still connecting included. True when none is left; False (and a warning) when the deadline
+    passed first. Never raises.
 
-    The cancel requests go out on a daemon thread: a cancel opens its own connection to the server, and a
-    server that does not answer must not hold the stop (a daemon thread is never joined at exit)."""
+    No scan sends its statement once this has begun; a running one is cancelled, and the cancel is sent again
+    every ``CANCEL_RESEND_S`` until the scan is gone or the deadline passes. The cancels go out on a daemon
+    thread: a cancel opens its own connection to the server, and a server that does not answer must not hold
+    the stop. A scan left behind runs on a daemon thread too, so it cannot hold the exit either."""
+    _STATUS_SCANS.stop()
     if not len(_STATUS_SCANS):
-        _STATUS_SCANS.cancel_all()  # nothing running: only refuse scans that would start from now on
         return True
-    threading.Thread(target=_STATUS_SCANS.cancel_all, name="breakdown-cancel", daemon=True).start()
     deadline = _time.monotonic() + deadline_s
+    threading.Thread(target=_cancel_until_gone, args=(deadline,), name="breakdown-cancel", daemon=True).start()
     while len(_STATUS_SCANS):
         if _time.monotonic() >= deadline:
+            left = _STATUS_SCANS.counts()
             logging.getLogger("palace-daemon").warning(
-                "backfill-age/status: %d breakdown scan(s) still running after %.0f s of shutdown",
-                len(_STATUS_SCANS), deadline_s)
+                "backfill-age/status: breakdown scans still in flight after %.1f s of shutdown "
+                "(%d connecting, %d running); they run on daemon threads, so the exit does not wait for them",
+                deadline_s, left["connecting"], left["running"])
             return False
         await asyncio.sleep(0.05)
     return True
+
+
+def _cancel_until_gone(deadline: float) -> None:
+    while len(_STATUS_SCANS) and _time.monotonic() < deadline:
+        _STATUS_SCANS.cancel_running()
+        _time.sleep(CANCEL_RESEND_S)
 
 
 def _status_workers() -> int:

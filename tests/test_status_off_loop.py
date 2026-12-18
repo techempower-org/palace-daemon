@@ -13,7 +13,9 @@ import asyncio
 import gc
 import logging
 import os
+import pathlib
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -32,6 +34,7 @@ except ImportError:  # pragma: no cover
 # A fake, made per run (the repo's convention), so no literal looks like a credential to a scanner.
 PASSWORD = "FAKE-" + secrets.token_hex(8)
 DSN = f"postgresql://palace:{PASSWORD}@db.invalid:5432/palace"
+_RUN = subprocess.run  # the real one: the fixture patches subprocess.run (pgrep) while a test runs
 BUDGET = 0.5  # how long a /health may wait, counted from when it was due
 
 
@@ -54,6 +57,19 @@ class _Driver:
         self.scan_started = threading.Event()
         self.cancelled = threading.Event()
         self.cancels = 0
+        # Like PostgreSQL: a cancel only ends a statement that is running when it arrives; one that comes
+        # before (the connection idle) is dropped, and counted here.
+        self.running = False
+        self.lost_cancels = 0
+        # Gates, so a test can hold a scan in its connect (connect_gate) or between its connect and its
+        # statement (execute_gate, the breakdown statement only). Each waits 8 s at most.
+        self.connect_gate = None
+        self.connecting = threading.Event()
+        self.connect_returned = threading.Event()
+        self.execute_gate = None
+        self.execute_waiting = threading.Event()
+        self.connect_timeouts = []  # the connect_timeout of every connect
+        self.scan_daemon = []  # for each breakdown statement: was its thread a daemon thread?
         self.on_execute = lambda sql: None  # sees every statement
         self.connects = self.closes = self.count_reads = self.breakdowns = 0
         self.module = types.ModuleType("psycopg2")
@@ -62,6 +78,11 @@ class _Driver:
 
     def connect(self, dsn, connect_timeout=None):
         self.connects += 1
+        self.connect_timeouts.append(connect_timeout)
+        if self.connect_gate is not None:
+            self.connecting.set()
+            self.connect_gate.wait(8)
+        self.connect_returned.set()
         if self.fail is not None:
             time.sleep(self.delay)
             raise self.fail
@@ -80,10 +101,18 @@ class _Driver:
                 driver.on_execute(sql)
                 if "WITH win" in sql:
                     driver.breakdowns += 1
+                    driver.scan_daemon.append(threading.current_thread().daemon)
+                    if driver.execute_gate is not None:
+                        driver.execute_waiting.set()
+                        driver.execute_gate.wait(8)
                     if driver.block_breakdown:
-                        driver.scan_started.set()
-                        if driver.cancelled.wait(8):
-                            raise driver.QueryCanceled("canceling statement due to user request")
+                        driver.running = True
+                        try:
+                            driver.scan_started.set()
+                            if driver.cancelled.wait(8):
+                                raise driver.QueryCanceled("canceling statement due to user request")
+                        finally:
+                            driver.running = False
                     if driver.fail_breakdown:
                         raise driver.OperationalError("canceling statement due to statement timeout")
                 elif "backfill_state" in sql:
@@ -108,7 +137,10 @@ class _Driver:
 
             def cancel(self):
                 driver.cancels += 1
-                driver.cancelled.set()
+                if driver.running:
+                    driver.cancelled.set()
+                else:
+                    driver.lost_cancels += 1
 
             def close(self):
                 driver.closes += 1
@@ -603,7 +635,7 @@ class TestShutdownCancelsTheBreakdownScan(_Fixture):
         self.assertTrue(first["breakdown_pending"])
         self.assertTrue(stopped, "a scan was still running at the deadline")
         self.assertLess(took, 2.0, f"the stop took {took:.2f} s")
-        self.assertEqual(self.driver.cancels, 1)
+        self.assertGreaterEqual(self.driver.cancels, 1)
         self.assertTrue(after["breakdown_pending"])
         self.assertEqual(self.driver.breakdowns, 1)
         self.assertEqual(self.driver.closes, self.driver.connects)
@@ -618,7 +650,7 @@ class TestShutdownCancelsTheBreakdownScan(_Fixture):
         await self._status()
         await _idle("_STATUS_BREAKDOWN")
         self.assertEqual(len(backfill_routes._STATUS_SCANS), 0)
-        self.assertEqual(backfill_routes._STATUS_SCANS.cancel_all(), 0)
+        self.assertEqual(backfill_routes._STATUS_SCANS.cancel_running(), 0)
         self.assertEqual(self.driver.cancels, 0)
 
     def test_a_cancel_that_raises_or_a_connection_without_cancel_is_a_no_op(self):
@@ -627,9 +659,10 @@ class TestShutdownCancelsTheBreakdownScan(_Fixture):
                 raise RuntimeError("connection already closed")
 
         scans = backfill_routes._Scans()
-        self.assertTrue(scans.add(Closed()))
-        self.assertTrue(scans.add(object()))  # never had a cancel to call
-        self.assertEqual(scans.cancel_all(), 0)  # and no exception
+        a, b = scans.open(), scans.open()
+        self.assertTrue(scans.start(a, Closed()))
+        self.assertTrue(scans.start(b, object()))  # never had a cancel to call
+        self.assertEqual(scans.cancel_running(), 0)  # and no exception
 
     async def test_a_scan_that_connects_after_the_stop_is_refused(self):
         self.assertTrue(await backfill_routes.stop_breakdown_scans(deadline_s=1.0))
@@ -638,11 +671,161 @@ class TestShutdownCancelsTheBreakdownScan(_Fixture):
         self.assertEqual(self.driver.breakdowns, 0)
         self.assertEqual(self.driver.closes, self.driver.connects)
 
-    def test_the_lifespan_shutdown_stops_the_scans(self):
+    def test_the_lifespan_shutdown_stops_the_scans_and_logs_a_stop_that_ran_out(self):
         import inspect
 
-        src = inspect.getsource(main.lifespan)
-        self.assertIn("stop_breakdown_scans()", src.split("    yield\n", 1)[1])
+        after_yield = inspect.getsource(main.lifespan).split("    yield\n", 1)[1]
+        self.assertIn("stop_breakdown_scans()", after_yield)
+        self.assertRegex(after_yield, r"if not await [\w.]*stop_breakdown_scans\(\)",
+                         "the lifespan ignores a stop that ran out of time")
+
+
+def _read_breakdown_or_its_error():
+    try:
+        return backfill_routes._status_read_breakdown(DSN)
+    except Exception as e:  # noqa: BLE001 -- the outcome is what the test checks
+        return e
+
+
+# A daemon whose breakdown scan never ends (its cancel lands nowhere), stopped with a 0.5 s deadline. With the
+# scan on a thread that the exit joins, the process lives until the scan ends (40 s); it must exit at once.
+_EXIT_CHILD = r"""
+import asyncio, sys, threading, time, types
+from unittest.mock import patch
+
+started = threading.Event()
+
+
+class Cur:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, *a):
+        if "WITH win" in sql:
+            started.set()
+            time.sleep(40)
+
+    def fetchone(self):
+        return (1,)
+
+
+class Conn:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def cursor(self):
+        return Cur()
+
+    def cancel(self):
+        pass
+
+    def close(self):
+        pass
+
+
+fake = types.ModuleType("psycopg2")
+fake.connect = lambda dsn, connect_timeout=None: Conn()
+fake.OperationalError = type("OperationalError", (Exception,), {})
+sys.modules["psycopg2"] = fake
+import backfill_routes, main
+
+
+async def go():
+    with patch.object(main, "_check_viz_auth", return_value=None), \
+            patch.object(backfill_routes, "_status_workers", return_value=0):
+        await backfill_routes.backfill_age_status(None, None)
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        print("stopped", await backfill_routes.stop_breakdown_scans(deadline_s=0.5), flush=True)
+
+
+asyncio.run(go())
+print("loop closed", flush=True)
+"""
+
+
+class TestTheStopStaysInsideItsBudget(_Fixture):
+    """Review round 1 on #411: three ways a stop could still overrun systemd's TimeoutStopSec (30 s)."""
+
+    async def test_a_cancel_that_comes_before_the_statement_is_on_the_server_is_sent_again(self):
+        # PostgreSQL drops a cancel that arrives while the connection is idle. A stop that begins after the
+        # scan connected but before its statement reached the server must still end it, inside the budget.
+        d = self.driver
+        d.block_breakdown = True
+        d.execute_gate = threading.Event()
+        worker = asyncio.ensure_future(asyncio.to_thread(_read_breakdown_or_its_error))
+        self.assertTrue(await asyncio.to_thread(d.execute_waiting.wait, 5), "the scan never got to its statement")
+        t0 = time.monotonic()
+        stop = asyncio.ensure_future(backfill_routes.stop_breakdown_scans(deadline_s=3.0))
+        await asyncio.sleep(0.3)  # the stop's first cancel goes out while no statement runs
+        self.assertGreaterEqual(d.lost_cancels, 1, "the setup did not send a cancel before the statement")
+        d.execute_gate.set()
+        stopped = await _within(stop)
+        took = time.monotonic() - t0
+        outcome = await _within(worker)
+        self.assertTrue(stopped, "the scan outlived the stop: its only cancel came before the statement")
+        self.assertLess(took, 2.0, f"the stop took {took:.2f} s")
+        self.assertIsInstance(outcome, self.driver.QueryCanceled)
+        self.assertEqual(d.closes, d.connects)
+
+    async def test_a_stop_waits_for_a_scan_that_is_still_connecting_and_it_never_runs(self):
+        d = self.driver
+        d.connect_gate = threading.Event()
+        worker = asyncio.ensure_future(asyncio.to_thread(_read_breakdown_or_its_error))
+        self.assertTrue(await asyncio.to_thread(d.connecting.wait, 5), "the scan never started its connect")
+        threading.Timer(0.3, d.connect_gate.set).start()
+        stopped = await _within(backfill_routes.stop_breakdown_scans(deadline_s=3.0))
+        returned_before_the_stop_did = d.connect_returned.is_set()
+        outcome = await _within(worker)
+        self.assertTrue(stopped)
+        self.assertTrue(returned_before_the_stop_did, "the stop reported success while a connect was still running")
+        self.assertIsInstance(outcome, RuntimeError)  # refused before its statement
+        self.assertEqual(d.breakdowns, 0)
+        self.assertEqual(d.closes, d.connects)
+
+    async def test_a_connect_that_outlasts_the_deadline_is_reported_not_called_a_success(self):
+        d = self.driver
+        d.connect_gate = threading.Event()
+        worker = asyncio.ensure_future(asyncio.to_thread(_read_breakdown_or_its_error))
+        try:
+            self.assertTrue(await asyncio.to_thread(d.connecting.wait, 5), "the scan never started its connect")
+            with self.assertLogs("palace-daemon", level="WARNING") as logs:
+                stopped = await _within(backfill_routes.stop_breakdown_scans(deadline_s=0.5))
+        finally:
+            d.connect_gate.set()
+            await _within(worker)
+        self.assertFalse(stopped)
+        self.assertTrue(any("connecting" in line for line in logs.output), logs.output)
+        self.assertEqual(d.breakdowns, 0)
+
+    def test_the_breakdown_connect_times_out_inside_the_stop_budget(self):
+        backfill_routes._status_read_breakdown(DSN)
+        timeout = self.driver.connect_timeouts[-1]
+        self.assertIsNotNone(timeout)
+        self.assertLessEqual(timeout, backfill_routes.STOP_SCANS_DEADLINE_S)
+
+    async def test_the_scan_runs_on_a_daemon_thread(self):
+        await self._status()
+        await _idle("_STATUS_BREAKDOWN")
+        self.assertEqual(self.driver.scan_daemon, [True], "a non-daemon thread is joined at interpreter exit")
+
+    def test_a_scan_that_ignores_its_cancel_does_not_hold_the_exit(self):
+        env = {**os.environ, "MEMPALACE_POSTGRES_DSN": DSN}
+        t0 = time.monotonic()
+        r = _RUN([sys.executable, "-c", _EXIT_CHILD], cwd=pathlib.Path(__file__).resolve().parent.parent,
+                           env=env, capture_output=True, text=True, timeout=90, check=False)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        out = r.stdout + r.stderr  # importing main points stdout at stderr
+        self.assertIn("stopped False", out, out[-2000:])
+        self.assertIn("loop closed", out, out[-2000:])
+        self.assertLess(took, 25.0, f"the process lived {took:.1f} s: the exit waited for the scan")
 
 
 class TestAFailureNobodyWaitsForIsConsumedAndRedacted(_Fixture):

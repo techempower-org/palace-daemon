@@ -19,10 +19,19 @@
 - `PALACE_BACKFILL_BREAKDOWN_TTL_S=0` now turns the breakdown off (no scan, no fields, no flag). It
   used to read the breakdown on every call.
 - `bg_cache.TtlCache.peek()` is the new never-waiting read; `get()` is unchanged.
-- A stop does not wait for a running scan. The scan's executor thread is joined at exit, and its 60 s
-  timeout is longer than systemd's `TimeoutStopSec` (30 s). So the lifespan shutdown cancels every scan
-  in flight (`connection.cancel()`, sent from a daemon thread), waits at most 3 s for them to end, and
-  refuses any scan that connects after that. A cancelled scan is a failed refresh like any other.
+- A stop does not wait for a running scan. A scan's 60 s timeout is longer than systemd's
+  `TimeoutStopSec` (30 s), so the lifespan shutdown stops the scans and waits at most 3 s for them:
+  - A scan is tracked from before its connect, and its connect times out after 2 s (libpq's least), so a
+    stop also waits for a scan that is still connecting.
+  - Just before its statement a scan marks itself running, under the same lock the stop takes. Once a stop
+    has begun, a scan that is not yet running never sends its statement, and a running one is cancelled
+    (`connection.cancel()`, from a daemon thread).
+  - PostgreSQL drops a cancel that arrives before the statement does, so the stop sends it again every
+    0.2 s until the scan is gone.
+  - A cancelled scan is a failed refresh like any other.
+  - The scans run on daemon threads, not the default executor, whose threads interpreter exit joins. A
+    scan the stop could not end (a cancel that never lands) is logged, with how many were connecting and
+    running, and the exit does not wait for it.
 - The viz page shows "pending" for unprocessed drawers while no breakdown is cached. It used to show 0.
   While the breakdown is pending it re-reads `/backfill-age/status` every 5 s, at most 15 times; after
   that it shows "pending, refresh to update".
