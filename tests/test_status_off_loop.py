@@ -23,12 +23,11 @@ from unittest.mock import MagicMock, patch
 import backfill_routes
 import main
 
-try:  # absent on a tree from before it; the tests that need it then fail on behaviour, not at import
-    import bg_cache
-except ModuleNotFoundError as exc:  # pragma: no cover
-    if exc.name != "bg_cache":  # only bg_cache itself may be missing; any other import error is real
-        raise
-    bg_cache = None
+from tests._optional_import import optional_module
+
+# Absent on a tree from before it: the tests that need it then fail on behaviour, not at import. Only a bg_cache that
+# cannot be found at all is tolerated; any other import error, its own included, is raised.
+bg_cache = optional_module("bg_cache")
 
 # A fake, made per run (the repo's convention), so no literal looks like a credential to a scanner.
 PASSWORD = "FAKE-" + secrets.token_hex(8)
