@@ -35,6 +35,8 @@ def _ioclass(pid: int) -> str:
 
 # The test process's own class, read once before any test runs: a test that lowered the parent must not
 # make the later tests skip as if the process had started out idle.
+# The real interpreter, read at import: the tests patch sys.executable (the backfill's stand-in) while they run
+_PYTHON = sys.executable
 _START_CLASS = _ioclass(os.getpid()) if sys.platform.startswith("linux") and shutil.which("ionice") else ""
 
 
@@ -101,10 +103,30 @@ class TestBackfillChildPriority(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_child_is_idle_and_niced_and_the_parent_is_unchanged(self):
         child = await self._run()
-        self.assertEqual(child["class"], "idle")
-        self.assertEqual(child["nice"], min(19, self.parent_nice + 10))
+        self.assertEqual(child["class"], "idle")   # the I/O class: checked at any parent niceness
         self.assertEqual(_ioclass(os.getpid()), self.parent_class)
         self.assertEqual(os.nice(0), self.parent_nice)
+        # The CPU niceness: at parent nice 19, min(19, nice + 10) is 19 and a child that was never reniced has it too,
+        # so the check could not fail there; it is skipped with that reason. Below 19 it is strict.
+        with self.subTest("the child is reniced"):
+            if self.parent_nice >= 19:
+                self.skipTest("the test process already runs at nice 19: min(19, nice + 10) is 19, which a child that only inherits its niceness also has, so this check could not fail (the I/O class was still checked)")
+            self.assertEqual(child["nice"], min(19, self.parent_nice + 10))
+            self.assertGreater(child["nice"], self.parent_nice)
+
+    def test_at_parent_nice_19_the_cpu_check_is_reported_skipped_not_passed(self):
+        """The test above, run in a child interpreter at nice 19: its CPU subtest is reported as skipped, with the
+        reason, and the test still runs its I/O-class assertion (it does not pass the CPU check vacuously)."""
+        name = f"{__name__}.{type(self).__name__}.test_the_child_is_idle_and_niced_and_the_parent_is_unchanged"
+        r = subprocess.run(["nice", "-n", "19", _PYTHON, "-m", "unittest", "-v", name],
+                           cwd=pathlib.Path(__file__).resolve().parent.parent, capture_output=True, text=True,
+                           timeout=120)
+        out = r.stdout + r.stderr
+        if "started in the idle class" in out:
+            self.skipTest("the child interpreter started in the idle class (the whole test skips there)")
+        self.assertEqual(r.returncode, 0, out[-2000:])
+        self.assertIn("the test process already runs at nice 19", out)
+        self.assertIn("skipped=1", out.replace(" ", ""), out[-2000:])
 
     async def test_the_child_keeps_the_daemons_environment(self):
         """The mine allowlist is not applied to the backfill child: it drops TLS settings (see #402)."""

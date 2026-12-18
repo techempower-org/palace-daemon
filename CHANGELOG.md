@@ -55,6 +55,8 @@ Changes:
 
 `tests/test_backfill_low_priority.py` computed the child's expected niceness from `os.nice(0)` read after the route had run, so a spawn that reniced the daemon itself would have moved the expectation with it. The parent's niceness is now read once before any spawn; the child must be at that +10 (capped at 19), and the parent must still be at it afterwards. The #401 entry's wording is corrected from "nice 10" to "niceness +10, capped at 19": `nice -n 10` adds 10 to the parent's niceness, it does not set 10.
 
+At parent nice 19 the CPU check could not fail: `min(19, nice + 10)` is 19, which a child that only inherits its niceness also has. That case now skips the CPU check with that reason, as a subtest, and still checks the I/O class; below 19 it is strict (equal to the expectation and above the parent). A second test runs it at nice 19 in a child interpreter and checks the skip is reported, not a pass; and `main._low_priority` without its `nice -n 10` turns the check red at parent nice 10.
+
 ### Fixed — *backfill hardening after the DSN change: the DSN replaced in the DB-error preview, a bounded and cancellation-safe probe*
 
 - **DB-error preview:** `record_db_error` takes the secrets to replace, and `/backfill-age`'s two `psycopg2.connect` failure paths pass the DSN and its password spellings. They are replaced before the 200-character cut, so a cut cannot leave a piece of one. This is exact replacement of the strings supplied: a spelling the driver re-encodes, escapes or only partly quotes is not covered. The preview is kept in memory only; nothing returns it today.
