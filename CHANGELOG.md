@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Security — *the rerank model is kept in a daemon-owned directory, not `/tmp`*
+
+`rerank.py` built `flashrank.Ranker` without a `cache_dir`, so FlashRank used its default, `/tmp`, which every user on the host can write to. Anyone there could replace the model files the daemon loads.
+
+- The ranker now gets `cache_dir=` `PALACE_RERANK_CACHE_DIR`, by default `~/.cache/palace-daemon/flashrank`. The directory is created with mode 0700, and so is its parent `~/.cache/palace-daemon` (the daemon's lock and restart history already live there with that mode).
+- A directory that already exists is used only if it is a real directory (not a symlink), owned by the daemon's user, with no group or other bits. Otherwise the load fails like any other: rerank is off, the reason is logged once and the load is not retried. The daemon never chmods an existing directory; the operator fixes it (`chmod 700`).
+- **Upgrading:** the model is not in the new directory yet. Either copy the existing one in (`install -d -m 700 ~/.cache/palace-daemon/flashrank`, then copy `/tmp/ms-marco-TinyBERT-L-2-v2` into it), or let FlashRank download it again on first use.
+- The live-rerank tests' probe (`tests/_rerank_support.py`) now looks in the same directory (`rerank.cache_dir_path()`), so it still asks whether the model `rerank.py` will load is present.
+- Tests: `tests/test_rerank_cache_dir.py` uses a stand-in `flashrank` (no network, no model). It covers:
+  - the ranker is given the directory;
+  - the directory and its parent are created 0700 under umask 022;
+  - an existing 0700 directory with a copied model is used as it is;
+  - an existing directory of mode 0777, 0755, 0750 or 0701 is refused, left as it was, and the failure is cached;
+  - another owner, and a symlink, are refused;
+  - the probe looks where the ranker loads from.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:

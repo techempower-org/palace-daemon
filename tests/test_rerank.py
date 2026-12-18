@@ -152,8 +152,8 @@ _LIVE_MODEL_OK, _LIVE_MODEL_WHY = rerank_model_status()
 class TestLiveRerank(unittest.TestCase):
     """Smoke test against the real ms-marco-TinyBERT model.
 
-    Runs only if FlashRank imports cleanly. The model download is cached
-    under ``~/.flashrank`` after the first run.
+    Runs only if the model is already in the rerank cache directory
+    (``rerank.cache_dir_path()``); see tests/_rerank_support.py.
     """
 
     def setUp(self):

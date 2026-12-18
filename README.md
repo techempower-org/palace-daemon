@@ -228,6 +228,8 @@ System unit is the only supported configuration. Per `CLAUDE.md` "Service Manage
 > [!CAUTION]
 > **Never install BOTH the system unit AND a `~/.config/systemd/user/palace-daemon.service`.** Both run with `ExecStartPre=/usr/bin/fuser -k 8085/tcp` and will kill each other's listener in a cascade — the second instance's startup hook kills the first's listener, then the first restarts and kills the second. Restart counters in the hundreds within minutes is the symptom. If you have both, delete the user unit at `~/.config/systemd/user/palace-daemon.service` (along with any `.bak` siblings) and run `systemctl --user daemon-reload`.
 
+The rerank model (FlashRank `ms-marco-TinyBERT-L-2-v2`) is kept in `PALACE_RERANK_CACHE_DIR`, by default `~/.cache/palace-daemon/flashrank` of the unit's `User=`. The daemon creates it with mode 0700. If that directory already exists with group or other bits set, is owned by another user, or is a symlink, the daemon refuses it: rerank stays off and the reason is logged once. Fix it with `chmod 700`, or point the variable elsewhere. FlashRank's own default is `/tmp`, which other users can write to. To move an existing model without downloading it again, create the directory with `install -d -m 700` and copy the model's directory into it.
+
 > [!CAUTION]
 > **Don't expose port 8085 without setting `PALACE_API_KEY`.** The `/mine` endpoint accepts arbitrary filesystem paths.
 
