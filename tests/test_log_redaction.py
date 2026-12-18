@@ -15,6 +15,8 @@ import contextlib
 import io
 import logging
 import os
+import re
+import secrets
 import sys
 import threading
 import time
@@ -218,26 +220,42 @@ class TestTheFactory(unittest.TestCase):
         return logging.getLogRecordFactory()("af3312e5", logging.WARNING, __file__, 1, msg, args, exc_info,
                                              None, sinfo)
 
-    def test_a_message_that_cannot_be_formatted_is_left_as_it_was(self):
+    def test_a_message_that_cannot_be_formatted_is_withheld_by_class(self):
         log_redaction.install(lambda: DSN)
 
         class BadStr:
             def __str__(self):
-                raise ValueError("no str")
+                raise ValueError(PASSWORD)
 
-        bad = BadStr()
-        record = self._make("%d", ("x",))
-        self.assertEqual((record.msg, record.args), ("%d", ("x",)))
-        record = self._make(bad)
-        self.assertIs(record.msg, bad)
+        record = self._make("%d", (PASSWORD,))  # the password is the argument that does not fit
+        self.assertEqual(record.args, ())
+        self.assertIn("TypeError", record.msg)
+        self.assertNotIn(PW_MARK, record.getMessage())
+        record = self._make(BadStr())
+        self.assertIn("ValueError", record.getMessage())
+        self.assertNotIn(PW_MARK, record.getMessage())
 
-    def test_logging_reports_an_unformattable_message_as_it_does_today(self):
+    def test_logging_never_prints_the_arguments_of_an_unformattable_message(self):
         log_redaction.install(lambda: DSN)
         with _handler_on("af3312e5.bad", logging.Formatter("%(message)s")) as out, \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            logging.getLogger("af3312e5.bad").warning("%d", "x")  # must not raise
-        self.assertEqual(out.getvalue(), "")
-        self.assertIn("--- Logging error ---", err.getvalue())
+            logging.getLogger("af3312e5.bad").warning("%d", PASSWORD)  # must not raise
+        self.assertNotIn(PW_MARK, err.getvalue())  # handleError would print "Arguments: (...)"
+        self.assertNotIn("--- Logging error ---", err.getvalue())
+        self.assertIn("TypeError", out.getvalue())
+        self.assertNotIn(PW_MARK, out.getvalue())
+
+    def test_a_failure_inside_the_factory_fails_closed(self):
+        log_redaction.install(lambda: DSN)
+        with patch.object(log_redaction, "_scrub", side_effect=RuntimeError("scrub broke")):
+            record = self._make("connect %s", (DSN,), exc_info=(ValueError, ValueError(DSN), None),
+                                sinfo=f"Stack: {DSN}")
+        self.assertEqual(record.args, ())
+        self.assertIn("RuntimeError", record.msg)
+        self.assertNotIn(PW_MARK, record.getMessage())
+        self.assertIsNone(record.exc_info)
+        self.assertIsNone(record.exc_text)
+        self.assertIsNone(record.stack_info)
 
     def test_string_args_are_redacted_in_place_and_others_flatten(self):
         log_redaction.install(lambda: DSN)
@@ -389,17 +407,88 @@ class TestTheFactory(unittest.TestCase):
         self.assertNotIn(PW_MARK, warned.getvalue())
         self.assertNotIn("config broke", warned.getvalue())
 
-    def test_needles_shorter_than_four_characters_are_not_used(self):
-        short = "postgresql://palace:ab1@db.invalid:5432/palace"
-        log_redaction.install(lambda: short)
-        record = self._make("tab1 and %s", ("ab1",))
-        self.assertEqual((record.msg, record.args), ("tab1 and %s", ("ab1",)))
-        self.assertEqual(self._make("dsn %s", (short,)).getMessage(), "dsn [REDACTED]")
+    def test_a_short_password_is_redacted_at_any_length(self):
+        for n in (1, 2, 3):
+            short = "".join(secrets.choice("QXZJ") for _ in range(n))  # letters in neither the text nor the mark
+            dsn = f"postgresql://u:{short}@db.invalid/db"
+            log_redaction.install(lambda dsn=dsn: dsn)
+            self.assertEqual(self._make("password=%s", (short,)).getMessage(), "password=[REDACTED]", n)
+            self.assertEqual(self._make("bare %s", (short,)).getMessage(), "bare [REDACTED]", n)
+            self.assertEqual(self._make("dsn %s", (dsn,)).getMessage(), "dsn [REDACTED]", n)
 
-    def test_no_dsn_means_records_are_untouched(self):
+    def test_the_patterns_run_alongside_the_needles(self):
+        log_redaction.install(lambda: DSN)
+        other = "pw-" + secrets.token_hex(6)  # a password that is not the DSN's
+        self.assertEqual(self._make("password=%s", (other,)).getMessage(), "password=[REDACTED]")
+        self.assertEqual(self._make("dsn %s", (f"postgresql://u:{other}@db.invalid/db",)).getMessage(),
+                         "dsn postgresql://u:[REDACTED]@db.invalid/db")
+
+    def test_the_percent_encoded_and_quoted_spellings_are_redacted(self):
+        import urllib.parse
+
+        mark = secrets.token_hex(6)
+        pw = f"{mark} Pass a'b\\c/d@e:f%"  # upper-case letters: the lower-case-hex spelling must keep them
+        quoted = "'" + pw.replace("\\", "\\\\").replace("'", "\\'") + "'"
+        log_redaction.install(lambda: f"host=db.invalid password={quoted} dbname=palace")
+        enc = urllib.parse.quote(pw, safe="")
+        spellings = {
+            "percent-encoded": enc,
+            "percent-encoded, / kept": urllib.parse.quote(pw),
+            "percent-encoded, lower-case hex": re.sub(r"%[0-9A-F]{2}", lambda m: m.group().lower(), enc),
+            "quoted": quoted,
+            "quoted, inner": quoted[1:-1],
+            "escaped, unquoted": pw.replace("\\", "\\\\").replace("'", "\\'").replace(" ", "\\ "),
+            "repr": repr(pw)[1:-1],
+        }
+        for name, spelling in spellings.items():
+            self.assertNotIn(mark, self._make("bare %s", (spelling,)).getMessage(), name)
+        other = enc.lower()  # letters lower-cased too: a different password, so it stays (the list is exact)
+        self.assertEqual(self._make("bare %s", (other,)).getMessage(), "bare " + other)
+        uri = f"postgresql://u:{urllib.parse.quote(pw, safe='')}@db.invalid/db"
+        self.assertNotIn(mark, self._make("as a URI: %s", (uri,)).getMessage())
+
+    def test_no_dsn_falls_back_to_patterns(self):
         log_redaction.install(lambda: None)
-        record = self._make("x %s", (DSN,))
-        self.assertEqual(record.args, (DSN,))
+        self.assertEqual(self._make("x %s", (DSN,)).getMessage(),
+                         "x postgresql://palace:[REDACTED]@db.invalid:5432/palace")
+        self.assertEqual(self._make("host=db.invalid password=%s", (PASSWORD,)).getMessage(),
+                         "host=db.invalid password=[REDACTED]")
+
+    def test_an_exc_text_already_set_is_redacted(self):
+        def base(*args, **kwargs):
+            record = logging.LogRecord(*args, **kwargs)
+            record.exc_text = f"Traceback (most recent call last):\nOperationalError: {DRIVER_TEXT}"
+            return record
+
+        logging.setLogRecordFactory(base)
+        log_redaction.install(lambda: DSN)
+        record = self._make("m")
+        self.assertNotIn(PW_MARK, record.exc_text)
+        self.assertIn("OperationalError", record.exc_text)
+
+    def test_exc_info_cannot_regenerate_the_traceback(self):
+        log_redaction.install(lambda: DSN)
+        err = _driver_error()
+        try:
+            raise err
+        except type(err):
+            record = self._make("connect failed", exc_info=sys.exc_info())
+        self.assertTrue(record.exc_info)
+        self.assertNotIn(PW_MARK, record.exc_text)
+        self.assertIn("OperationalError", record.exc_text)
+        self.assertNotIn(PW_MARK, logging.Formatter().formatException(record.exc_info))
+
+        class Regenerates(logging.Formatter):  # a formatter that ignores exc_text and formats exc_info itself
+            def format(self, record):
+                return record.getMessage() + "\n" + self.formatException(record.exc_info)
+
+        with _handler_on("af3312e5.regen", Regenerates()) as out:
+            try:
+                raise err
+            except type(err):
+                logging.getLogger("af3312e5.regen").exception("connect failed")
+        self.assertIn("connect failed", out.getvalue())
+        self.assertNotIn(PW_MARK, out.getvalue())
 
 
 class _FakeCursor:
