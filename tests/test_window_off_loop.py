@@ -21,12 +21,14 @@ from fastapi import HTTPException
 import main
 import window_routes
 
-try:  # absent on a tree from before it; the tests that need it then fail on behaviour, not at import
-    import bg_cache
-except ModuleNotFoundError as exc:  # pragma: no cover
-    if exc.name != "bg_cache":  # only bg_cache itself may be missing; any other import error is real
-        raise
-    bg_cache = None
+from tests._optional_import import optional_module
+
+# Absent on a tree from before it: the tests that need it then fail on behaviour, not at import. Only a bg_cache that
+# cannot be found at all is tolerated; any other import error, its own included, is raised.
+bg_cache = optional_module("bg_cache")
+
+
+GATE_BACKSTOP_S = 120.0  # far past any test's own deadline: a failure, never the release
 
 
 class _Conn:
@@ -59,10 +61,14 @@ class _Conn:
                         raise owner.fail
                 else:
                     owner.pages += 1
+                    owner.started.append(tuple(params or ()))
                 owner.enter()
                 try:
                     if owner.gate is not None:
-                        owner.gate.wait(10)  # held until the test releases it (bounded)
+                        # Held until the test releases it; nothing else lets it go. The test always releases it in a
+                        # finally, so the long wait only ends a run whose test broke, and then this query fails.
+                        if not owner.gate.wait(GATE_BACKSTOP_S):
+                            raise AssertionError(f"the gate was not released within {GATE_BACKSTOP_S} s")
                     else:
                         time.sleep(owner.delay)
                 finally:
@@ -84,6 +90,7 @@ class _Palace:
         self.delay, self.missing, self.counts, self.pages = delay, missing, 0, 0
         self.fail = None
         self.gate = None  # a threading.Event: when set here, every query waits on it instead of sleeping
+        self.started = []  # the params of each page query, in the order the queries started
         self.running = self.most_running = 0
         self._lock = threading.Lock()
 
@@ -323,11 +330,18 @@ class TestTheListingQueueIsBounded(_Case):
 
     async def test_cancelling_one_queued_listing_frees_its_slot_and_it_never_runs(self):
         # The two workers are held on a gate, so the fifth listing is provably still queued when it is cancelled.
+        # Each listing names its own source file, so the queries that started say which listings they were.
+        files = [f"listing-{i}.jsonl" for i in range(5)]
+
+        def started():
+            return {f for f in files for params in self.palace.started if f in params}
+
         self.palace.gate = threading.Event()
-        calls = [asyncio.create_task(self._window(since=None, before=None)) for _ in range(5)]
+        calls = [asyncio.create_task(self._window(since=None, before=None, source_file=f)) for f in files]
         try:
             await _until(lambda: self.palace.running == 2 and window_routes._PAGES.admitted() == 5,
                          "2 queries running and 5 listings admitted")
+            self.assertEqual(started(), set(files[:2]), "the first two listings hold the workers")
             calls[-1].cancel()
             await _until(calls[-1].done, "the cancelled listing finished")
         finally:
@@ -336,6 +350,7 @@ class TestTheListingQueueIsBounded(_Case):
         self.assertIsInstance(results[-1], asyncio.CancelledError)
         self.assertEqual(sum(isinstance(r, dict) for r in results), 4)
         await _slots_freed()
+        self.assertEqual(started(), set(files[:4]), "the cancelled fifth listing started its query")
         self.assertEqual(self.palace.pages, 4)
         self.assertEqual((await self._window(since=None, before=None))["count"], 1)
 
