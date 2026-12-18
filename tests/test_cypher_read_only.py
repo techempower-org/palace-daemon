@@ -203,10 +203,11 @@ class TestCypherStructuredErrors(unittest.TestCase):
         self.assertIn("LIMIT", err.detail["hint"])
 
     def test_syntax_error_returns_400(self):
-        """Bad Cypher → 400 with the postgres message."""
-        err = self._run_with_error(
-            psycopg2.errors.SyntaxError('syntax error at or near "AS"')
-        )
+        """Bad Cypher → 400 with the postgres message. The message is kept only for an error the server
+        raised (it carries a SQLSTATE in ``diag``), so the stand-in carries one."""
+        from_server = type("ServerSyntaxError", (psycopg2.errors.SyntaxError,),
+                           {"diag": types.SimpleNamespace(sqlstate="42601")})
+        err = self._run_with_error(from_server('syntax error at or near "AS"'))
         self.assertEqual(err.status_code, 400)
         self.assertEqual(err.detail["error"], "bad-query")
         self.assertIn("AS", err.detail["postgres"])

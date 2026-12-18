@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import traceback
 from collections.abc import Callable
 
@@ -34,6 +35,9 @@ _log = logging.getLogger("palace-daemon.errors")
 
 # Bounds on what one failure logs.
 _CHAIN_MAX = 8
+# How far the search for a driver error to record walks (a group's members, causes, contexts)
+_SEARCH_MAX = 256
+_SQLSTATE = re.compile(r"[0-9A-Z]{5}")
 _FRAMES_MAX = 12
 _NAME_MAX = 64
 
@@ -71,14 +75,15 @@ def class_name(exc: BaseException) -> str:
     return "Exception"
 
 
-def _chain(exc: BaseException) -> list:
+def _chain(exc: BaseException, limit: int = _CHAIN_MAX) -> list:
     """The exception, then its cause or context, and the members of an exception group, breadth first,
-    without cycles, at most ``_CHAIN_MAX``. A driver error raised inside a ``TaskGroup`` reaches the route
+    without cycles, at most ``limit`` (``_CHAIN_MAX`` for the log line; the search for a driver error to
+    record walks up to ``_SEARCH_MAX``). A driver error raised inside a ``TaskGroup`` reaches the route
     as a member of an ``ExceptionGroup``, so the group's members are part of what is described and
     recorded."""
     out: list = []
     queue: list = [exc]
-    while queue and len(out) < _CHAIN_MAX:
+    while queue and len(out) < limit:
         cur = queue.pop(0)
         if not isinstance(cur, BaseException) or any(cur is seen for seen in out):
             continue
@@ -112,7 +117,7 @@ def record_driver_error(exc: BaseException, dsn: Callable[[], str | None]) -> No
     drivers = _driver_classes()
     if not drivers:
         return
-    driver = next((e for e in _chain(exc) if isinstance(e, drivers)), None)
+    driver = next((e for e in _chain(exc, _SEARCH_MAX) if isinstance(e, drivers)), None)
     if driver is None:
         return
     try:
@@ -146,6 +151,29 @@ def client_detail(exc: BaseException, method: str, route: str) -> str:
     route already records what it records, and recording again here would count a failure twice."""
     log_failure(exc, method, route)
     return class_name(exc)
+
+
+def server_sqlstate(exc: BaseException) -> str | None:
+    """The SQLSTATE a server reported for ``exc``, or None when it did not come from a server.
+
+    Matching a SQLSTATE class (``psycopg2.errors.SyntaxError``) does not show where an instance came from:
+    one built in Python carries no SQLSTATE. psycopg2 fills ``pgcode`` and ``diag.sqlstate`` only from a
+    server result; psycopg 3 sets ``sqlstate`` on the class itself, so only ``diag.sqlstate`` (from the
+    server's result) tells. Never raises."""
+    try:
+        diag = getattr(exc, "diag", None)
+        code = getattr(diag, "sqlstate", None) if diag is not None else getattr(exc, "pgcode", None)
+    except Exception:  # noqa: BLE001 - an unreadable diag is not a server error
+        return None
+    return code if isinstance(code, str) and _SQLSTATE.fullmatch(code) else None
+
+
+def server_message(exc: BaseException, dsn: Callable[[], str | None]) -> str:
+    """The message of a server-side error, redacted (the caller fixes the query from it); for anything else,
+    including a server-class error built in Python, the class name only."""
+    if server_sqlstate(exc) is None:
+        return class_name(exc)
+    return redacted(str(exc), dsn)
 
 
 def redacted(text: str, dsn: Callable[[], str | None]) -> str:

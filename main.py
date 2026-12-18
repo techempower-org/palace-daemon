@@ -4165,7 +4165,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                 rows = kg._run_cypher(cypher_for_age, params={}, fetch=True)
             except _read_only_excs as e:
                 kg._conn.rollback()
-                return None, ("read-only", _class_only_errors.redacted(str(e), lambda: dsn))
+                return None, ("read-only", _class_only_errors.server_message(e, lambda: dsn))
             except _oom_excs as e:
                 # Postgres shared memory exhausted — typically from an
                 # unbounded MATCH that materializes too much agtype before
@@ -4176,14 +4176,14 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("shared-memory-exhausted", _class_only_errors.redacted(str(e), lambda: dsn))
+                return None, ("shared-memory-exhausted", _class_only_errors.server_message(e, lambda: dsn))
             except _timeout_excs as e:
                 # statement_timeout hit — Cypher took longer than allowed.
                 try:
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("timeout", _class_only_errors.redacted(str(e), lambda: dsn))
+                return None, ("timeout", _class_only_errors.server_message(e, lambda: dsn))
             except _bad_query_excs as e:
                 # Caller-supplied Cypher has a syntax / schema mismatch.
                 # 400 is more honest than 500 for these.
@@ -4191,7 +4191,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("bad-query", _class_only_errors.redacted(str(e), lambda: dsn))
+                return None, ("bad-query", _class_only_errors.server_message(e, lambda: dsn))
             except _generic_excs as e:
                 # Any other postgres-side failure (connection dropped,
                 # transaction aborted from an earlier error, etc.).

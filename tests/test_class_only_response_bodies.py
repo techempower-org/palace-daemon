@@ -50,6 +50,13 @@ if HAVE_DEPS:
     import status_snapshot
 
 
+def _from_server(cls, message: str, sqlstate: str):
+    """An instance of ``cls`` as a server would raise it: its ``diag.sqlstate`` is set. A driver error built
+    in Python (psycopg2 or psycopg 3) has no server SQLSTATE, whatever its class says."""
+    server_cls = type(f"Server{cls.__name__}", (cls,), {"diag": types.SimpleNamespace(sqlstate=sqlstate)})
+    return server_cls(message)
+
+
 def _fake_dsn() -> tuple[str, str]:
     password = f"FAKE-{secrets.token_hex(8)}"
     return f"postgresql://u:{password}@h/db", password
@@ -187,7 +194,7 @@ class TestCypherAnswers(_Case):
 
     def test_a_bad_query_keeps_the_servers_message_with_the_dsn_replaced(self):
         """The server-side kinds keep their message (the caller fixes the query from it), redacted."""
-        error = psycopg2.errors.SyntaxError(f'syntax error at or near "{self.dsn}"')
+        error = _from_server(psycopg2.errors.SyntaxError, f'syntax error at or near "{self.dsn}"', "42601")
 
         class _Failing(_StubKG):
             def _run_cypher(self, cypher, params=None, fetch=False):
@@ -198,6 +205,50 @@ class TestCypherAnswers(_Case):
         self.assertEqual(e.detail["error"], "bad-query")
         self.assertIn("syntax error at or near", e.detail["postgres"])
         self.assertIn("[REDACTED]", e.detail["postgres"])
+
+
+    # (kind, HTTP status, the psycopg2 class, the psycopg 3 class name, its SQLSTATE)
+    SERVER_KINDS = (
+        ("read-only", 403, psycopg2.errors.ReadOnlySqlTransaction, "ReadOnlySqlTransaction", "25006"),
+        ("shared-memory-exhausted", 507, psycopg2.errors.OutOfMemory, "OutOfMemory", "53200"),
+        ("timeout", 504, psycopg2.errors.QueryCanceled, "QueryCanceled", "57014"),
+        ("bad-query", 400, psycopg2.errors.SyntaxError, "SyntaxError", "42601"),
+    ) if HAVE_DEPS else ()
+
+    def _raising(self, error):
+        class _Failing(_StubKG):
+            def _run_cypher(self, cypher, params=None, fetch=False):
+                raise error
+
+        return self.cypher(_Failing)
+
+    def test_a_client_side_instance_of_a_server_class_answers_by_class(self):
+        """Review round 1: the four kinds matched classes, so a driver error built in Python (no SQLSTATE
+        from a server) kept its message. psycopg 3 sets ``sqlstate`` on the class itself."""
+        for kind, status, cls2, name3, _code in self.SERVER_KINDS:
+            for cls in (cls2, getattr(psycopg.errors, name3)):
+                with self.subTest(kind=kind, driver=cls.__module__):
+                    e = self._raising(cls("client-side failure containing " + self.dsn))
+                    self.assertEqual(e.status_code, status)
+                    text = json.dumps(e.detail)
+                    self.assertNotIn("client-side failure", text)
+                    self.assertIn(cls.__name__, text)
+
+    def test_only_a_real_sqlstate_counts_as_from_the_server(self):
+        for code in (None, "", "4260", "426011", "42 01", "abcde"):
+            with self.subTest(sqlstate=code):
+                e = self._raising(_from_server(psycopg2.errors.SyntaxError, "near " + self.dsn, code))
+                self.assertEqual(e.detail, {"error": "bad-query", "postgres": "ServerSyntaxError"})
+
+    def test_a_server_instance_of_each_kind_keeps_its_message_redacted(self):
+        for kind, status, cls2, name3, code in self.SERVER_KINDS:
+            for cls in (cls2, getattr(psycopg.errors, name3)):
+                with self.subTest(kind=kind, driver=cls.__module__):
+                    e = self._raising(_from_server(cls, "server said: near " + self.dsn, code))
+                    self.assertEqual(e.status_code, status)
+                    text = json.dumps(e.detail)
+                    self.assertIn("server said: near", text)
+                    self.assertIn("[REDACTED]", text)
 
 
 class TestPayloadFields(_Case):
@@ -420,6 +471,19 @@ class TestAnExceptionGroup(_Case):
         previews = [preview for _t, _pattern, preview in db_errors.DB_ERROR_LOG]
         self.assertEqual(len(previews), 1)
         self.assert_no_secret(previews[0])
+
+    def test_a_driver_error_after_many_members_is_still_recorded(self):
+        """Review round 1: the walk stopped at 8, so the 8th member of a group was never found to record."""
+        group = builtins.ExceptionGroup("batch", [*[ValueError("benign") for _ in range(40)], self.driver_error()])
+        db_errors.DB_ERROR_LOG.clear()
+        class_only_errors.record_driver_error(group, lambda: self.dsn)
+        previews = [preview for _t, _pattern, preview in db_errors.DB_ERROR_LOG]
+        self.assertEqual(len(previews), 1)
+        self.assert_no_secret(previews[0])
+
+    def test_the_log_line_stays_bounded(self):
+        group = builtins.ExceptionGroup("batch", [ValueError(str(i)) for i in range(40)])
+        self.assertEqual(len(class_only_errors._chain(group)), class_only_errors._CHAIN_MAX)
 
 
 if __name__ == "__main__":
