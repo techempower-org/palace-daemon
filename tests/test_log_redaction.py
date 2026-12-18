@@ -447,6 +447,68 @@ class TestTheFactory(unittest.TestCase):
         uri = f"postgresql://u:{urllib.parse.quote(pw, safe='')}@db.invalid/db"
         self.assertNotIn(mark, self._make("as a URI: %s", (uri,)).getMessage())
 
+    def test_the_patterns_take_double_quoted_and_unterminated_values(self):
+        log_redaction.install(lambda: None)
+        pw = "pw-" + secrets.token_hex(6)
+        for text in (f'password="{pw}" dbname=palace', f"password='{pw}", f'password="{pw}',
+                     f'password="{pw} with \\" more" dbname=palace'):
+            out = self._make("dsn %s", (text,)).getMessage()
+            self.assertNotIn(pw, out, text.replace(pw, "<pw>"))
+            self.assertIn("password=[REDACTED]", out)
+
+    def test_a_record_that_cannot_be_built_is_replaced_by_a_class_only_one(self):
+        import collections.abc
+
+        class Raises(collections.abc.Mapping):  # LogRecord tests a lone mapping argument's truth
+            def __getitem__(self, key):
+                raise KeyError(key)
+
+            def __iter__(self):
+                return iter(())
+
+            def __len__(self):
+                return 0
+
+            def __bool__(self):
+                raise ValueError(PASSWORD)
+
+        log_redaction.install(lambda: DSN)
+        record = self._make("x %(a)s", (Raises(),), exc_info=(ValueError, ValueError(DSN), None), sinfo=DSN)
+        self.assertIsInstance(record, logging.LogRecord)
+        self.assertEqual(record.args, ())
+        self.assertIn("ValueError", record.getMessage())
+        self.assertNotIn(PW_MARK, record.getMessage())
+        self.assertIsNone(record.exc_info)
+        self.assertIsNone(record.exc_text)
+        self.assertIsNone(record.stack_info)
+        self.assertEqual((record.name, record.levelno), ("af3312e5", logging.WARNING))
+
+    def test_no_logging_call_outside_the_tests_passes_extra(self):
+        """``extra=`` fields are set by ``makeRecord`` after the factory runs, so they are never scrubbed;
+        the guarantee holds only while no daemon code passes them."""
+        import ast
+
+        methods = {"debug", "info", "warning", "warn", "error", "exception", "critical", "log"}
+
+        def calls_with_extra(source):
+            return [n.lineno for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr in methods
+                    and any(k.arg == "extra" for k in n.keywords)]
+
+        self.assertEqual(calls_with_extra('log.warning("x %s", 1, extra={"a": 1})\nlog.info("y")'), [1])  # control
+        found, scanned = [], 0
+        for top, dirs, files in os.walk(_ROOT):
+            dirs[:] = [d for d in dirs if not d.startswith((".", "_")) and d not in ("tests", "venv", "node_modules")]
+            for f in files:
+                if f.endswith(".py"):
+                    path = os.path.join(top, f)
+                    with open(path, encoding="utf-8") as fh:
+                        source = fh.read()
+                    scanned += 1
+                    found += [f"{os.path.relpath(path, _ROOT)}:{n}" for n in calls_with_extra(source)]
+        self.assertGreater(scanned, 20)  # the walk saw the daemon's modules
+        self.assertEqual(found, [])
+
     def test_no_dsn_falls_back_to_patterns(self):
         log_redaction.install(lambda: None)
         self.assertEqual(self._make("x %s", (DSN,)).getMessage(),
