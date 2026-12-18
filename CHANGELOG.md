@@ -399,6 +399,14 @@ The Stop hook's checkpoint and the post-compact summary carried the session id o
 - This relies on the fork of mempalace, which declares `session_id` in `tool_diary_write` and in `mempalace_diary_write`'s schema. Upstream mempalace does not. Two tests read the installed mempalace itself (no stand-in): that `tool_diary_write` has a `session_id` parameter and that the tool's schema names it. So running on upstream fails in the tests rather than at every save.
 - Tests: `tests/test_session_id_field.py` drives `hook_stop` and `hook_postcompact` to their diary write, and `_do_silent_save_write` with a stand-in `tool_diary_write`. They check what is forwarded, not the metadata mempalace stores; that part rests on the fork's own `tests/test_checkpoint_session_id.py`, which reads the stored id back.
 
+### Fixed — *a per-request rerank test no longer downloads the model*
+
+`tests/test_rerank_per_request.py::test_explicit_true_overrides_env_false` forces rerank on, so it went past the gate into the real ranker. With no model cached, FlashRank downloaded it from huggingface.co: on every CI run (an empty `/tmp`), and on any host without the model. That is a network call in a suite that promises none (#273), and the test was not gated by the live-model probe.
+
+- The test now uses a stand-in ranker and a stand-in `RerankRequest`.
+- It also checks what it only implied before: past the gate the ranker ran once, on the query, with `status: ok`.
+- The real model stays covered by the live tests, which run only where it is cached.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:
