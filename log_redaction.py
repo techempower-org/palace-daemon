@@ -20,12 +20,21 @@ What it changes, and only when a secret is actually present:
 - the message: the template and each string argument are redacted in place, keeping ``args`` (uvicorn's
   access formatter unpacks them); if a secret still shows (one formatted from an exception, say), the
   formatted text replaces ``msg`` and ``args`` becomes ``()``;
-- the traceback: ``exc_text`` is set to the redacted traceback, which every ``Formatter`` uses as is;
+- the traceback: ``exc_text`` (when already set, and otherwise when the traceback shows a secret) is the
+  redacted traceback, which every ``Formatter`` uses as is; ``exc_info`` is then replaced by a
+  ``RedactedTraceback`` carrying that text, so a formatter that formats ``exc_info`` itself cannot
+  rebuild the original;
 - ``stack_info``.
 
+Each record is matched against the needle list AND the patterns (a URI's userinfo password and a
+``password=`` value), so a password logged on its own after a ``password=`` is caught even when it is not
+the DSN's.
+
 A record with no secret in it is returned untouched, ``args`` included: uvicorn's access formatter unpacks
-``args``. The factory never raises: if a record's message cannot be formatted (bad arguments, a ``__str__``
-that raises), the record is left as it was, for logging's own error handling.
+``args``. The factory never raises, and it fails closed: if a record's message cannot be formatted (bad
+arguments, a ``__str__`` that raises), ``msg`` becomes a line naming the error's class and ``args`` becomes
+``()``, so logging's own error report (which prints the arguments to stderr) never runs; if redaction
+itself fails, the message, traceback and stack are all withheld the same way.
 
 The needle list (the DSN and each spelling of its password) is built at most once per ``TTL_S`` (60 s), not
 per record: uvicorn logs every request.
@@ -37,22 +46,23 @@ per record: uvicorn logs every request.
   too: the rebuild lock is not re-entrant, so the factory cannot recurse.
 - If a rebuild fails, or the provider has no DSN, the last good list is kept; a failure is logged by class
   name only.
-- If the provider failed and there is no good list yet, the factory cannot know the DSN, so it falls back
-  to replacing what looks like a password: the userinfo password of a URI (``scheme://user:...@``) and a
-  ``password=`` value. The daemon's provider (``postgres.postgres_dsn``) does not raise; it returns None
-  when it cannot read the config, which means the daemon has no DSN to connect with either.
+- With no good list (the provider failed, or returned None: ``postgres.postgres_dsn`` returns None when it
+  cannot read the config), only the patterns apply.
 
 Limits:
 
-- Replacement is exact, as in ``record_db_error``: a spelling the text transforms further is not caught.
-- Needles shorter than ``MIN_NEEDLE`` (4) characters are not used: replacing a 1- to 3-character password
-  everywhere would rewrite ordinary text. The whole DSN, which contains it, is still replaced.
+- Replacement is exact, as in ``record_db_error``. The spellings are the DSN's own (raw, percent-decoded,
+  unescaped) plus the ones a log line is likely to print: percent-encoded (upper- and lower-case hex, with
+  and without ``/``), libpq-quoted and backslash-escaped, and Python's ``repr``. Any other transformation
+  is not caught.
+- The password is replaced at any length. A 1- to 3-character password also rewrites ordinary text that
+  contains it; that is the safe side, and such a password is the thing to fix.
 - A new DSN is picked up within ``TTL_S``.
-- A ``LogRecord`` built directly, not through a ``Logger``, does not pass through the factory. Nothing in
-  the daemon or uvicorn does that. Records made before ``install`` (``main`` installs it at import) are not
-  covered.
-- A record whose message cannot be formatted is left as it was, so logging's own error report (which
-  prints the message and its arguments to stderr) is unchanged too.
+- Not covered: a ``LogRecord`` built directly and passed to ``handler.handle()`` (it never passes through
+  the factory; nothing in the daemon or uvicorn does that); a record factory set after ``install`` that does
+  not call the one it replaces; an argument whose ``__str__`` returns something different on each call
+  (the record is checked on one rendering). Records made before ``install`` (``main`` installs it at
+  import) are not covered either.
 """
 
 from __future__ import annotations
@@ -64,7 +74,6 @@ import time
 from typing import Callable, Optional
 
 TTL_S = 60.0
-MIN_NEEDLE = 4
 
 _MARK = "_palace_log_redaction"
 _rebuild = threading.Lock()  # not re-entrant: a record the provider makes uses the current list, never recurses
@@ -82,6 +91,35 @@ _KV_PASSWORD = re.compile(r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:[^\s'"\\]
 _REDACTED = "[REDACTED]"
 
 
+class RedactedTraceback(Exception):
+    """Stands in for a logged exception whose traceback showed a secret; its one argument is the redacted
+    traceback text."""
+
+
+def _spellings(password: str) -> set:
+    """The ways a log line may print ``password`` besides as is: percent-encoded, libpq-quoted or escaped,
+    and Python's repr."""
+    import urllib.parse
+
+    encoded = {urllib.parse.quote(password, safe=""), urllib.parse.quote(password)}
+    # lower-case hex is the same password to a URI parser; only the escapes change case, never the letters
+    encoded |= {re.sub(r"%[0-9A-F]{2}", lambda m: m.group().lower(), e) for e in encoded}
+    escaped = password.replace("\\", "\\\\").replace("'", "\\'")
+    return encoded | {escaped, "'" + escaped + "'", escaped.replace(" ", "\\ "), repr(password)[1:-1]}
+
+
+def _needles(dsn: str) -> tuple:
+    """The DSN and every spelling of its password, any length, longest first."""
+    from backfill_routes import _dsn_secrets
+
+    found = _dsn_secrets(dsn)
+    words = set(found)
+    for password in found[1:]:
+        words |= _spellings(password)
+    words.discard("")
+    return tuple(sorted(words, key=len, reverse=True))
+
+
 def _invalidate() -> None:
     """Rebuild at the next record, keeping the current list until then (tests)."""
     needles, _due, failed = _cache["entry"]
@@ -94,9 +132,9 @@ def _build(provider: Callable[[], Optional[str]]) -> tuple:
     try:
         dsn = provider()
         if dsn:
-            from backfill_routes import _dsn_secrets
-
-            needles, failed = tuple(s for s in _dsn_secrets(dsn) if len(s) >= MIN_NEEDLE), False
+            needles, failed = _needles(dsn), False
+        else:
+            failed = not needles  # no DSN and no good list: the patterns alone apply
     except Exception as exc:  # noqa: BLE001 - keep the last good list; say only what kind of failure
         from class_only_errors import class_name
 
@@ -133,6 +171,27 @@ def _by_pattern(text: str) -> str:
     return _KV_PASSWORD.sub(r"\1" + _REDACTED, _URI_PASSWORD.sub(r"\1" + _REDACTED + "@", text))
 
 
+def _redactor(needles: tuple) -> Callable[[str], str]:
+    """The needles (when there is a list), then the patterns: a password the list does not know is still
+    caught after ``password=`` or in a URI."""
+    if not needles:
+        return _by_pattern
+    by_needles = _by_needles(needles)
+    return lambda text: _by_pattern(by_needles(text))
+
+
+def _class_line(what: str, exc: BaseException) -> str:
+    from class_only_errors import class_name
+
+    return f"[log {what}: {class_name(exc)}]"
+
+
+def _withhold(record: logging.LogRecord, exc: BaseException) -> None:
+    """Redaction failed: keep nothing that could hold a secret."""
+    record.msg, record.args = _class_line("record withheld, redaction failed", exc), ()
+    record.exc_info = record.exc_text = record.stack_info = None
+
+
 def _redact_message(record: logging.LogRecord, redact: Callable[[str], str], flat: str) -> None:
     """Redact the message, keeping ``msg`` and ``args`` apart when that is enough.
 
@@ -154,15 +213,22 @@ def _redact_message(record: logging.LogRecord, redact: Callable[[str], str], fla
 
 
 def _scrub(record: logging.LogRecord, redact: Callable[[str], str]) -> None:
-    message = record.getMessage()  # if this raises, the factory returns the record untouched
-    redacted = redact(message)
-    if redacted != message:
-        _redact_message(record, redact, redacted)
-    if record.exc_info and not record.exc_text:
+    try:
+        message = record.getMessage()
+    except Exception as exc:  # noqa: BLE001 - fail closed: handleError would print the arguments
+        record.msg, record.args = _class_line("message not formatted", exc), ()
+    else:
+        redacted = redact(message)
+        if redacted != message:
+            _redact_message(record, redact, redacted)
+    if record.exc_text:
+        record.exc_text = redact(record.exc_text)
+    if record.exc_info:
         text = logging.Formatter().formatException(record.exc_info)
         redacted = redact(text)
         if redacted != text:
-            record.exc_text = redacted
+            record.exc_text = record.exc_text or redacted
+            record.exc_info = (RedactedTraceback, RedactedTraceback(record.exc_text), None)
     if record.stack_info:
         redacted = redact(record.stack_info)
         if redacted != record.stack_info:
@@ -186,13 +252,14 @@ def install(provider: Callable[[], Optional[str]]) -> Callable:
     def factory(*args, **kwargs):
         record = current(*args, **kwargs)
         try:
-            needles, failed = _current(factory.provider)
-            if needles:
-                _scrub(record, _by_needles(needles))
-            elif failed:
-                _scrub(record, _by_pattern)
-        except Exception:  # noqa: BLE001 - logging must never fail because of this
-            pass
+            needles, _failed = _current(factory.provider)
+            _scrub(record, _redactor(needles))
+        except Exception as exc:  # noqa: BLE001 - logging must never fail because of this; fail closed
+            try:
+                _withhold(record, exc)
+            except Exception:  # noqa: BLE001
+                record.msg, record.args = "[log record withheld]", ()
+                record.exc_info = record.exc_text = record.stack_info = None
         return record
 
     factory.provider = provider
