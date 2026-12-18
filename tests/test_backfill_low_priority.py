@@ -117,8 +117,10 @@ class TestBackfillChildPriority(unittest.IsolatedAsyncioTestCase):
     def test_at_parent_nice_19_the_cpu_check_is_reported_skipped_not_passed(self):
         """The test above, run in a child interpreter at nice 19: its CPU subtest is reported as skipped, with the
         reason, and the test still runs its I/O-class assertion (it does not pass the CPU check vacuously)."""
-        name = f"{__name__}.{type(self).__name__}.test_the_child_is_idle_and_niced_and_the_parent_is_unchanged"
-        r = subprocess.run(["nice", "-n", "19", _PYTHON, "-m", "unittest", "-v", name],
+        # The package-qualified id: run as `python -m tests.test_backfill_low_priority`, __name__ is "__main__".
+        name = f"tests.test_backfill_low_priority.{type(self).__name__}.test_the_child_is_idle_and_niced_and_the_parent_is_unchanged"
+        # nice -n adds to the parent's niceness: 19 - parent reaches 19 from any parent, a negative one included.
+        r = subprocess.run(["nice", "-n", str(19 - self.parent_nice), _PYTHON, "-m", "unittest", "-v", name],
                            cwd=pathlib.Path(__file__).resolve().parent.parent, capture_output=True, text=True,
                            timeout=120, check=False)   # the returncode is asserted below, with the output
         out = r.stdout + r.stderr
