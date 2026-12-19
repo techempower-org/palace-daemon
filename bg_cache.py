@@ -230,6 +230,11 @@ class SingleFlight:
     def in_flight(self) -> int:
         return len(self._tasks)
 
+    def running(self, key: Hashable) -> bool:
+        """True while a run for ``key`` is in flight (started and not yet done)."""
+        task = self._tasks.get(key)
+        return task is not None and not task.done()
+
     def clear(self) -> None:
         self._tasks.clear()
         self._fail.clear()
@@ -313,6 +318,10 @@ class TtlCache:
 
     def in_flight(self) -> int:
         return self._flight.in_flight()
+
+    def refreshing(self, key: Hashable) -> bool:
+        """True while a refresh of ``key`` is in flight: a value served now may be replaced shortly."""
+        return self._flight.running(key)
 
     def clear(self) -> None:
         self._entries.clear()

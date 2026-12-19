@@ -10,7 +10,9 @@
 - Now a status call never waits for the breakdown. It answers at once with the cached breakdown, or,
   while there is none (the first refresh still running, or the last one failed), without the three
   breakdown fields and with `breakdown_pending: true`. Once a breakdown is cached, the fields come
-  back with `breakdown_pending: false`.
+  back with `breakdown_pending: false`. A cached breakdown past its TTL (up to three TTLs) is served
+  with a refresh running behind it; while that refresh runs, `breakdown_pending` is `true` beside the
+  fields and their `breakdown_age_s`: pending means a newer breakdown is being read.
 - The refresh runs in the background, one at a time (single-flight), with its own statement timeout,
   `PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S` (60 s).
 - A failed refresh is cached for `PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S` (60 s): no new scan starts
@@ -29,12 +31,16 @@
   - PostgreSQL drops a cancel that arrives before the statement does, so the stop sends it again every
     0.2 s until the scan is gone.
   - A cancelled scan is a failed refresh like any other.
+  - One scan per database. If a refresh task is cancelled while its scan runs on, the cache frees its key,
+    but a second scan of the same database is refused (`ScanStillRunning`, a failed refresh held off for
+    the failure TTL) until the first has closed its connection.
   - The scans run on daemon threads, not the default executor, whose threads interpreter exit joins. A
     scan the stop could not end (a cancel that never lands) is logged, with how many were connecting and
     running, and the exit does not wait for it.
 - The viz page shows "pending" for unprocessed drawers while no breakdown is cached. It used to show 0.
   While the breakdown is pending it re-reads `/backfill-age/status` every 5 s, at most 15 times; after
-  that it shows "pending, refresh to update".
+  that it shows "pending, refresh to update". A re-read whose answer arrives after a newer status was
+  rendered (a refresh of the page's data) is dropped, so an older status never replaces a newer one.
 
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 

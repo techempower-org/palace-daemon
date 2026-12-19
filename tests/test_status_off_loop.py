@@ -828,6 +828,116 @@ class TestTheStopStaysInsideItsBudget(_Fixture):
         self.assertLess(took, 25.0, f"the process lived {took:.1f} s: the exit waited for the scan")
 
 
+class TestReviewRound2(_Fixture):
+    """Review round 2 on #411: one scan per database even after its refresh task is cancelled, and a stale
+    breakdown served while a refresh runs says pending."""
+
+    async def test_a_cancelled_refresh_never_lets_a_second_scan_start_beside_its_own(self):
+        # The refresh task is cancelled while its scan runs on its daemon thread. bg_cache then frees the key;
+        # polls after that must not start a second scan of the same database until the first has closed.
+        clock = self._clock()
+        d = self.driver
+        d.block_breakdown = True
+        self.addCleanup(d.cancelled.set)
+        live, peak, opened, closed = [0], [0], [0], [0]  # breakdown connections only (the counts connect too)
+        lock = threading.Lock()
+        real_connect = d.module.connect
+
+        def counting_connect(dsn, connect_timeout=None):
+            conn = real_connect(dsn, connect_timeout=connect_timeout)
+            if connect_timeout != backfill_routes.BREAKDOWN_CONNECT_TIMEOUT_S:
+                return conn
+            with lock:
+                opened[0] += 1
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+            real_close = conn.close
+
+            def close():
+                with lock:
+                    live[0] -= 1
+                    closed[0] += 1
+                real_close()
+            conn.close = close
+            return conn
+
+        d.module.connect = counting_connect
+        with self.assertLogs("palace-daemon", level="WARNING") as logs:
+            await self._status()
+            self.assertTrue(await asyncio.to_thread(d.scan_started.wait, 5), "the scan never started")
+            task = backfill_routes._STATUS_BREAKDOWN._flight._tasks[DSN]
+            task.cancel()
+            await asyncio.wait([task], timeout=5)
+            self.assertTrue(task.cancelled())
+            for _ in range(6):  # poll on: each time past the failure TTL, so a refresh is tried every time
+                clock.t += 61.0
+                body = await self._status()
+                await _idle("_STATUS_BREAKDOWN")
+                self.assertTrue(body["breakdown_pending"])
+                self.assertEqual(len(backfill_routes._STATUS_SCANS), 1, "a second scan slot was opened")
+            self.assertEqual(d.breakdowns, 1, "a second scan of the same database started")
+            self.assertEqual(opened[0], 1, "a second scan connected")
+            # the first scan ends (its statement is cancelled): its connection is closed and its slot freed
+            d.cancelled.set()
+            deadline = time.monotonic() + 5
+            while len(backfill_routes._STATUS_SCANS) and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(backfill_routes._STATUS_SCANS), 0)
+            self.assertEqual((closed[0], live[0]), (1, 0))
+            # control: with the first scan gone, the next poll past the failure TTL scans again
+            d.block_breakdown = False
+            clock.t += 61.0
+            await self._status()
+            await _idle("_STATUS_BREAKDOWN")
+            after = await self._status()
+        self.assertEqual(d.breakdowns, 2)
+        self.assertEqual(peak[0], 1, "two scans held a connection at once")
+        self.assertFalse(after["breakdown_pending"])
+        self.assertEqual(after["unprocessed_drawers"], 7)
+        self.assertTrue(any("breakdown refresh failed: ScanStillRunning" in line for line in logs.output), logs.output)
+
+    async def test_a_stale_breakdown_served_while_its_refresh_runs_says_pending(self):
+        clock = self._clock()
+        calls, release = [], threading.Event()
+        self.addCleanup(release.set)
+
+        def breakdown(dsn):
+            calls.append(1)
+            if len(calls) == 2:
+                release.wait(10)  # the second read (the refresh past the TTL) is held
+            return 7 + len(calls), {"no_filed_at": 7 + len(calls)}
+
+        with patch.object(backfill_routes, "_status_read_breakdown", breakdown):
+            await self._status()
+            await _idle("_STATUS_BREAKDOWN")
+            fresh = await self._status()
+            clock.t = 450.0  # past the 300 s TTL, inside three TTLs: served, with a refresh behind it
+            stale = await self._status()
+            again = await self._status()  # the refresh is still running
+            release.set()
+            await _idle("_STATUS_BREAKDOWN")
+            after = await self._status()
+        self.assertFalse(fresh["breakdown_pending"])
+        self.assertEqual(fresh["unprocessed_drawers"], 8)
+        for body in (stale, again):
+            self.assertTrue(body["breakdown_pending"], body)
+            self.assertEqual(body["unprocessed_drawers"], 8)  # the stale value, with its age
+            self.assertGreaterEqual(body["breakdown_age_s"], 450.0)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(after["breakdown_pending"])
+        self.assertEqual(after["unprocessed_drawers"], 9)
+
+    def test_a_scan_slot_is_one_per_key(self):
+        scans = backfill_routes._Scans()
+        a = scans.open(key="db-1")
+        with self.assertRaises(backfill_routes.ScanStillRunning):
+            scans.open(key="db-1")
+        b = scans.open(key="db-2")  # another database is not held off
+        self.assertIsNotNone(b)
+        scans.close(a)
+        self.assertIsNotNone(scans.open(key="db-1"))  # freed when the first scan closed
+
+
 class TestAFailureNobodyWaitsForIsConsumedAndRedacted(_Fixture):
     """A cold read whose only caller went away (a dropped client), then fails quoting the DSN.
 

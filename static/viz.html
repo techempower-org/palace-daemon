@@ -661,21 +661,25 @@ function renderKG(graph) {
 // The unprocessed breakdown is computed in the background. While the daemon says it is pending, re-read
 // /backfill-age/status alone every PENDING_RETRY_MS, at most PENDING_MAX_TRIES times; after that the page
 // says "pending, refresh to update". A manual or auto refresh (loadAll) starts the count again.
+// Every call takes a new generation: a re-read whose answer comes back after a newer call (a loadAll that
+// rendered meanwhile) is dropped, so an older status never overwrites a newer one or its timer (#411 r2).
 const PENDING_RETRY_MS = 5000;
 const PENDING_MAX_TRIES = 15;
-const pendingFollow = { timer: null, tries: 0 };
+const pendingFollow = { timer: null, tries: 0, gen: 0 };
 
 function pendingLabel() {
   return pendingFollow.tries >= PENDING_MAX_TRIES ? "pending, refresh to update" : "pending";
 }
 
 function followPending(backfill, graph) {
+  const gen = ++pendingFollow.gen;
   if (pendingFollow.timer !== null) { clearTimeout(pendingFollow.timer); pendingFollow.timer = null; }
   if (!(backfill && backfill.breakdown_pending) || pendingFollow.tries >= PENDING_MAX_TRIES) return;
   pendingFollow.timer = setTimeout(async () => {
     pendingFollow.timer = null;
     pendingFollow.tries += 1;
     const next = await fetchJSON("/backfill-age/status").catch(() => null);
+    if (gen !== pendingFollow.gen) return;  // a newer status was rendered while this one was on its way
     renderBackfill(next, graph);
     followPending(next, graph);
   }, PENDING_RETRY_MS);

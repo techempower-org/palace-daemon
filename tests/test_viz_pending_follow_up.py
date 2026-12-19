@@ -76,6 +76,20 @@ async function drain(max) {
   followPending({ breakdown_pending: true }, {});
   followPending({ breakdown_pending: true }, {});
   out.case5_timers = timers.length;
+
+  // a re-read still on its way when a newer status is rendered (loadAll) must not overwrite it (#411 r2)
+  timers.length = 0; pendingFollow.tries = 0; rendered.length = 0;
+  let resolveSlow; const plainFetch = globalThis.fetchJSON;
+  globalThis.fetchJSON = (path) => { fetched.push(path); return new Promise(r => { resolveSlow = r; }); };
+  followPending({ breakdown_pending: true }, {});
+  const slow = timers.shift().fn();                 // the re-read starts; its answer is deferred
+  renderBackfill({ breakdown_pending: false, unprocessed_drawers: 9 });   // loadAll renders a newer status
+  followPending({ breakdown_pending: false, unprocessed_drawers: 9 }, {});
+  resolveSlow({ breakdown_pending: true });         // the older answer arrives last
+  await slow;
+  out.case6_rendered = rendered.splice(0);
+  out.case6_timers = timers.length;
+  globalThis.fetchJSON = plainFetch;
   console.log(JSON.stringify(out));
 })();
 """
@@ -114,6 +128,12 @@ class TestPendingFollowUpUnderNode(unittest.TestCase):
 
     def test_a_second_start_replaces_the_timer(self):
         self.assertEqual(self.out["case5_timers"], 1)
+
+    def test_an_older_re_read_never_overwrites_a_newer_status(self):
+        # loadAll rendered 9 while a re-read was on its way; the re-read's older "pending" answer is dropped,
+        # and it starts no timer of its own
+        self.assertEqual(self.out["case6_rendered"], [9])
+        self.assertEqual(self.out["case6_timers"], 0)
 
 
 class TestLoadAllStartsTheFollowUp(unittest.TestCase):

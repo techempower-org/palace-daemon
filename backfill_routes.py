@@ -591,7 +591,10 @@ async def backfill_age_status(
             # anti-join reads every drawer, and on a cold page cache it takes longer than a caller should
             # wait (16.6 s measured on 1.9M drawers). So a status call never waits for it: it answers with
             # what is cached, and while nothing is (the first refresh running, or the last one failed)
-            # it leaves out the three breakdown fields and says so with `breakdown_pending: true`. The
+            # it leaves out the three breakdown fields and says so with `breakdown_pending: true`. A
+            # cached breakdown past its TTL (up to three TTLs) is served with a refresh running behind it,
+            # and then `breakdown_pending` is true too, beside the fields and their `breakdown_age_s`:
+            # pending means a newer breakdown is being read (#411 r2). The
             # refresh runs behind the call with its own statement timeout; a failed one is cached for
             # PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S (60 s), so callers do not start a new scan on every
             # request, and it is logged by class only, at most once per that interval.
@@ -613,7 +616,7 @@ async def backfill_age_status(
                     result["unprocessed_drawers"] = unprocessed
                     result["unprocessed_reason_codes"] = reason_codes
                     result["breakdown_age_s"] = round(breakdown_age, 1)
-                    result["breakdown_pending"] = False
+                    result["breakdown_pending"] = _STATUS_BREAKDOWN.refreshing(dsn)
 
             # Not cached: an external worker starting or stopping should show at the next poll. So
             # `workers` is sampled now while the counts above are up to `counts_age_s` old.
@@ -708,7 +711,7 @@ def _status_read_breakdown(dsn: str) -> "tuple[int, dict[str, int]]":
     The scan holds a slot in ``_STATUS_SCANS`` from before its connect until its connection is closed, so a
     stop sees it the whole time (see :class:`_Scans`)."""
     timeout_s = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S", 60.0)
-    slot = _STATUS_SCANS.open()
+    slot = _STATUS_SCANS.open(key=dsn)
     if slot is None:
         raise RuntimeError("the daemon is stopping")
     try:
@@ -753,6 +756,11 @@ async def _on_daemon_thread(fn, *args, name: str):
     return await future
 
 
+class ScanStillRunning(RuntimeError):
+    """A breakdown scan of this database is still open. Its refresh was cancelled while its daemon thread ran
+    on (the bg_cache key is then free), so a second scan of the same database must not start beside it."""
+
+
 class _Scans:
     """The breakdown scans in flight, so the lifespan shutdown can stop them inside systemd's TimeoutStopSec.
 
@@ -764,21 +772,33 @@ class _Scans:
     PostgreSQL cancels only a statement that is running when the cancel arrives. A scan marked running may
     not have reached the server yet, so the stop sends the cancel again every ``CANCEL_RESEND_S`` until the
     scan is gone (:func:`stop_breakdown_scans`). A cancelled scan ends with QueryCanceledError, which the
-    breakdown cache's negative TTL takes like any failure."""
+    breakdown cache's negative TTL takes like any failure.
+
+    One scan per database (#411 r2): a slot opened with a key (the DSN) is refused with
+    :class:`ScanStillRunning` while another slot with that key is open. The cache's single-flight frees a key
+    when its refresh task ends, and a cancelled task ends while its thread runs on; this holds the exclusion
+    until the scan itself has closed its connection. The refusal is a failed refresh, held off for the failure
+    TTL like any other."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._slots: dict = {}  # slot -> ("connecting", None) or ("running", conn)
+        self._keys: dict = {}  # slot -> the key it was opened with (one open slot per key)
         self._next = 0
         self._stopping = False
 
-    def open(self) -> int | None:
-        """A slot for a scan about to connect, or None when a stop has begun (the scan must not start)."""
+    def open(self, key=None) -> int | None:
+        """A slot for a scan about to connect, or None when a stop has begun (the scan must not start). Raises
+        :class:`ScanStillRunning` when ``key`` is given and a slot with that key is still open."""
         with self._lock:
             if self._stopping:
                 return None
+            if key is not None and key in self._keys.values():
+                raise ScanStillRunning("a breakdown scan of this database is still running")
             self._next += 1
             self._slots[self._next] = ("connecting", None)
+            if key is not None:
+                self._keys[self._next] = key
             return self._next
 
     def start(self, slot: int, conn) -> bool:
@@ -793,6 +813,7 @@ class _Scans:
     def close(self, slot: int) -> None:
         with self._lock:
             self._slots.pop(slot, None)
+            self._keys.pop(slot, None)
 
     def stop(self) -> None:
         """From now on no scan starts its statement, and no new scan opens a slot."""
@@ -828,6 +849,7 @@ class _Scans:
     def clear(self) -> None:
         with self._lock:
             self._slots.clear()
+            self._keys.clear()
             self._stopping = False
 
 
