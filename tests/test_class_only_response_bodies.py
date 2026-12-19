@@ -355,6 +355,23 @@ class TestPayloadFields(_Case):
         self.assertIn("status snapshot refresh failed (OperationalError)", logs.text)
         self.assertNotIn("Traceback", logs.text)
 
+    def test_a_refresh_that_cannot_start_logs_the_class_only(self):
+        """``_start_refresh``'s warning when the thread cannot start named the error with its message."""
+        cache = status_snapshot.SnapshotCache(lambda: {"n": 1}, ttl_s=0.0, max_age_s=60.0)
+
+        class Unstartable:
+            def __init__(self, *a, **k):
+                pass
+
+            def start(this):
+                raise self.driver_error(RuntimeError)
+
+        with _Logs() as logs, patch.object(status_snapshot.threading, "Thread", Unstartable):
+            cache._start_refresh()  # never raises
+        self.assert_no_secret(logs.text)
+        self.assertIn("status snapshot refresh could not start (RuntimeError)", logs.text)
+        self.assertFalse(cache._refreshing)  # a later request retries
+
 
 class _Slot:
     """A lock that counts how many callers have tried to take it."""
