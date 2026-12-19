@@ -53,9 +53,11 @@ def filed(stamp: str | None) -> dt.datetime | None:
         return None
     try:
         when = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
+        # A naive stamp the platform cannot convert (year 1, say) is unreadable too, not an error that
+        # replaces the whole line (CodeRabbit on dbef7d26).
+        return when if when.tzinfo else when.astimezone()
+    except (ValueError, OverflowError, OSError):
         return None
-    return when if when.tzinfo else when.astimezone()
 
 
 def ignored(spec: str) -> set[tuple[str, str]]:
@@ -267,7 +269,7 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
 STRADDLE = "straddle"
 SPLIT_MAX_CHARS = 1 << 20  # characters (str length, as Postgres length()); a longer split drawer is not joined
 # Why a split drawer, or part of one, was not judged; each is counted in chunk boundaries.
-UNJOINED = ("bad_index", "gap", "too_big", "ambiguous", "out_of_time")
+UNJOINED = ("bad_index", "gap", "missing", "too_big", "ambiguous", "out_of_time")
 # The pass stops this long after the check started (12-19: the whole check took 347 s), so a palace that
 # grows past the unit's TimeoutStartSec=15min still writes a line. It is checked before each run of chunks is
 # redacted; a run already started finishes (at most two redactions of SPLIT_MAX_CHARS). Past it the stream is
@@ -378,9 +380,12 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
     stream ordered by parent then index: a drawer's chunks can sit in both tables (2 drawers did, 12-19), so
     the tables are not scanned apart. ``chunk_index`` is None when it was not a plain number; ``document``
     is ``TOO_BIG`` when the query found the drawer over ``SPLIT_MAX_CHARS`` and did not send its text. A
+    row may carry a sixth field, the drawer's declared ``chunk_total`` (None when it declares none). A
     drawer is joined in runs of consecutive indices; the boundaries no run covers are counted in ``not
-    joined`` by reason (``bad_index``: a missing or repeated index, so the order is unknown; ``gap``: an
-    index missing between two others; ``too_big``: the drawer is over ``SPLIT_MAX_CHARS``; ``ambiguous``: the
+    joined`` by reason (``bad_index``: a missing or repeated index, so the order is unknown, or a declared
+    total that disagrees across chunks or with an index; ``gap``: an index missing between two others;
+    ``missing``: boundaries of a declared total that no chunk present covers, a missing first or last
+    chunk included; ``too_big``: the drawer is over ``SPLIT_MAX_CHARS``; ``ambiguous``: the
     redactions could not be placed in the text for certain; ``out_of_time``: reached after ``deadline``, a
     ``time.monotonic()`` value). Past the deadline the stream is closed, and ``not joined[SPLIT_UNREAD]`` is
     1. Hits go to ``raw`` or ``older`` as ``(wing, "straddle.<kind>")``; every run of a drawer is dated by
@@ -391,16 +396,24 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
     def late() -> bool:
         return deadline is not None and time.monotonic() > deadline
 
-    def flush(chunks, size):
+    def flush(chunks, size, totals):
         nonlocal drawers, joined
+        total = next(iter(totals)) if len(totals) == 1 else None
         if len(chunks) < 2:
+            if total and total > 1 and len(totals) == 1 and chunks and chunks[0][0] is not None:
+                unjoined["missing"] += total - 1  # one chunk of several: nothing to join, and it is said
             return
         if late():
             unjoined["out_of_time"] += len(chunks) - 1
             return
         idx = [i for i, *_ in chunks]
-        if any(i is None for i in idx) or len(set(idx)) != len(idx):
-            unjoined["bad_index"] += len(chunks) - 1
+        if (
+            any(i is None for i in idx)
+            or len(set(idx)) != len(idx)
+            or len(totals) > 1
+            or (total is not None and max(idx) >= total)
+        ):
+            unjoined["bad_index"] += max(len(chunks), total or 0) - 1
             return
         if size > SPLIT_MAX_CHARS:
             unjoined["too_big"] += len(chunks) - 1
@@ -419,6 +432,12 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
                 runs.append(run)
                 run = [c]
         runs.append(run)
+        if total:
+            # A declared total says how many boundaries there are; the ones no run covers and no gap above
+            # counted are missing chunks, a missing first or last one included (CodeRabbit on dbef7d26).
+            lost = (total - 1) - sum(len(r) - 1 for r in runs) - (len(runs) - 1)
+            if lost > 0:
+                unjoined["missing"] += lost
         scanned = False
         for r in runs:
             if len(r) < 2:
@@ -439,12 +458,12 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
             joined += len(r) - 1
         drawers += scanned
 
-    current, chunks, size = None, [], 0
-    for parent, idx, wing, stamp, doc in rows:
+    current, chunks, size, totals = None, [], 0, set()
+    for parent, idx, wing, stamp, doc, *declared in rows:
         if parent is None:
             continue
         if parent != current:
-            flush(chunks, size)
+            flush(chunks, size, totals)
             if current is not None and late():
                 # The stream is closed rather than read to its end: the rest is said unread, not counted.
                 unjoined[SPLIT_UNREAD] = 1
@@ -452,14 +471,16 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
                 if close:
                     close()
                 return drawers, joined, unjoined
-            current, chunks, size = parent, [], 0
+            current, chunks, size, totals = parent, [], 0, set()
+        if declared and declared[0] is not None:
+            totals.add(declared[0])
         if doc is TOO_BIG:
             size = SPLIT_MAX_CHARS + 1
         elif size <= SPLIT_MAX_CHARS:
             size += len(doc or "")
         # Past the cap the text is not kept: the rows are still counted, so too_big reports their boundaries.
         chunks.append((idx, wing, stamp, doc if size <= SPLIT_MAX_CHARS else None))
-    flush(chunks, size)
+    flush(chunks, size, totals)
     return drawers, joined, unjoined
 
 
@@ -679,10 +700,12 @@ def body() -> None:
                     # A drawer over the cap is flagged by the database and its text not sent, so the client
                     # never holds it (length() counts characters, as the cap does).
                     cur.execute(
-                        "select p, i, wing, f, case when big then null else document end, big from ("
+                        "select p, i, wing, f, case when big then null else document end, total, big from ("
                         "select metadata->>'parent_drawer_id' p, "
                         "case when metadata->>'chunk_index' ~ '^[0-9]{1,9}$' "
                         "then (metadata->>'chunk_index')::int end i, wing, metadata->>'filed_at' f, document, "
+                        "case when metadata->>'chunk_total' ~ '^[0-9]{1,9}$' "
+                        "then (metadata->>'chunk_total')::int end total, "
                         "sum(length(coalesce(document, ''))) over (partition by metadata->>'parent_drawer_id') "
                         "> %s big from ("
                         + " union all ".join(
@@ -692,8 +715,8 @@ def body() -> None:
                         + ") x) y order by 1, 2",
                         (SPLIT_MAX_CHARS,),
                     )
-                    for parent, idx, wing, stamp, doc, big in cur:
-                        yield parent, idx, wing, stamp, TOO_BIG if big else doc
+                    for parent, idx, wing, stamp, doc, total, big in cur:
+                        yield parent, idx, wing, stamp, TOO_BIG if big else doc, total
 
             split = scan_split_drawers(
                 split_rows(), redact, rules_since, raw, older, deadline=started + SPLIT_DEADLINE_S

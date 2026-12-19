@@ -737,6 +737,44 @@ class PalaceChecks(unittest.TestCase):
         _s, raw, older = self._scan(rows, loaded=self.LOADED)
         assert raw == {("w1", "straddle.litellm"): 1} and older == {}, "an unreadable stamp past a gap dates it new"
 
+    def test_a_declared_chunk_total_counts_the_chunks_not_filed(self):
+        def rows(idx, total):
+            return [("p1", i, "w1", None, f"c{i}", total) for i in idx]
+
+        # chunks 0 and 1 of 3: the run present is scanned, the boundary to the absent last chunk is missing
+        split, raw, _o = self._scan(rows([0, 1], 3))
+        assert split == (1, 1, {"missing": 1}) and raw == {}
+        out = secrets.assess([], raw, _o, 0, 0, NOW, split)
+        assert out.startswith("CHECK palace-secret-drawers warn") and "missing 1" in out
+        assert self._scan(rows([1, 2], 3))[0] == (1, 1, {"missing": 1}), "a missing first chunk"
+        assert self._scan(rows([0, 3], 4))[0] == (0, 0, {"gap": 1, "missing": 2}), "a gap counts 1, the rest missing"
+        assert self._scan(rows([0], 3))[0] == (0, 0, {"missing": 2}), "one chunk of several"
+        assert self._scan(rows([0, 1, 2], 3))[0] == (1, 2, {}), "a complete drawer passes"
+        assert self._scan(rows([0, 1], None))[0] == (1, 1, {}), "no declared total: as before"
+        assert self._scan(rows([0, 5], 3))[0] == (0, 0, {"bad_index": 2}), "an index past the total"
+        mixed = rows([0], 3) + rows([1], 4)
+        assert self._scan(mixed)[0] == (0, 0, {"bad_index": 1}), "totals that disagree: no total to trust"
+
+    def test_an_unconvertible_naive_stamp_is_unreadable_not_an_error(self):
+        """A naive stamp the platform cannot convert to local time (year 1 on some hosts) dates the drawer as
+        new; it never raises out of the pass. Made deterministic with a datetime whose conversion fails."""
+        import types
+
+        class Unconvertible(dt.datetime):
+            def astimezone(self, tz=None):
+                raise OverflowError("date value out of range")
+
+        real = secrets.dt
+        secrets.dt = types.SimpleNamespace(datetime=Unconvertible, timezone=dt.timezone, timedelta=dt.timedelta)
+        try:
+            assert secrets.filed("0001-01-01T00:00:00") is None
+            assert secrets.filed("2026-11-14T17:00:00Z") is not None, "an aware stamp needs no conversion"
+            rows = self._chunks("p1", "w1", "0001-01-01T00:00:00", ["a SEC", "RET b"])
+            split, raw, older = self._scan(rows, loaded=self.LOADED)
+        finally:
+            secrets.dt = real
+        assert split[:2] == (1, 1) and raw == {("w1", "straddle.litellm"): 1} and older == {}
+
     def test_a_drawer_the_query_flags_too_big_is_never_held(self):
         rows = [("p1", 0, "w1", None, secrets.TOO_BIG), ("p1", 1, "w1", None, secrets.TOO_BIG)]
         split, raw, _o = self._scan(rows)
@@ -915,6 +953,8 @@ class PalaceChecks(unittest.TestCase):
         assert len(split_sql) == 1, "one stream over both tables"
         assert all(t in split_sql[0] for t in secrets.TABLES) and "union all" in split_sql[0]
         assert split_sql[0].rstrip().endswith("order by 1, 2")
+        # the declared total is fetched, cast only when it is a plain number
+        assert "case when metadata->>'chunk_total' ~ '^[0-9]{1,9}$' then (metadata->>'chunk_total')::int end" in split_sql[0]
         assert "length(" in split_sql[0] and (secrets.SPLIT_MAX_CHARS,) in [p for s, p in seen if "parent_drawer_id" in s]
         assert out.startswith("CHECK palace-secret-drawers fail"), out
         assert "straddle.aws" in out and fake[:10] not in out and fake[10:] not in out
@@ -948,7 +988,7 @@ class PalaceChecks(unittest.TestCase):
             def execute(self, sql, params=None):
                 seen.append((sql, params))
                 if "parent_drawer_id" in sql:  # the one split-drawer stream, over both tables
-                    self.rows = [r + (False,) for r in straddle_rows]  # the query's too-big flag
+                    self.rows = [r + (None, False) for r in straddle_rows]  # declared total, too-big flag
                 elif "mempalace_private_drawers" not in sql:
                     self.rows = list(window_rows)
 
