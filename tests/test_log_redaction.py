@@ -182,6 +182,30 @@ class TestLogLinesThroughRealHandlers(unittest.TestCase):
         self.assertNotIn(PW_MARK, out.getvalue())
         self.assertEqual(err.getvalue(), "")  # no logging error
 
+    def test_an_access_record_keeps_its_shape_when_its_status_spells_the_password(self):
+        """Password ``200`` and status 200: the number is the program's own, so the five arguments stay and
+        the access formatter can unpack them; the password in the path is still redacted."""
+        import uvicorn.logging
+
+        fmt = uvicorn.logging.AccessFormatter(
+            '%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False
+        )
+        seen = []
+        env = {"MEMPALACE_POSTGRES_DSN": "postgresql://palace:200@db.invalid:5432/palace"}
+        with patch.dict(os.environ, env), _handler_on("uvicorn.access", fmt, logging.INFO) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            log_redaction._invalidate()
+            logging.getLogger("uvicorn.access").handlers[0].addFilter(lambda r: seen.append(r.args) or True)
+            logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d',
+                                                     "127.0.0.1:4567", "GET", "/health", "1.1", 200)
+            logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d',
+                                                     "127.0.0.1:4567", "GET", "/items/200", "1.1", 200)
+        log_redaction._invalidate()
+        self.assertEqual(err.getvalue(), "")  # no logging error
+        self.assertEqual([len(a) for a in seen], [5, 5])
+        self.assertIn('127.0.0.1:4567 - "GET /health HTTP/1.1" 200', out.getvalue())
+        self.assertIn('127.0.0.1:4567 - "GET /items/[REDACTED] HTTP/1.1" 200', out.getvalue())
+
     def test_a_record_without_a_secret_keeps_its_message_and_args(self):
         with patch.dict(os.environ, ENV), \
                 _handler_on("palace-daemon.af3312e5-plain", logging.Formatter("%(message)s")) as out:
@@ -288,6 +312,19 @@ class TestTheFactory(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(inner.getvalue(), "config lookup failed\n" * 2)
         self.assertNotIn(PW_MARK, outer.getvalue())
+
+    def test_a_secret_the_provider_logs_while_the_first_list_is_built_is_redacted(self):
+        """The provider runs inside ``install``; its warning must not reach a handler in the clear."""
+        pw = "pw-" + secrets.token_hex(6)
+
+        def provider():
+            logging.getLogger("af3312e5.boot").warning("config read failed: password=%s host=h", pw)
+            return DSN
+
+        with _handler_on("af3312e5.boot", logging.Formatter("%(message)s")) as out:
+            log_redaction.install(provider)
+        self.assertIn("config read failed: password=[REDACTED] host=h", out.getvalue())
+        self.assertNotIn(pw, out.getvalue())
 
     def test_a_record_made_while_another_thread_builds_the_list_is_redacted(self):
         """Thread A's record starts a rebuild whose provider blocks; thread B logs meanwhile."""
@@ -451,7 +488,8 @@ class TestTheFactory(unittest.TestCase):
         log_redaction.install(lambda: None)
         pw = "pw-" + secrets.token_hex(6)
         for text in (f'password="{pw}" dbname=palace', f"password='{pw}", f'password="{pw}',
-                     f'password="{pw} with \\" more" dbname=palace'):
+                     f'password="{pw} with \\" more" dbname=palace',
+                     f'password="{pw}\\', f"password='{pw}\\", f"password={pw}\\"):  # a dangling escape
             out = self._make("dsn %s", (text,)).getMessage()
             self.assertNotIn(pw, out, text.replace(pw, "<pw>"))
             self.assertIn("password=[REDACTED]", out)
@@ -484,8 +522,9 @@ class TestTheFactory(unittest.TestCase):
         self.assertEqual((record.name, record.levelno), ("af3312e5", logging.WARNING))
 
     def test_no_logging_call_outside_the_tests_passes_extra(self):
-        """``extra=`` fields are set by ``makeRecord`` after the factory runs, so they are never scrubbed;
-        the guarantee holds only while no daemon code passes them."""
+        """``extra=`` fields are set by ``makeRecord`` after the factory runs, so they are never scrubbed.
+        This finds a call that passes ``extra=`` as a keyword; it does not see ``extra`` inside ``**kwargs``
+        or fields a ``LoggerAdapter`` adds."""
         import ast
 
         methods = {"debug", "info", "warning", "warn", "error", "exception", "critical", "log"}

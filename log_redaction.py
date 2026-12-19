@@ -40,9 +40,10 @@ built (the factory it wraps raises), a plain record with a class-only message st
 The needle list (the DSN and each spelling of its password) is built at most once per ``TTL_S`` (60 s), not
 per record: uvicorn logs every request.
 
-- ``install`` builds the first list before the factory is in place, so no record is ever made against an
-  empty list because another thread was still building it. A refresh never makes a record wait: a thread
-  that finds another one rebuilding uses the current list.
+- ``install`` puts the factory in place first and builds the first list under the rebuild lock: a record
+  made meanwhile (the provider's own warning, or another thread's) gets the patterns only, never the
+  plain factory. A refresh never makes a record wait: a thread that finds another one rebuilding uses the
+  current list.
 - A record that the DSN lookup itself makes (it logs when the config cannot be read) uses the current list
   too: the rebuild lock is not re-entrant, so the factory cannot recurse.
 - If a rebuild fails, or the provider has no DSN, the last good list is kept; a failure is logged by class
@@ -59,8 +60,9 @@ Limits:
 - The password is replaced at any length. A 1- to 3-character password also rewrites ordinary text that
   contains it; that is the safe side, and such a password is the thing to fix.
 - A new DSN is picked up within ``TTL_S``.
-- Not covered: fields passed with ``extra=`` (``Logger.makeRecord`` adds them after the factory has run;
-  no daemon code passes ``extra=``, and a test fails if any starts to); a ``LogRecord`` built directly and
+- Not covered: fields passed with ``extra=`` (``Logger.makeRecord`` adds them after the factory has run).
+  No daemon code passes ``extra=`` as a keyword, and a test fails if a call starts to; that test does not
+  see ``extra`` inside ``**kwargs`` or fields added by a ``LoggerAdapter``. A ``LogRecord`` built directly and
   passed to ``handler.handle()`` (it never passes through
   the factory; nothing in the daemon or uvicorn does that); a record factory set after ``install`` that does
   not call the one it replaces; an argument whose ``__str__`` returns something different on each call
@@ -88,10 +90,11 @@ _cache: dict = {"entry": ((), float("-inf"), False)}
 # The password runs to the LAST "@" of the whitespace-delimited token, quotes included (a raw "@" or "'" in a
 # password must not leave any of it showing);
 # a key/value value may hold backslash escapes (a backslash and a space is one space), and may be single- or
-# double-quoted; an unterminated quoted value runs to the end of the text. Over-redacting here is the safe side.
+# double-quoted; an unterminated quoted value runs to the end of the text, a final lone backslash included.
+# Over-redacting here is the safe side.
 _URI_PASSWORD = re.compile(r"""(\b[a-z][a-z0-9+.-]*://[^:@/\s]*:)\S*@""", re.IGNORECASE)
 _KV_PASSWORD = re.compile(
-    r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*(?:'|$)|"(?:[^"\\]|\\.)*(?:"|$)|(?:[^\s'"\\]|\\.)+)""",
+    r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*(?:'|\\?$)|"(?:[^"\\]|\\.)*(?:"|\\?$)|(?:[^\s'"\\]|\\.)+)""",
     re.IGNORECASE | re.DOTALL,
 )
 _REDACTED = "[REDACTED]"
@@ -209,22 +212,29 @@ def _withhold(record: logging.LogRecord, exc: BaseException) -> None:
     record.exc_info = record.exc_text = record.stack_info = None
 
 
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _redact_message(record: logging.LogRecord, redact: Callable[[str], str], flat: str) -> None:
     """Redact the message, keeping ``msg`` and ``args`` apart when that is enough.
 
     uvicorn's access formatter unpacks ``record.args`` (client, method, path, version, status), so a
     secret in a request path must not turn the record into a flat string. The template and each string
-    argument are redacted in place; if the result still shows a secret (one formatted from a non-string
-    argument, an exception say), the record falls back to the redacted flat text with no arguments."""
+    argument are redacted in place. A number argument is the program's own value, never text taken from
+    the DSN, so it is kept even when it spells a short password (status 200, password ``200``): the check
+    renders numbers as 0. If the result still shows a secret (one formatted from an exception, say), the
+    record falls back to the redacted flat text with no arguments."""
     msg, args = record.msg, record.args
     if isinstance(args, tuple) and isinstance(msg, str):
         record.msg = redact(msg)
         record.args = tuple(redact(a) if isinstance(a, str) else a for a in args)
         try:
-            kept = record.getMessage()
+            record.getMessage()  # the redacted arguments still fit the template
+            check = record.msg % tuple(0 if _is_number(a) else a for a in record.args) if record.args else record.msg
         except Exception:  # noqa: BLE001 - a redacted argument no longer fits the template
-            kept = None
-        if kept is not None and redact(kept) == kept:
+            check = None
+        if check is not None and redact(check) == check:
             return
     record.msg, record.args = flat, ()
 
@@ -263,9 +273,6 @@ def install(provider: Callable[[], Optional[str]]) -> Callable:
                 _build(provider)
         return current
 
-    with _rebuild:  # before the factory is in place: no record is ever made against a list still being built
-        _build(provider)
-
     def factory(*args, **kwargs):
         try:
             record = current(*args, **kwargs)
@@ -285,5 +292,10 @@ def install(provider: Callable[[], Optional[str]]) -> Callable:
     factory.provider = provider
     setattr(factory, _MARK, True)
     factory.wrapped = current
-    logging.setLogRecordFactory(factory)
+    # The factory goes in first, under the rebuild lock: a record made while the first list is built (the
+    # provider's own warning, or another thread's) cannot take the lock, so it gets the patterns, never the
+    # plain factory.
+    with _rebuild:
+        logging.setLogRecordFactory(factory)
+        _build(provider)
     return factory
