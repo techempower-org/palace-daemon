@@ -216,14 +216,82 @@ class TestLogLinesThroughRealHandlers(unittest.TestCase):
         self.assertEqual(seen, [("plain %s", ("value",))])
         self.assertEqual(out.getvalue(), "plain value\n")
 
-    def test_info_from_the_daemon_is_still_dropped(self):
-        """No handler or level was added: an INFO line from the daemon's loggers is still not written."""
+    def test_info_from_the_daemon_is_dropped_until_a_root_handler_exists(self):
+        """Before the first rerank (no root handler), the factory adds no handler or level: an INFO line from
+        the daemon's loggers is not written."""
         self.assertEqual(logging.getLogger("palace-daemon").handlers, [])
         with patch.dict(os.environ, ENV), _daemon_logging_as_deployed() as err:
             main._log.info("af3312e5 info probe %s", DSN)
             main._log.warning("af3312e5 warning probe")
         self.assertNotIn("info probe", err.getvalue())
         self.assertIn("af3312e5 warning probe", err.getvalue())
+
+
+    def test_after_flashranks_basic_config_info_lines_are_written_redacted(self):
+        """FlashRank's ``Ranker`` calls ``logging.basicConfig(INFO)`` when first built: a root stderr handler at
+        INFO. The daemon's INFO lines are then written, through it, redacted."""
+        root = logging.getLogger()
+        saved_level = root.level
+        self.addCleanup(root.setLevel, saved_level)
+        with patch.dict(os.environ, ENV), _daemon_logging_as_deployed() as err:
+            logging.basicConfig(level=logging.INFO)  # as flashrank/Ranker.py does on the first rerank
+            self.assertEqual(len(root.handlers), 1)
+            main._log.info("af3312e5 info probe %s", DSN)
+            main._log.warning("af3312e5 warning probe: %s", _driver_error())
+        out = err.getvalue()
+        self.assertIn("INFO:palace-daemon:af3312e5 info probe [REDACTED]", out)
+        self.assertIn("WARNING:palace-daemon:af3312e5 warning probe: connection to server failed", out)
+        self.assertNotIn(PW_MARK, out)
+
+    def _access_line(self, password, path="/health", status=200):
+        """One access record through uvicorn's AccessFormatter on a real handler, with ``password`` as the
+        DSN's: (the access line, stderr, the record's args as the handler saw them)."""
+        import uvicorn.logging
+
+        fmt = uvicorn.logging.AccessFormatter(
+            '%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False
+        )
+        seen = []
+        env = {"MEMPALACE_POSTGRES_DSN": f"postgresql://palace:{password}@db.invalid:5432/palace"}
+        with patch.dict(os.environ, env), _handler_on("uvicorn.access", fmt, logging.INFO) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            log_redaction._invalidate()
+            logging.getLogger("uvicorn.access").handlers[0].addFilter(lambda r: seen.append(r.args) or True)
+            logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d',
+                                                     "127.0.0.1:4567", "GET", path, "1.1", status)
+        log_redaction._invalidate()
+        return out.getvalue(), err.getvalue(), seen
+
+    def test_an_access_record_keeps_its_shape_when_the_password_is_0(self):
+        """Password ``0``: the client address loses its zeros, the status stays 200, the line is written."""
+        line, err, seen = self._access_line("0")
+        self.assertEqual(err, "")  # no logging error
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen[0]), 5)
+        self.assertEqual(seen[0][4], 200)
+        self.assertEqual(line.count("\n"), 1)
+        self.assertIn(' 127.[REDACTED].[REDACTED].1:4567 - "GET /health HTTP/1.1" 200 OK\n', line)
+
+    def test_an_access_record_keeps_its_shape_when_the_password_is_s(self):
+        """Password ``s``: the template's ``%s`` conversions are not touched; the path loses its ``s``."""
+        line, err, seen = self._access_line("s", path="/status")
+        self.assertEqual(err, "")
+        self.assertEqual([len(a) for a in seen], [5])
+        self.assertEqual(seen[0][4], 200)
+        self.assertEqual(line.count("\n"), 1)
+        self.assertIn(' 127.0.0.1:4567 - "GET /[REDACTED]tatu[REDACTED] HTTP/1.1" 200 OK\n', line)
+
+    def test_an_access_record_keeps_its_args_when_a_secret_shows_only_joined(self):
+        """Password ``HTTP/1.1``: it shows only when the template's `` HTTP/`` and the version argument are
+        joined, so the message falls back to the flat text and the five arguments are kept: the access line
+        is still written. (The access formatter lays the arguments out itself; a secret made only by joining
+        them is a stated limit.)"""
+        line, err, seen = self._access_line("HTTP%2F1.1")
+        self.assertEqual(err, "")
+        self.assertEqual([len(a) for a in seen], [5])
+        self.assertEqual(seen[0][4], 200)
+        self.assertEqual(line.count("\n"), 1)
+        self.assertIn(' 127.0.0.1:4567 - "GET /health', line)
 
 
 class TestTheFactory(unittest.TestCase):
@@ -281,14 +349,16 @@ class TestTheFactory(unittest.TestCase):
         self.assertIsNone(record.exc_text)
         self.assertIsNone(record.stack_info)
 
-    def test_string_args_are_redacted_in_place_and_others_flatten(self):
+    def test_string_args_are_redacted_in_place_and_others_by_their_rendering(self):
         log_redaction.install(lambda: DSN)
         record = self._make("connect %s as %s", (DSN, "palace"))
         self.assertEqual((record.msg, record.args), ("connect %s as %s", ("[REDACTED]", "palace")))
         record = self._make("connect failed: %s", (_driver_error(),))  # the secret is in an exception's text
-        self.assertEqual(record.args, ())
-        self.assertNotIn(PW_MARK, record.msg)
-        self.assertIn("connect failed: connection to server failed", record.msg)
+        self.assertEqual(record.msg, "connect failed: %s")
+        self.assertEqual(len(record.args), 1)
+        self.assertIsInstance(record.args[0], str)
+        self.assertNotIn(PW_MARK, record.args[0])
+        self.assertIn("connect failed: connection to server failed", record.getMessage())
 
     def test_stack_info_is_redacted(self):
         log_redaction.install(lambda: DSN)
@@ -493,6 +563,48 @@ class TestTheFactory(unittest.TestCase):
             out = self._make("dsn %s", (text,)).getMessage()
             self.assertNotIn(pw, out, text.replace(pw, "<pw>"))
             self.assertIn("password=[REDACTED]", out)
+
+    def test_a_bare_value_takes_a_final_backslash(self):
+        log_redaction.install(lambda: None)
+        pw = "pw-" + secrets.token_hex(6)
+        for text in (f"password={pw}\\", "password=\\", f"password={pw}\\ more"):  # "\ " is an escaped space
+            self.assertEqual(self._make("dsn %s", (text,)).getMessage(), "dsn password=[REDACTED]",
+                             text.replace(pw, "<pw>"))
+        self.assertEqual(self._make("dsn %s", (f"password={pw}\\ dbname=palace x",)).getMessage(),
+                         "dsn password=[REDACTED] x")
+
+    def test_a_number_that_renders_the_password_is_redacted(self):
+        """No number is exempt for being a number: one whose rendering shows the password becomes the
+        redacted text under %s."""
+        numeric = "".join(secrets.choice("123456789") for _ in range(20))
+        log_redaction.install(lambda: f"postgresql://palace:{numeric}@db.invalid/palace")
+        record = self._make("database credential: %d", (int(numeric),))
+        self.assertEqual(record.getMessage(), "database credential: [REDACTED]")
+        self.assertEqual((record.msg, record.args), ("database credential: %s", ("[REDACTED]",)))
+        log_redaction.install(lambda: "postgresql://palace:31.41@db.invalid/palace")
+        self.assertEqual(self._make("took %.2f s", (31.41,)).getMessage(), "took [REDACTED] s")
+        record = self._make("took %.2f s", (31.4159,))  # prints 31.42: no secret shows, so it is untouched
+        self.assertEqual((record.getMessage(), record.args), ("took 31.42 s", (31.4159,)))
+        log_redaction.install(lambda: "postgresql://palace:ff@db.invalid/palace")
+        self.assertEqual(self._make("flags %x", (255,)).getMessage(), "flags [REDACTED]")
+        log_redaction.install(lambda: "postgresql://palace:200@db.invalid/palace")
+        # status 200 outside uvicorn's access logger is not exempt
+        self.assertEqual(self._make("status %d", (200,)).getMessage(), "status [REDACTED]")
+        record = self._make("status %d", (404,))
+        self.assertEqual((record.msg, record.args), ("status %d", (404,)))  # no secret: untouched
+
+    def test_a_one_letter_password_leaves_the_conversions_alone(self):
+        log_redaction.install(lambda: "postgresql://palace:s@db.invalid/palace")
+        record = self._make('%s - "%s %s" %d', ("as", "GET", "/x", 200))
+        self.assertEqual(record.msg, '%s - "%s %s" %d')  # no "%[REDACTED]"
+        self.assertEqual(record.args, ("a[REDACTED]", "GET", "/x", 200))
+        self.assertEqual(record.getMessage(), 'a[REDACTED] - "GET /x" 200')
+
+    def test_a_secret_made_only_by_joining_keeps_the_args_and_flattens_the_text(self):
+        log_redaction.install(lambda: "postgresql://palace:ab@db.invalid/palace")
+        record = self._make("%s%s 100%%", ("a", "b"))
+        self.assertEqual(record.getMessage(), "[REDACTED] 100%")
+        self.assertEqual(record.args, ("a", "b"))
 
     def test_a_record_that_cannot_be_built_is_replaced_by_a_class_only_one(self):
         import collections.abc

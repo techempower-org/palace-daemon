@@ -3,23 +3,30 @@
 A driver error's message can quote the DSN, password included, and about 40 places log such an error with
 its message or traceback (``_log.warning("...: %s", e)``, ``_log.exception(...)``). Rather than rewrite each
 one, a log record factory replaces the secrets as each record is made, so every logger and every handler
-sees the redacted text: the daemon's loggers, which today reach ``logging.lastResort`` (stderr, journald),
-uvicorn's handlers, and any logger or handler added later.
+sees the redacted text: the daemon's loggers, uvicorn's handlers, and any logger or handler added later.
+Until the first rerank the daemon's loggers have no handler and their WARNING and above reach
+``logging.lastResort`` (stderr, journald). FlashRank's ``Ranker`` calls ``logging.basicConfig(INFO)`` when it is
+first built, which (the root having no handler) adds a root stderr handler and sets the root level to INFO: from
+then on the daemon's INFO lines are written too, through that handler. The factory runs before any handler,
+so both paths get the redacted record.
 
 Why a record factory (``logging.setLogRecordFactory``) and not a filter or a new handler:
 
 - A logger's filter sees only records logged on that logger, never those propagated from a child, so it
   would have to sit on every logger, including ones created later.
-- ``logging.lastResort`` is not on the root logger's handler list, and adding a handler or calling
-  ``basicConfig`` would start emitting INFO lines that are dropped today.
+- ``logging.lastResort`` is not on the root logger's handler list, and before the first rerank there is no
+  handler to put a filter on. This module adds no handler and changes no level.
 - The factory runs once per record that is going to be emitted, inside ``Logger.makeRecord``, before any
   filter or handler. Levels and handlers are left exactly as they are.
 
 What it changes, and only when a secret is actually present:
 
-- the message: the template and each string argument are redacted in place, keeping ``args`` (uvicorn's
-  access formatter unpacks them); if a secret still shows (one formatted from an exception, say), the
-  formatted text replaces ``msg`` and ``args`` becomes ``()``;
+- the message: the template's literal text and each argument are redacted in place, keeping ``args``
+  (uvicorn's access formatter unpacks them): a string argument is redacted, and any other argument (a
+  number, an exception) whose rendering shows a secret becomes its redacted rendering under ``%s``. The one
+  number kept as is, even when its digits spell the password, is uvicorn's access status. If a secret
+  still shows only once the parts are joined, ``msg`` becomes the redacted text and ``args`` are kept, each
+  secret-free (``_redact_message``);
 - the traceback: ``exc_text`` (when already set, and otherwise when the traceback shows a secret) is the
   redacted traceback, which every ``Formatter`` uses as is; ``exc_info`` is then replaced by a
   ``RedactedTraceback`` carrying that text, so a formatter that formats ``exc_info`` itself cannot
@@ -66,7 +73,9 @@ Limits:
   passed to ``handler.handle()`` (it never passes through
   the factory; nothing in the daemon or uvicorn does that); a record factory set after ``install`` that does
   not call the one it replaces; an argument whose ``__str__`` returns something different on each call
-  (the record is checked on one rendering). Records made before ``install`` (``main`` installs it at
+  (the record is checked on one rendering); a secret made only by joining two arguments, in a formatter that
+  lays the arguments out itself (uvicorn's access line: client, request line, status), since each argument is
+  checked on its own there. Records made before ``install`` (``main`` installs it at
   import) are not covered either.
 """
 
@@ -90,11 +99,12 @@ _cache: dict = {"entry": ((), float("-inf"), False)}
 # The password runs to the LAST "@" of the whitespace-delimited token, quotes included (a raw "@" or "'" in a
 # password must not leave any of it showing);
 # a key/value value may hold backslash escapes (a backslash and a space is one space), and may be single- or
-# double-quoted; an unterminated quoted value runs to the end of the text, a final lone backslash included.
+# double-quoted; an unterminated quoted value runs to the end of the text, a final lone backslash included,
+# and a bare value takes a final lone backslash too (``password=\\`` alone is a value).
 # Over-redacting here is the safe side.
 _URI_PASSWORD = re.compile(r"""(\b[a-z][a-z0-9+.-]*://[^:@/\s]*:)\S*@""", re.IGNORECASE)
 _KV_PASSWORD = re.compile(
-    r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*(?:'|\\?$)|"(?:[^"\\]|\\.)*(?:"|\\?$)|(?:[^\s'"\\]|\\.)+)""",
+    r"""(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*(?:'|\\?$)|"(?:[^"\\]|\\.)*(?:"|\\?$)|(?:[^\s'"\\]|\\.|\\$)+)""",
     re.IGNORECASE | re.DOTALL,
 )
 _REDACTED = "[REDACTED]"
@@ -212,31 +222,104 @@ def _withhold(record: logging.LogRecord, exc: BaseException) -> None:
     record.exc_info = record.exc_text = record.stack_info = None
 
 
+# One printf conversion of a %-template, as ``str.__mod__`` reads it: an optional mapping key, flags, width,
+# precision, length and type; "%%" takes no argument.
+_SPEC = re.compile(r"%(?:\([^)]*\))?[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?[diouxXeEfFgGcrsa%]")
+
+
 def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _redact_message(record: logging.LogRecord, redact: Callable[[str], str], flat: str) -> None:
-    """Redact the message, keeping ``msg`` and ``args`` apart when that is enough.
+def _access_status(record: logging.LogRecord, i: int, value) -> bool:
+    """uvicorn's access status: the fifth argument of a ``uvicorn.access`` record, an int 100-599. It is the
+    program's own HTTP status, and uvicorn's access formatter needs it as a number (``int(status_code)``),
+    so it is kept even when its digits spell the password. It is the only number kept so."""
+    return record.name == "uvicorn.access" and i == 4 and type(value) is int and 100 <= value <= 599
 
-    uvicorn's access formatter unpacks ``record.args`` (client, method, path, version, status), so a
-    secret in a request path must not turn the record into a flat string. The template and each string
-    argument are redacted in place. A number argument is the program's own value, never text taken from
-    the DSN, so it is kept even when it spells a short password (status 200, password ``200``): the check
-    renders numbers as 0. If the result still shows a secret (one formatted from an exception, say), the
-    record falls back to the redacted flat text with no arguments."""
-    msg, args = record.msg, record.args
-    if isinstance(args, tuple) and isinstance(msg, str):
-        record.msg = redact(msg)
-        record.args = tuple(redact(a) if isinstance(a, str) else a for a in args)
+
+def _redact_arg(record: logging.LogRecord, i: int, value, spec: str, redact: Callable[[str], str]):
+    """(argument, its conversion, its text for the check). A string is redacted in place. Any other value
+    is checked as this template renders it and as ``str``: on a match it becomes its redacted rendering, a
+    string under ``%s``; otherwise it is kept as it is (a number stays a number)."""
+    if _access_status(record, i, value):
+        return value, spec, ""
+    if isinstance(value, str):
+        value = redact(value)
+        return value, spec, spec % (value,)
+    shown = spec % (value,)
+    if redact(shown) != shown or redact(str(value)) != str(value):
+        value = redact(shown)
+        return value, "%s", value
+    return value, spec, shown
+
+
+def _safe_args(record: logging.LogRecord, args: tuple, redact: Callable[[str], str]) -> tuple:
+    """Each argument on its own, secret-free, for a record whose message falls back to the flat text."""
+    out = []
+    for i, a in enumerate(args):
         try:
-            record.getMessage()  # the redacted arguments still fit the template
-            check = record.msg % tuple(0 if _is_number(a) else a for a in record.args) if record.args else record.msg
-        except Exception:  # noqa: BLE001 - a redacted argument no longer fits the template
-            check = None
-        if check is not None and redact(check) == check:
+            out.append(_redact_arg(record, i, a, "%s", redact)[0])
+        except Exception as exc:  # noqa: BLE001 - an argument that cannot be shown is named by class only
+            out.append(_class_line("argument not shown", exc))
+    return tuple(out)
+
+
+def _redact_message(record: logging.LogRecord, redact: Callable[[str], str], flat: str) -> None:
+    """Redact the message, keeping ``args`` whenever they are a tuple.
+
+    uvicorn's access formatter unpacks ``record.args`` (client, method, path, version, status), so a record
+    must keep its arguments. The template's literal text is redacted between its conversions (a short
+    password such as ``s`` must not eat the ``s`` of ``%s``), and each argument is redacted as it renders
+    (``_redact_arg``). If the joined result still shows a secret (one made only by joining two parts), or
+    the arguments cannot be matched to the conversions, the message becomes the redacted flat text,
+    escaped, followed by one ``%.0s`` per argument (each renders as nothing), and every argument is kept
+    secret-free on its own: ``getMessage()`` gives the flat text, and a formatter that unpacks the arguments
+    still finds them. A record whose ``args`` are not a tuple (a mapping) falls back to the flat text with
+    no arguments."""
+    msg, args = record.msg, record.args
+    if not (isinstance(args, tuple) and args and isinstance(msg, str)):
+        record.msg, record.args = flat, ()
+        return
+    try:
+        specs = list(_SPEC.finditer(msg))
+        takes = [m.group() for m in specs if m.group() != "%%"]
+        if len(takes) != len(args) or any("*" in t or "(" in t for t in takes):
+            raise ValueError("the arguments do not match the conversions")
+        new_msg, check, new_args, at, k = [], [], [], 0, 0
+        for m in specs:
+            literal = redact(msg[at : m.start()])
+            new_msg.append(literal)
+            check.append(literal)
+            at = m.end()
+            if m.group() == "%%":
+                new_msg.append("%%")
+                check.append("%")
+                continue
+            value, spec, shown = _redact_arg(record, k, args[k], m.group(), redact)
+            new_msg.append(spec)
+            check.append(shown)
+            new_args.append(value)
+            k += 1
+        literal = redact(msg[at:])
+        new_msg.append(literal)
+        check.append(literal)
+        joined = "".join(check)
+        record.msg, record.args = "".join(new_msg), tuple(new_args)
+        record.getMessage()  # the redacted arguments still fit the template
+        if redact(joined) == joined:
             return
-    record.msg, record.args = flat, ()
+    except Exception:  # noqa: BLE001 - fall back to the flat text, keeping the arguments' structure
+        _flat_keeping_args(record, redact, flat, args)
+        return
+    _flat_keeping_args(record, redact, flat, args)
+
+
+def _flat_keeping_args(record: logging.LogRecord, redact: Callable[[str], str], flat: str, args: tuple) -> None:
+    """The redacted flat text as the message, and each argument kept, secret-free on its own: one ``%.0s``
+    per argument renders it as nothing, so ``getMessage()`` gives the flat text."""
+    record.msg = flat.replace("%", "%%") + "%.0s" * len(args)
+    record.args = _safe_args(record, args, redact)
 
 
 def _scrub(record: logging.LogRecord, redact: Callable[[str], str]) -> None:
