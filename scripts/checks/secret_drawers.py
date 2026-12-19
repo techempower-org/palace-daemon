@@ -120,7 +120,7 @@ _META_TEXT_TOTAL = 4_000_000
 UNSCANNED = "other_metadata.unscanned"
 TOO_BIG = (
     object()
-)  # a metadata value the query did not fetch because it is over _META_TEXT_MAX
+)  # a value the query did not send: metadata over _META_TEXT_MAX, or a split drawer over SPLIT_MAX_CHARS
 
 
 class _Pairs(list):
@@ -261,90 +261,154 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
 # A drawer above chunk_size is stored as chunks, and each stored row was redacted on its own: a secret
 # across a cut reached the redactor as two fragments, each possibly too short for its rule, and was
 # stored (techempower-org/mempalace#667). A per-row scan cannot see it. Each split drawer is joined
-# whole and redacted once: whatever that changes beyond its chunks redacted one by one is a straddle.
-# Whole, not a window either side of each cut, so a needle longer than any window, a secret across three
-# chunks, and a join that extends or merges a match already in one chunk are all seen (xreview r1).
+# whole and redacted once: source text the whole hides and its chunks, redacted one by one, leave raw is a
+# straddle. Whole, not a window either side of each cut, so a needle longer than any window, a secret across
+# three chunks, and a join that extends or merges a match already in one chunk are all seen (xreview r1).
 STRADDLE = "straddle"
-SPLIT_MAX_CHARS = 1 << 20  # a split drawer longer than this is not joined, and is counted as not covered
-UNJOINED = ("bad_index", "gap", "too_big", "out_of_time")  # why a split drawer, or part, was not joined
-# The pass stops redacting this long after the check started (12-19: the whole check took 516-616 s), so a palace
-# that grows past the unit's TimeoutStartSec=15min still writes a line; what is left is counted as out_of_time.
+SPLIT_MAX_CHARS = 1 << 20  # characters (str length, as Postgres length()); a longer split drawer is not joined
+# Why a split drawer, or part of one, was not judged; each is counted in chunk boundaries.
+UNJOINED = ("bad_index", "gap", "too_big", "ambiguous", "out_of_time")
+# The pass stops this long after the check started (12-19: the whole check took 347 s), so a palace that
+# grows past the unit's TimeoutStartSec=15min still writes a line. It is checked before each run of chunks is
+# redacted; a run already started finishes (at most two redactions of SPLIT_MAX_CHARS). Past it the stream is
+# closed, not read to its end: the boundaries reached are counted as out_of_time and the rest is said unread.
 SPLIT_DEADLINE_S = 12 * 60
+SPLIT_UNREAD = "unread"  # key in the not-joined counter: 1 when the stream was closed at the deadline
 
 
-def _gained(redact, text: str) -> collections.Counter:
-    """The placeholder kinds redacting ``text`` adds (a placeholder already in it is not new)."""
-    return collections.Counter(PLACEHOLDER.findall(redact(text))) - collections.Counter(PLACEHOLDER.findall(text))
+def _place(src: str, out: str):
+    """Where each placeholder in ``out`` (``src`` redacted) stands in ``src``: a list of (certain start, certain
+    end, possible start, possible end, kind), or None when the text between placeholders is not ``src``'s own.
+
+    Redaction copies the text between placeholders verbatim and in order, and each placeholder stands for at
+    least one character. So the segments are placed twice, leftmost and rightmost (``str.find``, linear);
+    every valid placement lies between the two. A placeholder certainly hides what lies between the latest end
+    of the segment before it and the earliest start of the one after, and possibly hides what lies between the
+    earliest end and the latest start. Where the two placements agree the two spans are one (most text); where
+    they differ (periodic text around a placeholder) the caller judges with both bounds. No alignment search,
+    so the work is bounded by the text's length (CodeRabbit on b070e32a: difflib's was not, and could align
+    repeats to the wrong place)."""
+    marks = list(PLACEHOLDER.finditer(out))
+    if not marks:
+        return [] if out == src else None
+    segs, kinds, prev = [], [], 0
+    for m in marks:
+        segs.append(out[prev : m.start()])
+        kinds.append(m.group(1))
+        prev = m.end()
+    segs.append(out[prev:])
+    n, k = len(src), len(segs) - 1
+    if not (src.startswith(segs[0]) and src.endswith(segs[-1])) or len(segs[0]) + len(segs[-1]) + k > n:
+        return None
+    left, at = [0], len(segs[0])
+    for s in segs[1:-1]:
+        i = src.find(s, at + 1)
+        if i < 0:
+            return None
+        left.append(i)
+        at = i + len(s)
+    last = n - len(segs[-1])
+    if last < at + 1:
+        return None
+    left.append(last)
+    right, nxt = [last], last
+    for s in reversed(segs[1:-1]):
+        i = src.rfind(s, 0, nxt - 1)
+        if i < 0:
+            return None
+        right.append(i)
+        nxt = i
+    if nxt - 1 < len(segs[0]):
+        return None
+    right.append(0)
+    right.reverse()
+    return [
+        (right[j] + len(segs[j]), left[j + 1], left[j] + len(segs[j]), right[j + 1], kinds[j]) for j in range(k)
+    ]
 
 
-def _raw_text(text: str) -> str:
-    return PLACEHOLDER.sub("\0", text)
-
-
-def _hides_more(cleaned: str, joined: str) -> bool:
-    """Whether the drawer redacted whole hides text its chunks redacted one by one leave raw: a secret across a
-    cut. The other direction, a chunk that alone matches a rule the whole does not (a long run cut mid-way,
-    whose fragment looks like a token), leaks nothing and is no straddle; a repair that re-splits a drawer can
-    leave such chunks, and the line must not stay red over them. Raw text is compared, placeholders masked."""
-    import difflib
-
-    a, b = _raw_text(joined), _raw_text(cleaned)
-    ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
-    return any(tag in ("delete", "replace") and a[i1:i2].strip("\0") for tag, i1, i2, _j1, _j2 in ops)
-
-
-def _scan_run(run, redact, rules_since, raw, older) -> None:
-    """One run of consecutive chunks of a drawer: (wing, filed_at, document) in index order."""
-    docs = [d or "" for _w, _s, d in run]
+def _straddles(docs: list[str], redact):
+    """(kinds, uncertain) for one run of chunks. ``kinds`` counts the placeholders that the drawer redacted
+    whole certainly puts over source text its chunks, redacted one by one, certainly leave raw (a placeholder
+    already stored in the text is not raw text); ``uncertain`` is True when some placeholder might, and the
+    placements cannot say (the run is then counted as not judged, never as clean), or None when the text
+    between placeholders is not the source's own. The other direction, a chunk that alone matches a rule the
+    whole does not (a long run cut mid-way, its fragment token-shaped), leaks nothing and is not counted; a
+    repair that re-splits a drawer can leave such chunks, and the line must not stay red over them. Counted per
+    placeholder of the whole, so a match only a chunk has, elsewhere, takes nothing off the count."""
     whole = "".join(docs)
     cleaned = redact(whole)
     if cleaned == whole:
-        # The whole hides nothing, so nothing the chunks leave raw is hidden by it: no straddle, and the chunks need
-        # no redaction of their own (most drawers; it halves the pass).
-        return
-    joined = "".join(redact(d) for d in docs)
-    if cleaned == joined or not _hides_more(cleaned, joined):
-        return
-    extra = _gained(redact, whole) - sum((_gained(redact, d) for d in docs), collections.Counter())
-    # A change with no new placeholder kind to name (an extended or merged match, the same count) still counts.
-    extra = +extra or collections.Counter({"unknown": 1})
-    stamps = [filed(s) for _w, s, _d in run]
-    # The latest chunk dates the drawer; a chunk with no readable filed_at dates it as new (counted as raw).
-    when = None if any(s is None for s in stamps) else max(stamps)
-    bucket = older if rules_since and when and when < rules_since else raw
-    wing = run[-1][0]
-    for kind, k in extra.items():
-        bucket[(wing, f"{STRADDLE}.{kind}")] += k
+        # The whole hides nothing, so nothing the chunks leave raw is hidden by it; the chunks need no
+        # redaction of their own (most drawers).
+        return collections.Counter(), False
+    outs = [redact(d) for d in docs]
+    if cleaned == "".join(outs):
+        return collections.Counter(), False  # the same visible text either way: nothing the chunks show is hidden
+    sure = bytearray(len(whole))  # 1 where the chunks certainly hid it, or a placeholder was already stored
+    maybe = bytearray(len(whole))  # 1 where the chunks might have hidden it
+    for m in PLACEHOLDER.finditer(whole):
+        sure[m.start() : m.end()] = maybe[m.start() : m.end()] = b"\1" * (m.end() - m.start())
+    at = 0
+    for d, o in zip(docs, outs):
+        spans = _place(d, o)
+        if spans is None:
+            return None
+        for ca, cb, pa, pb, _kind in spans:
+            if cb > ca:
+                sure[at + ca : at + cb] = b"\1" * (cb - ca)
+            maybe[at + pa : at + pb] = b"\1" * (pb - pa)
+        at += len(d)
+    spans = _place(whole, cleaned)
+    if spans is None:
+        return None
+    found, uncertain = collections.Counter(), False
+    for ca, cb, pa, pb, kind in spans:
+        if cb > ca and maybe.find(0, ca, cb) >= 0:
+            found[kind] += 1  # hides a character the chunks certainly left raw
+        elif sure.find(0, pa, pb) >= 0:
+            uncertain = True  # might hide one: the placements cannot say
+    return found, uncertain
 
 
 def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, deadline: float | None = None):
-    """Join each split drawer whole and scan it. Returns (drawers joined, chunk boundaries joined, not joined).
+    """Join each split drawer and scan it. Returns (drawers joined, chunk boundaries joined, not joined).
 
     ``rows`` are (parent, chunk_index, wing, filed_at, document) for every chunk row of both tables, in ONE
     stream ordered by parent then index: a drawer's chunks can sit in both tables (2 drawers did, 12-19), so
-    the tables are not scanned apart. ``chunk_index`` is None when it was not a plain number. A drawer is
-    joined in runs of consecutive indices; the boundaries no run covers are counted in ``not joined`` by
-    reason (``bad_index``: a missing or repeated index, so the order is unknown; ``gap``: an index missing
-    between two others; ``too_big``: the drawer is over ``SPLIT_MAX_CHARS``; ``out_of_time``: reached after
-    ``deadline``, a ``time.monotonic()`` value, and only counted). Hits go to ``raw`` or ``older``
-    as ``(wing, "straddle.<kind>")``, dated by the drawer's latest chunk against ``rules_since``."""
+    the tables are not scanned apart. ``chunk_index`` is None when it was not a plain number; ``document``
+    is ``TOO_BIG`` when the query found the drawer over ``SPLIT_MAX_CHARS`` and did not send its text. A
+    drawer is joined in runs of consecutive indices; the boundaries no run covers are counted in ``not
+    joined`` by reason (``bad_index``: a missing or repeated index, so the order is unknown; ``gap``: an
+    index missing between two others; ``too_big``: the drawer is over ``SPLIT_MAX_CHARS``; ``ambiguous``: the
+    redactions could not be placed in the text for certain; ``out_of_time``: reached after ``deadline``, a
+    ``time.monotonic()`` value). Past the deadline the stream is closed, and ``not joined[SPLIT_UNREAD]`` is
+    1. Hits go to ``raw`` or ``older`` as ``(wing, "straddle.<kind>")``; every run of a drawer is dated by
+    the drawer's latest chunk, from all its chunks, against ``rules_since``."""
     unjoined: collections.Counter = collections.Counter()
     drawers = joined = 0
 
-    def flush(chunks):
+    def late() -> bool:
+        return deadline is not None and time.monotonic() > deadline
+
+    def flush(chunks, size):
         nonlocal drawers, joined
         if len(chunks) < 2:
             return
-        if deadline is not None and time.monotonic() > deadline:
+        if late():
             unjoined["out_of_time"] += len(chunks) - 1
             return
         idx = [i for i, *_ in chunks]
         if any(i is None for i in idx) or len(set(idx)) != len(idx):
             unjoined["bad_index"] += len(chunks) - 1
             return
-        if sum(len(d or "") for *_x, d in chunks) > SPLIT_MAX_CHARS:
+        if size > SPLIT_MAX_CHARS:
             unjoined["too_big"] += len(chunks) - 1
             return
+        stamps = [filed(s) for _i, _w, s, _d in chunks]
+        # The latest chunk dates the drawer, every run of it; a chunk with no readable filed_at dates it as new.
+        when = None if any(s is None for s in stamps) else max(stamps)
+        bucket = older if rules_since and when and when < rules_since else raw
         chunks = sorted(chunks, key=lambda c: c[0])
         runs, run = [], [chunks[0]]
         for c in chunks[1:]:
@@ -357,21 +421,45 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
         runs.append(run)
         scanned = False
         for r in runs:
-            if len(r) > 1:
-                scanned = True
-                joined += len(r) - 1
-                _scan_run([(w, s, d) for _i, w, s, d in r], redact, rules_since, raw, older)
+            if len(r) < 2:
+                continue
+            if late():
+                unjoined["out_of_time"] += len(r) - 1
+                continue
+            judged = _straddles([d or "" for *_x, d in r], redact)
+            found, uncertain = judged if judged is not None else (collections.Counter(), True)
+            # A certain straddle counts even in a run that is otherwise uncertain: a leak is never hidden
+            # behind "ambiguous".
+            for kind, k in found.items():
+                bucket[(r[-1][1], f"{STRADDLE}.{kind}")] += k
+            if uncertain:
+                unjoined["ambiguous"] += len(r) - 1
+                continue
+            scanned = True
+            joined += len(r) - 1
         drawers += scanned
 
-    current, chunks = None, []
+    current, chunks, size = None, [], 0
     for parent, idx, wing, stamp, doc in rows:
         if parent is None:
             continue
         if parent != current:
-            flush(chunks)
-            current, chunks = parent, []
-        chunks.append((idx, wing, stamp, doc))
-    flush(chunks)
+            flush(chunks, size)
+            if current is not None and late():
+                # The stream is closed rather than read to its end: the rest is said unread, not counted.
+                unjoined[SPLIT_UNREAD] = 1
+                close = getattr(rows, "close", None)
+                if close:
+                    close()
+                return drawers, joined, unjoined
+            current, chunks, size = parent, [], 0
+        if doc is TOO_BIG:
+            size = SPLIT_MAX_CHARS + 1
+        elif size <= SPLIT_MAX_CHARS:
+            size += len(doc or "")
+        # Past the cap the text is not kept: the rows are still counted, so too_big reports their boundaries.
+        chunks.append((idx, wing, stamp, doc if size <= SPLIT_MAX_CHARS else None))
+    flush(chunks, size)
     return drawers, joined, unjoined
 
 
@@ -398,13 +486,16 @@ def assess(
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
         drawers, joined, unjoined = split
-        window += f" and {drawers} split drawers joined whole ({joined} chunk boundaries, any age)"
+        window += f" and {drawers} split drawers joined ({joined} chunk boundaries, any age)"
     # Split drawers that could not be joined are not known clean: coverage that is incomplete is said.
+    unread = unjoined.get(SPLIT_UNREAD, 0)
+    counted = sum(unjoined[why] for why in UNJOINED)
     not_joined = (
-        f"{sum(unjoined.values())} chunk boundaries not joined, so split-drawer coverage is incomplete ("
+        f"{counted}{'+' if unread else ''} chunk boundaries not joined, so split-drawer coverage is incomplete ("
         + ", ".join(f"{why} {unjoined[why]}" for why in UNJOINED if unjoined[why])
+        + ("; the rest of the split drawers unread at the deadline" if unread else "")
         + ")"
-        if unjoined
+        if counted or unread
         else ""
     )
     # A metadata walk cut short proves no secret and no skipped redaction: it is its own warning,
@@ -428,13 +519,11 @@ def assess(
     raw_split = sum(v for (_w, k), v in raw.items() if k.startswith(f"{STRADDLE}."))
     gloss = f" ({STRADDLE}: cut in two by a chunk split, {raw_split})" if raw_split else ""
     if raw:
-        fact = (
-            f"{sum(raw.values())} raw secret-shaped run(s) in {window}: {_by_wing(raw)}{gloss}"
-        )
+        # Coverage that was incomplete is said even when the line fails, and before the per-wing details,
+        # so a long wing list cannot push it past the line's length (CodeRabbit on b070e32a).
+        coverage = "".join(f" [{also}]" for also in (not_joined, partial) if also)
+        fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
-        for also in (partial, not_joined):  # coverage that was incomplete is said even when the line fails
-            if also:
-                fact += f"; also {also}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -443,7 +532,7 @@ def assess(
         if partial:
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
-    warns = []
+    warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
     if new:
         tally = collections.Counter()
         for kind, wings in new:
@@ -461,10 +550,6 @@ def assess(
             f"{sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers filed before "
             f"the rules loaded: {_by_wing(older_split)}"
         )
-    if partial:
-        warns.append(partial)
-    if not_joined:
-        warns.append(not_joined)
     if warns:
         steps = []
         if (
@@ -591,17 +676,24 @@ def body() -> None:
                 # both. Streamed (a server-side cursor), so memory holds a page and one drawer.
                 with conn.cursor(name="secret_drawers_split") as cur:
                     cur.itersize = 500
+                    # A drawer over the cap is flagged by the database and its text not sent, so the client
+                    # never holds it (length() counts characters, as the cap does).
                     cur.execute(
-                        "select metadata->>'parent_drawer_id', "
+                        "select p, i, wing, f, case when big then null else document end, big from ("
+                        "select metadata->>'parent_drawer_id' p, "
                         "case when metadata->>'chunk_index' ~ '^[0-9]{1,9}$' "
-                        "then (metadata->>'chunk_index')::int end, wing, metadata->>'filed_at', document from ("
+                        "then (metadata->>'chunk_index')::int end i, wing, metadata->>'filed_at' f, document, "
+                        "sum(length(coalesce(document, ''))) over (partition by metadata->>'parent_drawer_id') "
+                        "> %s big from ("
                         + " union all ".join(
                             f"select metadata, wing, document from {table} where metadata ? 'parent_drawer_id'"
                             for table in TABLES
                         )
-                        + ") x order by 1, 2"
+                        + ") x) y order by 1, 2",
+                        (SPLIT_MAX_CHARS,),
                     )
-                    yield from cur
+                    for parent, idx, wing, stamp, doc, big in cur:
+                        yield parent, idx, wing, stamp, TOO_BIG if big else doc
 
             split = scan_split_drawers(
                 split_rows(), redact, rules_since, raw, older, deadline=started + SPLIT_DEADLINE_S
