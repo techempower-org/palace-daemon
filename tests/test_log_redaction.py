@@ -1,0 +1,670 @@
+"""Log records and DB-error ring records carry no DSN or password.
+
+A driver error can quote the DSN, password included. About 40 places log such an error with its message
+or traceback, and five ``record_db_error`` calls kept its text in the ring buffer unredacted. The daemon
+installs a log record factory (``log_redaction``) that replaces the DSN and each spelling of its password
+in every record, and the five ring records now pass ``secrets=``.
+
+These tests go through real handlers: ``logging.lastResort`` (the daemon's path today: its loggers have no
+handlers, so WARNING and above reach stderr), uvicorn's formatters, and a handler on a parent logger. All
+DSNs and passwords here are fake.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import logging
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+import main  # noqa: E402
+import fast_intercept  # noqa: E402
+import kg_reader  # noqa: E402
+
+try:  # absent on a tree from before it; the tests that need it then fail on behaviour, not at import
+    import log_redaction
+except ModuleNotFoundError as exc:  # pragma: no cover
+    if exc.name != "log_redaction":  # only log_redaction itself may be missing; any other import error is real
+        raise
+    log_redaction = None
+
+PASSWORD = "pw/s3cr3t-af33"
+PW_MARK = "s3cr3t-af33"  # in every spelling of the password, the DSN included
+DSN = "postgresql://palace:pw%2Fs3cr3t-af33@db.invalid:5432/palace"
+DRIVER_TEXT = f'connection to server failed: invalid connection string "{DSN}"; password "{PASSWORD}"'
+ENV = {"MEMPALACE_POSTGRES_DSN": DSN}
+
+
+@contextlib.contextmanager
+def _daemon_logging_as_deployed():
+    """The daemon's logging today: no handler on the root or the palace-daemon loggers, so a WARNING goes
+    to ``logging.lastResort`` (stderr). Yields the captured stderr."""
+    root = logging.getLogger()
+    names = ("palace-daemon", "palace-daemon.kg_reader")
+    saved_root = root.handlers[:]
+    saved = {n: (logging.getLogger(n).disabled, logging.getLogger(n).level) for n in names}
+    root.handlers.clear()
+    for n in names:
+        logging.getLogger(n).disabled = False
+        logging.getLogger(n).setLevel(logging.NOTSET)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(buf):
+            yield buf
+    finally:
+        root.handlers[:] = saved_root
+        for n, (disabled, level) in saved.items():
+            logging.getLogger(n).disabled = disabled
+            logging.getLogger(n).setLevel(level)
+
+
+@contextlib.contextmanager
+def _handler_on(name, formatter, level=logging.DEBUG):
+    """A StreamHandler with ``formatter`` on logger ``name``, not propagating; yields its stream."""
+    logger = logging.getLogger(name)
+    saved = (logger.handlers[:], logger.level, logger.propagate, logger.disabled)
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    handler.setFormatter(formatter)
+    logger.handlers[:] = [handler]
+    logger.setLevel(level)
+    logger.propagate = False
+    logger.disabled = False
+    try:
+        yield buf
+    finally:
+        logger.handlers[:], logger.level, logger.propagate, logger.disabled = saved
+
+
+def _driver_error():
+    import psycopg2
+
+    return psycopg2.OperationalError(DRIVER_TEXT)
+
+
+class TestLogLinesThroughRealHandlers(unittest.TestCase):
+    def setUp(self):
+        if log_redaction is not None:  # the needle list is cached for a minute: load this test's DSN now
+            log_redaction._invalidate()
+
+    def test_a_route_local_warning_reaches_last_resort_redacted(self):
+        """kg_reader's ``_log.warning("...: %s", e)`` on a failed connect, through lastResort."""
+        with patch.dict(os.environ, ENV), patch("psycopg2.connect", side_effect=_driver_error()), \
+                _daemon_logging_as_deployed() as err:
+            self.assertEqual(kg_reader.read_wings_rooms_postgres(), ({}, []))
+        out = err.getvalue()
+        self.assertIn("read_wings_rooms_postgres: query failed", out)  # the line is still written
+        self.assertIn("[REDACTED]", out)
+        self.assertNotIn(PW_MARK, out)
+
+    def test_a_logged_traceback_reaches_last_resort_redacted(self):
+        """``_log.exception(...)`` (the drain and startup sites): the traceback quotes the error's text."""
+        with patch.dict(os.environ, ENV), _daemon_logging_as_deployed() as err:
+            try:
+                raise _driver_error()
+            except Exception:
+                main._log.exception("drain: entry replay raised")
+        out = err.getvalue()
+        self.assertIn("drain: entry replay raised", out)
+        self.assertIn("Traceback", out)
+        self.assertIn("OperationalError", out)
+        self.assertIn("[REDACTED]", out)
+        self.assertNotIn(PW_MARK, out)
+
+    def test_uvicorns_error_handler_writes_it_redacted(self):
+        import uvicorn.logging
+
+        fmt = uvicorn.logging.DefaultFormatter("%(levelprefix)s %(message)s", use_colors=False)
+        with patch.dict(os.environ, ENV), _handler_on("uvicorn.error", fmt) as out:
+            try:
+                raise _driver_error()
+            except Exception as exc:
+                logging.getLogger("uvicorn.error").error("Exception in ASGI application: %s", exc, exc_info=True)
+        text = out.getvalue()
+        self.assertIn("Exception in ASGI application", text)
+        self.assertIn("Traceback", text)
+        self.assertNotIn(PW_MARK, text)
+
+    def test_a_record_propagated_from_a_child_reaches_the_parents_handler_redacted(self):
+        with patch.dict(os.environ, ENV), \
+                _handler_on("palace-daemon", logging.Formatter("%(name)s %(message)s")) as out:
+            logging.getLogger("palace-daemon.af3312e5-child").warning("lookup failed: %s", _driver_error())
+        text = out.getvalue()
+        self.assertIn("palace-daemon.af3312e5-child lookup failed: ", text)
+        self.assertNotIn(PW_MARK, text)
+
+    def test_an_access_record_passes_through_unchanged(self):
+        """uvicorn's access formatter unpacks ``record.args``: a record with no secret keeps them."""
+        import uvicorn.logging
+
+        fmt = uvicorn.logging.AccessFormatter(
+            '%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False
+        )
+        seen = []
+
+        class Keep(logging.Filter):
+            def filter(self, record):
+                seen.append((record.msg, record.args))
+                return True
+
+        args = ("127.0.0.1:4567", "GET", "/health", "1.1", 200)
+        with patch.dict(os.environ, ENV), _handler_on("uvicorn.access", fmt, logging.INFO) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            logging.getLogger("uvicorn.access").handlers[0].addFilter(Keep())
+            logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', *args)
+        self.assertEqual(seen, [('%s - "%s %s HTTP/%s" %d', args)])
+        self.assertIn('127.0.0.1:4567 - "GET /health HTTP/1.1" 200', out.getvalue())
+        self.assertEqual(err.getvalue(), "")  # no logging error
+
+    def test_an_access_record_with_a_secret_in_its_path_keeps_its_args(self):
+        """A secret in a request path is redacted inside ``args``: the access line is still written."""
+        import uvicorn.logging
+
+        fmt = uvicorn.logging.AccessFormatter(
+            '%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False
+        )
+        args = ("127.0.0.1:4567", "GET", "/probe?x=pw%2Fs3cr3t-af33", "1.1", 200)
+        with patch.dict(os.environ, ENV), _handler_on("uvicorn.access", fmt, logging.INFO) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', *args)
+        self.assertIn('127.0.0.1:4567 - "GET /probe?x=[REDACTED] HTTP/1.1" 200', out.getvalue())
+        self.assertNotIn(PW_MARK, out.getvalue())
+        self.assertEqual(err.getvalue(), "")  # no logging error
+
+    def test_an_access_record_keeps_its_shape_when_its_status_spells_the_password(self):
+        """Password ``200`` and status 200: the number is the program's own, so the five arguments stay and
+        the access formatter can unpack them; the password in the path is still redacted."""
+        import uvicorn.logging
+
+        fmt = uvicorn.logging.AccessFormatter(
+            '%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False
+        )
+        seen = []
+        env = {"MEMPALACE_POSTGRES_DSN": "postgresql://palace:200@db.invalid:5432/palace"}
+        with patch.dict(os.environ, env), _handler_on("uvicorn.access", fmt, logging.INFO) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            log_redaction._invalidate()
+            logging.getLogger("uvicorn.access").handlers[0].addFilter(lambda r: seen.append(r.args) or True)
+            logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d',
+                                                     "127.0.0.1:4567", "GET", "/health", "1.1", 200)
+            logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d',
+                                                     "127.0.0.1:4567", "GET", "/items/200", "1.1", 200)
+        log_redaction._invalidate()
+        self.assertEqual(err.getvalue(), "")  # no logging error
+        self.assertEqual([len(a) for a in seen], [5, 5])
+        self.assertIn('127.0.0.1:4567 - "GET /health HTTP/1.1" 200', out.getvalue())
+        self.assertIn('127.0.0.1:4567 - "GET /items/[REDACTED] HTTP/1.1" 200', out.getvalue())
+
+    def test_a_record_without_a_secret_keeps_its_message_and_args(self):
+        with patch.dict(os.environ, ENV), \
+                _handler_on("palace-daemon.af3312e5-plain", logging.Formatter("%(message)s")) as out:
+            seen = []
+            logger = logging.getLogger("palace-daemon.af3312e5-plain")
+            logger.handlers[0].addFilter(lambda r: seen.append((r.msg, r.args)) or True)
+            logger.warning("plain %s", "value")
+        self.assertEqual(seen, [("plain %s", ("value",))])
+        self.assertEqual(out.getvalue(), "plain value\n")
+
+    def test_info_from_the_daemon_is_still_dropped(self):
+        """No handler or level was added: an INFO line from the daemon's loggers is still not written."""
+        self.assertEqual(logging.getLogger("palace-daemon").handlers, [])
+        with patch.dict(os.environ, ENV), _daemon_logging_as_deployed() as err:
+            main._log.info("af3312e5 info probe %s", DSN)
+            main._log.warning("af3312e5 warning probe")
+        self.assertNotIn("info probe", err.getvalue())
+        self.assertIn("af3312e5 warning probe", err.getvalue())
+
+
+class TestTheFactory(unittest.TestCase):
+    """The factory on its own, installed over a plain one and put back afterwards."""
+
+    def setUp(self):
+        self.assertIsNotNone(log_redaction, "log_redaction is missing")
+        self.saved = logging.getLogRecordFactory()
+        self.addCleanup(logging.setLogRecordFactory, self.saved)
+        logging.setLogRecordFactory(logging.LogRecord)
+        log_redaction._cache["entry"] = ((), float("-inf"), False)
+        self.clock = [1000.0]
+        patcher = patch.object(log_redaction, "_now", lambda: self.clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _make(self, msg, args=(), exc_info=None, sinfo=None):
+        return logging.getLogRecordFactory()("af3312e5", logging.WARNING, __file__, 1, msg, args, exc_info,
+                                             None, sinfo)
+
+    def test_a_message_that_cannot_be_formatted_is_withheld_by_class(self):
+        log_redaction.install(lambda: DSN)
+
+        class BadStr:
+            def __str__(self):
+                raise ValueError(PASSWORD)
+
+        record = self._make("%d", (PASSWORD,))  # the password is the argument that does not fit
+        self.assertEqual(record.args, ())
+        self.assertIn("TypeError", record.msg)
+        self.assertNotIn(PW_MARK, record.getMessage())
+        record = self._make(BadStr())
+        self.assertIn("ValueError", record.getMessage())
+        self.assertNotIn(PW_MARK, record.getMessage())
+
+    def test_logging_never_prints_the_arguments_of_an_unformattable_message(self):
+        log_redaction.install(lambda: DSN)
+        with _handler_on("af3312e5.bad", logging.Formatter("%(message)s")) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            logging.getLogger("af3312e5.bad").warning("%d", PASSWORD)  # must not raise
+        self.assertNotIn(PW_MARK, err.getvalue())  # handleError would print "Arguments: (...)"
+        self.assertNotIn("--- Logging error ---", err.getvalue())
+        self.assertIn("TypeError", out.getvalue())
+        self.assertNotIn(PW_MARK, out.getvalue())
+
+    def test_a_failure_inside_the_factory_fails_closed(self):
+        log_redaction.install(lambda: DSN)
+        with patch.object(log_redaction, "_scrub", side_effect=RuntimeError("scrub broke")):
+            record = self._make("connect %s", (DSN,), exc_info=(ValueError, ValueError(DSN), None),
+                                sinfo=f"Stack: {DSN}")
+        self.assertEqual(record.args, ())
+        self.assertIn("RuntimeError", record.msg)
+        self.assertNotIn(PW_MARK, record.getMessage())
+        self.assertIsNone(record.exc_info)
+        self.assertIsNone(record.exc_text)
+        self.assertIsNone(record.stack_info)
+
+    def test_string_args_are_redacted_in_place_and_others_flatten(self):
+        log_redaction.install(lambda: DSN)
+        record = self._make("connect %s as %s", (DSN, "palace"))
+        self.assertEqual((record.msg, record.args), ("connect %s as %s", ("[REDACTED]", "palace")))
+        record = self._make("connect failed: %s", (_driver_error(),))  # the secret is in an exception's text
+        self.assertEqual(record.args, ())
+        self.assertNotIn(PW_MARK, record.msg)
+        self.assertIn("connect failed: connection to server failed", record.msg)
+
+    def test_stack_info_is_redacted(self):
+        log_redaction.install(lambda: DSN)
+        record = self._make("m", sinfo=f'Stack (most recent call last):\n  connect("{DSN}")')
+        self.assertNotIn(PW_MARK, record.stack_info)
+        self.assertIn("[REDACTED]", record.stack_info)
+
+    def test_a_provider_that_logs_does_not_recurse(self):
+        calls = []
+
+        def provider():
+            calls.append(1)
+            logging.getLogger("af3312e5.provider").warning("config lookup failed")
+            return DSN
+
+        with _handler_on("af3312e5.provider", logging.Formatter("%(message)s")) as inner, \
+                _handler_on("af3312e5.outer", logging.Formatter("%(message)s")) as outer:
+            log_redaction.install(provider)
+            self.clock[0] += 61  # the next record refreshes the list, and the provider logs while it does
+            logging.getLogger("af3312e5.outer").warning("connect failed: %s", DRIVER_TEXT)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(inner.getvalue(), "config lookup failed\n" * 2)
+        self.assertNotIn(PW_MARK, outer.getvalue())
+
+    def test_a_secret_the_provider_logs_while_the_first_list_is_built_is_redacted(self):
+        """The provider runs inside ``install``; its warning must not reach a handler in the clear."""
+        pw = "pw-" + secrets.token_hex(6)
+
+        def provider():
+            logging.getLogger("af3312e5.boot").warning("config read failed: password=%s host=h", pw)
+            return DSN
+
+        with _handler_on("af3312e5.boot", logging.Formatter("%(message)s")) as out:
+            log_redaction.install(provider)
+        self.assertIn("config read failed: password=[REDACTED] host=h", out.getvalue())
+        self.assertNotIn(pw, out.getvalue())
+
+    def test_a_record_made_while_another_thread_builds_the_list_is_redacted(self):
+        """Thread A's record starts a rebuild whose provider blocks; thread B logs meanwhile."""
+        armed, entered, release = [False], threading.Event(), threading.Event()
+
+        def provider():
+            if armed[0]:
+                entered.set()
+                release.wait(10)
+            return DSN
+
+        log_redaction.install(provider)
+        armed[0] = True
+        self.clock[0] += 61  # A's record finds the list due
+        seen = {}
+        a = threading.Thread(target=lambda: seen.update(a=self._make("thread A: %s", (DSN,)).getMessage()))
+        a.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not entered.is_set() and a.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(entered.is_set(), "thread A never started the rebuild")
+            b = self._make("thread B: %s", (DSN,)).getMessage()
+        finally:
+            release.set()
+            a.join(10)
+        self.assertNotIn(PW_MARK, b)
+        self.assertIn("thread B: [REDACTED]", b)
+        self.assertNotIn(PW_MARK, seen["a"])
+
+    def test_with_no_good_list_a_failed_provider_falls_back_to_patterns(self):
+        def broken():
+            raise RuntimeError(f"config broke: {DSN}")
+
+        answers = [broken, lambda: DSN]
+        with _handler_on("palace-daemon.log_redaction", logging.Formatter("%(message)s")) as warned:
+            log_redaction.install(lambda: answers.pop(0)())
+        uri = self._make("connect failed: %s", (DSN,)).getMessage()
+        kv = self._make("connect failed: host=db.invalid password=pw-s3cr3t-af33 dbname=palace").getMessage()
+        access = ("127.0.0.1:4567", "GET", "/health", "1.1", 200)
+        plain = self._make('%s - "%s %s HTTP/%s" %d', access)
+        self.assertEqual(uri, "connect failed: postgresql://palace:[REDACTED]@db.invalid:5432/palace")
+        self.assertEqual(kv, "connect failed: host=db.invalid password=[REDACTED] dbname=palace")
+        self.assertEqual(plain.args, access)
+        at = self._make("dsn %s", ("postgresql://palace:s3cr3t-af33@tail-af33@db.invalid:5432/palace",)).getMessage()
+        self.assertEqual(at, "dsn postgresql://palace:[REDACTED]@db.invalid:5432/palace")  # a raw "@" in it
+        for pw in ("s3cr3t'af33", "s3cr3t'af33@tail-af33", 's3cr3t"af33'):  # quotes in it, with or without "@"
+            quoted = self._make("dsn %s", (f"postgresql://palace:{pw}@db.invalid:5432/palace",)).getMessage()
+            self.assertEqual(quoted, "dsn postgresql://palace:[REDACTED]@db.invalid:5432/palace", pw)
+        for user in ("pal'ace", 'pal"ace'):  # quotes in the username
+            quoted = self._make("dsn %s", (f"postgresql://{user}:s3cr3t-af33@db.invalid:5432/palace",)).getMessage()
+            self.assertEqual(quoted, f"dsn postgresql://{user}:[REDACTED]@db.invalid:5432/palace", user)
+        base = "postgresql://palace:s3cr3t-af33@db.invalid:5432/palace"
+        query = self._make("dsn %s", (base + "?sslmode=require",)).getMessage()
+        self.assertEqual(query, "dsn postgresql://palace:[REDACTED]@db.invalid:5432/palace?sslmode=require")
+        # A query with its own "@": the match runs to that last "@", so the host and path are redacted too.
+        # Accepted over-redaction for a fallback; the password never shows.
+        query_at = self._make("dsn %s", (base + "?application_name=a@b",)).getMessage()
+        self.assertEqual(query_at, "dsn postgresql://palace:[REDACTED]@b")
+        escaped = self._make("host=db.invalid password=s3cr3t-af33\\ tail-af33 dbname=palace").getMessage()
+        self.assertEqual(escaped, "host=db.invalid password=[REDACTED] dbname=palace")  # an escaped space
+        self.assertIn("DSN lookup failed (RuntimeError)", warned.getvalue())
+        self.assertNotIn(PW_MARK, warned.getvalue())
+        self.clock[0] += 61  # a good build replaces the patterns with the exact list
+        self.assertNotIn(PW_MARK, self._make("bare %s", (PASSWORD,)).getMessage())
+        self.assertEqual(answers, [])
+
+    def test_installing_twice_wraps_once(self):
+        first = log_redaction.install(lambda: None)
+        second = log_redaction.install(lambda: DSN)
+        self.assertIs(first, second)
+        self.assertIs(logging.getLogRecordFactory(), first)
+        self.assertIs(first.wrapped, logging.LogRecord)
+        self.assertNotIn(PW_MARK, self._make("x %s", (DSN,)).getMessage())  # the second provider is used
+
+    def test_a_thousand_records_in_one_ttl_call_the_provider_once(self):
+        calls = []
+        log_redaction.install(lambda: calls.append(1) or DSN)
+        for i in range(1000):
+            self.clock[0] += 0.05  # 50 s in all, inside one 60 s TTL
+            self.assertNotIn(PW_MARK, self._make("req %d %s", (i, DSN)).getMessage())
+        self.assertEqual(len(calls), 1)
+
+    def test_the_list_is_rebuilt_after_the_ttl(self):
+        dsns = [DSN, DSN.replace("af33", "af34")]
+        calls = []
+
+        def provider():
+            calls.append(1)
+            return dsns[len(calls) - 1]
+
+        log_redaction.install(provider)
+        self.assertNotIn(PW_MARK, self._make("x %s", (DSN,)).getMessage())
+        self.clock[0] += 30
+        self._make("inside the TTL")
+        self.assertEqual(len(calls), 1)
+        self.clock[0] += 31
+        record = self._make("x %s", (dsns[1],))
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("s3cr3t-af34", record.getMessage())
+
+    def test_a_failed_rebuild_keeps_the_last_good_list(self):
+        def broken():
+            raise RuntimeError(f"config broke: {DSN}")
+
+        answers = [lambda: DSN, broken, lambda: None]
+        log_redaction.install(lambda: answers.pop(0)())
+        with _handler_on("palace-daemon.log_redaction", logging.Formatter("%(message)s")) as warned:
+            self.clock[0] += 61
+            failed = self._make("after a failed rebuild: %s", (PASSWORD,))  # the bare password: only the list has it
+            self.clock[0] += 61
+            empty = self._make("after a rebuild with no DSN: %s", (PASSWORD,))
+        self.assertNotIn(PW_MARK, failed.getMessage())
+        self.assertNotIn(PW_MARK, empty.getMessage())
+        self.assertEqual(answers, [])
+        self.assertIn("DSN lookup failed (RuntimeError)", warned.getvalue())
+        self.assertNotIn(PW_MARK, warned.getvalue())
+        self.assertNotIn("config broke", warned.getvalue())
+
+    def test_a_short_password_is_redacted_at_any_length(self):
+        for n in (1, 2, 3):
+            short = "".join(secrets.choice("QXZJ") for _ in range(n))  # letters in neither the text nor the mark
+            dsn = f"postgresql://u:{short}@db.invalid/db"
+            log_redaction.install(lambda dsn=dsn: dsn)
+            self.assertEqual(self._make("password=%s", (short,)).getMessage(), "password=[REDACTED]", n)
+            self.assertEqual(self._make("bare %s", (short,)).getMessage(), "bare [REDACTED]", n)
+            self.assertEqual(self._make("dsn %s", (dsn,)).getMessage(), "dsn [REDACTED]", n)
+
+    def test_the_patterns_run_alongside_the_needles(self):
+        log_redaction.install(lambda: DSN)
+        other = "pw-" + secrets.token_hex(6)  # a password that is not the DSN's
+        self.assertEqual(self._make("password=%s", (other,)).getMessage(), "password=[REDACTED]")
+        self.assertEqual(self._make("dsn %s", (f"postgresql://u:{other}@db.invalid/db",)).getMessage(),
+                         "dsn postgresql://u:[REDACTED]@db.invalid/db")
+
+    def test_the_percent_encoded_and_quoted_spellings_are_redacted(self):
+        import urllib.parse
+
+        mark = secrets.token_hex(6)
+        pw = f"{mark} Pass a'b\\c/d@e:f%"  # upper-case letters: the lower-case-hex spelling must keep them
+        quoted = "'" + pw.replace("\\", "\\\\").replace("'", "\\'") + "'"
+        log_redaction.install(lambda: f"host=db.invalid password={quoted} dbname=palace")
+        enc = urllib.parse.quote(pw, safe="")
+        spellings = {
+            "percent-encoded": enc,
+            "percent-encoded, / kept": urllib.parse.quote(pw),
+            "percent-encoded, lower-case hex": re.sub(r"%[0-9A-F]{2}", lambda m: m.group().lower(), enc),
+            "quoted": quoted,
+            "quoted, inner": quoted[1:-1],
+            "escaped, unquoted": pw.replace("\\", "\\\\").replace("'", "\\'").replace(" ", "\\ "),
+            "repr": repr(pw)[1:-1],
+        }
+        for name, spelling in spellings.items():
+            self.assertNotIn(mark, self._make("bare %s", (spelling,)).getMessage(), name)
+        other = enc.lower()  # letters lower-cased too: a different password, so it stays (the list is exact)
+        self.assertEqual(self._make("bare %s", (other,)).getMessage(), "bare " + other)
+        uri = f"postgresql://u:{urllib.parse.quote(pw, safe='')}@db.invalid/db"
+        self.assertNotIn(mark, self._make("as a URI: %s", (uri,)).getMessage())
+
+    def test_the_patterns_take_double_quoted_and_unterminated_values(self):
+        log_redaction.install(lambda: None)
+        pw = "pw-" + secrets.token_hex(6)
+        for text in (f'password="{pw}" dbname=palace', f"password='{pw}", f'password="{pw}',
+                     f'password="{pw} with \\" more" dbname=palace',
+                     f'password="{pw}\\', f"password='{pw}\\", f"password={pw}\\"):  # a dangling escape
+            out = self._make("dsn %s", (text,)).getMessage()
+            self.assertNotIn(pw, out, text.replace(pw, "<pw>"))
+            self.assertIn("password=[REDACTED]", out)
+
+    def test_a_record_that_cannot_be_built_is_replaced_by_a_class_only_one(self):
+        import collections.abc
+
+        class Raises(collections.abc.Mapping):  # LogRecord tests a lone mapping argument's truth
+            def __getitem__(self, key):
+                raise KeyError(key)
+
+            def __iter__(self):
+                return iter(())
+
+            def __len__(self):
+                return 0
+
+            def __bool__(self):
+                raise ValueError(PASSWORD)
+
+        log_redaction.install(lambda: DSN)
+        record = self._make("x %(a)s", (Raises(),), exc_info=(ValueError, ValueError(DSN), None), sinfo=DSN)
+        self.assertIsInstance(record, logging.LogRecord)
+        self.assertEqual(record.args, ())
+        self.assertIn("ValueError", record.getMessage())
+        self.assertNotIn(PW_MARK, record.getMessage())
+        self.assertIsNone(record.exc_info)
+        self.assertIsNone(record.exc_text)
+        self.assertIsNone(record.stack_info)
+        self.assertEqual((record.name, record.levelno), ("af3312e5", logging.WARNING))
+
+    def test_no_logging_call_outside_the_tests_passes_extra(self):
+        """``extra=`` fields are set by ``makeRecord`` after the factory runs, so they are never scrubbed.
+        This finds a call that passes ``extra=`` as a keyword; it does not see ``extra`` inside ``**kwargs``
+        or fields a ``LoggerAdapter`` adds."""
+        import ast
+
+        methods = {"debug", "info", "warning", "warn", "error", "exception", "critical", "log"}
+
+        def calls_with_extra(source):
+            return [n.lineno for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr in methods
+                    and any(k.arg == "extra" for k in n.keywords)]
+
+        self.assertEqual(calls_with_extra('log.warning("x %s", 1, extra={"a": 1})\nlog.info("y")'), [1])  # control
+        found, scanned = [], 0
+        for top, dirs, files in os.walk(_ROOT):
+            dirs[:] = [d for d in dirs if not d.startswith((".", "_")) and d not in ("tests", "venv", "node_modules")]
+            for f in files:
+                if f.endswith(".py"):
+                    path = os.path.join(top, f)
+                    with open(path, encoding="utf-8") as fh:
+                        source = fh.read()
+                    scanned += 1
+                    found += [f"{os.path.relpath(path, _ROOT)}:{n}" for n in calls_with_extra(source)]
+        self.assertGreater(scanned, 20)  # the walk saw the daemon's modules
+        self.assertEqual(found, [])
+
+    def test_no_dsn_falls_back_to_patterns(self):
+        log_redaction.install(lambda: None)
+        self.assertEqual(self._make("x %s", (DSN,)).getMessage(),
+                         "x postgresql://palace:[REDACTED]@db.invalid:5432/palace")
+        self.assertEqual(self._make("host=db.invalid password=%s", (PASSWORD,)).getMessage(),
+                         "host=db.invalid password=[REDACTED]")
+
+    def test_an_exc_text_already_set_is_redacted(self):
+        def base(*args, **kwargs):
+            record = logging.LogRecord(*args, **kwargs)
+            record.exc_text = f"Traceback (most recent call last):\nOperationalError: {DRIVER_TEXT}"
+            return record
+
+        logging.setLogRecordFactory(base)
+        log_redaction.install(lambda: DSN)
+        record = self._make("m")
+        self.assertNotIn(PW_MARK, record.exc_text)
+        self.assertIn("OperationalError", record.exc_text)
+
+    def test_exc_info_cannot_regenerate_the_traceback(self):
+        log_redaction.install(lambda: DSN)
+        err = _driver_error()
+        try:
+            raise err
+        except type(err):
+            record = self._make("connect failed", exc_info=sys.exc_info())
+        self.assertTrue(record.exc_info)
+        self.assertNotIn(PW_MARK, record.exc_text)
+        self.assertIn("OperationalError", record.exc_text)
+        self.assertNotIn(PW_MARK, logging.Formatter().formatException(record.exc_info))
+
+        class Regenerates(logging.Formatter):  # a formatter that ignores exc_text and formats exc_info itself
+            def format(self, record):
+                return record.getMessage() + "\n" + self.formatException(record.exc_info)
+
+        with _handler_on("af3312e5.regen", Regenerates()) as out:
+            try:
+                raise err
+            except type(err):
+                logging.getLogger("af3312e5.regen").exception("connect failed")
+        self.assertIn("connect failed", out.getvalue())
+        self.assertNotIn(PW_MARK, out.getvalue())
+
+
+class _FakeCursor:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, *a, **k):
+        raise _driver_error()
+
+
+class _FakeConn:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def cursor(self):
+        return _FakeCursor()
+
+    def close(self):
+        pass
+
+
+class TestRingRecordsAreRedacted(unittest.TestCase):
+    """The five ``record_db_error`` calls that had no ``secrets=``."""
+
+    def setUp(self):
+        main._DB_ERROR_LOG.clear()
+
+    def _preview(self):
+        self.assertEqual(len(main._DB_ERROR_LOG), 1)
+        return main._DB_ERROR_LOG[0][2]
+
+    def _assert_redacted(self):
+        preview = self._preview()
+        self.assertIn("[REDACTED]", preview)
+        self.assertNotIn(PW_MARK, preview)
+
+    def _connect_fails(self, call):
+        import psycopg2
+
+        with patch.dict(os.environ, ENV), patch("psycopg2.connect", side_effect=_driver_error()), \
+                _daemon_logging_as_deployed():
+            with self.assertRaises(psycopg2.OperationalError):
+                call()
+        self._assert_redacted()
+
+    def test_fast_status_payload_connect(self):
+        self._connect_fails(fast_intercept.fast_status_payload)
+
+    def test_fast_taxonomy_connect(self):
+        self._connect_fails(fast_intercept.fast_mcp_get_taxonomy_payload)
+
+    def test_fast_list_connect(self):
+        self._connect_fails(fast_intercept.fast_list_payload)
+
+    def test_fast_list_query(self):
+        import psycopg2
+
+        with patch.dict(os.environ, ENV), patch("psycopg2.connect", return_value=_FakeConn()), \
+                _daemon_logging_as_deployed():
+            with self.assertRaises(psycopg2.OperationalError):
+                fast_intercept.fast_list_payload()
+        self._assert_redacted()
+
+    def test_kg_reader_wings_rooms_connect(self):
+        with patch.dict(os.environ, ENV), patch("psycopg2.connect", side_effect=_driver_error()), \
+                _daemon_logging_as_deployed():
+            kg_reader.read_wings_rooms_postgres()
+        self._assert_redacted()
+
+
+if __name__ == "__main__":
+    unittest.main()

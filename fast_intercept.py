@@ -34,6 +34,8 @@ import os
 import threading
 import time
 
+import class_only_errors as _class_only_errors
+
 
 def fast_status_payload(statement_timeout_s: float = 3) -> dict:
     """Per-wing / per-room counts via direct SQL — no MCP, no AGE, no locks.
@@ -81,7 +83,7 @@ def fast_status_payload(statement_timeout_s: float = 3) -> dict:
     try:
         conn = psycopg2.connect(dsn, connect_timeout=3)
     except psycopg2.OperationalError as e:
-        record_db_error(e)
+        record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
         raise
     try:
         with conn:
@@ -130,7 +132,7 @@ def fast_mcp_get_taxonomy_payload() -> dict:
     try:
         conn = psycopg2.connect(dsn, connect_timeout=3)
     except psycopg2.OperationalError as e:
-        record_db_error(e)
+        record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
         raise
     taxonomy: dict = {}
     try:
@@ -478,7 +480,7 @@ def fast_list_payload(wing=None, room=None, limit=20, offset=0) -> dict:
     try:
         conn = psycopg2.connect(dsn, connect_timeout=3)
     except psycopg2.OperationalError as e:
-        record_db_error(e)
+        record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
         raise
     try:
         with conn:
@@ -546,7 +548,7 @@ def fast_list_payload(wing=None, room=None, limit=20, offset=0) -> dict:
         # #108: query-time failures (statement timeout, dropped connection,
         # bad cast in the chunk sweep) must reach /health.db_errors too —
         # not just connect() errors — before the caller falls back.
-        record_db_error(e)
+        record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
         raise
     finally:
         conn.close()
