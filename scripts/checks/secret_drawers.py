@@ -267,7 +267,7 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
 STRADDLE = "straddle"
 SPLIT_MAX_CHARS = 1 << 20  # a split drawer longer than this is not joined, and is counted as not covered
 UNJOINED = ("bad_index", "gap", "too_big", "out_of_time")  # why a split drawer, or part, was not joined
-# The pass stops redacting this long after the check started (12-19: the whole check took 433 s), so a palace
+# The pass stops redacting this long after the check started (12-19: the whole check took 516-616 s), so a palace
 # that grows past the unit's TimeoutStartSec=15min still writes a line; what is left is counted as out_of_time.
 SPLIT_DEADLINE_S = 12 * 60
 
