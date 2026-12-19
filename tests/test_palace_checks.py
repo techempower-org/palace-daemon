@@ -727,6 +727,29 @@ class PalaceChecks(unittest.TestCase):
             _time.monotonic = real
         assert split == (1, 1, {"gap": 1, "out_of_time": 1}) and calls == ["ab"]
 
+    def test_a_run_the_deadline_passes_inside_is_counted_not_judged(self):
+        """The scan passes its clock into the run, and a run cut short there counts as out_of_time."""
+        import time as _time
+
+        calls = []
+
+        def redact(doc):
+            calls.append(doc)
+            return self._stub(doc)
+
+        rows = self._chunks("p1", "w1", None, ["a SEC", "RET b"])
+        raw, older = collections.Counter(), collections.Counter()
+        real = _time.monotonic
+        # on time for every row and for the run's own check; late from the run's first redaction on
+        _time.monotonic = lambda: 5.0 if calls else 0.0
+        try:
+            split = secrets.scan_split_drawers(rows, redact, None, raw, older, deadline=1.0)
+        finally:
+            _time.monotonic = real
+        assert calls == ["a SECRET b"], "stopped after the whole's redaction"
+        assert raw == {} and older == {}, "a run cut short is never judged"
+        assert split[2].get("out_of_time") == 1, split
+
     def test_every_run_of_a_drawer_is_dated_by_its_latest_chunk(self):
         """Old chunks 0 and 1 straddle; chunk 3, past a gap, is new: the drawer is new, so the straddle fails."""
         rows = self._chunks("p1", "w1", "2026-11-14T15:00:00Z", ["a SEC", "RET b"]) + self._chunks(
