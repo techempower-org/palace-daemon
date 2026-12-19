@@ -2348,14 +2348,15 @@ async def _run_fast_intercept(tool, fast_fn, origin: str):
 
 def _fast_failure_envelope(request_id, tool, exc: BaseException) -> dict:
     """JSON-RPC error for a failed fast intercept: names the cause, no fallback."""
-    kind = "statement timeout" if _instruments.is_statement_timeout(exc) else type(exc).__name__
+    # The kind only, never str(exc): a driver error's message can quote the DSN.
+    kind = "statement timeout" if _instruments.is_statement_timeout(exc) else _class_only_errors.class_name(exc)
     return {
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {
             "code": -32004,
             "message": (
-                f"{tool}: fast path failed ({kind}: {str(exc)[:200]}); not falling back "
+                f"{tool}: fast path failed ({kind}); not falling back "
                 "to the full-corpus scan (palace-daemon #323). Retry shortly."
             ),
         },
@@ -2534,7 +2535,11 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
                 },
             }
         except Exception as e:
-            return {"jsonrpc": "2.0", "id": request_dict.get("id"), "error": {"code": -32000, "message": str(e)}}
+            return {
+                "jsonrpc": "2.0",
+                "id": request_dict.get("id"),
+                "error": {"code": -32000, "message": f"internal error ({_class_only_errors.client_detail(e, 'POST', '/mcp')})"},
+            }
         finally:
             # A FINISHED concurrent future means the callable has returned, so
             # the slot is free now. _on_done alone could land AFTER this caller
@@ -2563,7 +2568,11 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
                     result["error"]["message"] += " (Daemon hint: HNSW error on write op — manual /reload may be needed)"
             return result or {}
         except Exception as e:
-            return {"jsonrpc": "2.0", "id": request_dict.get("id"), "error": {"code": -32000, "message": str(e)}}
+            return {
+                "jsonrpc": "2.0",
+                "id": request_dict.get("id"),
+                "error": {"code": -32000, "message": f"internal error ({_class_only_errors.client_detail(e, 'POST', '/mcp')})"},
+            }
 
 
 _TRUTHY_FLAG = frozenset({"1", "true", "yes", "on"})
@@ -3080,7 +3089,7 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
             }
             return JSONResponse(content=envelope)
         except Exception as e:
-            _log.exception("daemon-native %s failed", tool)
+            _class_only_errors.log_failure(e, "POST", f"/mcp {tool}")
             # If the underlying cause is a DB OperationalError (postgres
             # bouncing mid-query, not at connect time — _connect_postgres
             # already records connect-time errors), capture it for the
@@ -3095,7 +3104,7 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
             envelope = {
                 "jsonrpc": "2.0",
                 "id": body.get("id"),
-                "error": {"code": -32000, "message": f"internal error: {e}"},
+                "error": {"code": -32000, "message": f"internal error ({_class_only_errors.class_name(e)})"},
             }
             return JSONResponse(content=envelope)
 
@@ -3442,10 +3451,13 @@ async def list_drawers(
             )
         except Exception as e:
             _instruments.record_fast_failure("/list", e)
-            _log.warning("/list fast path failed (%s); 503, not the full-drawer tool (#323)", e)
+            _log.warning(
+                "/list fast path failed (%s); 503, not the full-drawer tool (#323)", _class_only_errors.class_name(e)
+            )
             raise HTTPException(
                 status_code=503,
-                detail=f"/list fast path failed ({str(e)[:200]}); not falling back to the "
+                # The class only, never str(e): a driver error's message can quote the DSN.
+                detail=f"/list fast path failed ({_class_only_errors.class_name(e)}); not falling back to the "
                 "full-drawer tool (palace-daemon #323). Retry shortly.",
             )
     args: dict = {"limit": int(limit), "offset": int(offset)}
@@ -4102,7 +4114,8 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
         try:
             kg = KnowledgeGraphAGE(dsn=dsn)
         except _construct_excs as e:
-            return None, ("postgres-error", f"postgres connect failed: {e}")
+            # A connect error can quote the DSN: the class only.
+            return None, ("postgres-error", f"postgres connect failed ({_class_only_errors.class_name(e)})")
         try:
             # Enforce read-only at the transaction layer. AGE writes go
             # through ``SELECT * FROM cypher(...)`` so the daemon can't
@@ -4154,7 +4167,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                 rows = kg._run_cypher(cypher_for_age, params={}, fetch=True)
             except _read_only_excs as e:
                 kg._conn.rollback()
-                return None, ("read-only", str(e))
+                return None, ("read-only", _class_only_errors.server_message(e, lambda: dsn))
             except _oom_excs as e:
                 # Postgres shared memory exhausted — typically from an
                 # unbounded MATCH that materializes too much agtype before
@@ -4165,14 +4178,14 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("shared-memory-exhausted", str(e))
+                return None, ("shared-memory-exhausted", _class_only_errors.server_message(e, lambda: dsn))
             except _timeout_excs as e:
                 # statement_timeout hit — Cypher took longer than allowed.
                 try:
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("timeout", str(e))
+                return None, ("timeout", _class_only_errors.server_message(e, lambda: dsn))
             except _bad_query_excs as e:
                 # Caller-supplied Cypher has a syntax / schema mismatch.
                 # 400 is more honest than 500 for these.
@@ -4180,7 +4193,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("bad-query", str(e))
+                return None, ("bad-query", _class_only_errors.server_message(e, lambda: dsn))
             except _generic_excs as e:
                 # Any other postgres-side failure (connection dropped,
                 # transaction aborted from an earlier error, etc.).
@@ -4188,7 +4201,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
                     kg._conn.rollback()
                 except Exception:
                     pass
-                return None, ("postgres-error", str(e))
+                return None, ("postgres-error", _class_only_errors.class_name(e))
             aliases = kg._extract_return_aliases(cypher_for_age)
             unwrap = kg._unwrap_agtype
             shaped = []
@@ -4649,7 +4662,10 @@ async def viz(
             with open(_VIZ_HTML_PATH, encoding="utf-8") as f:
                 _VIZ_HTML_CACHE = f.read()
         except OSError as e:
-            raise HTTPException(status_code=500, detail=f"viz template missing: {e}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"viz template missing ({_class_only_errors.client_detail(e, 'GET', '/viz')})",
+            )
     return HTMLResponse(content=_VIZ_HTML_CACHE)
 
 
@@ -4796,7 +4812,10 @@ async def create_backup(x_api_key: str | None = Header(default=None)):
         try:
             result = await loop.run_in_executor(None, _do_backup_and_verify)
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Backup failed: {str(e)}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Backup failed ({_class_only_errors.client_detail(e, 'POST', '/backup')})",
+            )
 
     # Derive overall status from verification results.
     ok = (
@@ -5326,12 +5345,12 @@ async def repair(request: Request, x_api_key: str | None = Header(default=None))
             await _warn_if_hnsw_threads_unset()
 
     except Exception as e:
-        _log.exception("repair (%s) failed", mode)
+        _class_only_errors.log_failure(e, "POST", f"/repair ({mode})")
         async with _repair_lock:
             _repair_state["in_progress"] = False
             _repair_state["mode"] = None
             _repair_state["started_at"] = None
-        raise HTTPException(status_code=500, detail=f"repair failed: {e}")
+        raise HTTPException(status_code=500, detail=f"repair failed ({_class_only_errors.class_name(e)})")
 
     # Clear the flag BEFORE draining so replayed silent-saves go direct,
     # not back into the queue.

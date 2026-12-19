@@ -40,6 +40,8 @@ import logging
 import os
 import sqlite3
 
+import class_only_errors
+
 
 # ── Declared ontology (SME Category 8) ───────────────────────────────────────
 #
@@ -126,7 +128,7 @@ def read_wings_rooms_postgres() -> tuple[dict[str, int], list[dict]]:
             conn = psycopg2.connect(dsn, connect_timeout=5)
         except psycopg2.OperationalError as e:
             import db_errors
-            db_errors.record_db_error(e)
+            db_errors.record_db_error(e, secrets=class_only_errors.dsn_secrets(lambda: dsn))
             raise
         with conn:
             with conn.cursor() as cur:
@@ -674,8 +676,8 @@ def compute_structural_stats(
             stats["modularity"] = float(modularity(sub, communities))
             stats["modularity_communities"] = len(communities)
         except Exception as e:  # pragma: no cover - networkx variance
-            stats["modularity_note"] = f"modularity computation failed: {e}"
-            _log.warning("compute_structural_stats: modularity failed: %s", e)
+            stats["modularity_note"] = f"modularity computation failed ({class_only_errors.class_name(e)})"
+            _log.warning("compute_structural_stats: modularity failed (%s)", class_only_errors.class_name(e))
 
     return stats
 

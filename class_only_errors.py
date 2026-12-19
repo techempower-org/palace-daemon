@@ -25,16 +25,25 @@ without its message too, which the frame locations are there to make up for.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
+import re
 import traceback
+from collections import deque
 from collections.abc import Callable
 
 _log = logging.getLogger("palace-daemon.errors")
 
 # Bounds on what one failure logs.
 _CHAIN_MAX = 8
+# How far the search for a driver error to record walks (a group's members, causes, contexts)
+_SEARCH_MAX = 256
+_SQLSTATE = re.compile(r"[0-9A-Z]{5}")
 _FRAMES_MAX = 12
+# A walk looks at no more than this many candidates per exception it may return
+_LOOK_FACTOR = 4
+_END = object()
 _NAME_MAX = 64
 
 _BODY_TEMPLATE = '{"detail":"Internal Server Error","error_class":"%s"}'
@@ -71,13 +80,37 @@ def class_name(exc: BaseException) -> str:
     return "Exception"
 
 
-def _chain(exc: BaseException) -> list:
-    """The exception, then its cause or context, and so on, without cycles, at most ``_CHAIN_MAX``."""
+def _chain(exc: BaseException, limit: int = _CHAIN_MAX) -> list:
+    """The exception, then its cause or context, and the members of an exception group, breadth first,
+    without cycles, at most ``limit`` (``_CHAIN_MAX`` for the log line; the search for a driver error to
+    record walks up to ``_SEARCH_MAX``). A driver error raised inside a ``TaskGroup`` reaches the route
+    as a member of an ``ExceptionGroup``, so the group's members are part of what is described and
+    recorded.
+
+    The walk is lazy: a group's members are read one at a time, as the walk reaches them, never copied,
+    and at most ``_LOOK_FACTOR * limit`` candidates are looked at in all (repeats and non-exceptions
+    included), so a group with a million members costs no more than one with ``limit``."""
     out: list = []
-    cur: BaseException | None = exc
-    while cur is not None and len(out) < _CHAIN_MAX and not any(cur is seen for seen in out):
+    seen: set = set()
+    frontier: deque = deque([iter((exc,))])  # one iterator per exception reached: its cause or context, then its members
+    looked = 0
+    while frontier and len(out) < limit and looked < _LOOK_FACTOR * limit:
+        cur = next(frontier[0], _END)
+        if cur is _END:
+            frontier.popleft()
+            continue
+        looked += 1
+        if not isinstance(cur, BaseException) or id(cur) in seen:
+            continue
+        seen.add(id(cur))  # every exception in ``seen`` is held by ``out``, so its id is not reused
         out.append(cur)
-        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        nxt = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        members = getattr(cur, "exceptions", None)  # ExceptionGroup and BaseExceptionGroup
+        children = (nxt,) if nxt is not None else ()
+        if isinstance(members, (tuple, list)):
+            frontier.append(itertools.chain(children, members))
+        elif children:
+            frontier.append(iter(children))
     return out
 
 
@@ -101,7 +134,7 @@ def record_driver_error(exc: BaseException, dsn: Callable[[], str | None]) -> No
     drivers = _driver_classes()
     if not drivers:
         return
-    driver = next((e for e in _chain(exc) if isinstance(e, drivers)), None)
+    driver = next((e for e in _chain(exc, _SEARCH_MAX) if isinstance(e, drivers)), None)
     if driver is None:
         return
     try:
@@ -135,6 +168,39 @@ def client_detail(exc: BaseException, method: str, route: str) -> str:
     route already records what it records, and recording again here would count a failure twice."""
     log_failure(exc, method, route)
     return class_name(exc)
+
+
+def server_sqlstate(exc: BaseException) -> str | None:
+    """The SQLSTATE a server reported for ``exc``, or None when it did not come from a server.
+
+    Matching a SQLSTATE class (``psycopg2.errors.SyntaxError``) does not show where an instance came from:
+    one built in Python carries no SQLSTATE. psycopg2 fills ``pgcode`` and ``diag.sqlstate`` only from a
+    server result; psycopg 3 sets ``sqlstate`` on the class itself, so only ``diag.sqlstate`` (from the
+    server's result) tells. Never raises."""
+    try:
+        diag = getattr(exc, "diag", None)
+        code = getattr(diag, "sqlstate", None) if diag is not None else getattr(exc, "pgcode", None)
+    except Exception:  # noqa: BLE001 - an unreadable diag is not a server error
+        return None
+    return code if isinstance(code, str) and _SQLSTATE.fullmatch(code) else None
+
+
+def server_message(exc: BaseException, dsn: Callable[[], str | None]) -> str:
+    """The message of a server-side error, redacted (the caller fixes the query from it); for anything else,
+    including a server-class error built in Python, the class name only."""
+    if server_sqlstate(exc) is None:
+        return class_name(exc)
+    return redacted(str(exc), dsn)
+
+
+def redacted(text: str, dsn: Callable[[], str | None]) -> str:
+    """``text`` with the DSN and each spelling of its password replaced by ``[REDACTED]``, longest first.
+
+    For a message worth keeping that does not come from the connection string (a server-side error such as
+    a Cypher syntax error): defense in depth, exact replacement only, like ``record_db_error``."""
+    for secret in sorted((s for s in dsn_secrets(dsn) if s), key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    return text
 
 
 def dsn_secrets(dsn: Callable[[], str | None]) -> list:

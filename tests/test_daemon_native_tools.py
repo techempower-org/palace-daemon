@@ -447,7 +447,8 @@ class TestWakeup(_BaseTool):
             with self.assertRaises(main._DaemonToolError) as cm:
                 main._fast_mcp_wakeup({})
         self.assertEqual(cm.exception.code, main._RPC_INTERNAL)
-        self.assertIn("backend down", str(cm.exception))
+        self.assertNotIn("backend down", str(cm.exception))  # the class only: a driver message can quote the DSN
+        self.assertIn("(RuntimeError)", str(cm.exception))
 
 
 class TestDispatchTable(_BaseTool):

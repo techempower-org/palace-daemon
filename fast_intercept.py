@@ -55,6 +55,7 @@ def fast_status_payload(statement_timeout_s: float = 3) -> dict:
     keep working.
     """
     from postgres import postgres_dsn
+    from class_only_errors import dsn_secrets
     from db_errors import record_db_error
 
     # Validate the seconds as given, then convert: whole milliseconds, at least 1.
@@ -81,7 +82,7 @@ def fast_status_payload(statement_timeout_s: float = 3) -> dict:
     try:
         conn = psycopg2.connect(dsn, connect_timeout=3)
     except psycopg2.OperationalError as e:
-        record_db_error(e)
+        record_db_error(e, secrets=dsn_secrets(lambda: dsn))
         raise
     try:
         with conn:
@@ -119,6 +120,7 @@ def fast_mcp_list_wings_payload() -> dict:
 
 def fast_mcp_get_taxonomy_payload() -> dict:
     """``tool_get_taxonomy`` shape (per-wing × per-room counts) via direct SQL (#239)."""
+    from class_only_errors import dsn_secrets
     from db_errors import record_db_error
     from postgres import postgres_dsn
 
@@ -130,7 +132,7 @@ def fast_mcp_get_taxonomy_payload() -> dict:
     try:
         conn = psycopg2.connect(dsn, connect_timeout=3)
     except psycopg2.OperationalError as e:
-        record_db_error(e)
+        record_db_error(e, secrets=dsn_secrets(lambda: dsn))
         raise
     taxonomy: dict = {}
     try:
@@ -464,6 +466,7 @@ def fast_list_payload(wing=None, room=None, limit=20, offset=0) -> dict:
     pattern), recording the error for /health observability (#108).
     """
     from postgres import postgres_dsn
+    from class_only_errors import dsn_secrets
     from db_errors import record_db_error
 
     dsn = postgres_dsn()
@@ -478,7 +481,7 @@ def fast_list_payload(wing=None, room=None, limit=20, offset=0) -> dict:
     try:
         conn = psycopg2.connect(dsn, connect_timeout=3)
     except psycopg2.OperationalError as e:
-        record_db_error(e)
+        record_db_error(e, secrets=dsn_secrets(lambda: dsn))
         raise
     try:
         with conn:
@@ -546,7 +549,7 @@ def fast_list_payload(wing=None, room=None, limit=20, offset=0) -> dict:
         # #108: query-time failures (statement timeout, dropped connection,
         # bad cast in the chunk sweep) must reach /health.db_errors too —
         # not just connect() errors — before the caller falls back.
-        record_db_error(e)
+        record_db_error(e, secrets=dsn_secrets(lambda: dsn))
         raise
     finally:
         conn.close()

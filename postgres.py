@@ -100,7 +100,9 @@ def connect_postgres(connect_timeout: int = 3):
     import psycopg2
     try:
         return psycopg2.connect(dsn, connect_timeout=connect_timeout)
-    except psycopg2.OperationalError as e:
+    except psycopg2.Error as e:
+        # Every driver error, not only OperationalError: an unparseable DSN raises ProgrammingError,
+        # whose message can quote the DSN, and it would otherwise escape to the caller's log.
         import class_only_errors
         import db_errors
         db_errors.record_db_error(e, secrets=class_only_errors.dsn_secrets(lambda: dsn))
