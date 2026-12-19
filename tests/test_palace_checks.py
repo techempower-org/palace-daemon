@@ -553,6 +553,18 @@ class PalaceChecks(unittest.TestCase):
         assert secrets.scan_straddles(rows, self._stub, None, raw, older) == 2
         assert raw == {("w1", "straddle.litellm"): 1}, "only the second boundary straddles"
 
+    def test_a_split_secret_is_counted_even_when_an_edge_also_holds_a_whole_one(self):
+        raw, older = collections.Counter(), collections.Counter()
+        rows = self._chunks("p1", "w1", None, ["x SECRET then SEC", "RET y"])
+        assert secrets.scan_straddles(rows, self._stub, None, raw, older) == 1
+        assert raw == {("w1", "straddle.litellm"): 1}, "the whole one is the row's own; the split one straddles"
+
+    def test_the_straddle_gloss_sums_both_buckets(self):
+        raw = collections.Counter({("w1", "straddle.aws"): 3})
+        older = collections.Counter({("w1", "straddle.aws"): 2})
+        out = secrets.assess([], raw, older, 0, 0, NOW, 5)
+        assert "straddle: cut in two by a chunk split, 5" in out
+
     def test_the_production_redactor_sees_a_fake_token_cut_by_a_chunk_boundary(self):
         """A fake AWS key id cut 10 | 10 with no whitespace near (a CSV line): each stored row passes the
         production redactor (each fragment is below every rule), and the joined boundary does not. A longer

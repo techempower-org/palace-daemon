@@ -264,13 +264,19 @@ STRADDLE_CHARS = 80
 STRADDLE = "straddle"
 
 
+def _gained(redact, text: str) -> collections.Counter:
+    """The placeholder kinds redacting ``text`` adds (a placeholder already in it is not new)."""
+    return collections.Counter(PLACEHOLDER.findall(redact(text))) - collections.Counter(PLACEHOLDER.findall(text))
+
+
 def scan_straddles(rows: Iterable[tuple], redact, rules_since, raw, older) -> int:
     """Join each chunk boundary of a split drawer and scan it; returns the boundaries joined.
 
     ``rows`` are (parent, chunk_index, wing, filed_at, head, tail) ordered by parent then index,
     ``head``/``tail`` the first/last ``STRADDLE_CHARS`` of the chunk. A boundary counts when the
-    joined text (the previous chunk's tail, then this chunk's head) is redacted and neither piece
-    alone is: a hit inside one piece is that row's own, not a straddle. Hits are added to ``raw``
+    joined text (the previous chunk's tail, then this chunk's head) gains placeholders beyond what
+    the two pieces gain on their own: a hit inside one piece is that row's own, not a straddle, and
+    a split secret beside such a hit still counts. Hits are added to ``raw``
     or ``older`` (by the later chunk's filed_at against ``rules_since``, as in ``scan_window``) as
     ``(wing, "straddle.<kind>")``. The drawers may be of any age: a straddle is never seen by the
     window's per-row scan, whenever it was written."""
@@ -281,17 +287,17 @@ def scan_straddles(rows: Iterable[tuple], redact, rules_since, raw, older) -> in
         if prev is not None and parent is not None and prev[0] == parent and idx == prev[1] + 1:
             joined_n += 1
             left, right = prev[2], head
-            if redact(left) == left and redact(right) == right:
-                joined = left + right
-                cleaned = redact(joined)
-                if cleaned != joined:
-                    added = collections.Counter(PLACEHOLDER.findall(cleaned)) - collections.Counter(
-                        PLACEHOLDER.findall(joined)
-                    )
-                    when = filed(stamp)
-                    bucket = older if rules_since and when and when < rules_since else raw
-                    for kind, k in (added or {"unknown": 1}).items():
-                        bucket[(wing, f"{STRADDLE}.{kind}")] += k
+            joined = left + right
+            # Only what the join adds beyond the two pieces: a whole secret in either piece is that row's own,
+            # and a second secret split across the same boundary still counts.
+            extra = _gained(redact, joined) - _gained(redact, left) - _gained(redact, right)
+            if not extra and redact(left) == left and redact(right) == right and redact(joined) != joined:
+                extra = collections.Counter({"unknown": 1})  # redacted, with no placeholder kind to name
+            if extra:
+                when = filed(stamp)
+                bucket = older if rules_since and when and when < rules_since else raw
+                for kind, k in extra.items():
+                    bucket[(wing, f"{STRADDLE}.{kind}")] += k
         prev = (parent, idx, tail)
     return joined_n
 
@@ -332,7 +338,9 @@ def assess(
         else ""
     )
     # A straddle is not a rule added since: it is a secret a split cut in two before redaction.
-    straddles = sum(v for (_w, k), v in {**raw, **older}.items() if k.startswith(f"{STRADDLE}."))
+    straddles = sum(
+        v for bucket in (raw, older) for (_w, k), v in bucket.items() if k.startswith(f"{STRADDLE}.")
+    )
     gloss = f" ({STRADDLE}: cut in two by a chunk split, {straddles})" if straddles else ""
     if raw:
         fact = (
