@@ -20,10 +20,17 @@ user on the host, so a model there can be replaced by anyone who can write
 to it. The ranker is given its own directory instead,
 ``PALACE_RERANK_CACHE_DIR`` (default ``~/.cache/palace-daemon/flashrank``),
 created mode 0700. A directory that already exists is used only if it is a
-real directory owned by the daemon's user with no group or other bits, and
-only if no directory above it lets another user swap it (see
-:func:`check_cache_dir`); else the load fails like any other (rerank off,
-logged once, not retried until a restart).
+real directory owned by the daemon's user with no group or other bits, only
+if the path to it passes through no symlink and no directory that lets
+another user swap it, and only if nothing in it leads outside it (see
+:func:`_walk`); else the load fails like any other (rerank off, logged once,
+not retried until a restart).
+
+FlashRank 0.2.10 (the pinned version) touches nothing outside the directory
+it is given: it creates it if missing, downloads the model's zip into it only
+when the model's directory is absent, extracts it there and deletes the zip,
+then reads the model's files from it (``flashrank/Ranker.py`` lines 77-104,
+68 and 115-148).
 """
 from __future__ import annotations
 
@@ -65,57 +72,131 @@ class CacheDirError(RuntimeError):
 _AFTER_THE_FIX = "then restart the daemon: a failed load is not retried until a restart"
 
 
-def check_cache_dir(path: Path) -> None:
-    """Raise :class:`CacheDirError` unless ``path`` is safe to load the model from. Reads only.
+# How many entries the cache may hold before the check gives up (one model is a handful of files)
+_TREE_MAX = 1000
 
-    ``path`` must be a plain directory (not a symlink), owned by the daemon's
-    euid, with no group or other bits. Every directory above it (both as
-    written and as resolved) must be owned by root or the daemon's euid and
-    not writable by group or other unless it has the sticky bit, as ``/tmp``
-    does: from any other parent, another user could rename the checked
-    directory and put their own in its place between this check and the load."""
-    euid = os.geteuid()
-    st = os.lstat(path)
+
+def check_cache_dir(path: Path) -> None:
+    """Raise :class:`CacheDirError` (or ``OSError`` if a directory cannot be read) unless ``path`` is safe to
+    load the model from. Reads only; see :func:`_walk` for the rules."""
+    _walk(path, create=False)
+
+
+def _refuse(path: Path, what: str) -> CacheDirError:
+    return CacheDirError(f"rerank cache {path}: {what}; {_AFTER_THE_FIX}")
+
+
+def _check_above(path: Path, current: Path, st: os.stat_result, euid: int) -> None:
+    """One directory on the way to the cache, as it is traversed: never through a symlink."""
+    if stat.S_ISLNK(st.st_mode):
+        raise _refuse(path, f"the path passes through a symlink, {current}; point PALACE_RERANK_CACHE_DIR at "
+                            f"the real directory (a symlink's owner could repoint it after this check)")
+    if not stat.S_ISDIR(st.st_mode):
+        raise _refuse(path, f"{current} is not a directory")
+    if st.st_uid not in (0, euid):
+        raise _refuse(path, f"the directory above it, {current}, is owned by uid {st.st_uid} "
+                            f"(not root or this daemon's uid {euid}), who could swap the cache; move it")
+    if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+        raise _refuse(path, f"the directory above it, {current}, has mode {stat.S_IMODE(st.st_mode):04o}: others "
+                            f"can write to it without the sticky bit, so they could swap the cache; chmod go-w it "
+                            f"or point PALACE_RERANK_CACHE_DIR elsewhere")
+
+
+def _check_cache(path: Path, st: os.stat_result, euid: int) -> None:
+    """The cache directory itself: a plain directory, the daemon's, no group or other bits."""
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise CacheDirError(
-            f"rerank cache {path} is not a plain directory (a symlink or a file); "
-            f"replace it with a directory, {_AFTER_THE_FIX}")
+        raise _refuse(path, "it is not a plain directory (a symlink or a file); replace it with a directory")
     if st.st_uid != euid:
-        raise CacheDirError(
-            f"rerank cache {path} is owned by uid {st.st_uid}, not this daemon's uid {euid}; "
-            f"chown it or point PALACE_RERANK_CACHE_DIR elsewhere, {_AFTER_THE_FIX}")
+        raise _refuse(path, f"it is owned by uid {st.st_uid}, not this daemon's uid {euid}; chown it or point "
+                            f"PALACE_RERANK_CACHE_DIR elsewhere")
     if st.st_mode & 0o077:
-        raise CacheDirError(
-            f"rerank cache {path} has mode {stat.S_IMODE(st.st_mode):04o}: group or other bits are set; "
-            f"chmod 700 it or point PALACE_RERANK_CACHE_DIR elsewhere, {_AFTER_THE_FIX}")
-    above = set(Path(os.path.abspath(path)).parents) | set(Path(os.path.realpath(path.parent)).parents)
-    above.add(Path(os.path.realpath(path.parent)))
-    for parent in sorted(above, key=lambda p: len(p.parts)):
-        pst = os.stat(parent)
-        if pst.st_uid not in (0, euid):
-            raise CacheDirError(
-                f"rerank cache {path}: the directory above it, {parent}, is owned by uid {pst.st_uid} "
-                f"(not root or this daemon's uid {euid}), who could swap the cache; {_AFTER_THE_FIX} once it is moved")
-        if pst.st_mode & 0o022 and not pst.st_mode & stat.S_ISVTX:
-            raise CacheDirError(
-                f"rerank cache {path}: the directory above it, {parent}, has mode {stat.S_IMODE(pst.st_mode):04o}: "
-                f"others can write to it without the sticky bit, so they could swap the cache; "
-                f"chmod go-w it or point PALACE_RERANK_CACHE_DIR elsewhere, {_AFTER_THE_FIX}")
+        raise _refuse(path, f"it has mode {stat.S_IMODE(st.st_mode):04o}: group or other bits are set; chmod 700 "
+                            f"it or point PALACE_RERANK_CACHE_DIR elsewhere")
+
+
+def _check_inside(path: Path, euid: int) -> None:
+    """Everything already in the cache stays in it: no symlink (a link to a model in /tmp, say), nothing but
+    files and directories, all the daemon's, none writable by others, and no file with a second hard link
+    (which could sit outside the cache). Group bits inside are allowed: the cache's own 0700 keeps the group
+    out, and a model unzipped under umask 002 has them."""
+    pending, seen = [path], 0
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                seen += 1
+                if seen > _TREE_MAX:
+                    raise _refuse(path, f"it holds more than {_TREE_MAX} entries; empty it or point "
+                                        f"PALACE_RERANK_CACHE_DIR at a directory for the model alone")
+                where = Path(entry.path)
+                st = os.lstat(where)
+                if stat.S_ISLNK(st.st_mode):
+                    raise _refuse(path, f"it holds a symlink, {where}, which can point outside the cache; "
+                                        f"replace it with the real files")
+                if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                    raise _refuse(path, f"{where} is not a file or a directory")
+                if st.st_uid != euid:
+                    raise _refuse(path, f"{where} is owned by uid {st.st_uid}, not this daemon's uid {euid}")
+                if st.st_mode & 0o002:
+                    raise _refuse(path, f"{where} has mode {stat.S_IMODE(st.st_mode):04o}: anyone can write to it")
+                if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                    raise _refuse(path, f"{where} has {st.st_nlink} hard links, and the others may be outside "
+                                        f"the cache; copy it in instead")
+                if stat.S_ISDIR(st.st_mode):
+                    pending.append(where)
+
+
+def _walk(path: Path, create: bool) -> None:
+    """Check ``path`` along the chain the kernel actually traverses to reach it, from ``/`` down.
+
+    Threat model: the path is the operator's (``PALACE_RERANK_CACHE_DIR`` or the default under the daemon
+    user's home); the adversary is another local user who wants the daemon to load their model. So:
+
+    - the path must be absolute with no ``..``: then the components as written are the ones traversed;
+    - each component is read with ``lstat`` and must not be a symlink. A path through any symlink is
+      refused, even one the operator made: its owner, or whoever can write the directory it sits in, could
+      repoint it after this check. The default path has none;
+    - every directory above the cache is owned by root or the daemon's user, and not writable by group or
+      other unless it has the sticky bit (as ``/tmp`` does): from any other one another user could rename
+      the cache, or a directory on the way, and put their own in its place;
+    - the cache itself is the daemon's, a plain directory, 0700, and what it already holds stays inside it
+      (:func:`_check_inside`).
+
+    With ``create``, a missing directory is made (0700) only after the one above it has passed, so nothing
+    is created under a directory that fails. Once the chain passes, no other user can change it: the
+    check holds through the load, not only at the moment it runs."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise _refuse(path, "PALACE_RERANK_CACHE_DIR must be an absolute path without '..'")
+    euid = os.geteuid()
+    current = Path(path.anchor)
+    names = path.parts[1:]
+    _check_above(path, current, os.lstat(current), euid)
+    for i, name in enumerate(names):
+        current = current / name
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                os.mkdir(current, 0o700)
+            except FileExistsError:  # made meanwhile: it is checked like any other
+                pass
+            st = os.lstat(current)
+        if i < len(names) - 1:
+            _check_above(path, current, st, euid)
+        else:
+            _check_cache(path, st, euid)
+    _check_inside(path, euid)
 
 
 def _ensure_cache_dir() -> str:
-    """Create the cache directory 0700 if it is missing, then :func:`check_cache_dir` it.
+    """Check the cache's chain, creating missing directories 0700 on the way (:func:`_walk`).
 
-    The default's parent, ``~/.cache/palace-daemon``, is created 0700 too (the
-    daemon's lock and restart history live there). A directory that already
-    exists is never chmod-ed: a wrong mode or owner may be someone else's
-    doing, so it is reported for the operator to fix, and the ranker is not
-    loaded from it."""
+    The default's parent, ``~/.cache/palace-daemon``, is created 0700 too (the daemon's lock and restart
+    history live there). A directory that already exists is never chmod-ed: a wrong mode or owner may be
+    someone else's doing, so it is reported for the operator to fix, and the ranker is not loaded from it."""
     path = cache_dir_path()
-    if not os.getenv("PALACE_RERANK_CACHE_DIR", "").strip():
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    check_cache_dir(path)
+    _walk(path, create=True)
     return str(path)
 
 

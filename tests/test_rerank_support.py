@@ -54,6 +54,18 @@ class TestRerankModelStatus(unittest.TestCase):
             # the control: the same complete model in a 0700 cache is available
             self.assertTrue(rerank_model_status(cache_dir=str(private), model=_MODEL)[0])
 
+    def test_a_check_that_raises_oserror_makes_the_model_unavailable(self):
+        # Review round 1: only CacheDirError was caught, so an unreadable cache (or one gone since lexists) failed
+        # the live tests' setup instead of skipping them.
+        with tempfile.TemporaryDirectory() as tmp:
+            _complete_model(Path(tmp))
+            for error in (PermissionError(13, "Permission denied"), FileNotFoundError(2, "No such file")):
+                with self.subTest(error=type(error).__name__), \
+                        unittest.mock.patch("rerank.check_cache_dir", side_effect=error):
+                    ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
+                self.assertFalse(ok)
+                self.assertIn(f"cannot check the rerank cache {tmp} ({type(error).__name__})", why)
+
     def test_the_probe_never_creates_the_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "not" / "there"
