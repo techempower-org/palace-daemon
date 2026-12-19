@@ -2230,6 +2230,8 @@ async def _do_silent_save_write(payload: dict) -> dict:
             entry=entry,
             topic=topic,
             wing=wing,
+            # #259: SilentSaveBody carries it; tool_diary_write stores a non-empty one in the drawer's metadata
+            session_id=payload.get("session_id") or "",
         )
 
     try:

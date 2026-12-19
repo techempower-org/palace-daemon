@@ -2388,13 +2388,16 @@ def hook_stop(data: dict, harness: str):
         # to ~/.mempalace/hook_state/hook.log is the durable channel.
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
         entry = f"AUTO-SAVE:{session_id}|{exchange_count}.msgs|{ts}|hook.{trigger}"
-        # session_id rides in the entry text only — the daemon's diary
-        # executor whitelists agent_name/entry/topic/wing and drops the rest.
+        # session_id also goes as a field (#259): /mcp passes the tool's
+        # arguments through and mempalace_diary_write declares session_id,
+        # so it lands in the drawer's metadata, where a session index (#240)
+        # can find it. The entry text keeps its AUTO-SAVE:<id> prefix.
         rpc_ok, diary_resp = _post_mcp(daemon_url, "mempalace_diary_write", {
             "agent_name": harness,
             "entry": entry,
             "topic": CHECKPOINT_TOPIC,
             "wing": wing,
+            "session_id": session_id,
         })
         # _post_mcp only fails on transport errors; tool-level failure is a
         # success=False inside the JSON-RPC envelope — unwrap and check both.
@@ -2590,6 +2593,7 @@ def hook_postcompact(data: dict, harness: str):
         "entry": entry,
         "topic": COMPACTION_TOPIC,
         "wing": wing,
+        "session_id": session_id,  # a field too (#259), as in the Stop checkpoint
     })
     # _post_mcp only fails on transport errors; a tool-level failure is a
     # success=False inside the JSON-RPC envelope — unwrap and check both.

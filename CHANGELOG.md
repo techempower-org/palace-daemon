@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed — *the session id travels as a field on every diary save (#259)*
+
+The Stop hook's checkpoint and the post-compact summary carried the session id only inside the entry text (`AUTO-SAVE:<id>|…`, `COMPACTION:<id>|…`), and `/silent-save` dropped the `session_id` its body model accepts. So no drawer's metadata had one, and a session index (#240) would have had nothing to index.
+
+- Both hook payloads to `mempalace_diary_write` now send `session_id` as a field too. `/mcp` passes a tool's arguments through, and mempalace declares `session_id` in that tool's schema. The entry text keeps its prefix, and the stale comment ("the daemon's diary executor whitelists … and drops the rest") is gone.
+- `/silent-save` passes `session_id` to `tool_diary_write`, so do saves replayed from the rebuild queue. An absent one is `""`, which mempalace does not store.
+- Tests: `tests/test_session_id_field.py` drives `hook_stop` and `hook_postcompact` to their diary write, and `_do_silent_save_write` with a stand-in `tool_diary_write`.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:
