@@ -503,9 +503,461 @@ class PalaceChecks(unittest.TestCase):
         raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "clean", meta)], redact, None)[0]
         assert raw == {("w1", "aaak_source.aws"): 1, ("w1", "entities.github"): 1}
 
-    def _run_body(self, window_rows):
+    # --- secret-drawers: a secret across a chunk boundary (techempower-org/mempalace#667). A split drawer's
+    # rows were each redacted alone, so a secret cut in two was stored; only the joined boundary shows it.
+
+    @staticmethod
+    def _chunks(parent, wing, stamp, docs, start=0):
+        """Split-drawer query rows for one parent: (parent, index, wing, filed_at, document)."""
+        return [(parent, start + i, wing, stamp, d) for i, d in enumerate(docs)]
+
+    @staticmethod
+    def _scan(rows, redact=None, loaded=None):
+        raw, older = collections.Counter(), collections.Counter()
+        out = secrets.scan_split_drawers(rows, redact or PalaceChecks._stub, loaded, raw, older)
+        return out, raw, older
+
+    LOADED = dt.datetime(2026, 11, 14, 16, 0, tzinfo=dt.timezone.utc)
+
+    def test_a_secret_across_a_chunk_boundary_goes_red_where_the_row_scan_is_blind(self):
+        docs = ["clean text then SEC", "RET and more clean text"]
+        rows = [("w1", "2026-11-14T17:00:00Z", d) for d in docs]
+        assert secrets.scan_window(rows, self._stub, self.LOADED)[:2] == ({}, {}), "the row scan must be blind"
+        split, raw, older = self._scan(self._chunks("p1", "w1", "2026-11-14T17:00:00Z", docs), loaded=self.LOADED)
+        assert split[:2] == (1, 1) and raw == {("w1", "straddle.litellm"): 1} and older == {}
+        out = secrets.assess([], raw, older, 0, 2, NOW, split)
+        assert out.startswith("CHECK palace-secret-drawers fail")
+        assert "straddle.litellm" in out and "1 split drawers joined (1 chunk boundaries" in out
+        assert "SEC" not in out
+
+    def test_an_older_straddle_has_its_own_words(self):
+        split, raw, older = self._scan(
+            self._chunks("p1", "w2", "2026-11-14T15:00:00Z", ["a SEC", "RET b"]), loaded=self.LOADED
+        )
+        assert raw == {} and older == {("w2", "straddle.litellm"): 1}
+        out = secrets.assess([], raw, older, 0, 0, NOW, split)
+        assert out.startswith("CHECK palace-secret-drawers warn")
+        assert "1 secret run(s) cut in two by a chunk split in drawers filed before the rules loaded" in out
+        assert "rule added since" not in out, "an older straddle is not a rule added since"
+        assert "redact the split drawers whole" in out
+
+    def test_the_latest_chunk_dates_the_drawer(self):
+        """Mixed stamps: one chunk before the rules loaded and one after is new (raw)."""
+        rows = [("p1", 0, "w1", "2026-11-14T15:00:00Z", "a SEC"), ("p1", 1, "w1", "2026-11-14T17:00:00Z", "RET b")]
+        _s, raw, older = self._scan(rows, loaded=self.LOADED)
+        assert raw == {("w1", "straddle.litellm"): 1} and older == {}
+
+    def test_a_drawer_filed_exactly_when_the_rules_loaded_is_new(self):
+        _s, raw, older = self._scan(
+            self._chunks("p1", "w1", "2026-11-14T16:00:00Z", ["a SEC", "RET b"]), loaded=self.LOADED
+        )
+        assert raw == {("w1", "straddle.litellm"): 1} and older == {}
+
+    def test_a_chunk_with_no_readable_stamp_dates_the_drawer_as_new(self):
+        for missing in (None, "", "not a date"):
+            rows = [("p1", 0, "w1", "2026-11-14T15:00:00Z", "a SEC"), ("p1", 1, "w1", missing, "RET b")]
+            _s, raw, older = self._scan(rows, loaded=self.LOADED)
+            assert raw == {("w1", "straddle.litellm"): 1} and older == {}, missing
+
+    def test_a_secret_across_three_chunks(self):
+        """The middle chunk lies wholly inside the secret: no pair of neighbours holds it whole."""
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["a SE", "CR", "ET b"]))
+        assert split[:2] == (1, 2) and raw == {("w1", "straddle.litellm"): 1}
+
+    def test_a_needle_longer_than_any_fixed_window(self):
+        needle = "N" * 400
+
+        def redact(doc):
+            return doc.replace(needle, "[redacted vault listed sha256:00000000]")
+
+        docs = ["lead text " + needle[:250], needle[250:] + " tail text"]
+        assert all(redact(d) == d for d in docs)
+        _s, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert raw == {("w1", "straddle.vault listed"): 1}
+
+    def test_a_join_that_merges_a_match_already_in_a_chunk_still_counts(self):
+        """Joining extends a run one chunk already redacted, with no new placeholder (the count even drops):
+        the whole's placeholder covers text the second chunk left raw, so it is a straddle of its kind."""
+        import re as _re
+
+        def redact(doc):
+            return _re.sub(r"X{6,}", "[redacted litellm sha256:00000000]", doc)
+
+        docs = ["clean then XXXXXXX", "XXXX and clean"]
+        assert redact(docs[0]) != docs[0] and redact(docs[1]) == docs[1]
+        _s, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert raw == {("w1", "straddle.litellm"): 1}
+
+    def test_a_chunk_that_alone_matches_more_than_the_whole_is_no_straddle(self):
+        """A long run cut mid-way: its second fragment alone starts like a token and is redacted, the whole run is
+        not. Nothing is left raw that the whole hides, so this leaks nothing; a repair that re-splits a drawer can
+        leave chunks like this, and the line must not stay red over them."""
+        import re as _re
+
+        def redact(doc):
+            doc = _re.sub(r"^TOKENISH\w*", "[redacted tok sha256:00000000]", doc)
+            return doc.replace("SECRET", "[redacted aws sha256:00000000]")
+
+        # a whole secret inside the first chunk makes the whole change too, so the full comparison runs
+        docs = ["a SECRET whole, clean prefix runrunrun", "TOKENISHtail and more"]
+        assert redact(docs[1]) != docs[1] and "TOKENISH" in redact("".join(docs))
+        split, raw, older = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert split[:2] == (1, 1) and raw == {} and older == {}
+
+    def test_a_drawer_whose_whole_redacts_to_itself_is_never_a_straddle(self):
+        calls = []
+
+        def redact(doc):
+            calls.append(doc)
+            return doc
+
+        docs = ["one", "two", "three"]
+        _split, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert raw == {} and calls == ["onetwothree"]  # the chunks need no redaction of their own
+
+    def test_a_straddle_beside_a_chunk_only_match_still_counts(self):
+        import re as _re
+
+        def redact(doc):
+            doc = _re.sub(r"^TOKENISH\w*", "[redacted tok sha256:00000000]", doc)
+            return doc.replace("SECRET", "[redacted aws sha256:00000000]")
+
+        docs = ["a SEC", "RET b runrun", "TOKENISHtail end"]
+        _s, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert raw == {("w1", "straddle.aws"): 1}
+
+    def test_a_hit_inside_one_chunk_is_that_rows_own(self):
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["a SECRET whole here", "and clean", "rest"]))
+        assert split[:2] == (1, 2) and raw == {}
+
+    def test_a_split_secret_beside_a_whole_one_counts_once(self):
+        _s, raw, _o = self._scan(self._chunks("p1", "w1", None, ["x SECRET then SEC", "RET y"]))
+        assert raw == {("w1", "straddle.litellm"): 1}
+
+    def test_chunks_of_one_drawer_in_both_tables_are_joined(self):
+        """2 drawers had chunks in both tables (12-19): one stream ordered by parent then index joins them."""
+        rows = sorted(
+            [("p1", 0, "w1", None, "a SEC"), ("p1", 1, "w1", None, "RET b"), ("p0", 0, "w1", None, "x")],
+            key=lambda r: (r[0], r[1]),
+        )
+        split, raw, _o = self._scan(rows)
+        assert split[:2] == (1, 1) and raw == {("w1", "straddle.litellm"): 1}
+
+    def test_the_last_chunk_of_one_drawer_is_never_joined_to_the_next_drawer(self):
+        rows = self._chunks("p1", "w1", None, ["x", "a SEC"]) + self._chunks("p2", "w1", None, ["RET b", "y"])
+        split, raw, _o = self._scan(rows)
+        assert split[:2] == (2, 2) and raw == {}
+
+    def test_bad_indices_are_counted_not_raised(self):
+        """Two rows of one drawer with no usable index: no TypeError; the drawer is counted as not joined."""
+        rows = [("p1", None, "w1", None, "a SEC"), ("p1", None, "w1", None, "RET b"), ("p2", 0, "w1", None, "c"),
+                ("p2", 0, "w1", None, "d"), ("p2b", 0, "w1", None, "e"), ("p2b", None, "w1", None, "f"),
+                ("p2b", 1, "w1", None, "g"), ("p3", 0, "w1", None, "a SEC"), ("p3", 1, "w1", None, "RET")]
+        split, raw, _o = self._scan(rows)
+        assert split[0] == 1 and split[2] == {"bad_index": 4}
+        assert raw == {("w1", "straddle.litellm"): 1}, "a later drawer is still scanned"
+        out = secrets.assess([], {}, {}, 0, 0, NOW, (0, 0, split[2]))
+        assert out.startswith("CHECK palace-secret-drawers warn")
+        assert "4 chunk boundaries not joined, so split-drawer coverage is incomplete (bad_index 4)" in out
+
+    def test_a_gap_is_counted_and_the_runs_either_side_are_joined(self):
+        rows = [("p1", 0, "w1", None, "a SEC"), ("p1", 1, "w1", None, "RET b"), ("p1", 3, "w1", None, "c SEC"),
+                ("p1", 4, "w1", None, "RET d")]
+        split, raw, _o = self._scan(rows)
+        assert split == (1, 2, {"gap": 1}) and raw == {("w1", "straddle.litellm"): 2}
+
+    def test_a_drawer_over_the_cap_is_counted_not_joined(self):
+        old = secrets.SPLIT_MAX_CHARS
+        secrets.SPLIT_MAX_CHARS = 8
+        try:
+            split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["a SEC", "RET b"]))
+        finally:
+            secrets.SPLIT_MAX_CHARS = old
+        assert split == (0, 0, {"too_big": 1}) and raw == {}
+
+    def test_past_the_deadline_drawers_are_counted_not_joined(self):
+        import time as _time
+
+        rows = self._chunks("p1", "w1", None, ["a SEC", "RET b"]) + self._chunks("p2", "w1", None, ["x", "y", "z"])
+        raw, older = collections.Counter(), collections.Counter()
+        class Stream:
+            """Held by the test, so only an explicit close() closes it (a dropped generator closes itself)."""
+
+            def __init__(self):
+                self.it, self.read, self.closed = iter(rows), 0, False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self.read += 1
+                return next(self.it)
+
+            def close(self):
+                self.closed = True
+
+        stream = Stream()
+        split = secrets.scan_split_drawers(stream, self._stub, None, raw, older, deadline=_time.monotonic() - 1)
+        # the first drawer is counted when the second begins; then the stream is closed, not read to its end
+        assert split == (0, 0, {"out_of_time": 1, secrets.SPLIT_UNREAD: 1}) and raw == {}
+        assert stream.closed and stream.read == 3
+        out = secrets.assess([], raw, older, 0, 0, NOW, split)
+        assert out.startswith("CHECK palace-secret-drawers warn") and "out_of_time 1" in out
+        assert "1+ chunk boundaries not joined" in out and "unread at the deadline" in out
+
+    def test_the_deadline_is_checked_between_runs_of_one_drawer(self):
+        import time as _time
+
+        calls = []
+
+        def redact(doc):
+            calls.append(doc)
+            return doc
+
+        rows = self._chunks("p1", "w1", None, ["a", "b"]) + self._chunks("p1", "w1", None, ["c", "d"], start=3)
+        clock = iter([0.0, 0.0, 5.0, 5.0, 5.0])  # the drawer, its first run, its second run
+        raw, older = collections.Counter(), collections.Counter()
+        real = _time.monotonic
+        _time.monotonic = lambda: next(clock)
+        try:
+            split = secrets.scan_split_drawers(rows, redact, None, raw, older, deadline=1.0)
+        finally:
+            _time.monotonic = real
+        assert split == (1, 1, {"gap": 1, "out_of_time": 1}) and calls == ["ab"]
+
+    def test_every_run_of_a_drawer_is_dated_by_its_latest_chunk(self):
+        """Old chunks 0 and 1 straddle; chunk 3, past a gap, is new: the drawer is new, so the straddle fails."""
+        rows = self._chunks("p1", "w1", "2026-11-14T15:00:00Z", ["a SEC", "RET b"]) + self._chunks(
+            "p1", "w1", "2026-11-14T17:00:00Z", ["late", "tail"], start=3
+        )
+        split, raw, older = self._scan(rows, loaded=self.LOADED)
+        assert split == (1, 2, {"gap": 1}) and raw == {("w1", "straddle.litellm"): 1} and older == {}
+        rows = self._chunks("p1", "w1", "2026-11-14T15:00:00Z", ["a SEC", "RET b", "x", "late"])
+        rows = rows[:2] + [rows[3][:3] + ("not a time",) + rows[3][4:]]
+        _s, raw, older = self._scan(rows, loaded=self.LOADED)
+        assert raw == {("w1", "straddle.litellm"): 1} and older == {}, "an unreadable stamp past a gap dates it new"
+
+    def test_a_split_drawer_is_judged_by_its_own_chunks_not_a_miner_total(self):
+        """The split writer records no total. A ``chunk_total`` in a split chunk's metadata is the miner's count of
+        drawers per source file, copied from the drawer before the split: the scanner never reads one, and a
+        drawer whose chunks are all present is complete (12-19: the one split drawer in production that carries a
+        total of 2,382 holds both its chunks)."""
+        rows = self._chunks("p1", "w1", None, ["one clean", "two clean"])
+        assert self._scan(rows)[0] == (1, 1, {})
+
+    def test_an_unconvertible_naive_stamp_is_unreadable_not_an_error(self):
+        """A naive stamp the platform cannot convert to local time (year 1 on some hosts) dates the drawer as
+        new; it never raises out of the pass. Made deterministic with a datetime whose conversion fails."""
+        import types
+
+        class Unconvertible(dt.datetime):
+            def astimezone(self, tz=None):
+                raise OverflowError("date value out of range")
+
+        real = secrets.dt
+        secrets.dt = types.SimpleNamespace(datetime=Unconvertible, timezone=dt.timezone, timedelta=dt.timedelta)
+        try:
+            assert secrets.filed("0001-01-01T00:00:00") is None
+            assert secrets.filed("2026-11-14T17:00:00Z") is not None, "an aware stamp needs no conversion"
+            rows = self._chunks("p1", "w1", "0001-01-01T00:00:00", ["a SEC", "RET b"])
+            split, raw, older = self._scan(rows, loaded=self.LOADED)
+        finally:
+            secrets.dt = real
+        assert split[:2] == (1, 1) and raw == {("w1", "straddle.litellm"): 1} and older == {}
+
+    def test_a_drawer_the_query_flags_too_big_is_never_held(self):
+        rows = [("p1", 0, "w1", None, secrets.TOO_BIG), ("p1", 1, "w1", None, secrets.TOO_BIG)]
+        split, raw, _o = self._scan(rows)
+        assert split == (0, 0, {"too_big": 1}) and raw == {}
+
+    def test_text_past_the_cap_is_never_redacted(self):
+        seen = []
+
+        def redact(doc):
+            seen.append(len(doc))
+            return doc
+
+        orig = secrets.SPLIT_MAX_CHARS
+        secrets.SPLIT_MAX_CHARS = 10
+        try:
+            rows = self._chunks("p1", "w1", None, ["123456", "789012", "345"])
+            raw, older = collections.Counter(), collections.Counter()
+            split = secrets.scan_split_drawers(iter(rows), redact, None, raw, older)
+        finally:
+            secrets.SPLIT_MAX_CHARS = orig
+        assert split == (0, 0, {"too_big": 2}) and seen == []
+
+    def test_a_chunk_only_match_elsewhere_takes_nothing_off_the_count(self):
+        """Two straddles of one kind, and a match only one chunk has, far from both: still two."""
+        import re as _re
+
+        def redact(doc):
+            doc = _re.sub(r"SECRET", "[redacted litellm sha256:00000000]", doc)
+            return _re.sub(r"^ONLYCHUNK", "[redacted litellm sha256:11111111]", doc)
+
+        docs = ["a SEC", "RET mid SEC", "RET b", "ONLYCHUNK tail"]
+        assert redact(docs[3]) != docs[3] and "ONLYCHUNK" in redact("".join(docs))
+        _s, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert raw == {("w1", "straddle.litellm"): 2}, raw
+
+    def test_a_whole_that_hides_less_in_repeated_text_is_no_straddle(self):
+        """Source ``ababab``: the chunks hide [1, 4), the whole [2, 3). The whole hides nothing more, though a
+        text alignment can read it as hiding more (CodeRabbit on b070e32a); placed in the source, it does not."""
+
+        def redact(doc):
+            if doc == "ababab":
+                return "ab[redacted aws]bab"
+            return {"aba": "a[redacted aws]", "bab": "[redacted aws]ab"}.get(doc, doc)
+
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["aba", "bab"]), redact)
+        assert split == (1, 1, {}) and raw == {}
+
+    def test_placements_that_repeats_make_uncertain_are_counted_not_judged(self):
+        """Source ``xaaaay``. The chunks hide [1, 2) and [4, 5); the whole has two placeholders around one ``a``,
+        which sits at 2 or at 3, so the whole may also hide 2 or 3, which the chunks show. That cannot be said
+        for certain: the run is not judged, never a straddle by misalignment, never clean either."""
+
+        def redact(doc):
+            return {"xaaaay": "x[redacted aws]a[redacted aws]y", "xaa": "x[redacted aws]a", "aay": "a[redacted aws]y"}[doc]
+
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["xaa", "aay"]), redact)
+        assert split == (0, 0, {"ambiguous": 1}) and raw == {}
+        out = secrets.assess([], raw, _o, 0, 0, NOW, split)
+        assert out.startswith("CHECK palace-secret-drawers warn") and "ambiguous 1" in out
+
+    def test_a_chunk_whose_redaction_is_not_its_own_text_is_not_judged(self):
+        def redact(doc):
+            return {"xyzw": "[redacted aws]zw", "xy": "XY", "zw": "zw"}[doc]
+
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["xy", "zw"]), redact)
+        assert split == (0, 0, {"ambiguous": 1}) and raw == {}
+
+    def test_a_stored_placeholder_cut_by_a_split_is_not_raw_text(self):
+        """A placeholder stored before the split, cut in two by it: the chunks show its halves, the whole shows
+        it whole. That is no secret, and no straddle; a real difference elsewhere keeps the fast paths off."""
+        import re as _re
+
+        def redact(doc):
+            doc = doc.replace("SECRET", "[redacted litellm]")
+            return _re.sub(r"^ONLY", "[redacted litellm]", doc)
+
+        docs = ["a SECRET b [redacted aws sha256:0000", "0000] c ", "ONLY d"]
+        whole = "".join(docs)
+        assert secrets.PLACEHOLDER.search(whole) and redact(whole) != "".join(redact(d) for d in docs)
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert split == (1, 2, {}) and raw == {}
+
+    def test_a_certain_straddle_counts_in_an_otherwise_uncertain_run(self):
+        """The same periodic text, but the chunks hide nothing: whatever the placement, the whole certainly
+        hides [1, 2) and [4, 5), which the chunks show. Two straddles, and the run is judged."""
+
+        def redact(doc):
+            return "x[redacted aws]a[redacted aws]y" if doc == "xaaaay" else doc
+
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["xaa", "aay"]), redact)
+        assert split == (1, 1, {}) and raw == {("w1", "straddle.aws"): 2}
+
+    def test_a_leak_is_never_hidden_behind_ambiguous(self):
+        """One certain straddle and one uncertain placeholder in the same run: the straddle counts, and the run
+        is counted not judged as well."""
+
+        def redact(doc):
+            return {
+                "SECRETxaaaay": "[redacted aws]x[redacted aws]a[redacted aws]y",
+                "SECRETxaa": "SECRETx[redacted aws]a",
+                "aay": "a[redacted aws]y",
+            }[doc]
+
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["SECRETxaa", "aay"]), redact)
+        assert raw == {("w1", "straddle.aws"): 1} and split == (0, 0, {"ambiguous": 1})
+        out = secrets.assess([], raw, _o, 0, 0, NOW, split)
+        assert out.startswith("CHECK palace-secret-drawers fail") and "[1 chunk boundaries not joined" in out
+        assert "ambiguous 1" in out and out.index("not joined") < out.index("w1 (straddle.aws"), "coverage first"
+
+    def test_place_finds_each_placeholder_s_source_span(self):
+        place = secrets._place  # (certain start, certain end, possible start, possible end, kind)
+        assert place("xx SECRET yy", "xx [redacted aws] yy") == [(3, 9, 3, 9, "aws")]
+        assert place("SECRET", "[redacted aws]") == [(0, 6, 0, 6, "aws")]
+        assert place("ab CD ef GH", "ab [redacted a] ef [redacted b]") == [(3, 5, 3, 5, "a"), (9, 11, 9, 11, "b")]
+        assert place("same", "same") == []
+        assert place("abc", "a[redacted x]z") is None  # the last segment must be the source's own end
+        assert place("abc", "z[redacted x]c") is None  # and the first its start
+        assert place("abab", "a[redacted x]ab") == [(1, 2, 1, 2, "x")]  # the last segment is anchored at the end
+        # "a" at 2 or 3: p certainly hides [1, 2) and possibly [1, 3); q certainly [4, 5), possibly [3, 5)
+        assert place("xaaaay", "x[redacted p]a[redacted q]y") == [(1, 2, 1, 3, "p"), (4, 5, 3, 5, "q")]
+        assert place("text", "other [redacted x]") is None  # not the source's own text
+        assert place("ab", "ab[redacted x]") is None  # a placeholder stands for at least one character
+
+    def test_a_long_repetitive_drawer_is_judged_in_bounded_time(self):
+        import time as _time
+
+        def redact(doc):
+            return doc.replace("ZQ", "[redacted aws]")
+
+        # 400,000 repeated characters either side of a straddle, and 200 more straddles in repeated text:
+        # difflib's alignment took seconds at 2,000 characters (CodeRabbit on b070e32a)
+        unit = "a" * 1000 + "ZQ"
+        a = "a" * 400_000 + unit * 100 + "a" * 999 + "Z"
+        b = "Q" + "a" * 1000 + "Z"
+        c = "Q" + unit * 100 + "a" * 400_000
+        t0 = _time.monotonic()
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, [a, b, c]), redact)
+        assert _time.monotonic() - t0 < 5.0 and split[:2] == (1, 2) and raw == {("w1", "straddle.aws"): 2}
+
+    def test_a_fail_line_also_names_older_straddles_and_incomplete_coverage(self):
+        raw = collections.Counter({("w1", "straddle.aws"): 3})
+        older = collections.Counter({("w2", "straddle.aws"): 2})
+        out = secrets.assess([], raw, older, 0, 0, NOW, (4, 9, collections.Counter({"gap": 1})))
+        assert out.startswith("CHECK palace-secret-drawers fail")
+        assert "straddle: cut in two by a chunk split, 3" in out
+        assert "also 2 secret run(s) cut in two by a chunk split in drawers filed before the rules loaded" in out
+        assert "[1 chunk boundaries not joined" in out
+
+    def test_the_production_redactor_sees_a_fake_token_cut_by_a_chunk_boundary(self):
+        """A fake AWS key id cut 10 | 10 with no whitespace near (a CSV line): each stored row passes the
+        production redactor (each fragment is below every rule), and the joined drawer does not."""
+        redact = self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        a = ",".join(["alpha", "beta", "gamma"] * 30) + "," + fake[:10]
+        b = fake[10:] + "," + ",".join(["delta", "epsilon"] * 30)
+        assert redact(a) == a and redact(b) == b, "the fixture must defeat the per-row scan"
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, [a, b]), redact)
+        assert split[:2] == (1, 1) and raw == {("w1", "straddle.aws"): 1}
+
+    def test_the_production_redactor_sees_a_fake_token_across_three_chunks(self):
+        redact = self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        docs = ["lead," + fake[:7], fake[7:14], fake[14:] + ",tail"]
+        assert all(redact(d) == d for d in docs)
+        _s, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert raw == {("w1", "straddle.aws"): 1}
+
+    def test_body_joins_split_drawers_in_one_query_and_fails_on_a_straddling_fake(self):
+        self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        stamp = dt.datetime.now().isoformat()
+        a = ",".join(["alpha", "beta", "gamma"] * 30) + "," + fake[:10]
+        b = fake[10:] + "," + ",".join(["delta", "epsilon"] * 30)
+        out, seen = self._run_body([], self._chunks("p1", "w1", stamp, [a, b]))
+        split_sql = [s for s, _p in seen if "parent_drawer_id" in s]
+        assert len(split_sql) == 1, "one stream over both tables"
+        assert all(t in split_sql[0] for t in secrets.TABLES) and "union all" in split_sql[0]
+        assert split_sql[0].rstrip().endswith("order by 1, 2")
+        assert "chunk_total" not in split_sql[0], "a miner's per-file count is not a split total"
+        assert "length(" in split_sql[0] and (secrets.SPLIT_MAX_CHARS,) in [p for s, p in seen if "parent_drawer_id" in s]
+        assert out.startswith("CHECK palace-secret-drawers fail"), out
+        assert "straddle.aws" in out and fake[:10] not in out and fake[10:] not in out
+
+    def test_body_ok_line_counts_the_split_drawers_joined(self):
+        self._production_redact()
+        out, _seen = self._run_body([], self._chunks("p1", "w1", None, ["one clean", "two clean", "three"]))
+        assert out.startswith("CHECK palace-secret-drawers ok"), out
+        assert "1 split drawers joined (2 chunk boundaries, any age)" in out
+
+    def _run_body(self, window_rows, straddle_rows=()):
         """body() through a stub psycopg: the hashed query returns nothing, the streamed window query
-        (a named cursor) returns ``window_rows`` for the shared table. (line, the SQL it was sent)."""
+        (a named cursor) returns ``window_rows`` for the shared table, and the split-drawer query
+        ``straddle_rows``. (line, the SQL it was sent)."""
         seen = []
 
         class Cur:
@@ -524,7 +976,9 @@ class PalaceChecks(unittest.TestCase):
 
             def execute(self, sql, params=None):
                 seen.append((sql, params))
-                if "mempalace_private_drawers" not in sql:
+                if "parent_drawer_id" in sql:  # the one split-drawer stream, over both tables
+                    self.rows = [r + (False,) for r in straddle_rows]  # the query's too-big flag
+                elif "mempalace_private_drawers" not in sql:
                     self.rows = list(window_rows)
 
             def __iter__(self):
@@ -634,7 +1088,7 @@ class PalaceChecks(unittest.TestCase):
     def test_a_failing_line_still_says_what_went_unscanned(self):
         out = secrets.assess([], {("w1", secrets.UNSCANNED): 1, ("w2", "aws"): 1}, {}, 0, 5, NOW)
         assert out.startswith("CHECK palace-secret-drawers fail") and "1 raw" in out
-        assert "also 1 drawer(s) whose metadata was too deep or too large" in out
+        assert "[1 drawer(s) whose metadata was too deep or too large" in out
 
 
 
