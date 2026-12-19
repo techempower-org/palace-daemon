@@ -19,6 +19,8 @@ import os
 import secrets
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -131,12 +133,15 @@ class TestJsonRpcAnswers(_Case):
 
 class TestListAnswer(_Case):
     def test_a_failed_list_fast_path_answers_503_by_class(self):
-        """/list: its 503 detail was ``/list fast path failed ({str(e)[:200]})``."""
-        with patch.object(main, "_fast_list_payload", side_effect=self.driver_error()):
+        """/list: its 503 detail was ``/list fast path failed ({str(e)[:200]})``, and its warning logged
+        the message."""
+        with patch.object(main, "_fast_list_payload", side_effect=self.driver_error()), _Logs() as logs:
             response = TestClient(main.app).get("/list")
         self.assert_no_secret(response.text)
         self.assertEqual(response.status_code, 503)
         self.assertIn("/list fast path failed (OperationalError);", response.json()["detail"])
+        self.assert_no_secret(logs.text)
+        self.assertIn("/list fast path failed (OperationalError); 503", logs.text)
 
 
 class _StubKG:
@@ -270,10 +275,13 @@ class TestPayloadFields(_Case):
             import networkx.algorithms.community  # noqa: F401
         except ImportError:  # pragma: no cover
             self.skipTest("networkx not installed")
-        with patch("networkx.algorithms.community.louvain_communities", side_effect=self.driver_error()):
+        with patch("networkx.algorithms.community.louvain_communities", side_effect=self.driver_error()), \
+                _Logs() as logs:
             stats = kg_reader.compute_structural_stats([(1, 2), (2, 3)], total_entities=3)
         self.assert_no_secret(json.dumps(stats, default=str))
         self.assertEqual(stats["modularity_note"], "modularity computation failed (OperationalError)")
+        self.assert_no_secret(logs.text)
+        self.assertIn("compute_structural_stats: modularity failed (OperationalError)", logs.text)
 
     def test_a_cold_snapshot_failure_carries_the_class_only(self):
         """status_snapshot: the SnapshotUnavailable a cold caller raises carried ``Type: message``."""
@@ -289,6 +297,93 @@ class TestPayloadFields(_Case):
         self.assertIs(first.exception, error)  # the caller that computed gets the error itself
         self.assertEqual(cache._last_error, "OperationalError")
         self.assert_no_secret(cache._last_error)
+
+        # A caller that waited on that computation raises SnapshotUnavailable built from the shared text.
+        gate, slot = threading.Event(), _Slot()
+
+        def gated_compute():
+            gate.wait(5)
+            raise error
+
+        cache = status_snapshot.SnapshotCache(gated_compute, ttl_s=60, max_age_s=900)
+        cache._sync = slot
+        outcomes: dict = {}
+
+        def get(who):
+            try:
+                cache.get()
+            except Exception as e:  # noqa: BLE001 - collected for the assertions
+                outcomes[who] = e
+
+        computing = threading.Thread(target=get, args=("computing",))
+        with patch.object(status_snapshot._log, "warning"), patch.object(status_snapshot._log, "error"):
+            computing.start()
+            slot.wait_for(1)  # the first caller holds the slot, its computation on the gate
+            waiting = threading.Thread(target=get, args=("waiting",))
+            waiting.start()
+            slot.wait_for(2)  # the second caller is queued behind it
+            gate.set()
+            computing.join(5)
+            waiting.join(5)
+        self.assertIs(outcomes["computing"], error)
+        self.assertIsInstance(outcomes["waiting"], status_snapshot.SnapshotUnavailable)
+        self.assert_no_secret(str(outcomes["waiting"]))
+        self.assertIn("failed (OperationalError)", str(outcomes["waiting"]))
+
+    def test_the_snapshot_warnings_log_the_class_only(self):
+        """status_snapshot's fallback warning and its background refresh's line logged the message
+        (``_error_text``, ``_log.exception``)."""
+        calls = []
+
+        def compute():
+            calls.append(1)
+            if len(calls) > 1:
+                raise self.driver_error()
+            return {"n": 1}
+
+        cache = status_snapshot.SnapshotCache(compute, ttl_s=0.0, max_age_s=0.01)
+        cache.get()
+        with _Logs() as logs:
+            time.sleep(0.03)
+            self.assertEqual(cache.get()[0], {"n": 1})  # past max_age: recomputes, fails, serves the last good
+            for _ in range(200):  # the background refresh it started
+                if not cache._refreshing:
+                    break
+                time.sleep(0.01)
+        self.assert_no_secret(logs.text)
+        self.assertIn("status snapshot recompute failed (OperationalError)", logs.text)
+        self.assertIn("status snapshot refresh failed (OperationalError)", logs.text)
+        self.assertNotIn("Traceback", logs.text)
+
+
+class _Slot:
+    """A lock that counts how many callers have tried to take it."""
+
+    def __init__(self):
+        self._lock, self._tries, self._cond = threading.Lock(), 0, threading.Condition()
+
+    def _tried(self):
+        with self._cond:
+            self._tries += 1
+            self._cond.notify_all()
+
+    def wait_for(self, n):
+        with self._cond:
+            assert self._cond.wait_for(lambda: self._tries >= n, 5), f"{n} callers never reached the slot"
+
+    def acquire(self, *a, **k):
+        self._tried()
+        return self._lock.acquire(*a, **k)
+
+    def release(self):
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.release()
 
 
 class _Logs(logging.Handler):
@@ -484,6 +579,42 @@ class TestAnExceptionGroup(_Case):
     def test_the_log_line_stays_bounded(self):
         group = builtins.ExceptionGroup("batch", [ValueError(str(i)) for i in range(40)])
         self.assertEqual(len(class_only_errors._chain(group)), class_only_errors._CHAIN_MAX)
+
+    def test_the_walk_is_breadth_first(self):
+        a, b, c, d = ValueError("a"), KeyError("b"), OSError("c"), TypeError("d")
+        group = builtins.ExceptionGroup("g", [a, b])
+        group.__cause__ = c
+        c.__cause__ = d  # one level further down: after a and b, not before
+        self.assertEqual(class_only_errors._chain(group), [group, c, a, b, d])
+
+    def test_a_wide_group_is_read_only_as_far_as_the_walk_goes(self):
+        """Review round 2: every member was copied into the queue, a million of them for a million-member
+        group, whatever the bound."""
+        limit = class_only_errors._SEARCH_MAX
+        wide = _Group([ValueError(str(i)) for i in range(100_000)])
+        self.assertEqual(len(class_only_errors._chain(wide, limit)), limit)
+        self.assertLessEqual(wide.exceptions.read, limit)
+        same = ValueError("the same one")
+        repeats = _Group([same] * 100_000)  # repeats count against the bound too
+        self.assertEqual(class_only_errors._chain(repeats, limit), [repeats, same])
+        self.assertLessEqual(repeats.exceptions.read, 4 * limit)
+
+
+class _Members(list):
+    """A group's member list that counts how many members were read."""
+
+    read = 0
+
+    def __iter__(self):
+        for member in list.__iter__(self):
+            self.read += 1
+            yield member
+
+
+class _Group(Exception):
+    def __init__(self, members):
+        super().__init__("group")
+        self.exceptions = _Members(members)
 
 
 if __name__ == "__main__":

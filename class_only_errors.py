@@ -25,10 +25,12 @@ without its message too, which the frame locations are there to make up for.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import re
 import traceback
+from collections import deque
 from collections.abc import Callable
 
 _log = logging.getLogger("palace-daemon.errors")
@@ -39,6 +41,9 @@ _CHAIN_MAX = 8
 _SEARCH_MAX = 256
 _SQLSTATE = re.compile(r"[0-9A-Z]{5}")
 _FRAMES_MAX = 12
+# A walk looks at no more than this many candidates per exception it may return
+_LOOK_FACTOR = 4
+_END = object()
 _NAME_MAX = 64
 
 _BODY_TEMPLATE = '{"detail":"Internal Server Error","error_class":"%s"}'
@@ -80,20 +85,32 @@ def _chain(exc: BaseException, limit: int = _CHAIN_MAX) -> list:
     without cycles, at most ``limit`` (``_CHAIN_MAX`` for the log line; the search for a driver error to
     record walks up to ``_SEARCH_MAX``). A driver error raised inside a ``TaskGroup`` reaches the route
     as a member of an ``ExceptionGroup``, so the group's members are part of what is described and
-    recorded."""
+    recorded.
+
+    The walk is lazy: a group's members are read one at a time, as the walk reaches them, never copied,
+    and at most ``_LOOK_FACTOR * limit`` candidates are looked at in all (repeats and non-exceptions
+    included), so a group with a million members costs no more than one with ``limit``."""
     out: list = []
-    queue: list = [exc]
-    while queue and len(out) < limit:
-        cur = queue.pop(0)
-        if not isinstance(cur, BaseException) or any(cur is seen for seen in out):
+    seen: set = set()
+    frontier: deque = deque([iter((exc,))])  # one iterator per exception reached: its cause or context, then its members
+    looked = 0
+    while frontier and len(out) < limit and looked < _LOOK_FACTOR * limit:
+        cur = next(frontier[0], _END)
+        if cur is _END:
+            frontier.popleft()
             continue
+        looked += 1
+        if not isinstance(cur, BaseException) or id(cur) in seen:
+            continue
+        seen.add(id(cur))  # every exception in ``seen`` is held by ``out``, so its id is not reused
         out.append(cur)
         nxt = cur.__cause__ if cur.__cause__ is not None else cur.__context__
-        if nxt is not None:
-            queue.append(nxt)
         members = getattr(cur, "exceptions", None)  # ExceptionGroup and BaseExceptionGroup
+        children = (nxt,) if nxt is not None else ()
         if isinstance(members, (tuple, list)):
-            queue.extend(members)
+            frontier.append(itertools.chain(children, members))
+        elif children:
+            frontier.append(iter(children))
     return out
 
 

@@ -3533,7 +3533,9 @@ async def list_drawers(
             )
         except Exception as e:
             _instruments.record_fast_failure("/list", e)
-            _log.warning("/list fast path failed (%s); 503, not the full-drawer tool (#323)", e)
+            _log.warning(
+                "/list fast path failed (%s); 503, not the full-drawer tool (#323)", _class_only_errors.class_name(e)
+            )
             raise HTTPException(
                 status_code=503,
                 # The class only, never str(e): a driver error's message can quote the DSN.
