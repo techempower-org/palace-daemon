@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed — *the test environment names the mempalace fork (#269)*
+
+`requirements.txt`'s `mempalace>=3.3.2` resolves on PyPI to upstream mempalace, which lacks the fork-only modules the tests import. A venv built from it alone could not run the suite, and CI worked around it with two extra install steps.
+
+- `requirements-dev.txt` (new): `-r requirements.txt` plus `mempalace @ git+https://github.com/techempower-org/mempalace@main`. The fork's version satisfies the floor, so pip resolves the two lines to the fork.
+- `requirements.txt` stays the deploy's file (the palace host runs mempalace from its own checkout). A comment there now says so and points tests to `requirements-dev.txt`.
+- CI installs `pip install -r requirements-dev.txt`; its two workaround steps (`--no-deps chroma-hnswlib`, `--no-deps` fork) are gone. `chroma-hnswlib` has been in `requirements.txt` since 461eddd.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:

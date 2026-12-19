@@ -6,8 +6,8 @@
 # none was independently executed, and a read-only reviewer could not reproduce
 # them from an extracted tree.
 #
-# THE REASON THAT REPRODUCTION FAILED, and why the install block below is not
-# just `pip install -r requirements.txt`:
+# THE REASON THAT REPRODUCTION FAILED (both now declared: the install block below
+# is `pip install -r requirements-dev.txt`, #269):
 #
 #   * `hnswlib` is imported by mempalace's chroma path but is absent from
 #     requirements.txt. A fresh venv gets 40 import errors and loads only 399 of
@@ -22,9 +22,9 @@
 #     the fork installed EDITABLE from a local checkout, which is why it was
 #     invisible.
 #
-# Both are worked around here rather than in requirements.txt, because that file
-# also drives the deploy to the palace host — see the issue filed alongside this
-# workflow.
+# requirements.txt now declares chroma-hnswlib (461eddd); the fork is named in
+# requirements-dev.txt rather than requirements.txt, because the palace host runs
+# mempalace from its own checkout and that file stays the deploy's (#269).
 #
 # Python is pinned to 3.12 to match the venv on the palace host.
 name: Tests
@@ -53,12 +53,8 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          # See the header: neither of these is declared in requirements.txt,
-          # and without them the suite cannot even be collected.
-          pip install --no-deps chroma-hnswlib
-          pip install --no-deps --force-reinstall \
-            "git+https://github.com/techempower-org/mempalace@main"
+          # requirements.txt plus the fork of mempalace the tests need (#269)
+          pip install -r requirements-dev.txt
 
       - name: Show what we actually resolved
         run: |

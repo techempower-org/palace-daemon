@@ -1,0 +1,12 @@
+# The test and CI environment (#269): everything in requirements.txt, with mempalace from the FORK.
+#
+# requirements.txt's `mempalace>=3.3.2` resolves on PyPI to UPSTREAM mempalace, which lacks the fork-only modules the
+# tests import (mempalace.kg_predicate_norm, mempalace.knowledge_graph_age): a venv built from it alone cannot run
+# the suite. The palace host does not take mempalace from that line either, because it runs mempalace from its own
+# checkout. So requirements.txt stays the deploy's file, and a test or CI environment installs this one:
+#
+#     pip install -r requirements-dev.txt
+#
+# The fork's version (3.11.x) satisfies requirements.txt's floor, so pip resolves the two lines to the fork.
+-r requirements.txt
+mempalace @ git+https://github.com/techempower-org/mempalace@main
