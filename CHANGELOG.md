@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added — *`?dry_run=true` previews on `DELETE /memory/{id}`, `/repair` and `/mine` (#329)*
+
+Each of the three answers `200` with what it would do and writes nothing to the palace: no file in the palace directory is created or touched.
+
+- **`DELETE /memory/{id}`** returns the drawer it would delete (a `mempalace_get_drawer` read) and makes no delete call.
+- **`/repair`** begins no repair (no in-progress state, so nothing is queued):
+  - `prune` reports the ids `corrupt_ids.txt` lists (`would_prune`, what prune deletes) and the file's age, without scanning (a scan writes that file);
+  - `rebuild` reports `drawer_count` and what it would hold;
+  - `light` and `scan` say what they would do;
+  - a repair in progress is noted as the `409` the real call would get.
+- **`/mine`** runs mempalace's own `mine --dry-run` with the same arguments and returns its output.
+  - It is always blocking, never queued, and not held by the disk floor.
+  - Its child is told it is not daemon-strict, so the flag is not dropped.
+  - The status caches are left alone.
+- README: the API table marks the three routes, and a paragraph describes the previews.
+- Tests: `tests/test_dry_run_routes.py` (10) drives the three routes through the TestClient with recording stand-ins for every destructive call. Each preview leaves its call unrun, and a control without the flag runs it.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:
