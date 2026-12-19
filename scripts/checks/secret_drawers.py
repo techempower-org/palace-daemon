@@ -6,7 +6,8 @@ Every write is redacted (mempalace.redact), so a credential printed into a sessi
 recurs in many drawers; what matters is a hash the palace has never held before.
 
 - **fail**: text the current rules would still redact, in a drawer filed after the rules last
-  loaded (palace-daemon's start): a writer skipped redaction. Wings and kinds, never a value.
+  loaded (palace-daemon's start): a writer skipped redaction. The line names wings (``label``:
+  [A-Za-z0-9_.-], at most 48 characters) and kinds and counts; no drawer text, fragment or hash.
 - **warn**: a hashed placeholder whose first appearance anywhere in the palace is inside the
   last ``WINDOW_HOURS``: a secret printed into a session was mined (wings and kinds named; the
   owner judges and rotates). "First mined" is not "first printed": the palace keeps no
@@ -25,6 +26,7 @@ a person reading the transcript, not by anything watching the palace.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import datetime as dt
 import json
@@ -270,10 +272,12 @@ STRADDLE = "straddle"
 SPLIT_MAX_CHARS = 1 << 20  # characters (str length, as Postgres length()); a longer split drawer is not joined
 # Why a split drawer, or part of one, was not judged; each is counted in chunk boundaries.
 UNJOINED = ("bad_index", "gap", "too_big", "ambiguous", "out_of_time")
-# The pass stops this long after the check started (12-19: the whole check took 347 s), so a palace that
-# grows past the unit's TimeoutStartSec=15min still writes a line. It is checked before each run of chunks is
-# redacted; a run already started finishes (at most two redactions of SPLIT_MAX_CHARS). Past it the stream is
-# closed, not read to its end: the boundaries reached are counted as out_of_time and the rest is said unread.
+# The pass stops this long after the check started, so a palace that grows past the unit's
+# TimeoutStartSec=15min still writes a line. It is checked on every row the stream delivers, before each run
+# of chunks, and inside a run after each redaction (xreview r2), so the most a run can overrun it is one
+# redaction of at most SPLIT_MAX_CHARS. Waiting for the server's next row is bounded by the statement_timeout
+# the query sets, not by this. Past it the stream is closed, not read to its end: the boundaries reached are
+# counted as out_of_time and the rest is said unread.
 SPLIT_DEADLINE_S = 12 * 60
 SPLIT_UNREAD = "unread"  # key in the not-joined counter: 1 when the stream was closed at the deadline
 
@@ -283,7 +287,7 @@ def _place(src: str, out: str):
     end, possible start, possible end, kind), or None when the text between placeholders is not ``src``'s own.
 
     Redaction copies the text between placeholders verbatim and in order, and each placeholder stands for at
-    least one character. So the segments are placed twice, leftmost and rightmost (``str.find``, linear);
+    least one character. So the segments are placed twice, leftmost and rightmost (``str.find``, ``str.rfind``);
     every valid placement lies between the two. A placeholder certainly hides what lies between the latest end
     of the segment before it and the earliest start of the one after, and possibly hides what lies between the
     earliest end and the latest start. Where the two placements agree the two spans are one (most text); where
@@ -329,7 +333,30 @@ def _place(src: str, out: str):
     ]
 
 
-def _straddles(docs: list[str], redact):
+class _Late(Exception):
+    """The deadline passed inside a run: the run is counted as out_of_time, never judged."""
+
+
+def _union(spans: list[tuple[int, int]]):
+    """The sorted, merged union of half-open spans, as (starts, intervals) for :func:`_gap`."""
+    merged: list[list[int]] = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [a for a, _b in merged], merged
+
+
+def _gap(union, a: int, b: int) -> bool:
+    """True when some position of [a, b) lies outside ``union``. Merged intervals do not touch, so [a, b) is
+    covered only when one interval holds all of it: one bisect, whatever the text's length."""
+    starts, merged = union
+    i = bisect.bisect_right(starts, a) - 1
+    return i < 0 or merged[i][1] < b
+
+
+def _straddles(docs: list[str], redact, late=None):
     """(kinds, uncertain) for one run of chunks. ``kinds`` counts the placeholders that the drawer redacted
     whole certainly puts over source text its chunks, redacted one by one, certainly leave raw (a placeholder
     already stored in the text is not raw text); ``uncertain`` is True when some placeholder might, and the
@@ -337,38 +364,47 @@ def _straddles(docs: list[str], redact):
     between placeholders is not the source's own. The other direction, a chunk that alone matches a rule the
     whole does not (a long run cut mid-way, its fragment token-shaped), leaks nothing and is not counted; a
     repair that re-splits a drawer can leave such chunks, and the line must not stay red over them. Counted per
-    placeholder of the whole, so a match only a chunk has, elsewhere, takes nothing off the count."""
+    placeholder of the whole, so a match only a chunk has, elsewhere, takes nothing off the count.
+
+    Equal redacted text is not taken as equal coverage: with unhashed placeholders the whole and the chunks
+    can render the same string while the whole hides a character the chunks leave raw (xreview r2: chunks
+    xaa|aay, whole xPaPy, chunks xPa + Py), so placement always runs once the whole hides anything. Coverage
+    is kept as merged span unions queried by bisect (:func:`_union`, :func:`_gap`), so the work after the
+    redactions grows with the number of placeholders, not with the text times the placeholders. ``late`` is
+    called after each redaction; when it says the deadline passed, :class:`_Late` is raised."""
     whole = "".join(docs)
     cleaned = redact(whole)
     if cleaned == whole:
         # The whole hides nothing, so nothing the chunks leave raw is hidden by it; the chunks need no
         # redaction of their own (most drawers).
         return collections.Counter(), False
-    outs = [redact(d) for d in docs]
-    if cleaned == "".join(outs):
-        return collections.Counter(), False  # the same visible text either way: nothing the chunks show is hidden
-    sure = bytearray(len(whole))  # 1 where the chunks certainly hid it, or a placeholder was already stored
-    maybe = bytearray(len(whole))  # 1 where the chunks might have hidden it
-    for m in PLACEHOLDER.finditer(whole):
-        sure[m.start() : m.end()] = maybe[m.start() : m.end()] = b"\1" * (m.end() - m.start())
+    if late is not None and late():
+        raise _Late
+    # Placeholders already stored in the text are not raw text: covered for both bounds.
+    stored = [(m.start(), m.end()) for m in PLACEHOLDER.finditer(whole)]
+    sure, maybe = list(stored), list(stored)  # spans the chunks certainly / possibly hid
     at = 0
-    for d, o in zip(docs, outs):
-        spans = _place(d, o)
+    for d in docs:
+        spans = _place(d, redact(d))
+        if late is not None and late():
+            raise _Late
         if spans is None:
             return None
         for ca, cb, pa, pb, _kind in spans:
             if cb > ca:
-                sure[at + ca : at + cb] = b"\1" * (cb - ca)
-            maybe[at + pa : at + pb] = b"\1" * (pb - pa)
+                sure.append((at + ca, at + cb))
+            if pb > pa:
+                maybe.append((at + pa, at + pb))
         at += len(d)
     spans = _place(whole, cleaned)
     if spans is None:
         return None
+    sure_u, maybe_u = _union(sure), _union(maybe)
     found, uncertain = collections.Counter(), False
     for ca, cb, pa, pb, kind in spans:
-        if cb > ca and maybe.find(0, ca, cb) >= 0:
+        if cb > ca and _gap(maybe_u, ca, cb):
             found[kind] += 1  # hides a character the chunks certainly left raw
-        elif sure.find(0, pa, pb) >= 0:
+        elif pb > pa and _gap(sure_u, pa, pb):
             uncertain = True  # might hide one: the placements cannot say
     return found, uncertain
 
@@ -432,7 +468,11 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
             if late():
                 unjoined["out_of_time"] += len(r) - 1
                 continue
-            judged = _straddles([d or "" for *_x, d in r], redact)
+            try:
+                judged = _straddles([d or "" for *_x, d in r], redact, late)
+            except _Late:
+                unjoined["out_of_time"] += len(r) - 1
+                continue
             found, uncertain = judged if judged is not None else (collections.Counter(), True)
             # A certain straddle counts even in a run that is otherwise uncertain: a leak is never hidden
             # behind "ambiguous".
@@ -449,15 +489,20 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
     for parent, idx, wing, stamp, doc in rows:
         if parent is None:
             continue
+        if current is not None and late():
+            # Checked on every row, so a drawer still arriving is not read on past the deadline either. The
+            # rows read so far (this one too, when it is the same drawer's) count as out_of_time (flush), the
+            # stream is closed rather than read to its end, and the rest is said unread, not counted.
+            if parent == current:
+                chunks.append((idx, wing, stamp, None))
+            flush(chunks, size)
+            unjoined[SPLIT_UNREAD] = 1
+            close = getattr(rows, "close", None)
+            if close:
+                close()
+            return drawers, joined, unjoined
         if parent != current:
             flush(chunks, size)
-            if current is not None and late():
-                # The stream is closed rather than read to its end: the rest is said unread, not counted.
-                unjoined[SPLIT_UNREAD] = 1
-                close = getattr(rows, "close", None)
-                if close:
-                    close()
-                return drawers, joined, unjoined
             current, chunks, size = parent, [], 0
         if doc is TOO_BIG:
             size = SPLIT_MAX_CHARS + 1

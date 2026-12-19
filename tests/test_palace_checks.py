@@ -698,9 +698,10 @@ class PalaceChecks(unittest.TestCase):
 
         stream = Stream()
         split = secrets.scan_split_drawers(stream, self._stub, None, raw, older, deadline=_time.monotonic() - 1)
-        # the first drawer is counted when the second begins; then the stream is closed, not read to its end
+        # the deadline is seen on the first drawer's second row: its boundary counts as out_of_time, and the
+        # stream is closed there, mid-way, not read to its end (xreview r2: checked on every row)
         assert split == (0, 0, {"out_of_time": 1, secrets.SPLIT_UNREAD: 1}) and raw == {}
-        assert stream.closed and stream.read == 3
+        assert stream.closed and stream.read == 2
         out = secrets.assess([], raw, older, 0, 0, NOW, split)
         assert out.startswith("CHECK palace-secret-drawers warn") and "out_of_time 1" in out
         assert "1+ chunk boundaries not joined" in out and "unread at the deadline" in out
@@ -715,7 +716,8 @@ class PalaceChecks(unittest.TestCase):
             return doc
 
         rows = self._chunks("p1", "w1", None, ["a", "b"]) + self._chunks("p1", "w1", None, ["c", "d"], start=3)
-        clock = iter([0.0, 0.0, 5.0, 5.0, 5.0])  # the drawer, its first run, its second run
+        # rows 2-4, the drawer's flush and its first run see 0.0; the second run sees 5.0
+        clock = iter([0.0] * 5 + [5.0] * 5)
         raw, older = collections.Counter(), collections.Counter()
         real = _time.monotonic
         _time.monotonic = lambda: next(clock)
@@ -825,6 +827,73 @@ class PalaceChecks(unittest.TestCase):
         out = secrets.assess([], raw, _o, 0, 0, NOW, split)
         assert out.startswith("CHECK palace-secret-drawers warn") and "ambiguous 1" in out
 
+    def test_equal_redacted_text_is_not_taken_for_equal_coverage(self):
+        """xreview r2, the exact counterexample: chunks xaa|aay, whole xaaaay -> xPaPy, chunks xPa + Py. The
+        outputs join to the same string, yet the whole may hide [2, 3), which the chunks leave raw. Placement
+        must run: the run is ambiguous, never clean."""
+        P = "[redacted aws]"
+
+        def redact(doc):
+            return {"xaaaay": f"x{P}a{P}y", "xaa": f"x{P}a", "aay": f"{P}y"}[doc]
+
+        assert redact("xaaaay") == redact("xaa") + redact("aay"), "the outputs must join identically"
+        found, uncertain = secrets._straddles(["xaa", "aay"], redact)
+        assert found == collections.Counter() and uncertain is True
+        split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["xaa", "aay"]), redact)
+        assert split == (0, 0, {"ambiguous": 1}) and raw == {}
+
+    def test_coverage_is_a_union_of_overlapping_spans(self):
+        """Two chunk spans that only together cover a whole drawer's span leave no gap; one position left out
+        is a gap."""
+        u = secrets._union([(5, 9), (0, 3), (2, 6), (12, 14)])
+        assert u == ([0, 12], [[0, 9], [12, 14]])
+        assert not secrets._gap(u, 1, 9) and not secrets._gap(u, 12, 14)
+        assert secrets._gap(u, 8, 10) and secrets._gap(u, 9, 12) and secrets._gap(u, 11, 13)
+        assert secrets._gap(secrets._union([]), 0, 1)
+        nested = secrets._union([(0, 10), (2, 4)])
+        assert nested[1] == [[0, 10]] and not secrets._gap(nested, 5, 10)
+        touching = secrets._union([(0, 3), (3, 6)])
+        assert touching[1] == [[0, 6]] and not secrets._gap(touching, 0, 6)
+
+    def test_many_large_overlapping_possible_spans_stay_cheap(self):
+        """xreview r2 finding 4, the adversarial coverage mask: every chunk carries thousands of placeholders
+        between one-letter verbatim segments in a long run of that letter, so each possible span covers most
+        of its chunk. A mask filled per span costs text x placeholders (C memsets: 12-19 the old fill took 3.0 s at
+        200,000 placeholders against 1.6 s here, so this is a guard on the bound, not a red test); the union is
+        sorted once and each query is one bisect.
+        Placement stays conservative: nothing certain, the run is ambiguous."""
+        P, k, half = "[redacted aws]", 50_000, 500_000
+
+        def redact(doc):
+            if len(doc) < 2 * k + 3:
+                return doc
+            return doc[0] + (P + "a") * k + P + doc[-1]
+
+        docs = ["x" + "a" * (half - 1), "a" * (half - 1) + "y"]
+        started = time.monotonic()
+        found, uncertain = secrets._straddles(docs, redact)
+        took = time.monotonic() - started
+        assert found == collections.Counter() and uncertain is True
+        assert took < 5, f"coverage took {took:.1f} s"
+
+    def test_the_deadline_is_checked_inside_a_run(self):
+        """xreview r2 finding 4: a run past the deadline between its redactions is counted, not judged."""
+        P = "[redacted aws]"
+        calls = []
+
+        def redact(doc):
+            calls.append(doc)
+            return f"a {P}" if doc == "a SECRET b" else doc
+
+        ticks = iter([False, True])
+        try:
+            secrets._straddles(["a SEC", "RET b"], redact, late=lambda: next(ticks))
+        except secrets._Late:
+            pass
+        else:
+            raise AssertionError("no _Late past the deadline")
+        assert calls == ["a SECRET b", "a SEC"], "stopped after the first chunk's redaction"
+
     def test_a_chunk_whose_redaction_is_not_its_own_text_is_not_judged(self):
         def redact(doc):
             return {"xyzw": "[redacted aws]zw", "xy": "XY", "zw": "zw"}[doc]
@@ -933,6 +1002,9 @@ class PalaceChecks(unittest.TestCase):
         assert raw == {("w1", "straddle.aws"): 1}
 
     def test_body_joins_split_drawers_in_one_query_and_fails_on_a_straddling_fake(self):
+        """SQL SHAPE, not database integration: the stub records the statement and hands back prepared rows. It
+        shows one statement over both tables, its order, the size flag and no chunk_total; it does not run the
+        union, the index conversion, the size flag or server-side streaming (xreview r2)."""
         self._production_redact()
         fake = psec.make_fakes()["aws"]
         stamp = dt.datetime.now().isoformat()
@@ -955,9 +1027,9 @@ class PalaceChecks(unittest.TestCase):
         assert "1 split drawers joined (2 chunk boundaries, any age)" in out
 
     def _run_body(self, window_rows, straddle_rows=()):
-        """body() through a stub psycopg: the hashed query returns nothing, the streamed window query
-        (a named cursor) returns ``window_rows`` for the shared table, and the split-drawer query
-        ``straddle_rows``. (line, the SQL it was sent)."""
+        """body() through a stub psycopg (SQL shape only, no database): the hashed query returns nothing, the
+        streamed window query (a named cursor) returns ``window_rows`` for the shared table, and the
+        split-drawer query ``straddle_rows``. (line, the SQL it was sent)."""
         seen = []
 
         class Cur:
