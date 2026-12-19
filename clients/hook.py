@@ -2261,6 +2261,13 @@ def hook_session_start(data: dict, harness: str):
     })
 
 
+def _session_id_field(session_id: str) -> dict:
+    """The diary payload's session_id (#259): the sanitized id, or no key at all. ``"unknown"`` is
+    _sanitize_session_id's filename fallback, not an id: stored, it would pool every id-less session
+    under one name (and mempalace's own sanitizer refuses it)."""
+    return {"session_id": session_id} if session_id and session_id != "unknown" else {}
+
+
 def hook_stop(data: dict, harness: str):
     parsed = _parse_harness_input(data, harness)
     session_id = parsed["session_id"]
@@ -2397,7 +2404,7 @@ def hook_stop(data: dict, harness: str):
             "entry": entry,
             "topic": CHECKPOINT_TOPIC,
             "wing": wing,
-            "session_id": session_id,
+            **_session_id_field(session_id),
         })
         # _post_mcp only fails on transport errors; tool-level failure is a
         # success=False inside the JSON-RPC envelope — unwrap and check both.
@@ -2593,7 +2600,7 @@ def hook_postcompact(data: dict, harness: str):
         "entry": entry,
         "topic": COMPACTION_TOPIC,
         "wing": wing,
-        "session_id": session_id,  # a field too (#259), as in the Stop checkpoint
+        **_session_id_field(session_id),  # a field too (#259), as in the Stop checkpoint
     })
     # _post_mcp only fails on transport errors; a tool-level failure is a
     # success=False inside the JSON-RPC envelope — unwrap and check both.

@@ -2277,6 +2277,12 @@ def _canonical_topic(topic) -> str:
     return topic
 
 
+def _session_id_or_empty(value) -> str:
+    """A save's session id for tool_diary_write: the id, or "" (not stored) for none or the "unknown" fallback."""
+    value = (value or "").strip() if isinstance(value, str) else ""
+    return "" if value == "unknown" else value
+
+
 async def _do_silent_save_write(payload: dict) -> dict:
     """Write a diary checkpoint via tool_diary_write in an executor.
 
@@ -2303,8 +2309,9 @@ async def _do_silent_save_write(payload: dict) -> dict:
             entry=entry,
             topic=topic,
             wing=wing,
-            # #259: SilentSaveBody carries it; tool_diary_write stores a non-empty one in the drawer's metadata
-            session_id=payload.get("session_id") or "",
+            # #259: SilentSaveBody carries it; tool_diary_write stores a non-empty one in the drawer's metadata.
+            # "unknown" is a client's filename fallback, not an id: never stored as one
+            session_id=_session_id_or_empty(payload.get("session_id")),
         )
 
     try:
