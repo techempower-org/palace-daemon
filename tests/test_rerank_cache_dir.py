@@ -5,14 +5,20 @@ there can be swapped by anyone. ``rerank.py`` now passes ``PALACE_RERANK_CACHE_D
 ``~/.cache/palace-daemon/flashrank``), created 0700, and refuses one that already exists with group or other bits,
 another owner, or as a symlink. A refusal is a load failure like any other: rerank is off, logged, not retried.
 
-A stand-in ``flashrank`` module records what ``Ranker`` was given: no network and no model.
+A stand-in ``flashrank`` module records what ``Ranker`` was given: no network and no model. One class runs
+FlashRank's own loader instead, with the download answered from memory.
 """
+import contextlib
+import io
+import json
+import logging
 import os
 import stat
 import sys
 import tempfile
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -40,7 +46,9 @@ def _mode(path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
 
 
-class TestTheRerankCacheDir(unittest.TestCase):
+class _Base(unittest.TestCase):
+    """A stand-in flashrank, a private temp directory, and the ranker reset before and after."""
+
     def setUp(self):
         self.flashrank = _FakeFlashrank()
         self.tmp = tempfile.TemporaryDirectory()
@@ -66,6 +74,8 @@ class TestTheRerankCacheDir(unittest.TestCase):
                 os.environ.pop("PALACE_RERANK_CACHE_DIR", None)
             return rerank._get_ranker()
 
+
+class TestTheRerankCacheDir(_Base):
     def test_the_ranker_is_given_the_configured_dir_created_0700(self):
         want = self.base / "models" / "flashrank"
         old = os.umask(0o022)  # a usual umask: a plain mkdir would give 0755
@@ -143,25 +153,25 @@ class TestTheRerankCacheDir(unittest.TestCase):
             got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
         self.assertIsNone(got)
         self.assertEqual(self.flashrank.calls, [])
-        self.assertIn(f"{want} is owned by uid {other}", "\n".join(logs.output))
+        self.assertIn(f"{want}: it is owned by uid {other}", "\n".join(logs.output))
 
     def test_a_parent_owned_by_another_user_is_refused(self):
         parent = self.base / "theirs"
         parent.mkdir(mode=0o755)
         want = parent / "flashrank"
         want.mkdir(mode=0o700)
-        real_stat = os.stat
+        real_lstat = os.lstat
         other = os.geteuid() + 1
 
-        def fake_stat(path, *a, **k):
-            st = real_stat(path, *a, **k)
+        def fake_lstat(path, *a, **k):
+            st = real_lstat(path, *a, **k)
             if os.fspath(path) == str(parent):
                 fields = list(st)
                 fields[stat.ST_UID] = other
                 return os.stat_result(fields)
             return st
 
-        with patch("os.stat", fake_stat), \
+        with patch("os.lstat", fake_lstat), \
                 self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
             got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
         self.assertIsNone(got)
@@ -203,6 +213,7 @@ class TestTheRerankCacheDir(unittest.TestCase):
                 self.assertIsNone(got)
                 self.assertEqual(self.flashrank.calls, [])
                 self.assertIn(str(parent), "\n".join(logs.output))
+                self.assertFalse(want.exists(), "the cache was created under a directory that failed")
 
     def test_a_sticky_world_writable_parent_is_accepted(self):
         # The sticky bit (as on /tmp) keeps other users from renaming an entry they do not own.
@@ -225,6 +236,302 @@ class TestTheRerankCacheDir(unittest.TestCase):
             ok, why = _rerank_support.rerank_model_status(model="ms-marco-TinyBERT-L-2-v2")
         self.assertFalse(ok)
         self.assertIn(str(want), why)
+
+
+class TestThePathIsCheckedAsTraversed(_Base):
+    """Review round 1: ``os.stat`` followed a symlink above the cache, the check covered the lexical and the resolved
+    ancestors rather than the directories actually traversed, and the directories were created before the check."""
+
+    def refused(self, want, expect: str):
+        with self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
+            got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
+        self.assertIsNone(got)
+        self.assertEqual(self.flashrank.calls, [])
+        self.assertIn(expect, "\n".join(logs.output))
+
+    def test_a_symlink_above_the_cache_is_refused_even_to_a_safe_directory(self):
+        real = self.base / "real"
+        (real / "flashrank").mkdir(parents=True, mode=0o700)
+        alias = self.base / "alias"
+        alias.symlink_to(real)
+        self.refused(alias / "flashrank", f"passes through a symlink, {alias}")
+
+    def test_a_hop_through_a_directory_others_can_write_is_refused(self):
+        # alias -> open/hop -> trusted: the open directory is neither a lexical nor a resolved ancestor of the cache
+        trusted = self.base / "trusted"
+        (trusted / "flashrank").mkdir(parents=True, mode=0o700)
+        opened = self.base / "open"
+        opened.mkdir()
+        os.chmod(opened, 0o777)
+        (opened / "hop").symlink_to(trusted)
+        alias = self.base / "alias"
+        alias.symlink_to(opened / "hop")
+        self.refused(alias / "flashrank", "passes through a symlink")
+
+    def test_a_dot_dot_is_refused(self):
+        # open/../trusted/flashrank: normalising it away would skip the open directory the kernel walks through
+        (self.base / "trusted" / "flashrank").mkdir(parents=True, mode=0o700)
+        opened = self.base / "open"
+        opened.mkdir()
+        os.chmod(opened, 0o777)
+        self.refused(f"{opened}/../trusted/flashrank", "without '..'")
+
+    def test_a_relative_path_is_refused(self):
+        self.refused("relative/flashrank", "must be an absolute path")
+
+    def test_nothing_is_created_under_a_directory_that_fails(self):
+        opened = self.base / "open"
+        opened.mkdir()
+        os.chmod(opened, 0o777)
+        self.refused(opened / "new" / "flashrank", str(opened))
+        self.assertFalse((opened / "new").exists())
+
+    def test_the_directories_it_creates_are_0700(self):
+        want = self.base / "a" / "b" / "flashrank"
+        old = os.umask(0o022)
+        try:
+            self.assertIsNotNone(self._load({"PALACE_RERANK_CACHE_DIR": str(want)}), rerank._ranker_load_error)
+        finally:
+            os.umask(old)
+        for d in (self.base / "a", self.base / "a" / "b", want):
+            self.assertEqual(_mode(d), 0o700, d)
+
+
+class TestNothingInsideLeadsOut(_Base):
+    """Review round 1: only the cache's root was checked, so a model directory or file inside it could be a symlink
+    to a model anyone can replace."""
+
+    MODEL = "ms-marco-TinyBERT-L-2-v2"
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.base / "flashrank"
+        self.cache.mkdir(mode=0o700)
+        self.outside = self.base / "outside"
+        (self.outside / self.MODEL).mkdir(parents=True)
+        (self.outside / self.MODEL / "config.json").write_text("{}")
+
+    def refused(self, expect: str):
+        with self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
+            got = self._load({"PALACE_RERANK_CACHE_DIR": str(self.cache)})
+        self.assertIsNone(got)
+        self.assertEqual(self.flashrank.calls, [], "the ranker was loaded from a cache that leads outside")
+        self.assertIn(expect, "\n".join(logs.output))
+
+    def model_dir(self) -> Path:
+        d = self.cache / self.MODEL
+        d.mkdir()
+        return d
+
+    def test_a_model_directory_that_is_a_symlink_is_refused(self):
+        (self.cache / self.MODEL).symlink_to(self.outside / self.MODEL)
+        self.refused(f"holds a symlink, {self.cache / self.MODEL}")
+
+    def test_a_model_file_that_is_a_symlink_is_refused(self):
+        (self.model_dir() / "config.json").symlink_to(self.outside / self.MODEL / "config.json")
+        self.refused("holds a symlink")
+
+    def test_a_symlink_where_the_download_is_staged_is_refused(self):
+        # FlashRank writes <model>.zip into the cache before extracting it: a link there would be written through
+        (self.cache / f"{self.MODEL}.zip").symlink_to(self.outside / "planted.zip")
+        self.refused("holds a symlink")
+
+    def test_a_hard_linked_file_is_refused(self):
+        os.link(self.outside / self.MODEL / "config.json", self.model_dir() / "config.json")
+        self.refused("2 hard links")
+
+    def test_a_file_anyone_can_write_is_refused(self):
+        f = self.model_dir() / "config.json"
+        f.write_text("{}")
+        os.chmod(f, 0o666)
+        self.refused("anyone can write to it")
+
+    def test_a_file_owned_by_another_user_is_refused(self):
+        f = self.model_dir() / "config.json"
+        f.write_text("{}")
+        real_lstat, other = os.lstat, os.geteuid() + 1
+
+        def lstat(path, *a, **k):
+            st = real_lstat(path, *a, **k)
+            if os.fspath(path) == str(f):
+                fields = list(st)
+                fields[stat.ST_UID] = other
+                return os.stat_result(fields)
+            return st
+
+        with patch("os.lstat", lstat):
+            self.refused(f"owned by uid {other}")
+
+    def test_more_entries_than_the_bound_are_refused(self):
+        d = self.model_dir()
+        for i in range(4):
+            (d / f"f{i}").write_text("x")
+        with patch.object(rerank, "_TREE_MAX", 3):
+            self.refused("more than 3 entries")
+
+    def test_a_model_unzipped_under_umask_002_is_accepted(self):
+        # The cache's 0700 keeps the group out; a model extracted with group bits (as the deployed one was) loads.
+        d = self.model_dir()
+        os.chmod(d, 0o775)
+        f = d / "config.json"
+        f.write_text("{}")
+        os.chmod(f, 0o664)
+        self.assertIsNotNone(self._load({"PALACE_RERANK_CACHE_DIR": str(self.cache)}), rerank._ranker_load_error)
+        self.assertEqual(len(self.flashrank.calls), 1)
+
+
+class TestACheckThatCannotRun(_Base):
+    """Review round 1: a check that raises OSError (unreadable, gone) must leave rerank off like a refusal."""
+
+    def test_the_ranker_is_not_built_the_failure_is_logged_once_and_not_retried(self):
+        want = self.base / "flashrank"
+        want.mkdir(mode=0o700)
+        real_lstat, tries = os.lstat, []
+
+        def lstat(path, *a, **k):
+            if os.fspath(path) == str(want):
+                tries.append(1)
+                raise PermissionError(13, "Permission denied", str(want))
+            return real_lstat(path, *a, **k)
+
+        with patch("os.lstat", lstat), self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
+            self.assertIsNone(self._load({"PALACE_RERANK_CACHE_DIR": str(want)}))
+            self.assertIsNone(self._load({"PALACE_RERANK_CACHE_DIR": str(want)}))
+        self.assertEqual(self.flashrank.calls, [])
+        self.assertEqual(len(tries), 1, "the check was retried")
+        self.assertEqual(len([line for line in logs.output if "FlashRank disabled" in line]), 1)
+        self.assertIn("PermissionError", logs.output[0])
+
+
+_AUDITED = ("open", "os.mkdir", "os.remove", "os.rename", "os.replace", "os.symlink", "os.link", "os.chmod",
+            "socket.connect", "socket.getaddrinfo")
+_EVENTS: list = []
+_LISTENING = [False]
+
+
+def _audit(event, args):
+    if _LISTENING[0] and event in _AUDITED:
+        _EVENTS.append((event, args))
+
+
+sys.addaudithook(_audit)  # cannot be removed; it records only while a test listens
+
+
+class _Download:
+    def __init__(self, data: bytes):
+        self.data = data
+        self.headers = {"content-length": str(len(data))}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, chunk_size):
+        for i in range(0, len(self.data), chunk_size):
+            yield self.data[i:i + chunk_size]
+
+
+class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
+    """FlashRank's own ``Ranker`` (the pinned version), not a stand-in. The download is answered from memory with a
+    zip of the model's files and the ONNX session is stubbed (the bytes are not a real model). Every file the loader
+    writes, and every model file it reads, is inside the cache; it opens no socket; it downloads only when the model
+    is missing."""
+
+    def setUp(self):
+        try:
+            import flashrank  # noqa: F401
+            from tokenizers import Tokenizer, models
+        except ImportError as exc:  # pragma: no cover - flashrank is a deploy dependency
+            self.skipTest(f"flashrank is not installed ({exc.name})")
+        self.loader = sys.modules["flashrank.Ranker"]  # the module; the package's ``Ranker`` attribute is the class
+        self.model = rerank._RERANK_MODEL
+        if self.model not in self.loader.model_file_map:
+            self.skipTest(f"{self.model} is not one of FlashRank's models")
+        tok = Tokenizer(models.WordLevel({"[PAD]": 0, "[UNK]": 1}, unk_token="[UNK]"))
+        files = {
+            self.loader.model_file_map[self.model]: "stand-in bytes, never parsed",
+            "config.json": json.dumps({"pad_token_id": 0}),
+            "tokenizer_config.json": json.dumps({"model_max_length": 512, "pad_token": "[PAD]"}),
+            "special_tokens_map.json": json.dumps({"pad_token": "[PAD]", "unk_token": "[UNK]"}),
+            "tokenizer.json": tok.to_str(),
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for name, data in files.items():
+                z.writestr(f"{self.model}/{name}", data)
+        self.zip = buf.getvalue()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.chmod(tmp.name, 0o700)
+        self.cache = Path(tmp.name) / "flashrank"
+        self.urls, self.sessions = [], []
+        root = logging.getLogger()
+        saved = (root.handlers[:], root.level)  # the loader calls logging.basicConfig: put the root logger back
+
+        def restore():
+            root.handlers[:] = saved[0]
+            root.setLevel(saved[1])
+
+        self.addCleanup(restore)
+        self.addCleanup(_Base._reset)
+        _Base._reset()
+
+    def load(self):
+        def get(url, stream=False):
+            self.urls.append(url)
+            return _Download(self.zip)
+
+        def session(path, *a, **k):
+            self.sessions.append(path)
+            return object()
+
+        _EVENTS.clear()
+        with patch.dict(os.environ, {"PALACE_RERANK_CACHE_DIR": str(self.cache)}), \
+                patch.object(self.loader.requests, "get", get), \
+                patch.object(self.loader.ort, "InferenceSession", session), \
+                contextlib.redirect_stderr(io.StringIO()):  # the download's progress bar
+            _LISTENING[0] = True
+            try:
+                ranker = rerank._get_ranker()
+            finally:
+                _LISTENING[0] = False
+        self.assertIsNotNone(ranker, rerank._ranker_load_error)
+        return ranker, list(_EVENTS)
+
+    def inside(self, path) -> bool:
+        real, cache = os.path.realpath(os.fsdecode(path)), os.path.realpath(self.cache)
+        return real == cache or real.startswith(cache + os.sep)
+
+    def test_it_writes_and_reads_the_model_only_in_the_cache_and_opens_no_socket(self):
+        ranker, events = self.load()
+        self.assertEqual(self.urls, [self.loader.model_url.format(self.model)])
+        model_file = self.cache / self.model / self.loader.model_file_map[self.model]
+        self.assertEqual(self.sessions, [str(model_file)])
+        self.assertTrue(self.inside(ranker.model_dir))
+        self.assertEqual([e for e in events if e[0].startswith("socket.")], [])
+        paths = [(event, args) for event, args in events
+                 if not event.startswith("socket.") and not isinstance(args[0], int)]
+        writes = [args[0] for event, args in paths if event != "open"]
+        writes += [args[0] for event, args in paths if event == "open"
+                   and (any(c in (args[1] or "") for c in "wax+") or (args[2] or 0) & (os.O_WRONLY | os.O_RDWR))]
+        self.assertTrue(writes, "the audit hook saw no write: it is not listening")  # the positive control
+        self.assertEqual([w for w in writes if not self.inside(w)], [])
+        reads = [args[0] for event, args in paths if event == "open" and self.model in os.fsdecode(args[0])]
+        self.assertTrue(reads)
+        self.assertEqual([r for r in reads if not self.inside(r)], [])
+        self.assertFalse((self.cache / f"{self.model}.zip").exists(), "the staged zip was left behind")
+
+    def test_a_cached_model_is_not_downloaded_again(self):
+        self.load()
+        _Base._reset()
+        self.load()
+        self.assertEqual(len(self.urls), 1)
+        self.assertEqual(len(self.sessions), 2)
 
 
 if __name__ == "__main__":

@@ -231,10 +231,11 @@ System unit is the only supported configuration. Per `CLAUDE.md` "Service Manage
 The rerank model (FlashRank `ms-marco-TinyBERT-L-2-v2`) is kept in `PALACE_RERANK_CACHE_DIR`, by default `~/.cache/palace-daemon/flashrank` of the unit's `User=`. The daemon creates it with mode 0700. The daemon refuses that directory, and rerank stays off with the reason logged once, if it:
 - already exists with group or other bits set;
 - is owned by another user;
-- is a symlink;
-- sits under a directory that another user could use to swap it: one not owned by root or the daemon's user, or one writable by group or other without the sticky bit.
+- is a symlink, or its path passes through one (use the real path), or the path is relative or has `..`;
+- sits under a directory that another user could use to swap it: one not owned by root or the daemon's user, or one writable by group or other without the sticky bit;
+- holds anything that leads out of it: a symlink, a file with a second hard link, or an entry another user owns or anyone can write.
 
-Fix the directory (for example `chmod 700`), or point the variable elsewhere. Then restart the daemon (`sudo systemctl restart palace-daemon`): a failed load is not retried until a restart. FlashRank's own default is `/tmp`, which other users can write to. To move an existing model without downloading it again, create the directory with `install -d -m 700` and copy the model's directory into it.
+Fix the directory (for example `chmod 700`), or point the variable elsewhere. Then restart the daemon (`sudo systemctl restart palace-daemon`): a failed load is not retried until a restart. FlashRank's own default is `/tmp`, which other users can write to. Let FlashRank download the model into the new directory on first use rather than copying one from `/tmp`: a copy is only as trustworthy as `/tmp` was.
 
 > [!CAUTION]
 > **Don't expose port 8085 without setting `PALACE_API_KEY`.** The `/mine` endpoint accepts arbitrary filesystem paths.

@@ -68,6 +68,8 @@ def rerank_model_status(cache_dir=None, model=None):
             check_cache_dir(Path(cache_dir))
         except CacheDirError as exc:
             return False, f"the loader would refuse the rerank cache: {exc}"
+        except OSError as exc:  # unreadable, or gone since lexists(): the loader would fail too
+            return False, f"cannot check the rerank cache {cache_dir} ({type(exc).__name__})"
 
     model_dir = Path(cache_dir) / model
     if not model_dir.is_dir():
