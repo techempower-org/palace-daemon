@@ -42,6 +42,16 @@
   that it shows "pending, refresh to update". A re-read whose answer arrives after a newer status was
   rendered (a refresh of the page's data) is dropped, so an older status never replaces a newer one.
 
+### Security — *CHECK palace-secret-drawers sees a secret cut in two by a chunk split*
+
+mempalace split a drawer above `chunk_size` before its writes were redacted, one stored row at a time, so a secret across a cut reached the redactor as two fragments, each possibly too short for its rule, and was stored (techempower-org/mempalace#667). The check judged each row on its own and could not see it.
+
+- **A straddle pass:** for every split drawer (rows with `parent_drawer_id`, shared and private, any age), each adjacent chunk pair's boundary is joined from the previous chunk's last 80 characters and the next one's first 80 (only those ends are fetched) and redacted. A boundary counts when the joined text is redacted and neither piece alone is; the hit goes in the line as `straddle.<kind>`, failing when the later chunk was filed after the rules loaded and warning when before, as the row scan's raw hits do.
+- **The line** now also says how many boundaries were joined. Wings and kinds only, as before.
+- **Not seen:** a secret long enough that one fragment was redacted on its own while a short fragment stayed raw beside the placeholder. No rule can tell such a fragment from text; it is left to the mempalace repair, which re-redacts each split drawer from its whole text.
+- **Cost:** two more streamed statements; the joined pass over 40,707 boundaries took 44 s on the production palace (12-18, read-only).
+- Tests (`tests/test_palace_checks.py`): a stub-redactor straddle the row scan misses goes red, older drawers warn, only adjacent chunks of one parent are joined, a hit inside one piece is that row's own, the production redactor sees a fake AWS key id cut 10 | 10 in a CSV line, and `body()` through the stub psycopg fails on it and counts the boundaries when clean.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:

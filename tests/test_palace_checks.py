@@ -503,9 +503,91 @@ class PalaceChecks(unittest.TestCase):
         raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "clean", meta)], redact, None)[0]
         assert raw == {("w1", "aaak_source.aws"): 1, ("w1", "entities.github"): 1}
 
-    def _run_body(self, window_rows):
+    # --- secret-drawers: a secret across a chunk boundary (techempower-org/mempalace#667). A split drawer's
+    # rows were each redacted alone, so a secret cut in two was stored; only the joined boundary shows it.
+
+    @staticmethod
+    def _chunks(parent, wing, stamp, docs):
+        """Boundary-query rows for one split parent: (parent, index, wing, filed_at, head, tail)."""
+        w = secrets.STRADDLE_CHARS
+        return [(parent, i, wing, stamp, d[:w], d[-w:]) for i, d in enumerate(docs)]
+
+    def test_a_secret_across_a_chunk_boundary_goes_red_where_the_row_scan_is_blind(self):
+        loaded = dt.datetime(2026, 11, 14, 16, 0, tzinfo=dt.timezone.utc)
+        docs = ["clean text then SEC", "RET and more clean text"]
+        rows = [("w1", "2026-11-14T17:00:00Z", d) for d in docs]
+        assert secrets.scan_window(rows, self._stub, loaded)[:2] == ({}, {}), "the row scan must be blind"
+        raw, older = collections.Counter(), collections.Counter()
+        n = secrets.scan_straddles(
+            self._chunks("p1", "w1", "2026-11-14T17:00:00Z", docs), self._stub, loaded, raw, older
+        )
+        assert n == 1 and raw == {("w1", "straddle.litellm"): 1} and older == {}
+        out = secrets.assess([], raw, older, 0, 2, NOW, n)
+        assert out.startswith("CHECK palace-secret-drawers fail")
+        assert "straddle.litellm" in out and "1 chunk boundaries joined" in out and "SEC" not in out
+
+    def test_a_straddle_in_a_drawer_filed_before_the_rules_loaded_is_older(self):
+        loaded = dt.datetime(2026, 11, 14, 16, 0, tzinfo=dt.timezone.utc)
+        raw, older = collections.Counter(), collections.Counter()
+        rows = self._chunks("p1", "w2", "2026-11-14T15:00:00Z", ["a SEC", "RET b"])
+        assert secrets.scan_straddles(rows, self._stub, loaded, raw, older) == 1
+        assert raw == {} and older == {("w2", "straddle.litellm"): 1}
+        out = secrets.assess([], raw, older, 0, 0, NOW, 1)
+        assert out.startswith("CHECK palace-secret-drawers warn")
+        assert "straddle: cut in two by a chunk split, 1" in out
+
+    def test_only_adjacent_chunks_of_one_parent_are_joined(self):
+        raw, older = collections.Counter(), collections.Counter()
+        rows = [
+            ("p1", 0, "w1", None, "x", "a SEC"),
+            ("p2", 1, "w1", None, "RET b", "y"),  # another parent
+            ("p2", 3, "w1", None, "RET c", "z"),  # index 2 missing: not adjacent
+            ("p3", None, "w1", None, "RET", "q"),  # no usable index
+        ]
+        assert secrets.scan_straddles(rows, self._stub, None, raw, older) == 0
+        assert raw == {} and older == {}
+
+    def test_a_hit_inside_one_piece_is_that_rows_own_not_a_straddle(self):
+        raw, older = collections.Counter(), collections.Counter()
+        rows = self._chunks("p1", "w1", None, ["a SECRET whole here", "and SEC", "RET"])
+        assert secrets.scan_straddles(rows, self._stub, None, raw, older) == 2
+        assert raw == {("w1", "straddle.litellm"): 1}, "only the second boundary straddles"
+
+    def test_the_production_redactor_sees_a_fake_token_cut_by_a_chunk_boundary(self):
+        """A fake AWS key id cut 10 | 10 with no whitespace near (a CSV line): each stored row passes the
+        production redactor (each fragment is below every rule), and the joined boundary does not. A longer
+        token cut in two leaves one side long enough for the shape rules, which the row scan catches."""
+        redact = self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        a = ",".join(["alpha", "beta", "gamma"] * 30) + "," + fake[:10]
+        b = fake[10:] + "," + ",".join(["delta", "epsilon"] * 30)
+        assert redact(a) == a and redact(b) == b, "the fixture must defeat the per-row scan"
+        raw, older = collections.Counter(), collections.Counter()
+        n = secrets.scan_straddles(self._chunks("p1", "w1", None, [a, b]), redact, None, raw, older)
+        assert n == 1 and raw == {("w1", "straddle.aws"): 1}
+
+    def test_body_joins_chunk_boundaries_and_fails_on_a_straddling_fake(self):
+        self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        stamp = dt.datetime.now().isoformat()
+        a = ",".join(["alpha", "beta", "gamma"] * 30) + "," + fake[:10]
+        b = fake[10:] + "," + ",".join(["delta", "epsilon"] * 30)
+        out, seen = self._run_body([], self._chunks("p1", "w1", stamp, [a, b]))
+        straddle_sql = [s for s, _p in seen if "parent_drawer_id" in s]
+        assert len(straddle_sql) == 2 and all("order by 1, 2" in s for s in straddle_sql)
+        assert out.startswith("CHECK palace-secret-drawers fail"), out
+        assert "straddle.aws" in out and fake[:10] not in out and fake[10:] not in out
+
+    def test_body_ok_line_counts_the_boundaries_joined(self):
+        self._production_redact()
+        out, _seen = self._run_body([], self._chunks("p1", "w1", None, ["one clean", "two clean", "three"]))
+        assert out.startswith("CHECK palace-secret-drawers ok"), out
+        assert "2 chunk boundaries joined" in out
+
+    def _run_body(self, window_rows, straddle_rows=()):
         """body() through a stub psycopg: the hashed query returns nothing, the streamed window query
-        (a named cursor) returns ``window_rows`` for the shared table. (line, the SQL it was sent)."""
+        (a named cursor) returns ``window_rows`` for the shared table, and the chunk-boundary query
+        ``straddle_rows``. (line, the SQL it was sent)."""
         seen = []
 
         class Cur:
@@ -525,7 +607,7 @@ class PalaceChecks(unittest.TestCase):
             def execute(self, sql, params=None):
                 seen.append((sql, params))
                 if "mempalace_private_drawers" not in sql:
-                    self.rows = list(window_rows)
+                    self.rows = list(straddle_rows if "parent_drawer_id" in sql else window_rows)
 
             def __iter__(self):
                 return iter(self.rows)

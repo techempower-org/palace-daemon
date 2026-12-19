@@ -257,6 +257,45 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
     return raw, older, unhashed, n
 
 
+# A drawer above chunk_size is stored as chunks, and each stored row was redacted on its own: a secret
+# across a cut reached the redactor as two fragments, each possibly too short for its rule, and was
+# stored (techempower-org/mempalace#667). A per-row scan cannot see it; the joined boundary can.
+STRADDLE_CHARS = 80
+STRADDLE = "straddle"
+
+
+def scan_straddles(rows: Iterable[tuple], redact, rules_since, raw, older) -> int:
+    """Join each chunk boundary of a split drawer and scan it; returns the boundaries joined.
+
+    ``rows`` are (parent, chunk_index, wing, filed_at, head, tail) ordered by parent then index,
+    ``head``/``tail`` the first/last ``STRADDLE_CHARS`` of the chunk. A boundary counts when the
+    joined text (the previous chunk's tail, then this chunk's head) is redacted and neither piece
+    alone is: a hit inside one piece is that row's own, not a straddle. Hits are added to ``raw``
+    or ``older`` (by the later chunk's filed_at against ``rules_since``, as in ``scan_window``) as
+    ``(wing, "straddle.<kind>")``. The drawers may be of any age: a straddle is never seen by the
+    window's per-row scan, whenever it was written."""
+    prev = None
+    joined_n = 0
+    for parent, idx, wing, stamp, head, tail in rows:
+        head, tail = head or "", tail or ""
+        if prev is not None and parent is not None and prev[0] == parent and idx == prev[1] + 1:
+            joined_n += 1
+            left, right = prev[2], head
+            if redact(left) == left and redact(right) == right:
+                joined = left + right
+                cleaned = redact(joined)
+                if cleaned != joined:
+                    added = collections.Counter(PLACEHOLDER.findall(cleaned)) - collections.Counter(
+                        PLACEHOLDER.findall(joined)
+                    )
+                    when = filed(stamp)
+                    bucket = older if rules_since and when and when < rules_since else raw
+                    for kind, k in (added or {"unknown": 1}).items():
+                        bucket[(wing, f"{STRADDLE}.{kind}")] += k
+        prev = (parent, idx, tail)
+    return joined_n
+
+
 def _by_wing(counts: dict[tuple[str, str], int]) -> str:
     wings: dict[str, dict[str, int]] = collections.defaultdict(collections.Counter)
     for (wing, kind), k in counts.items():
@@ -272,8 +311,12 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
     )
 
 
-def assess(new, raw, older, unhashed: int, n: int, since: dt.datetime) -> str:
+def assess(
+    new, raw, older, unhashed: int, n: int, since: dt.datetime, boundaries: int | None = None
+) -> str:
     window = f"{n} drawers filed since {since:%a %H:%M}"
+    if boundaries is not None:
+        window += f" and {boundaries} chunk boundaries joined (any age)"
     # A metadata walk cut short proves no secret and no skipped redaction: it is its own warning,
     # never counted as a raw run (xreview r2 of #386).
     unscanned = collections.Counter()
@@ -288,9 +331,12 @@ def assess(new, raw, older, unhashed: int, n: int, since: dt.datetime) -> str:
         if unscanned
         else ""
     )
+    # A straddle is not a rule added since: it is a secret a split cut in two before redaction.
+    straddles = sum(v for (_w, k), v in {**raw, **older}.items() if k.startswith(f"{STRADDLE}."))
+    gloss = f" ({STRADDLE}: cut in two by a chunk split, {straddles})" if straddles else ""
     if raw:
         fact = (
-            f"{sum(raw.values())} raw secret-shaped run(s) in {window}: {_by_wing(raw)}"
+            f"{sum(raw.values())} raw secret-shaped run(s) in {window}: {_by_wing(raw)}{gloss}"
         )
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
         if (
@@ -311,6 +357,7 @@ def assess(new, raw, older, unhashed: int, n: int, since: dt.datetime) -> str:
     if older:
         warns.append(
             f"{sum(older.values())} run(s) in older drawers match a rule added since: {_by_wing(older)}"
+            + gloss
         )
     if partial:
         warns.append(partial)
@@ -401,7 +448,7 @@ def body() -> None:
             conn.read_only = True  # a check only reads
             conn.execute(
                 "set statement_timeout = '150s'"
-            )  # 4 statements fit the unit's 15 min
+            )  # 6 statements fit the unit's 15 min (the straddle pass: 44 s on 40K boundaries, 12-18)
             hashed = []
             for table in TABLES:
                 cur = conn.execute(
@@ -429,6 +476,23 @@ def body() -> None:
                                 yield wing, when, doc, TOO_BIG if too_big else meta
 
             raw, older, unhashed, n = scan_window(window(), redact, rules_since)
+
+            def boundaries():
+                # Only each chunk's two ends are fetched: the join needs no more, and memory holds a page.
+                for table in TABLES:
+                    with conn.cursor(name=f"secret_drawers_straddle_{table}") as cur:
+                        cur.itersize = 2000
+                        cur.execute(
+                            f"select metadata->>'parent_drawer_id', "
+                            f"case when metadata->>'chunk_index' ~ '^[0-9]{{1,9}}$' "
+                            f"then (metadata->>'chunk_index')::int end, wing, metadata->>'filed_at', "
+                            f"left(document, %s), right(document, %s) "
+                            f"from {table} where metadata ? 'parent_drawer_id' order by 1, 2",
+                            (STRADDLE_CHARS, STRADDLE_CHARS),
+                        )
+                        yield from cur
+
+            joined_n = scan_straddles(boundaries(), redact, rules_since, raw, older)
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         emit(
             NAME,
@@ -451,6 +515,7 @@ def body() -> None:
             unhashed,
             n,
             since.astimezone(),
+            joined_n,
         ),
     )
 
