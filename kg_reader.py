@@ -677,7 +677,7 @@ def compute_structural_stats(
             stats["modularity_communities"] = len(communities)
         except Exception as e:  # pragma: no cover - networkx variance
             stats["modularity_note"] = f"modularity computation failed ({class_only_errors.class_name(e)})"
-            _log.warning("compute_structural_stats: modularity failed: %s", e)
+            _log.warning("compute_structural_stats: modularity failed (%s)", class_only_errors.class_name(e))
 
     return stats
 

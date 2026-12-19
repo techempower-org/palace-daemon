@@ -183,7 +183,7 @@ class TestSnapshotCache(unittest.TestCase):
         c = _Compute(fail_after=1)
         cache = status_snapshot.SnapshotCache(c, ttl_s=0.0)
         cache.get()
-        with patch.object(status_snapshot._log, "exception") as logged:
+        with patch.object(status_snapshot._log, "error") as logged:
             cache.get()
             _settle(cache)
             self.assertEqual(cache.get()[0], {"n": 1})
@@ -418,10 +418,11 @@ class TestSnapshotCache(unittest.TestCase):
             self.assertEqual(cache.get()[0], {"n": 1})
         self.assertFalse(cache._refreshing)
 
-    def test_error_text_is_total(self):
+    def test_class_text_is_total(self):
         for e in (RuntimeError("x"), _Unprintable(), _Nameless(), _BadlyNamed()):
-            self.assertIsInstance(status_snapshot._error_text(e), str)
-        self.assertEqual(status_snapshot._error_text(_BadlyNamed()), "Exception (unprintable)")
+            self.assertIsInstance(status_snapshot._class_text(e), str)
+        self.assertEqual(status_snapshot._class_text(_Unprintable()), "_Unprintable")
+        self.assertEqual(status_snapshot._class_text(_BadlyNamed()), "Exception")
 
     def test_a_failure_whose_type_name_cannot_be_formatted_still_serves_the_last_good(self):
         c = _Compute(fail_after=1, exc=_BadlyNamed)

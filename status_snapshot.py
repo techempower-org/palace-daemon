@@ -41,24 +41,15 @@ class SnapshotUnavailable(RuntimeError):
 
 
 def _class_text(e: BaseException) -> str:
-    """The class name only (``class_only_errors.class_name``: total, a plain identifier or ``Exception``)."""
+    """The class name only (``class_only_errors.class_name``: total, a plain identifier or ``Exception``).
+
+    Every failure this module records or logs goes through it: a driver error's message can quote the DSN.
+    Total: whatever the exception (or its class, or its metaclass) does when read, this returns a str and
+    never raises, so neither recording a failure nor a fallback's warning can turn a last good snapshot
+    into a 500."""
     import class_only_errors
 
     return class_only_errors.class_name(e)
-
-
-def _error_text(e: BaseException) -> str:
-    """``Type: message``, at most 300 characters. Total: whatever the exception (or its class, or
-    its metaclass) does when read or formatted, this returns a str and never raises, so neither
-    recording a failure nor a fallback's warning can turn a last good snapshot into a 500."""
-    try:
-        return f"{type(e).__name__}: {e}"[:300]
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        return f"{type(e).__name__} (unprintable)"[:300]
-    except Exception:  # noqa: BLE001
-        return "Exception (unprintable)"
 
 
 def _quiet_warning(msg: str, *args) -> None:
@@ -138,7 +129,7 @@ class SnapshotCache:
 
     def _record_failure(self, e: Exception) -> None:
         # The class only: this text goes into the SnapshotUnavailable a cold caller raises, which can reach
-        # a response, and a driver error's message can quote the DSN. The warnings keep _error_text.
+        # a response, and a driver error's message can quote the DSN. The warnings log the class too.
         text = _class_text(e)  # never raises
         with self._lock:
             self._done += 1
@@ -175,7 +166,7 @@ class SnapshotCache:
             self._sync.release()
         last, age = self._last()
         _quiet_warning("status snapshot recompute failed (%s); serving the last good one, %.0f s old",
-                       _error_text(failed), age)
+                       _class_text(failed), age)
         self._notify_failure(failed)
         self._start_refresh()
         return last, age
@@ -213,7 +204,7 @@ class SnapshotCache:
         except Exception as e:
             with self._lock:
                 self._refreshing = False
-            _quiet_warning("status snapshot refresh could not start (%s)", _error_text(e))
+            _quiet_warning("status snapshot refresh could not start (%s)", _class_text(e))
 
     def _refresh(self) -> None:
         try:
@@ -230,7 +221,8 @@ class SnapshotCache:
         except Exception as e:
             # Keep serving the last good snapshot (marked stale past max_age_s).
             try:
-                _log.exception("status snapshot refresh failed; serving the previous one")
+                # the class only: a traceback's text quotes the message
+                _log.error("status snapshot refresh failed (%s); serving the previous one", _class_text(e))
             except Exception:  # noqa: BLE001
                 pass
             self._notify_failure(e)
