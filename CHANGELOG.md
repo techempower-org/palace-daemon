@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Security — *the rerank model is kept in a daemon-owned directory, not `/tmp`*
+
+`rerank.py` built `flashrank.Ranker` without a `cache_dir`, so FlashRank used its default, `/tmp`, which every user on the host can write to. Anyone there could replace the model files the daemon loads.
+
+- The ranker now gets `cache_dir=` `PALACE_RERANK_CACHE_DIR`, by default `~/.cache/palace-daemon/flashrank`. Each missing directory on the way is created with mode 0700, and only after the directory above it has passed the check below, so nothing is created under a directory that fails.
+- A directory that already exists is used only if it is a real directory (not a symlink), owned by the daemon's user, with no group or other bits.
+- **Threat model:** the path is the operator's (the variable, or the default under the daemon user's home); the adversary is another local user who wants the daemon to load their model.
+- **The path as traversed:** it must be absolute with no `..`, and each component, from `/` down, is read with `lstat`: a symlink anywhere on the path is refused, even one the operator made (its owner, or whoever can write the directory it sits in, could repoint it after the check). Point the variable at the real directory. The default path has no symlink.
+- Every directory above the cache must be owned by root or the daemon's user, and must not be writable by group or other unless it has the sticky bit, as `/tmp` does. From any other one another user could rename the cache, or a directory on the way, and put their own in its place. Once the chain passes, no other user can change it, so the check holds through the load.
+- **Inside the cache:** nothing may lead out of it. Every entry must be a plain file or directory (no symlink: a model directory or file linked to `/tmp`, or a link where FlashRank stages its download), owned by the daemon's user, not writable by others, and no file may have a second hard link. Group bits inside are allowed: the cache's 0700 keeps the group out, and a model unzipped under umask 002 has them. More than 1000 entries is refused.
+- **FlashRank 0.2.10** (the pinned version) touches nothing outside the directory it is given: it creates it if missing, downloads the model's zip into it only when the model's directory is absent, extracts it there, deletes the zip, and reads the model's files from it (`flashrank/Ranker.py` lines 77-104, 68 and 115-148). A test runs that real loader with the download answered from memory and records every file it opens through an audit hook.
+- Otherwise the load fails like any other: rerank is off, the reason is logged once, and the load is not retried. The daemon never chmods anything. The operator fixes the directory, then restarts the daemon (`sudo systemctl restart palace-daemon`); the log line says so.
+- `rerank.check_cache_dir()` is the read-only check. The live-test probe uses it too, so a model in a cache the loader would refuse, or one the check cannot read (`OSError`), makes those tests skip rather than run and fail. In the daemon a check that raises `OSError` is a load failure like a refusal: no ranker, logged once, not retried.
+- **Upgrading:** the model is not in the new directory yet. Let FlashRank download it again on first use: a copy from `/tmp` is only as trustworthy as `/tmp` was. A copy that brings a symlink or a hard link with it is refused.
+- The live-rerank tests' probe (`tests/_rerank_support.py`) now looks in the same directory (`rerank.cache_dir_path()`), so it still asks whether the model `rerank.py` will load is present.
+- Tests: `tests/test_rerank_cache_dir.py` uses a stand-in `flashrank` (no network, no model), except one class. It covers:
+  - the ranker is given the directory;
+  - the directories it creates are 0700 under umask 022, and none is created under a directory that fails;
+  - an existing 0700 directory with a copied model is used as it is;
+  - an existing directory of mode 0777, 0755, 0750 or 0701 is refused, left as it was, and the failure is cached;
+  - another owner, and a symlink, are refused;
+  - a symlink above the cache (even to a safe directory), a hop through a directory others can write, `..` and a relative path are refused;
+  - inside the cache: a symlinked model directory or file, a link where the download is staged, a hard-linked file, a file anyone can write or another user owns, and more entries than the bound are refused; a model with group bits is used;
+  - a check that raises `OSError`: no ranker, logged once, not retried; the probe reports it as unavailable;
+  - FlashRank's real loader writes and reads the model only inside the cache, opens no socket, and downloads only when the model is missing;
+  - the probe looks where the ranker loads from.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:
