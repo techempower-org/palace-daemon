@@ -260,14 +260,14 @@ This installs `mempal-fast.py` as the Stop/PreCompact hook handler and `palace-m
 | `/viz` | GET | Self-contained HTML status dashboard (D3 + Mermaid). Optional `?refresh=N`, `?key=…` |
 | `/cypher` | POST | Run a Cypher query against the AGE knowledge-graph; returns aliased rows (no SQL wrapper needed) |
 | `/embed` | POST | Embed a list of texts via the daemon's configured embedding function; returns vectors + dim + model |
-| `/repair` | POST | Coordinate repair (`mode=light\|scan\|prune\|rebuild`) |
+| `/repair` | POST | Coordinate repair (`mode=light\|scan\|prune\|rebuild`); `?dry_run=true` previews it |
 | `/repair/status` | GET | Current repair state + pending-writes queue depth |
 | `/silent-save` | POST | Stop-hook save path with queue-and-drain during rebuild |
 | `/memory` | POST | Store a drawer with taxonomy enforcement (wing normalization + canonical room validation) |
-| `/memory/{id}` | DELETE | Drop a drawer — wraps `mempalace_delete_drawer` |
+| `/memory/{id}` | DELETE | Drop a drawer — wraps `mempalace_delete_drawer`; `?dry_run=true` previews it |
 | `/memory/{id}` | PATCH | Update drawer `content` / `wing` / `room` (all optional in body) — wraps `mempalace_update_drawer` |
 | `/admin/refresh-rooms` | POST | Clear + eagerly rebuild the canonical rooms cache (after `mempalace rooms add`); returns `{refreshed, rooms, count}` |
-| `/mine` | POST | Bulk import a directory (validated absolute path only) |
+| `/mine` | POST | Bulk import a directory (validated absolute path only); `?dry_run=true` previews it |
 | `/watch` | GET | List directories the file-watcher is currently monitoring (configured via `PALACE_WATCH_DIRS`) |
 | `/flush` | POST | Force checkpoint of pending writes |
 | `/reload` | POST | Invalidate cached client + collection |
@@ -275,6 +275,19 @@ This installs `mempal-fast.py` as the Stop/PreCompact hook handler and `palace-m
 | `/mcp` | POST | MCP-protocol passthrough |
 
 All endpoints honor `X-Api-Key` when `PALACE_API_KEY` is set.
+
+**Previews (`?dry_run=true`, #329).** Three routes that change the palace answer `200` with what they would do and change nothing:
+
+- `DELETE /memory/{id}?dry_run=true` returns `{"dry_run": true, "would_delete": <the drawer>}`, read through `mempalace_get_drawer`.
+- `POST /repair?dry_run=true` with the usual body begins no repair: there is no in-progress state, so saves and mines are not queued. It returns the plan.
+  - `prune` runs the read-only scan and reports `would_prune` (the corrupt ids it would delete).
+  - `rebuild` reports `drawer_count` and that it would hold every slot.
+  - `light` and `scan` say what they would do.
+  - A repair already running is noted: the real call would answer `409`.
+- `POST /mine?dry_run=true` runs the same mine with mempalace's `--dry-run`, which lists what it would file and files nothing, and returns its output with `"dry_run": true`.
+  - It always blocks (`background` is ignored), is never queued, and skips the disk floor, since it writes nothing.
+  - It still honours the mining pause and a running rebuild.
+  - Its child runs with `PALACE_DAEMON_STRICT=0`: a strict child would route the mine back to this route and drop the flag.
 
 ### The private collection
 
