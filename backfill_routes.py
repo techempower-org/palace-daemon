@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time as _time
 import urllib.parse
 from typing import Any
@@ -587,20 +588,35 @@ async def backfill_age_status(
             # palace; a next run picks them up. Non-zero `pre_run_unmarked`
             # means rows the run could not mark — investigate daemon logs.
             # Its own cache, TTL and read (so not the same transaction snapshot as the counts): the
-            # anti-join reads every drawer. If it fails, or is refused because too many reads are in
-            # flight, the response keeps the counts and progress and leaves out the three breakdown
-            # fields. The failure is not logged here: the refresh logged it, redacted and at most once
-            # per TTL, and logging it again here would log it once per waiting caller.
-            try:
-                (unprocessed, reason_codes), breakdown_age = await _STATUS_BREAKDOWN.get(
-                    dsn, lambda: asyncio.to_thread(_status_read_breakdown, dsn),
-                    ttl=bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TTL_S", 300.0),
-                )
-                result["unprocessed_drawers"] = unprocessed
-                result["unprocessed_reason_codes"] = reason_codes
-                result["breakdown_age_s"] = round(breakdown_age, 1)
-            except Exception:
-                pass
+            # anti-join reads every drawer, and on a cold page cache it takes longer than a caller should
+            # wait (16.6 s measured on 1.9M drawers). So a status call never waits for it: it answers with
+            # what is cached, and while nothing is (the first refresh running, or the last one failed)
+            # it leaves out the three breakdown fields and says so with `breakdown_pending: true`. A
+            # cached breakdown past its TTL (up to three TTLs) is served with a refresh running behind it,
+            # and then `breakdown_pending` is true too, beside the fields and their `breakdown_age_s`:
+            # pending means a newer breakdown is being read (#411 r2). The
+            # refresh runs behind the call with its own statement timeout; a failed one is cached for
+            # PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S (60 s), so callers do not start a new scan on every
+            # request, and it is logged by class only, at most once per that interval.
+            # PALACE_BACKFILL_BREAKDOWN_TTL_S=0 turns the breakdown off: no scan, no fields, no flag.
+            breakdown_ttl = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TTL_S", 300.0)
+            if breakdown_ttl > 0:
+                # On a daemon thread, not the default executor: interpreter exit joins an executor thread,
+                # so a scan that outlived the stop would hold the process (see stop_breakdown_scans).
+                read = lambda: _on_daemon_thread(_status_read_breakdown, dsn, name="breakdown-scan")  # noqa: E731
+                failure_ttl = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S", 60.0)
+                try:
+                    got = _STATUS_BREAKDOWN.peek(dsn, read, ttl=breakdown_ttl, failure_ttl=failure_ttl)
+                except Exception:
+                    got = None
+                if got is None:
+                    result["breakdown_pending"] = True
+                else:
+                    (unprocessed, reason_codes), breakdown_age = got
+                    result["unprocessed_drawers"] = unprocessed
+                    result["unprocessed_reason_codes"] = reason_codes
+                    result["breakdown_age_s"] = round(breakdown_age, 1)
+                    result["breakdown_pending"] = _STATUS_BREAKDOWN.refreshing(dsn)
 
             # Not cached: an external worker starting or stopping should show at the next poll. So
             # `workers` is sampled now while the counts above are up to `counts_age_s` old.
@@ -621,11 +637,13 @@ async def backfill_age_status(
 
 # ── /backfill-age/status: blocking work off the event loop, behind a cache ────
 #
-# The counts change slowly and the anti-join reads every drawer (1.85M rows, a 10 s cap), so a poller
-# must not pay for them on every request. The counts are kept PALACE_BACKFILL_STATUS_TTL_S (30 s) and the
-# unprocessed breakdown, separately, PALACE_BACKFILL_BREAKDOWN_TTL_S (300 s); 0 turns either off. The
-# freshness, single-flight, bound and failure rules are bg_cache's. A failure's text can quote the DSN,
-# so the cache logs it through the same redaction as the handler.
+# The counts change slowly and the anti-join reads every drawer (1.9M rows), so a poller must not pay
+# for them on every request. The counts are kept PALACE_BACKFILL_STATUS_TTL_S (30 s); 0 means no cache.
+# The unprocessed breakdown is kept PALACE_BACKFILL_BREAKDOWN_TTL_S (300 s) and is never waited for (see
+# the handler); 0 turns it off. Its scan has its own statement timeout, PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S
+# (60 s). The freshness, single-flight, bound and failure rules are bg_cache's. A counts failure's text
+# can quote the DSN, so that cache logs it through the same redaction as the handler; the breakdown's is
+# logged by class only.
 
 
 def _redact_for_dsn(dsn, exc: BaseException) -> str:
@@ -633,7 +651,7 @@ def _redact_for_dsn(dsn, exc: BaseException) -> str:
 
 
 _STATUS_COUNTS = bg_cache.TtlCache("backfill-age/status counts refresh", _redact_for_dsn)
-_STATUS_BREAKDOWN = bg_cache.TtlCache("backfill-age/status breakdown refresh", _redact_for_dsn)
+_STATUS_BREAKDOWN = bg_cache.TtlCache("backfill-age/status breakdown refresh", bg_cache.class_only)
 # The DSN lookup and pgrep: single-flight, never cached. Their failures are logged by class only.
 _STATUS_LOOKUPS = bg_cache.SingleFlight("backfill-age/status lookup")
 # The handler's own failure line, once per shared failure.
@@ -645,13 +663,13 @@ def _status_dsn(mp) -> "str | None":
     return os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(mp.MempalaceConfig(), "postgres_dsn", None)
 
 
-def _status_connect(dsn: str):
+def _status_connect(dsn: str, connect_timeout: int = 5):
     import psycopg2
 
     # #110: record OperationalError on connect before the caller's except swallows it for graceful
     # degradation.
     try:
-        return psycopg2.connect(dsn, connect_timeout=5)
+        return psycopg2.connect(dsn, connect_timeout=connect_timeout)
     except psycopg2.OperationalError as e:
         # The preview kept for /health quotes the error, which can quote the DSN: replace it there too.
         _record_db_error(e, secrets=_dsn_secrets(dsn))
@@ -688,13 +706,192 @@ def _status_read_counts(dsn: str) -> "tuple[int, int]":
 
 
 def _status_read_breakdown(dsn: str) -> "tuple[int, dict[str, int]]":
-    """The unprocessed breakdown, in a worker thread. Raises on any failure."""
-    conn = _status_connect(dsn)
+    """The unprocessed breakdown, in a worker thread. Raises on any failure.
+
+    The scan holds a slot in ``_STATUS_SCANS`` from before its connect until its connection is closed, so a
+    stop sees it the whole time (see :class:`_Scans`)."""
+    timeout_s = bg_cache.env_seconds("PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S", 60.0)
+    slot = _STATUS_SCANS.open(key=dsn)
+    if slot is None:
+        raise RuntimeError("the daemon is stopping")
     try:
-        with conn:
-            return _backfill_unprocessed_breakdown(conn)
+        conn = _status_connect(dsn, connect_timeout=BREAKDOWN_CONNECT_TIMEOUT_S)
+        try:
+            # Nothing between this check and the statement waits on the server: a stop that begins before it
+            # keeps the statement from being sent, and one that begins after it cancels the statement.
+            if not _STATUS_SCANS.start(slot, conn):
+                raise RuntimeError("the daemon is stopping")
+            with conn:
+                return _backfill_unprocessed_breakdown(conn, timeout_s=timeout_s)
+        finally:
+            _close(conn)
     finally:
-        _close(conn)
+        _STATUS_SCANS.close(slot)
+
+
+async def _on_daemon_thread(fn, *args, name: str):
+    """``fn(*args)`` on a new daemon thread; its result or exception, awaited. Interpreter exit never joins a
+    daemon thread, so a call that is still running when the daemon stops cannot hold the process. If the
+    awaiting task is cancelled, the call runs on and its result is dropped."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def settle(ok: bool, value) -> None:
+        if not future.done():
+            (future.set_result if ok else future.set_exception)(value)
+
+    def run() -> None:
+        outcome = (False, RuntimeError(f"{name}: the thread ended without a result"))
+        try:
+            outcome = (True, fn(*args))
+        except Exception as exc:  # noqa: BLE001 -- handed to the awaiting task, which raises it
+            outcome = (False, exc)
+        finally:
+            try:
+                loop.call_soon_threadsafe(settle, *outcome)
+            except RuntimeError:  # the loop is closed (the daemon is exiting): nobody waits for this result
+                pass
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return await future
+
+
+class ScanStillRunning(RuntimeError):
+    """A breakdown scan of this database is still open. Its refresh was cancelled while its daemon thread ran
+    on (the bg_cache key is then free), so a second scan of the same database must not start beside it."""
+
+
+class _Scans:
+    """The breakdown scans in flight, so the lifespan shutdown can stop them inside systemd's TimeoutStopSec.
+
+    A scan holds a slot from before its connect (:meth:`open`) until its connection is closed (:meth:`close`).
+    The slot is "connecting" until the scan is about to send its statement; :meth:`start` then marks it
+    "running", under the same lock as :meth:`stop`, and refuses once a stop has begun. So when a stop begins,
+    every scan is either not yet running, and never sends its statement, or running, and is cancelled.
+
+    PostgreSQL cancels only a statement that is running when the cancel arrives. A scan marked running may
+    not have reached the server yet, so the stop sends the cancel again every ``CANCEL_RESEND_S`` until the
+    scan is gone (:func:`stop_breakdown_scans`). A cancelled scan ends with QueryCanceledError, which the
+    breakdown cache's negative TTL takes like any failure.
+
+    One scan per database (#411 r2): a slot opened with a key (the DSN) is refused with
+    :class:`ScanStillRunning` while another slot with that key is open. The cache's single-flight frees a key
+    when its refresh task ends, and a cancelled task ends while its thread runs on; this holds the exclusion
+    until the scan itself has closed its connection. The refusal is a failed refresh, held off for the failure
+    TTL like any other."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._slots: dict = {}  # slot -> ("connecting", None) or ("running", conn)
+        self._keys: dict = {}  # slot -> the key it was opened with (one open slot per key)
+        self._next = 0
+        self._stopping = False
+
+    def open(self, key=None) -> int | None:
+        """A slot for a scan about to connect, or None when a stop has begun (the scan must not start). Raises
+        :class:`ScanStillRunning` when ``key`` is given and a slot with that key is still open."""
+        with self._lock:
+            if self._stopping:
+                return None
+            if key is not None and key in self._keys.values():
+                raise ScanStillRunning("a breakdown scan of this database is still running")
+            self._next += 1
+            self._slots[self._next] = ("connecting", None)
+            if key is not None:
+                self._keys[self._next] = key
+            return self._next
+
+    def start(self, slot: int, conn) -> bool:
+        """Just before the scan sends its statement: mark it running. False when a stop has begun: the
+        statement must not be sent."""
+        with self._lock:
+            if self._stopping or slot not in self._slots:
+                return False
+            self._slots[slot] = ("running", conn)
+            return True
+
+    def close(self, slot: int) -> None:
+        with self._lock:
+            self._slots.pop(slot, None)
+            self._keys.pop(slot, None)
+
+    def stop(self) -> None:
+        """From now on no scan starts its statement, and no new scan opens a slot."""
+        with self._lock:
+            self._stopping = True
+
+    def cancel_running(self) -> int:
+        """Send a cancel for every running scan; return how many were sent. Never raises: a connection that
+        already finished or closed has nothing to cancel."""
+        with self._lock:
+            conns = [conn for state, conn in self._slots.values() if state == "running"]
+        sent = 0
+        for conn in conns:
+            cancel = getattr(conn, "cancel", None)
+            if not callable(cancel):
+                continue
+            try:
+                cancel()
+                sent += 1
+            except Exception:  # closed in the meantime (InterfaceError), or the request failed: nothing to stop
+                pass
+        return sent
+
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            states = [state for state, _ in self._slots.values()]
+        return {"connecting": states.count("connecting"), "running": states.count("running")}
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._slots)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._slots.clear()
+            self._keys.clear()
+            self._stopping = False
+
+
+_STATUS_SCANS = _Scans()
+STOP_SCANS_DEADLINE_S = 3.0
+CANCEL_RESEND_S = 0.2
+# The breakdown's connect gives up inside the stop's deadline, so a stop rarely has to leave one behind. libpq
+# takes 2 s as its least and applies it per address tried; a connect that outlasts the stop still cannot hold
+# the exit, because the scan runs on a daemon thread.
+BREAKDOWN_CONNECT_TIMEOUT_S = 2
+
+
+async def stop_breakdown_scans(deadline_s: float = STOP_SCANS_DEADLINE_S) -> bool:
+    """For the lifespan shutdown: stop the breakdown scans and wait, at most ``deadline_s``, until none is
+    left, a scan still connecting included. True when none is left; False (and a warning) when the deadline
+    passed first. Never raises.
+
+    No scan sends its statement once this has begun; a running one is cancelled, and the cancel is sent again
+    every ``CANCEL_RESEND_S`` until the scan is gone or the deadline passes. The cancels go out on a daemon
+    thread: a cancel opens its own connection to the server, and a server that does not answer must not hold
+    the stop. A scan left behind runs on a daemon thread too, so it cannot hold the exit either."""
+    _STATUS_SCANS.stop()
+    if not len(_STATUS_SCANS):
+        return True
+    deadline = _time.monotonic() + deadline_s
+    threading.Thread(target=_cancel_until_gone, args=(deadline,), name="breakdown-cancel", daemon=True).start()
+    while len(_STATUS_SCANS):
+        if _time.monotonic() >= deadline:
+            left = _STATUS_SCANS.counts()
+            logging.getLogger("palace-daemon").warning(
+                "backfill-age/status: breakdown scans still in flight after %.1f s of shutdown "
+                "(%d connecting, %d running); they run on daemon threads, so the exit does not wait for them",
+                deadline_s, left["connecting"], left["running"])
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
+def _cancel_until_gone(deadline: float) -> None:
+    while len(_STATUS_SCANS) and _time.monotonic() < deadline:
+        _STATUS_SCANS.cancel_running()
+        _time.sleep(CANCEL_RESEND_S)
 
 
 def _status_workers() -> int:
@@ -708,7 +905,7 @@ def _status_workers() -> int:
     return int(proc.stdout.strip()) if proc.returncode == 0 else 0
 
 
-def _backfill_unprocessed_breakdown(conn) -> tuple[int, dict[str, int]]:
+def _backfill_unprocessed_breakdown(conn, timeout_s: float = 10.0) -> tuple[int, dict[str, int]]:
     """Bucket drawers missing from the AGE backfill checkpoint by why.
 
     Buckets keyed off the drawer's `metadata->>'filed_at'` versus the
@@ -724,10 +921,13 @@ def _backfill_unprocessed_breakdown(conn) -> tuple[int, dict[str, int]]:
 
     Returns (total_unprocessed, reason_codes). All-zero codes are omitted.
     Empty checkpoint table -> all rows are `pre_run_unmarked`.
+
+    ``timeout_s`` is the statement timeout (whole milliseconds, at least 1).
     """
+    timeout_ms = max(1, int(timeout_s * 1000))
     with conn.cursor() as cur:
         cur.execute(
-            "SET LOCAL statement_timeout = '10s'; "
+            f"SET LOCAL statement_timeout = '{timeout_ms}ms'; "
             "WITH win AS ("
             "  SELECT MIN(completed_at) AS run_start, MAX(completed_at) AS run_end "
             "  FROM mempalace_kg_backfill_state WHERE phase = 'drawer'"

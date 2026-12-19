@@ -12,7 +12,9 @@ what they read. The rules they share live here, in one place:
   callers join through :func:`join` and not ``asyncio.shield``.
 - **Freshness.** A value is fresh for its TTL. From one TTL to ``STALE_FACTOR`` TTLs it is served at
   once while one refresh runs behind it. Past that a caller waits for a fresh read and gets its failure
-  if it fails, so a value that keeps failing to refresh is not served forever.
+  if it fails, so a value that keeps failing to refresh is not served forever. A caller that must never
+  wait uses :meth:`TtlCache.peek` instead: it gets what is held, or nothing, and the refresh runs behind
+  it; a failed refresh is then cached for its own ``failure_ttl`` so it is not started on every call.
 - **Bounds.** A TTL of 0 means no cache. Kept values are bounded at ``MAX_KEYS`` (least recently used
   goes first), and a finished read's task is dropped at once. Reads in flight are bounded too: at most
   ``MAX_ACTIVE`` distinct keys at a time. A read for one more key is refused with :class:`Busy`, not
@@ -228,6 +230,11 @@ class SingleFlight:
     def in_flight(self) -> int:
         return len(self._tasks)
 
+    def running(self, key: Hashable) -> bool:
+        """True while a run for ``key`` is in flight (started and not yet done)."""
+        task = self._tasks.get(key)
+        return task is not None and not task.done()
+
     def clear(self) -> None:
         self._tasks.clear()
         self._fail.clear()
@@ -240,6 +247,7 @@ class TtlCache:
                  max_keys: int = MAX_KEYS, max_active: int = MAX_ACTIVE):
         self.max_keys = max_keys
         self._entries: "OrderedDict[Hashable, tuple[float, Any]]" = OrderedDict()
+        self._failed: "OrderedDict[Hashable, float]" = OrderedDict()  # when each key's last refresh failed
         self._flight = SingleFlight(what, redact, max_keys, max_active)
 
     async def get(self, key: Hashable, read: Callable[[], Awaitable], ttl: float) -> "tuple[Any, float]":
@@ -264,8 +272,41 @@ class TtlCache:
         value = await join(task)
         return value, _now() - self._entries[key][0] if key in self._entries else 0.0
 
+    def peek(self, key: Hashable, read: Callable[[], Awaitable], ttl: float,
+             failure_ttl: float) -> "Optional[tuple[Any, float]]":
+        """Never waits: ``(value, age_s)`` while a value younger than ``STALE_FACTOR`` TTLs is held, else
+        None (nothing read yet, or the last value is too old to serve).
+
+        When the value is missing or past its TTL, one refresh starts behind the caller (single-flight),
+        unless the last refresh of ``key`` failed less than ``failure_ttl`` ago: a failure is cached for
+        that long, so a read that keeps failing is not started again on every call. Its failure is logged
+        through the redactor at most once per ``failure_ttl`` (30 s at least). A refresh refused with
+        :class:`Busy` is simply not started; the next call tries again."""
+        now = _now()
+        entry = self._entries.get(key)
+        age = None if entry is None else now - entry[0]
+        if entry is None or age >= ttl:
+            failed = self._failed.get(key)
+            if failed is None or now - failed >= failure_ttl:
+                try:
+                    self._flight.start(key, lambda: self._refresh(key, read), log_every_s=failure_ttl)
+                except Busy:
+                    pass
+        if entry is not None and age < STALE_FACTOR * ttl:
+            self._entries.move_to_end(key)
+            return entry[1], age
+        return None
+
     async def _refresh(self, key: Hashable, read: Callable[[], Awaitable]) -> Any:
-        value = await read()
+        try:
+            value = await read()
+        except Exception:
+            self._failed[key] = _now()
+            self._failed.move_to_end(key)
+            while len(self._failed) > self.max_keys:
+                self._failed.popitem(last=False)
+            raise
+        self._failed.pop(key, None)
         self._entries[key] = (_now(), value)
         self._entries.move_to_end(key)
         while len(self._entries) > self.max_keys:
@@ -278,6 +319,11 @@ class TtlCache:
     def in_flight(self) -> int:
         return self._flight.in_flight()
 
+    def refreshing(self, key: Hashable) -> bool:
+        """True while a refresh of ``key`` is in flight: a value served now may be replaced shortly."""
+        return self._flight.running(key)
+
     def clear(self) -> None:
         self._entries.clear()
+        self._failed.clear()
         self._flight.clear()

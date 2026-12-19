@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
+
+- The breakdown's anti-join reads every drawer. On a palace of 1.9M drawers (2.8 GB, larger than
+  `shared_buffers`) it took 16.6 s with a cold page cache, so it hit its 10 s statement timeout. That
+  failure was not cached, so every status call started the scan again and waited about 10 s for it.
+- Now a status call never waits for the breakdown. It answers at once with the cached breakdown, or,
+  while there is none (the first refresh still running, or the last one failed), without the three
+  breakdown fields and with `breakdown_pending: true`. Once a breakdown is cached, the fields come
+  back with `breakdown_pending: false`. A cached breakdown past its TTL (up to three TTLs) is served
+  with a refresh running behind it; while that refresh runs, `breakdown_pending` is `true` beside the
+  fields and their `breakdown_age_s`: pending means a newer breakdown is being read.
+- The refresh runs in the background, one at a time (single-flight), with its own statement timeout,
+  `PALACE_BACKFILL_BREAKDOWN_TIMEOUT_S` (60 s).
+- A failed refresh is cached for `PALACE_BACKFILL_BREAKDOWN_FAILURE_TTL_S` (60 s): no new scan starts
+  during that time, however many status calls arrive. The failure is logged by exception class only,
+  at most once per that interval (30 s at least).
+- `PALACE_BACKFILL_BREAKDOWN_TTL_S=0` now turns the breakdown off (no scan, no fields, no flag). It
+  used to read the breakdown on every call.
+- `bg_cache.TtlCache.peek()` is the new never-waiting read; `get()` is unchanged.
+- A stop does not wait for a running scan. A scan's 60 s timeout is longer than systemd's
+  `TimeoutStopSec` (30 s), so the lifespan shutdown stops the scans and waits at most 3 s for them:
+  - A scan is tracked from before its connect, and its connect times out after 2 s (libpq's least), so a
+    stop also waits for a scan that is still connecting.
+  - Just before its statement a scan marks itself running, under the same lock the stop takes. Once a stop
+    has begun, a scan that is not yet running never sends its statement, and a running one is cancelled
+    (`connection.cancel()`, from a daemon thread).
+  - PostgreSQL drops a cancel that arrives before the statement does, so the stop sends it again every
+    0.2 s until the scan is gone.
+  - A cancelled scan is a failed refresh like any other.
+  - One scan per database. If a refresh task is cancelled while its scan runs on, the cache frees its key,
+    but a second scan of the same database is refused (`ScanStillRunning`, a failed refresh held off for
+    the failure TTL) until the first has closed its connection.
+  - The scans run on daemon threads, not the default executor, whose threads interpreter exit joins. A
+    scan the stop could not end (a cancel that never lands) is logged, with how many were connecting and
+    running, and the exit does not wait for it.
+- The viz page shows "pending" for unprocessed drawers while no breakdown is cached. It used to show 0.
+  While the breakdown is pending it re-reads `/backfill-age/status` every 5 s, at most 15 times; after
+  that it shows "pending, refresh to update". A re-read whose answer arrives after a newer status was
+  rendered (a refresh of the page's data) is dropped, so an older status never replaces a newer one.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:
