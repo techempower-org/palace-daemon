@@ -1,3 +1,6 @@
+# mempalace: the palace host runs it from its own checkout, so this floor is not what it uses; on PyPI it resolves
+# to UPSTREAM mempalace, which lacks the fork-only modules the tests need. Tests and CI install
+# requirements-dev.txt, which names the fork (#269).
 mempalace>=3.3.2
 fastapi>=0.136.0
 # Held below 1.46 (2026-12-04): fastapi 0.165.1's native telemetry calls _logs.get_logger() with the pre-1.46
