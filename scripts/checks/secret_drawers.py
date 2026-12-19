@@ -277,13 +277,33 @@ def _gained(redact, text: str) -> collections.Counter:
     return collections.Counter(PLACEHOLDER.findall(redact(text))) - collections.Counter(PLACEHOLDER.findall(text))
 
 
+def _raw_text(text: str) -> str:
+    return PLACEHOLDER.sub("\0", text)
+
+
+def _hides_more(cleaned: str, joined: str) -> bool:
+    """Whether the drawer redacted whole hides text its chunks redacted one by one leave raw: a secret across a
+    cut. The other direction, a chunk that alone matches a rule the whole does not (a long run cut mid-way,
+    whose fragment looks like a token), leaks nothing and is no straddle; a repair that re-splits a drawer can
+    leave such chunks, and the line must not stay red over them. Raw text is compared, placeholders masked."""
+    import difflib
+
+    a, b = _raw_text(joined), _raw_text(cleaned)
+    ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    return any(tag in ("delete", "replace") and a[i1:i2].strip("\0") for tag, i1, i2, _j1, _j2 in ops)
+
+
 def _scan_run(run, redact, rules_since, raw, older) -> None:
     """One run of consecutive chunks of a drawer: (wing, filed_at, document) in index order."""
     docs = [d or "" for _w, _s, d in run]
     whole = "".join(docs)
-    pieces = [redact(d) for d in docs]
     cleaned = redact(whole)
-    if cleaned == "".join(pieces):
+    if cleaned == whole:
+        # The whole hides nothing, so nothing the chunks leave raw is hidden by it: no straddle, and the chunks need
+        # no redaction of their own (most drawers; it halves the pass).
+        return
+    joined = "".join(redact(d) for d in docs)
+    if cleaned == joined or not _hides_more(cleaned, joined):
         return
     extra = _gained(redact, whole) - sum((_gained(redact, d) for d in docs), collections.Counter())
     # A change with no new placeholder kind to name (an extended or merged match, the same count) still counts.

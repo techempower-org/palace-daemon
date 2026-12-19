@@ -588,6 +588,44 @@ class PalaceChecks(unittest.TestCase):
         _s, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
         assert raw == {("w1", "straddle.unknown"): 1}
 
+    def test_a_chunk_that_alone_matches_more_than_the_whole_is_no_straddle(self):
+        """A long run cut mid-way: its second fragment alone starts like a token and is redacted, the whole run is
+        not. Nothing is left raw that the whole hides, so this leaks nothing; a repair that re-splits a drawer can
+        leave chunks like this, and the line must not stay red over them."""
+        import re as _re
+
+        def redact(doc):
+            doc = _re.sub(r"^TOKENISH\w*", "[redacted tok sha256:00000000]", doc)
+            return doc.replace("SECRET", "[redacted aws sha256:00000000]")
+
+        # a whole secret inside the first chunk makes the whole change too, so the full comparison runs
+        docs = ["a SECRET whole, clean prefix runrunrun", "TOKENISHtail and more"]
+        assert redact(docs[1]) != docs[1] and "TOKENISH" in redact("".join(docs))
+        split, raw, older = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert split[:2] == (1, 1) and raw == {} and older == {}
+
+    def test_a_drawer_whose_whole_redacts_to_itself_is_never_a_straddle(self):
+        calls = []
+
+        def redact(doc):
+            calls.append(doc)
+            return doc
+
+        docs = ["one", "two", "three"]
+        _split, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert raw == {} and calls == ["onetwothree"]  # the chunks need no redaction of their own
+
+    def test_a_straddle_beside_a_chunk_only_match_still_counts(self):
+        import re as _re
+
+        def redact(doc):
+            doc = _re.sub(r"^TOKENISH\w*", "[redacted tok sha256:00000000]", doc)
+            return doc.replace("SECRET", "[redacted aws sha256:00000000]")
+
+        docs = ["a SEC", "RET b runrun", "TOKENISHtail end"]
+        _s, raw, _o = self._scan(self._chunks("p1", "w1", None, docs), redact)
+        assert raw == {("w1", "straddle.aws"): 1}
+
     def test_a_hit_inside_one_chunk_is_that_rows_own(self):
         split, raw, _o = self._scan(self._chunks("p1", "w1", None, ["a SECRET whole here", "and clean", "rest"]))
         assert split[:2] == (1, 2) and raw == {}
