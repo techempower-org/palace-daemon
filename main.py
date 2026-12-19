@@ -5232,8 +5232,8 @@ async def silent_save(
 
 
 async def _repair_dry_run(mode: str) -> dict:
-    """What /repair mode=<mode> would do, changing nothing (#329). Takes the same read slot as mode=scan and never
-    touches _repair_state, so a dry run neither blocks nor queues anything."""
+    """What /repair mode=<mode> would do, writing nothing (#329). Never touches _repair_state, so a dry run neither
+    blocks nor queues anything, and never scans: a scan writes corrupt_ids.txt."""
     plan: dict[str, Any] = {"dry_run": True, "mode": mode}
     if _repair_state["in_progress"]:
         plan["note"] = f"a repair is in progress (mode={_repair_state['mode']}): the real call would answer 409"
@@ -5242,16 +5242,20 @@ async def _repair_dry_run(mode: str) -> dict:
     elif mode == "scan":
         plan["would"] = "scan the palace and write corrupt_ids.txt (read-only for drawers); run it without dry_run"
     elif mode == "prune":
-        async with _read_sem:
-            loop = asyncio.get_running_loop()
-            palace_path = _mp._config.palace_path
-            await loop.run_in_executor(None, _mp_repair.scan_palace, palace_path)
-            corrupt_file = os.path.join(palace_path, "corrupt_ids.txt")
-            count = 0
-            if os.path.isfile(corrupt_file):
-                with open(corrupt_file, encoding="utf-8") as f:
-                    count = sum(1 for ln in f if ln.strip())
-        plan.update(would="delete the corrupt ids the scan found", would_prune=count, corrupt_file=corrupt_file)
+        # prune does not scan: prune_corrupt deletes exactly the ids the last scan listed in corrupt_ids.txt. So the
+        # preview reads that file (no write) and dates it; with no file, prune deletes nothing.
+        corrupt_file = os.path.join(_mp._config.palace_path, "corrupt_ids.txt")
+        plan["corrupt_file"] = corrupt_file
+        if os.path.isfile(corrupt_file):
+            with open(corrupt_file, encoding="utf-8") as f:
+                count = sum(1 for ln in f if ln.strip())
+            plan.update(
+                would="delete the ids listed in corrupt_ids.txt by the last scan",
+                would_prune=count,
+                corrupt_file_mtime=datetime.fromtimestamp(os.path.getmtime(corrupt_file)).astimezone().isoformat(),
+            )
+        else:
+            plan.update(would="delete nothing: there is no corrupt_ids.txt; run mode=scan first", would_prune=0)
     else:  # rebuild
         plan["would"] = (
             "delete and recreate the collection, holding every slot: silent-saves and mines queue until it ends"
@@ -5280,10 +5284,10 @@ async def repair(request: Request, x_api_key: str | None = Header(default=None),
 
     Only one repair at a time. Second call while one is in-flight → 409.
 
-    ``?dry_run=true`` (#329): answers with what the mode would do and changes nothing. No repair begins (no
-    in-progress state, so writes and mines are not queued), and nothing is deleted, rebuilt or cleared. prune
-    runs the scan (read-only; it refreshes corrupt_ids.txt, as mode=scan does) and reports what prune would
-    delete; rebuild reports the drawer count it would re-index and what it would hold.
+    ``?dry_run=true`` (#329): answers with what the mode would do and writes nothing. No repair begins (no
+    in-progress state, so writes and mines are not queued), and nothing is deleted, rebuilt, cleared or
+    scanned. prune reports the ids corrupt_ids.txt lists (what prune deletes) and the file's age; rebuild
+    reports the drawer count it would re-index and what it would hold.
     """
     _check_auth(x_api_key)
     try:

@@ -276,11 +276,11 @@ This installs `mempal-fast.py` as the Stop/PreCompact hook handler and `palace-m
 
 All endpoints honor `X-Api-Key` when `PALACE_API_KEY` is set.
 
-**Previews (`?dry_run=true`, #329).** Three routes that change the palace answer `200` with what they would do and change nothing:
+**Previews (`?dry_run=true`, #329).** Three routes that change the palace answer `200` with what they would do and write nothing to the palace:
 
 - `DELETE /memory/{id}?dry_run=true` returns `{"dry_run": true, "would_delete": <the drawer>}`, read through `mempalace_get_drawer`.
 - `POST /repair?dry_run=true` with the usual body begins no repair: there is no in-progress state, so saves and mines are not queued. It returns the plan.
-  - `prune` runs the read-only scan and reports `would_prune` (the corrupt ids it would delete).
+  - `prune` reports `would_prune`, the number of ids listed in `corrupt_ids.txt` (prune deletes exactly those), with the file's `corrupt_file_mtime`. It does not scan, since a scan writes that file. With no file it reports 0: run `mode=scan` first.
   - `rebuild` reports `drawer_count` and that it would hold every slot.
   - `light` and `scan` say what they would do.
   - A repair already running is noted: the real call would answer `409`.

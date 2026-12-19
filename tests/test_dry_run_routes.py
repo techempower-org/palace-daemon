@@ -1,7 +1,7 @@
 """``?dry_run=true`` on the routes that mutate and can preview (#329): DELETE /memory/{id}, POST /repair, POST /mine.
 
-Each answers 200 with what it would do and changes nothing: no delete call, no repair begun (no in-progress state,
-nothing queued), no prune / rebuild / cache clear, no real mine (mempalace's own ``--dry-run``, the child told it
+Each answers 200 with what it would do and writes nothing: no delete call, no repair begun (no in-progress state,
+nothing queued), no scan / prune / rebuild / cache clear, no real mine (mempalace's own ``--dry-run``, the child told it
 is not daemon-strict). Every destructive call is a recording stand-in, so "changes nothing" is checked as "the call
 that would change it never ran"; a control without the flag shows each one does run.
 """
@@ -94,15 +94,31 @@ class TestRepairDryRun(_Base):
     def _post(self, mode, dry=True):
         return self.client.post("/repair" + ("?dry_run=true" if dry else ""), json={"mode": mode})
 
-    def test_prune_previews_with_the_scan_and_prunes_nothing(self):
+    def test_prune_previews_the_listed_ids_and_writes_nothing(self):
+        """prune deletes exactly the ids corrupt_ids.txt lists, so the preview counts them. It must not scan (a scan
+        rewrites the file): the file's bytes and mtime are unchanged, and nothing is pruned."""
+        f = os.path.join(self.palace.name, "corrupt_ids.txt")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("x-1\nx-2\nx-3\n")
+        os.utime(f, (1_700_000_000, 1_700_000_000))
+        before = (open(f, "rb").read(), os.stat(f).st_mtime_ns)
         r = self._post("prune")
         self.assertEqual(r.status_code, 200)
         body = r.json()
         self.assertTrue(body["dry_run"])
-        self.assertEqual(body["would_prune"], 2)
-        self.assertEqual(self.calls, ["scan"])
+        self.assertEqual(body["would_prune"], 3)
+        self.assertIn("corrupt_file_mtime", body)
+        self.assertEqual((open(f, "rb").read(), os.stat(f).st_mtime_ns), before)
+        self.assertEqual(self.calls, [])
         self.assertFalse(main._repair_state["in_progress"])
         self.assertIs(main._mp._client_cache, self.cached)
+
+    def test_prune_preview_without_a_list_creates_none(self):
+        body = self._post("prune").json()
+        self.assertEqual(body["would_prune"], 0)
+        self.assertIn("run mode=scan first", body["would"])
+        self.assertEqual(os.listdir(self.palace.name), [])
+        self.assertEqual(self.calls, [])
 
     def test_rebuild_reports_what_it_would_hold_and_rebuilds_nothing(self):
         body = self._post("rebuild").json()

@@ -4,11 +4,11 @@
 
 ### Added — *`?dry_run=true` previews on `DELETE /memory/{id}`, `/repair` and `/mine` (#329)*
 
-Each of the three answers `200` with what it would do and changes nothing.
+Each of the three answers `200` with what it would do and writes nothing to the palace: no file in the palace directory is created or touched.
 
 - **`DELETE /memory/{id}`** returns the drawer it would delete (a `mempalace_get_drawer` read) and makes no delete call.
 - **`/repair`** begins no repair (no in-progress state, so nothing is queued):
-  - `prune` reports what the read-only scan found to delete (`would_prune`);
+  - `prune` reports the ids `corrupt_ids.txt` lists (`would_prune`, what prune deletes) and the file's age, without scanning (a scan writes that file);
   - `rebuild` reports `drawer_count` and what it would hold;
   - `light` and `scan` say what they would do;
   - a repair in progress is noted as the `409` the real call would get.
