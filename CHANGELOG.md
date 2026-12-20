@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed — *CI builds its test venv from `requirements-dev.txt` (#269)*
+
+- The tests workflow now runs `pip install -r requirements-dev.txt`, the file a developer uses.
+  Its two workaround installs (`--no-deps chroma-hnswlib` and a `--no-deps --force-reinstall` of
+  the fork) are gone: `chroma-hnswlib` has been in `requirements.txt` since 461eddd, and
+  `requirements-dev.txt` names the fork. CI now tests the same install a developer gets.
+
 ### Fixed — *CHECK palace-redact-needles names the cause it measured*
 
 - When the check could not ask the daemon (`GET /redact/needles` gave no answer in time, a bad
