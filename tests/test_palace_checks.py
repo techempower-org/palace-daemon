@@ -698,13 +698,12 @@ class PalaceChecks(unittest.TestCase):
 
         stream = Stream()
         split = secrets.scan_split_drawers(stream, self._stub, None, raw, older, deadline=_time.monotonic() - 1)
-        # the deadline is seen on the first drawer's second row: its boundary counts as out_of_time, and the
-        # stream is closed there, mid-way, not read to its end (xreview r2: checked on every row)
-        assert split == (0, 0, {"out_of_time": 1, secrets.SPLIT_UNREAD: 1}) and raw == {}
-        assert stream.closed and stream.read == 2
+        # the deadline is seen on the first row (xreview r3: the first row is checked too), so the stream is
+        # closed there, not read to its end, and the split drawers are said unread (xreview r2: every row)
+        assert split == (0, 0, {secrets.SPLIT_UNREAD: 1}) and raw == {}
+        assert stream.closed and stream.read == 1
         out = secrets.assess([], raw, older, 0, 0, NOW, split)
-        assert out.startswith("CHECK palace-secret-drawers warn") and "out_of_time 1" in out
-        assert "1+ chunk boundaries not joined" in out and "unread at the deadline" in out
+        assert out.startswith("CHECK palace-secret-drawers warn") and "unread at the deadline" in out
 
     def test_the_deadline_is_checked_between_runs_of_one_drawer(self):
         import time as _time
@@ -716,8 +715,9 @@ class PalaceChecks(unittest.TestCase):
             return doc
 
         rows = self._chunks("p1", "w1", None, ["a", "b"]) + self._chunks("p1", "w1", None, ["c", "d"], start=3)
-        # rows 2-4, the drawer's flush and its first run see 0.0; the second run sees 5.0
-        clock = iter([0.0] * 5 + [5.0] * 5)
+        # rows 1-4, the drawer's flush, its first run and that run's check after its redaction see 0.0; the
+        # second run sees 5.0
+        clock = iter([0.0] * 7 + [5.0] * 5)
         raw, older = collections.Counter(), collections.Counter()
         real = _time.monotonic
         _time.monotonic = lambda: next(clock)
@@ -749,6 +749,43 @@ class PalaceChecks(unittest.TestCase):
         assert calls == ["a SECRET b"], "stopped after the whole's redaction"
         assert raw == {} and older == {}, "a run cut short is never judged"
         assert split[2].get("out_of_time") == 1, split
+
+    def test_a_run_whose_whole_hides_nothing_is_still_out_of_time_past_the_deadline(self):
+        """Round 3: the no-change return came before the clock check, so a run the deadline passed inside counted
+        as joined and the line could read ok."""
+        import time as _time
+
+        calls = []
+
+        def redact(doc):
+            calls.append(doc)
+            return doc  # hides nothing
+
+        rows = self._chunks("p1", "w1", None, ["plain ", "text"])
+        raw, older = collections.Counter(), collections.Counter()
+        real = _time.monotonic
+        _time.monotonic = lambda: 5.0 if calls else 0.0
+        try:
+            split = secrets.scan_split_drawers(rows, redact, None, raw, older, deadline=1.0)
+        finally:
+            _time.monotonic = real
+        assert split[1] == 0, "not joined: the deadline passed inside the run"
+        assert split[2].get("out_of_time") == 1, split
+
+    def test_a_split_drawer_seen_with_one_chunk_is_counted_not_joined(self):
+        """Round 3: a lone chunk row of a split drawer appeared in no count, so zero boundaries read as clean."""
+        rows = self._chunks("p1", "w1", None, ["only chunk"])
+        raw, older = collections.Counter(), collections.Counter()
+        split = secrets.scan_split_drawers(rows, self._stub, None, raw, older)
+        assert split[2].get("lone") == 1, split
+        assert "not joined" in secrets.assess({}, raw, older, 0, 1, dt.datetime(2026, 12, 20), split)
+
+    def test_a_deadline_already_past_at_the_first_row_reads_nothing(self):
+        """Round 3: the per-row check skipped the first row (no current drawer yet)."""
+        rows = self._chunks("p1", "w1", None, ["only chunk"])
+        raw, older = collections.Counter(), collections.Counter()
+        split = secrets.scan_split_drawers(rows, self._stub, None, raw, older, deadline=-1.0)
+        assert split[2].get(secrets.SPLIT_UNREAD) == 1, split
 
     def test_every_run_of_a_drawer_is_dated_by_its_latest_chunk(self):
         """Old chunks 0 and 1 straddle; chunk 3, past a gap, is new: the drawer is new, so the straddle fails."""

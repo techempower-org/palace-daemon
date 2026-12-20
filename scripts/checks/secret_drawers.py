@@ -271,7 +271,7 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
 STRADDLE = "straddle"
 SPLIT_MAX_CHARS = 1 << 20  # characters (str length, as Postgres length()); a longer split drawer is not joined
 # Why a split drawer, or part of one, was not judged; each is counted in chunk boundaries.
-UNJOINED = ("bad_index", "gap", "too_big", "ambiguous", "out_of_time")
+UNJOINED = ("bad_index", "gap", "too_big", "ambiguous", "out_of_time", "lone")
 # The pass stops this long after the check started, so a palace that grows past the unit's
 # TimeoutStartSec=15min still writes a line. It is checked on every row the stream delivers, before each run
 # of chunks, and inside a run after each redaction (xreview r2), so the most a run can overrun it is one
@@ -374,12 +374,14 @@ def _straddles(docs: list[str], redact, late=None):
     called after each redaction; when it says the deadline passed, :class:`_Late` is raised."""
     whole = "".join(docs)
     cleaned = redact(whole)
+    # Checked before the no-change answer too: a run the deadline passed inside is out_of_time, never
+    # joined, whatever its redaction found (xreview r3).
+    if late is not None and late():
+        raise _Late
     if cleaned == whole:
         # The whole hides nothing, so nothing the chunks leave raw is hidden by it; the chunks need no
         # redaction of their own (most drawers).
         return collections.Counter(), False
-    if late is not None and late():
-        raise _Late
     # Placeholders already stored in the text are not raw text: covered for both bounds.
     stored = [(m.start(), m.end()) for m in PLACEHOLDER.finditer(whole)]
     sure, maybe = list(stored), list(stored)  # spans the chunks certainly / possibly hid
@@ -431,7 +433,12 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
 
     def flush(chunks, size):
         nonlocal drawers, joined
+        if not chunks:
+            return
         if len(chunks) < 2:
+            # A split drawer is two chunks or more: one seen alone has its others missing, so it is not
+            # judged and is said, never left out of every count (xreview r3).
+            unjoined["lone"] += 1
             return
         if late():
             unjoined["out_of_time"] += len(chunks) - 1
@@ -489,7 +496,7 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
     for parent, idx, wing, stamp, doc in rows:
         if parent is None:
             continue
-        if current is not None and late():
+        if late():
             # Checked on every row, so a drawer still arriving is not read on past the deadline either. The
             # rows read so far (this one too, when it is the same drawer's) count as out_of_time (flush), the
             # stream is closed rather than read to its end, and the rest is said unread, not counted.
