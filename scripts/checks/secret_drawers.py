@@ -274,8 +274,10 @@ SPLIT_MAX_CHARS = 1 << 20  # characters (str length, as Postgres length()); a lo
 UNJOINED = ("bad_index", "gap", "too_big", "ambiguous", "out_of_time", "lone")
 # The pass stops this long after the check started, so a palace that grows past the unit's
 # TimeoutStartSec=15min still writes a line. It is checked on every row the stream delivers, before each run
-# of chunks, and inside a run after each redaction (xreview r2), so the most a run can overrun it is one
-# redaction of at most SPLIT_MAX_CHARS. Waiting for the server's next row is bounded by the statement_timeout
+# of chunks, inside a run after each redaction (xreview r2), and after a run's placement and comparison
+# (xreview r4), so a run the deadline passes inside is never published as judged. That is a rule for the
+# verdict, not a bound on the time: the work between two clock reads (a redaction of up to SPLIT_MAX_CHARS,
+# or a placement and comparison) is not interrupted. Waiting for the server's next row is bounded by the statement_timeout
 # the query sets, not by this. Past it the stream is closed, not read to its end: the boundaries reached are
 # counted as out_of_time and the rest is said unread.
 SPLIT_DEADLINE_S = 12 * 60
