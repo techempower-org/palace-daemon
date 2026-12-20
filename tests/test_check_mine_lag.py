@@ -371,6 +371,7 @@ class Body(unittest.TestCase):
         self.patches = [
             mock.patch.dict(os.environ, {"PALACE_MINE_LAG_ROOT": str(self.root), "PALACE_CHECKS_DIR": str(self.out)}),
             mock.patch.object(ml, "ENV_FILE", self.env_file),
+            mock.patch.object(ml, "_memory_hold_journal", return_value=[]),   # never the test host's journal
         ]
         for p in self.patches:
             p.start()
@@ -438,6 +439,14 @@ class Body(unittest.TestCase):
         self.assertNotIn("neither shape", text)
         self.assertIn(f"SET statement_timeout = '{ml.QUERY_TIMEOUT_S}s'", cap["sql"])
 
+    def test_end_to_end_mines_held_for_memory_turn_an_ok_into_a_warn(self):
+        p = _write(self.root / "-p" / "s.jsonl")
+        held = ["drain-mine: pausing, 3.3 GB available is under the 4 GB mining memory floor; entries requeued"] * 2
+        with mock.patch.object(ml, "_memory_hold_journal", return_value=held):
+            text, _ = self._run(rows=[(p, dt.datetime.now().isoformat(), None, 0)])
+        self.assertIn("CHECK palace-mine-lag warn · 1 session transcripts", text)
+        self.assertIn("mines held for memory 2 time(s)", text)
+
     def test_stamps_of_neither_shape_are_counted_on_the_line(self):
         p = _write(self.root / "-p" / "s.jsonl")
         text, _ = self._run(rows=[(p, dt.datetime.now().isoformat(), None, 3)])
@@ -495,6 +504,46 @@ class Body(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PALACE_MINE_LAG_DAYS": "0"}):
             text, _ = self._run()
         self.assertIn("fail · invalid PALACE_MINE_LAG_* settings", text)
+
+
+class MemoryHolds(unittest.TestCase):
+    """palace-daemon's drain requeues mines under its memory floor (2026-12-20); the line names them."""
+
+    LINE = "drain-mine: pausing, 3.3 GB available is under the 4 GB mining memory floor; entries requeued"
+
+    def test_counts_only_the_memory_floor_pause_lines(self):
+        journal = [
+            self.LINE,
+            "drain-mine: pausing, 5.0 GB free on / is under the 8 GB mining floor; entries requeued",
+            "drain-mine: pausing, bench-active.lock present (refcount active=1); entries requeued",
+            "drain-mine: pausing, 1.2 GB available is under the 4 GB mining memory floor; entry requeued",
+        ]
+        self.assertEqual(ml.memory_holds(journal), 2)
+        self.assertEqual(ml.memory_holds([]), 0)
+        self.assertIsNone(ml.memory_holds(None))
+
+    def test_holds_turn_ok_into_warn_and_keep_warn_and_fail(self):
+        self.assertEqual(ml.with_memory_holds("ok", "x", 0, 24), ("ok", "x"))
+        state, fact = ml.with_memory_holds("ok", "x", 3, 24)
+        self.assertEqual(state, "warn")
+        self.assertIn("mines held for memory 3 time(s) in the last 24 h (queued, not dropped)", fact)
+        self.assertEqual(ml.with_memory_holds("fail", "x", 3, 24)[0], "fail")
+        self.assertEqual(ml.with_memory_holds("warn", "x", 3, 24)[0], "warn")
+
+    def test_an_unread_journal_is_said_and_changes_no_state(self):
+        state, fact = ml.with_memory_holds("ok", "x", None, 24)
+        self.assertEqual(state, "ok")
+        self.assertIn("memory holds not read", fact)
+
+    def test_the_marker_matches_the_daemon_pause_text(self):
+        # the daemon's floor message, through its own pause log format
+        sys.path.insert(0, str(CHECKS.parent.parent))
+        import main
+
+        with mock.patch.dict(os.environ, {"PALACE_MINE_MIN_AVAIL_GB": "4"}), \
+                mock.patch.object(main, "_mem_available_bytes", return_value=3 * 1024**3):
+            why = main._mine_memory_floor_problem()
+        self.assertEqual(ml.memory_holds(["drain-mine: pausing, %s; entries requeued" % why]), 1)
 
 
 if __name__ == "__main__":

@@ -368,7 +368,44 @@ def body() -> None:
     state, fact = assess(recent, newest, first, now, window_h, lag_days, unreadable)
     if excluded:
         fact += f"; {excluded} drawers with a filed_at of neither shape not counted"
+    state, fact = with_memory_holds(state, fact, memory_holds(_memory_hold_journal(window_h)), window_h)
     emit(NAME, line(NAME, state, fact, NEXT))
+
+
+MEMORY_HOLD = "mining memory floor"   # the daemon's drain-mine pause line for the memory floor (main.py)
+
+
+def _memory_hold_journal(window_h: float) -> list[str] | None:
+    """The daemon journal's memory-floor pause lines in the window, or None when it cannot be read."""
+    import subprocess
+
+    cmd = ["journalctl", "-u", "palace-daemon", "--since", f"-{max(1, int(window_h * 60))}min", "--no-pager", "-o", "cat",
+           "--grep", MEMORY_HOLD]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode not in (0, 1):   # journalctl --grep exits 1 when nothing matches
+        return None
+    return out.stdout.splitlines()
+
+
+def memory_holds(journal: list[str] | None) -> int | None:
+    """How many memory-floor pauses the drain logged (one line per pause notice), or None when unread."""
+    if journal is None:
+        return None
+    return sum(1 for ln in journal if "drain-mine: pausing," in ln and MEMORY_HOLD in ln)
+
+
+def with_memory_holds(state: str, fact: str, holds: int | None, window_h: float) -> tuple[str, str]:
+    """Name mines the drain held for memory (they wait in the queue, none is dropped): a held mine is
+    lag the transcripts above do not show yet, so an ok line becomes a warn."""
+    if holds is None:
+        return state, fact + "; memory holds not read (daemon journal unreadable)"
+    if not holds:
+        return state, fact
+    fact += f"; mines held for memory {holds} time(s) in the last {window_h:g} h (queued, not dropped)"
+    return ("warn" if state == "ok" else state), fact
 
 
 if __name__ == "__main__":

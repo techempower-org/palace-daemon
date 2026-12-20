@@ -963,6 +963,44 @@ def _mine_disk_floor_problem() -> "str | None":
     return None
 
 
+def _mem_available_bytes(path: str = "/proc/meminfo") -> "int | None":
+    """MemAvailable in bytes, or ``None`` when it cannot be read."""
+    try:
+        with open(path, encoding="ascii") as fh:
+            for row in fh:
+                if row.startswith("MemAvailable:"):
+                    return int(row.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _mine_memory_floor_problem() -> "str | None":
+    """Why mining should wait for memory, or ``None`` when it can go ahead.
+
+    A mine child of a large transcript holds over a gigabyte, and its postgres
+    backend about as much again. On the palace host (2026-12-20 09:45) a Stop-hook
+    drain mine of a 133 MB transcript took 1.4 GB plus a 1.3 GB backend with
+    3.3 GB available, and the host began killing other jobs. Below
+    ``PALACE_MINE_MIN_AVAIL_GB`` (default 4) of MemAvailable the drain requeues
+    instead of spawning, like the disk floor. 0 turns it off; an unreadable
+    /proc/meminfo lets the mine go ahead."""
+    raw = os.environ.get("PALACE_MINE_MIN_AVAIL_GB", "4").strip()
+    try:
+        floor = float(raw)
+    except ValueError:
+        floor = 4.0
+    if floor <= 0:
+        return None
+    avail = _mem_available_bytes()
+    if avail is None:
+        return None
+    avail_gb = avail / 1024**3
+    if avail_gb < floor:
+        return f"{avail_gb:.1f} GB available is under the {floor:g} GB mining memory floor"
+    return None
+
+
 def _tunnels_for_target(path: Path, requested: "bool | None" = None) -> bool:
     """Whether this mine should rebuild the wing's derived graph.
 
@@ -1863,7 +1901,7 @@ async def _drain_pending_mines() -> int:
                 # switch used to stop only new POST /mine and the watcher, so
                 # queued mines kept running behind them (2026-11-17: 71,717
                 # drawers wiped after the lock was set).
-                floor_problem = _mine_disk_floor_problem() or _mine_pause_problem()
+                floor_problem = _mine_disk_floor_problem() or _mine_memory_floor_problem() or _mine_pause_problem()
                 if floor_problem:
                     requeue_lines.append(json.dumps(entry))
                     if not floor_logged:
@@ -1979,7 +2017,7 @@ async def _drain_pending_mines() -> int:
                     # entry waited for the semaphore holds it too (xreview #334 r1).
                     # The check narrows the window to the spawn itself; a mine
                     # that has started runs to its end.
-                    late_pause = _mine_pause_problem()
+                    late_pause = _mine_pause_problem() or _mine_memory_floor_problem()
                     if late_pause:
                         requeue_lines.append(json.dumps(entry))
                         _log.warning("drain-mine: pausing, %s; entry requeued", late_pause)
