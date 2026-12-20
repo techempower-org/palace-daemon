@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed — *diary writes carry `session_id` as a field, not only in the entry text (#259)*
+
+- `clients/hook.py`: the Stop auto-save and post-compact `mempalace_diary_write` payloads now send
+  `session_id` (charset `[a-zA-Z0-9_-]`, as `_sanitize_session_id`). The key is left out when nothing
+  usable survives, never set to the `"unknown"` filename fallback, so unrelated sessions are not pooled.
+  The `AUTO-SAVE:`/`COMPACTION:` entry text is unchanged.
+- `/silent-save`: `_do_silent_save_write` forwards the body's `session_id` to `tool_diary_write`, so both
+  write routes land it in drawer metadata. Needs a mempalace whose `tool_diary_write` declares
+  `session_id` (techempower-org/mempalace#437); an older one rejects the parameter.
+
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
 - The breakdown's anti-join reads every drawer. On a palace of 1.9M drawers (2.8 GB, larger than

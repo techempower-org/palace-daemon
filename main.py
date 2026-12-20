@@ -2221,6 +2221,14 @@ async def _do_silent_save_write(payload: dict) -> dict:
     entry = payload.get("entry", "")
     topic = _canonical_topic(payload.get("topic", CHECKPOINT_TOPIC))
     agent_name = payload.get("agent_name", "session-hook")
+    # palace-daemon#259: forward session_id so /silent-save lands it in
+    # drawer metadata the same way /mcp's mempalace_diary_write does.
+    # mempalace validates/normalizes the value itself and omits the key
+    # when nothing usable survives; only pass it when the caller sent one.
+    session_kw = {}
+    session_id = payload.get("session_id")
+    if session_id:
+        session_kw["session_id"] = str(session_id)
     loop = asyncio.get_running_loop()
 
     def _work():
@@ -2230,6 +2238,7 @@ async def _do_silent_save_write(payload: dict) -> dict:
             entry=entry,
             topic=topic,
             wing=wing,
+            **session_kw,
         )
 
     try:

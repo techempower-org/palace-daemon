@@ -116,6 +116,22 @@ def _sanitize_session_id(session_id: str) -> str:
     return sanitized or "unknown"
 
 
+def _diary_session_fields(data: dict) -> dict:
+    """``{"session_id": <sanitized>}`` for a diary_write payload, or ``{}``.
+
+    Same charset as ``_sanitize_session_id`` but WITHOUT its ``"unknown"``
+    filename fallback: mempalace omits the metadata key when nothing usable
+    survives, and a synthetic id would pool unrelated sessions under one
+    name (palace-daemon#259). Built from the raw hook input, not the
+    already-sanitized ``session_id``, because that one carries the fallback.
+    """
+    raw = data.get("session_id") if isinstance(data, dict) else None
+    if raw is None:
+        return {}
+    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "", str(raw))
+    return {"session_id": sanitized} if sanitized else {}
+
+
 def _validate_transcript_path(transcript_path: str) -> Path:
     if not transcript_path:
         return None
@@ -2388,13 +2404,16 @@ def hook_stop(data: dict, harness: str):
         # to ~/.mempalace/hook_state/hook.log is the durable channel.
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
         entry = f"AUTO-SAVE:{session_id}|{exchange_count}.msgs|{ts}|hook.{trigger}"
-        # session_id rides in the entry text only — the daemon's diary
-        # executor whitelists agent_name/entry/topic/wing and drops the rest.
+        # session_id rides in the entry text (the verbatim record; older
+        # drawers only have this form) AND as a field, which /mcp passes
+        # through to mempalace_diary_write's declared session_id parameter
+        # so it lands in drawer metadata (palace-daemon#259).
         rpc_ok, diary_resp = _post_mcp(daemon_url, "mempalace_diary_write", {
             "agent_name": harness,
             "entry": entry,
             "topic": CHECKPOINT_TOPIC,
             "wing": wing,
+            **_diary_session_fields(data),
         })
         # _post_mcp only fails on transport errors; tool-level failure is a
         # success=False inside the JSON-RPC envelope — unwrap and check both.
@@ -2590,6 +2609,7 @@ def hook_postcompact(data: dict, harness: str):
         "entry": entry,
         "topic": COMPACTION_TOPIC,
         "wing": wing,
+        **_diary_session_fields(data),
     })
     # _post_mcp only fails on transport errors; a tool-level failure is a
     # success=False inside the JSON-RPC envelope — unwrap and check both.
