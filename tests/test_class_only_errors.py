@@ -328,7 +328,8 @@ class TestWhatAClassHandlerWouldMiss(_Case):
         response = self.get(_app_with(route), "/r")
         self.assertEqual(response.status_code, 500)
         self.assert_no_secret(response)
-        self.assertEqual(response.json()["error_class"], "Exception")
+        # read through type's own descriptor, never the metaclass's getter (xreview r4)
+        self.assertEqual(response.json()["error_class"], "_Nameless")
         self.assertFalse(any("Exception in ASGI application" in t for t in self.capture.texts))
 
     def test_class_name_is_total(self):
@@ -341,7 +342,7 @@ class TestWhatAClassHandlerWouldMiss(_Case):
         class _Nameless(Exception, metaclass=_Meta):
             pass
 
-        self.assertEqual(class_only_errors.class_name(_Nameless()), "Exception")
+        self.assertEqual(class_only_errors.class_name(_Nameless()), "_Nameless")  # the metaclass is not asked
 
     def test_a_failure_while_describing_the_error_still_answers_500_and_logs_no_secret(self):
         dsn = self.dsn

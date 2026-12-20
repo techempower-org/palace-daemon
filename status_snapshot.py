@@ -212,13 +212,15 @@ class SnapshotCache:
                 gen = self._generation()
                 try:
                     value = self._refresh_compute()
-                except Exception as e:
+                except BaseException as e:
                     # recorded while still holding the slot, so a cold caller queued behind this
                     # refresh (warm() at startup) sees the failure before it can start another
                     self._record_failure(e)
                     raise
                 self._store(value, gen)
-        except Exception as e:
+        except BaseException as e:  # noqa: BLE001 - see below
+            # BaseException too: in this thread anything uncaught goes to threading.excepthook, which
+            # prints the traceback, message included (xreview r4).
             # Keep serving the last good snapshot (marked stale past max_age_s).
             try:
                 # the class only: a traceback's text quotes the message

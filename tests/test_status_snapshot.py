@@ -408,7 +408,8 @@ class TestSnapshotCache(unittest.TestCase):
         with patch.object(status_snapshot._log, "exception"):
             self.assertEqual(cache.get()[0], {"n": 1})
             _settle(cache)
-        self.assertEqual(cache._last_error[:9], "Exception")
+        # the name is read through type's own descriptor: the metaclass's raising getter is never asked
+        self.assertEqual(cache._last_error[:9], "_Nameless")
 
     def test_a_thread_start_error_whose_type_name_raises_neither_raises_nor_sticks(self):
         c = _Compute()
@@ -422,7 +423,8 @@ class TestSnapshotCache(unittest.TestCase):
         for e in (RuntimeError("x"), _Unprintable(), _Nameless(), _BadlyNamed()):
             self.assertIsInstance(status_snapshot._class_text(e), str)
         self.assertEqual(status_snapshot._class_text(_Unprintable()), "_Unprintable")
-        self.assertEqual(status_snapshot._class_text(_BadlyNamed()), "Exception")
+        # the metaclass's odd __name__ is never asked: type's descriptor gives the real one (xreview r4)
+        self.assertEqual(status_snapshot._class_text(_BadlyNamed()), "_BadlyNamed")
 
     def test_a_failure_whose_type_name_cannot_be_formatted_still_serves_the_last_good(self):
         c = _Compute(fail_after=1, exc=_BadlyNamed)
