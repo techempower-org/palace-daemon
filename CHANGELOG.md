@@ -280,6 +280,18 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
     snapshots alone do not see writes made and removed within a run, or writes outside HOME and the work tree;
     the write trace (see *Tests — `POST /mine?dry_run=true`* above) covers those, within its own limits.
 
+### Added — *`GET /session`: a session's drawers by an indexed `session_id` lookup (#240)*
+
+- `GET /session?session_id=<id>[&limit=n]` returns every drawer and diary entry whose metadata carries that
+  `session_id`, in filed order, in the `/source` envelope, with `page_full` when there may be more.
+- It answers only when `mempalace_drawers_meta_session_id_idx` exists and is valid. Without it the lookup is a
+  parallel sequential scan of every drawer (read-only `EXPLAIN`, 2026-12-20: cost 392,279), so the route answers
+  503 naming the index instead of scanning. The index is not built yet; run-book:
+  `docs/ops/mempalace-drawers-session-id-index.md`.
+- `/silent-save` now passes its body's `session_id` to `tool_diary_write`. The body accepted it before, but it was
+  dropped, so the entry had no key to look up. A body without one calls exactly as before.
+- Tests: `tests/test_session_route.py`.
+
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
 - The breakdown's anti-join reads every drawer. On a palace of 1.9M drawers (2.8 GB, larger than
