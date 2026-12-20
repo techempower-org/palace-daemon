@@ -1247,6 +1247,24 @@ class RedactNeedles(unittest.TestCase):
         self.assertEqual(state, "fail")
         self.assertIn("1 palace write(s) refused", fact)
 
+    def test_a_silent_daemon_and_an_unread_journal_never_report_zero_refused(self):
+        # review 4994213193: journal None is not an empty journal
+        state, fact = needles.assess("daemon-unreachable", ["example-shared"], None, 1)
+        self.assertEqual(state, "warn")
+        self.assertIn("journal could not be read", fact)
+        self.assertNotIn("0 in", fact)
+
+    def test_a_configuration_or_value_cause_does_not_send_the_owner_to_the_vault(self):
+        # review 4994213198: config-invalid is a fail, and its step names the config, not the vault
+        for code in ("config-invalid", "config-unreadable", "value-too-short", "too-many-items", "max-keep-passed"):
+            state, _fact = needles.assess(code, ["example-shared"], [], 1)
+            self.assertEqual(state, "fail", code)
+            step = needles.next_step(state, code)
+            self.assertNotIn("unlock", step, code)
+            self.assertIn(code, step)
+        # a refused write in the journal (no probe error) keeps the vault step: the journal names a vault item
+        self.assertIn("unlock the vault", needles.next_step("fail", None))
+
     def test_the_vault_step_is_named_only_for_a_vault_cause(self):
         state, _fact = needles.assess("vault item example-shared: vault-locked-or-empty", ["example-shared"], [], 1)
         self.assertEqual(state, "fail")

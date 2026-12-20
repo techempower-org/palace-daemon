@@ -92,7 +92,9 @@ def assess(probe_error: str | None, needles: list[str], journal: list[str] | Non
         # the check could not ask the daemon (no answer in time, a bad answer, or no key here): that is all it
         # measured. Refused writes in the journal are still a fail; otherwise it says only what it saw
         # (2026-12-17 08:43: a 35 s stall on /redact/needles read as a locked vault)
-        n, labels = refused_writes(journal or [], needles)
+        if journal is None:   # neither instrument read: say so, never a count of 0
+            return "warn", f"needles not measured: the probe could not ask the daemon ({reason(probe_error)}); the daemon journal could not be read either"
+        n, labels = refused_writes(journal, needles)
         if n:
             who = ", ".join(labels) or "patterns"
             return "fail", f"{n} palace write(s) refused in the last {WINDOW_MIN} min ({who}); the needles probe could not ask the daemon ({reason(probe_error)})"
@@ -238,15 +240,20 @@ def body() -> None:
 
 
 DAEMON_SIDE = frozenset({"daemon-unreachable", "daemon-error", "key-missing"})
+VAULT_SIDE = frozenset({"vault-locked-or-empty", "vault-unreachable", "vault-error", "unavailable"})
 
 
 def next_step(state: str, probe_error: str | None) -> str:
-    """The step for the cause the check measured: the vault only for a vault cause."""
-    if probe_error is not None and reason(probe_error) in DAEMON_SIDE:
+    """The step for the cause the check measured: the vault only for a vault cause (or refused writes,
+    which the journal names by vault item); a configuration or value cause names itself."""
+    code = reason(probe_error) if probe_error is not None else None
+    if code in DAEMON_SIDE:
         return "owner palace lane: check palace-daemon (journal, GET /health); the vault was not asked"
-    if state == "fail":
+    if state != "fail":
+        return "owner palace lane"
+    if code is None or code in VAULT_SIDE:
         return "owner palace lane: unlock the vault (bw), then the next write loads the needles"
-    return "owner palace lane"
+    return f"owner palace lane: fix the cause the line names ({code}: secret_vault_items config or the item value), not the vault"
 
 
 if __name__ == "__main__":

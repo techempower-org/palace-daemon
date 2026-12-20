@@ -10,7 +10,9 @@
   that way.
 - Now that case is a **warn**, `needles not measured: the probe could not ask the daemon (<code>)`,
   with a next step that names the daemon. Writes refused in the journal window are still a
-  **fail**. The vault step is named only for a vault cause.
+  **fail**; with the journal unreadable too, the line says so instead of a count. The vault step is
+  named only for a vault cause (or refused writes, which the journal names by vault item); a
+  configuration or value cause (`config-invalid`, `value-too-short` …) names itself.
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
