@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-redact-needles names the cause it measured*
+
+- When the check could not ask the daemon (`GET /redact/needles` gave no answer in time, a bad
+  answer, or the check had no key), it still reported `mining stopped … every palace write is
+  refused` and told the owner to unlock the vault. On 2026-12-17 a 35 s daemon stall was reported
+  that way.
+- Now that case is a **warn**, `needles not measured: the probe could not ask the daemon (<code>)`,
+  with a next step that names the daemon. Writes refused in the journal window are still a
+  **fail**. The vault step is named only for a vault cause.
+
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
 - The breakdown's anti-join reads every drawer. On a palace of 1.9M drawers (2.8 GB, larger than
