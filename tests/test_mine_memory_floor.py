@@ -43,6 +43,33 @@ class TestFloor(unittest.TestCase):
             with patch.object(main, "_mem_available_bytes", return_value=1):
                 self.assertIsNone(main._mine_memory_floor_problem())
 
+    def test_a_setting_that_is_not_a_finite_non_negative_number_keeps_the_4_gb_floor(self):
+        # NaN compared false against everything and silently turned the floor off; inf held every
+        # mine forever; a negative turned it off. Only 0 turns it off; anything else invalid is 4.
+        for raw in ("NaN", "nan", "inf", "-inf", "Infinity", "-1", "-0.5", "4GB", "", "  "):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"PALACE_MINE_MIN_AVAIL_GB": raw}):
+                with patch.object(main, "_mem_available_bytes", return_value=int(3.9 * GIB)):
+                    problem = main._mine_memory_floor_problem()
+                    self.assertIsNotNone(problem)
+                    self.assertIn("under the 4 GB mining memory floor", problem)
+                with patch.object(main, "_mem_available_bytes", return_value=int(4.1 * GIB)):
+                    self.assertIsNone(main._mine_memory_floor_problem())
+
+    def test_a_bad_setting_is_named_in_a_warning(self):
+        main._memory_floor_warned.clear()
+        with patch.dict(os.environ, {"PALACE_MINE_MIN_AVAIL_GB": "NaN"}):
+            with patch.object(main, "_mem_available_bytes", return_value=12 * GIB):
+                with self.assertLogs(main._log, level="WARNING") as logs:
+                    main._mine_memory_floor_problem()
+        self.assertTrue(any("PALACE_MINE_MIN_AVAIL_GB" in line for line in logs.output))
+
+    def test_a_fractional_floor_is_kept(self):
+        with patch.dict(os.environ, {"PALACE_MINE_MIN_AVAIL_GB": "0.5"}):
+            with patch.object(main, "_mem_available_bytes", return_value=int(0.4 * GIB)):
+                self.assertIn("0.5 GB", main._mine_memory_floor_problem())
+            with patch.object(main, "_mem_available_bytes", return_value=int(0.6 * GIB)):
+                self.assertIsNone(main._mine_memory_floor_problem())
+
     def test_an_unreadable_meminfo_lets_the_mine_go_ahead(self):
         # the same rule as the disk floor: an instrument that cannot read does not stop mining
         with patch.dict(os.environ, {"PALACE_MINE_MIN_AVAIL_GB": "4"}):
@@ -117,10 +144,19 @@ class TestDrainHoldsTheQueue(unittest.IsolatedAsyncioTestCase):
         # the first read (the per-entry check) sees room, the second (at the spawn, after the slot
         # is ours) does not: the entry goes back to the queue, nothing is spawned
         await main._enqueue_pending_mine({"dir": "/t/late.jsonl", "wing": "w", "mode": "convos"})
-        reads = iter([20 * GIB, int(1.5 * GIB)] + [int(1.5 * GIB)] * 10)
-        with patch.object(main, "_mem_available_bytes", side_effect=lambda *a: next(reads)):
+        free_slots = main._mine_sem._value
+        seen = []  # (reading, slot held?) per read
+
+        def read(*_a):
+            held = main._mine_sem._value < free_slots
+            seen.append(held)
+            return 20 * GIB if not held else int(1.5 * GIB)
+
+        with patch.object(main, "_mem_available_bytes", side_effect=read):
             with patch("asyncio.create_subprocess_exec", side_effect=self._spawn) as spawn:
                 await main._drain_pending_mines()
+        # exactly two reads: the per-entry check without the slot, then the spawn check with it
+        self.assertEqual(seen, [False, True])
         spawn.assert_not_called()
         self.assertEqual(self._queued_dirs(), ["/t/late.jsonl"])
 

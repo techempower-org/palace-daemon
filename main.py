@@ -975,6 +975,35 @@ def _mem_available_bytes(path: str = "/proc/meminfo") -> "int | None":
     return None
 
 
+_MEMORY_FLOOR_DEFAULT_GB = 4.0
+_memory_floor_warned: "set[str]" = set()
+
+
+def _mine_memory_floor_gb() -> float:
+    """``PALACE_MINE_MIN_AVAIL_GB`` as a finite number of GB >= 0; 0 means off.
+
+    Anything else (not a number, NaN, an infinity, a negative) keeps the 4 GB
+    default and is named once in a warning: NaN compares false against every
+    reading and would turn the floor off without a word, inf would hold every
+    mine for good, and only 0 is documented as off."""
+    raw = os.environ.get("PALACE_MINE_MIN_AVAIL_GB", "").strip()
+    if not raw:
+        return _MEMORY_FLOOR_DEFAULT_GB
+    try:
+        floor = float(raw)
+    except ValueError:
+        floor = math.nan
+    if math.isfinite(floor) and floor >= 0:
+        return floor
+    if raw not in _memory_floor_warned:
+        _memory_floor_warned.add(raw)
+        _log.warning(
+            "PALACE_MINE_MIN_AVAIL_GB=%r is not a finite number >= 0; using the %g GB default",
+            raw[:40], _MEMORY_FLOOR_DEFAULT_GB,
+        )
+    return _MEMORY_FLOOR_DEFAULT_GB
+
+
 def _mine_memory_floor_problem() -> "str | None":
     """Why mining should wait for memory, or ``None`` when it can go ahead.
 
@@ -985,12 +1014,8 @@ def _mine_memory_floor_problem() -> "str | None":
     ``PALACE_MINE_MIN_AVAIL_GB`` (default 4) of MemAvailable the drain requeues
     instead of spawning, like the disk floor. 0 turns it off; an unreadable
     /proc/meminfo lets the mine go ahead."""
-    raw = os.environ.get("PALACE_MINE_MIN_AVAIL_GB", "4").strip()
-    try:
-        floor = float(raw)
-    except ValueError:
-        floor = 4.0
-    if floor <= 0:
+    floor = _mine_memory_floor_gb()
+    if floor == 0:
         return None
     avail = _mem_available_bytes()
     if avail is None:

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed — *the mining memory floor reads only a finite number of GB >= 0*
+
+- `PALACE_MINE_MIN_AVAIL_GB` was read with a bare `float()`. `NaN` parsed, compared false against every
+  reading, and turned the floor off without a word; `inf` held every mine for good; a negative turned
+  it off, though only 0 is documented as off. Now only a finite number >= 0 is taken (0 is still off).
+  Anything else keeps the 4 GB default and is named once in a warning.
+- The test package sets the floor to 0 outright (it used `setdefault`), so a floor exported in the
+  caller's shell no longer makes the suite depend on the test host's free memory. The late-hold test
+  now proves both reads happen, the second with the mine slot held.
+
 ### Fixed — *CHECK palace-redact-needles names the cause it measured*
 
 - When the check could not ask the daemon (`GET /redact/needles` gave no answer in time, a bad
