@@ -36,7 +36,7 @@ import time as _time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import uvicorn
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request
@@ -3535,9 +3535,24 @@ async def list_drawers(
 
 
 @app.delete("/memory/{drawer_id}")
-async def delete_memory(drawer_id: str, x_api_key: str | None = Header(default=None)):
-    """Delete a drawer by id. Wraps mempalace_delete_drawer."""
+async def delete_memory(
+    drawer_id: str,
+    dry_run: Annotated[bool, Query()] = False,
+    x_api_key: str | None = Header(default=None),
+):
+    """Delete a drawer by id. Wraps mempalace_delete_drawer.
+
+    ``?dry_run=true`` deletes nothing: it answers with the drawer it would
+    delete, read through mempalace_get_drawer (#329).
+    """
     _check_auth(x_api_key)
+    if dry_run:
+        got = await _call({
+            "jsonrpc": "2.0", "id": 1,
+            "method": "tools/call",
+            "params": {"name": "mempalace_get_drawer", "arguments": {"drawer_id": drawer_id}},
+        })
+        return {"dry_run": True, "would_delete": _unwrap(got)}
     result = await _call({
         "jsonrpc": "2.0", "id": 1,
         "method": "tools/call",
@@ -4889,6 +4904,7 @@ from search_models import MineBody  # noqa: E402
 async def mine(
     request: Request,
     body: MineBody,
+    dry_run: Annotated[bool, Query()] = False,
     x_api_key: str | None = Header(default=None),
 ):
     """
@@ -4898,6 +4914,10 @@ async def mine(
 
     Body: { "dir": "/path/to/files", "wing": "general", "mode": "convos",
             "extract": "exchange", "limit": 100 }
+
+    ``?dry_run=true`` passes ``--dry-run`` to the mine (#329): it runs blocking
+    and writes nothing, never queues (a ``background`` dry run is a 400), and
+    skips the low-disk floor, since nothing is written.
     """
     _check_auth(x_api_key)
     # palace-daemon#179: body fields (dir, wing, mode, extract, limit)
@@ -4951,6 +4971,9 @@ async def mine(
     # bench from ALL mining. Returns a 200 skipped-response (not an error)
     # so the conversation-mining hooks treat it as a clean no-op rather
     # than retrying or surfacing a failure.
+    if dry_run and body.background:
+        raise HTTPException(status_code=400, detail="'dry_run' mines are blocking: drop 'background'")
+
     _amd, _amd_why = _automine_disabled()
     _blk, _blk_why = _bench_lock_active()
     if _amd or _blk:
@@ -4987,7 +5010,8 @@ async def mine(
             "systemMessage": "Source mine skipped — palace is rebuilding; the next scheduled run picks it up.",
         }
     if (
-        _repair_state["in_progress"]
+        not dry_run
+        and _repair_state["in_progress"]
         and _repair_state.get("mode") == "rebuild"
     ):
         await _enqueue_pending_mine({
@@ -5041,7 +5065,7 @@ async def mine(
 
     # A blocking mine is skipped on low disk; background (hook) mines were
     # queued above, and the drain holds them until space is freed.
-    _floor = _mine_disk_floor_problem()
+    _floor = None if dry_run else _mine_disk_floor_problem()
     if _floor:
         _log.warning("POST /mine skipped: %s (dir=%s, wing=%s)", _floor, raw_dir, wing)
         return {
@@ -5063,6 +5087,9 @@ async def mine(
             cmd += ["--limit", str(limit)]
         if not _tunnels_for_target(dir_path, tunnels):
             cmd += ["--no-tunnels"]
+
+    if dry_run:
+        cmd += ["--dry-run"]
 
     async def _run_mine_subprocess():
         proc = await _spawn_mine(cmd)
@@ -5132,6 +5159,8 @@ async def mine(
         "stdout": out,
         "stderr": err,
     }
+    if dry_run:
+        result["dry_run"] = True
     # mempalace's mcp_server.py redirects stdout → stderr at import time
     # (protects MCP JSON-RPC transport). When mine_sessions imports
     # _get_collection from mcp_server, all print() output lands on stderr.
@@ -5275,8 +5304,48 @@ async def silent_save(
     )
 
 
+def _scan_and_count_corrupt(palace_path: str, corrupt_file: str) -> int:
+    """Run the read-only scan, then count the non-blank ids it wrote (off the event loop)."""
+    _mp_repair.scan_palace(palace_path)
+    if not os.path.isfile(corrupt_file):
+        return 0
+    with open(corrupt_file, encoding="utf-8") as f:
+        return sum(1 for ln in f if ln.strip())
+
+
+async def _repair_preview(mode: str) -> dict[str, Any]:
+    """What /repair <mode> would do, changing nothing (#329).
+
+    Holds a read slot only, never the repair lock: a preview neither waits for
+    nor blocks a real repair, and never marks one in progress. The scan writes
+    corrupt_ids.txt, the same file the read-only ``scan`` mode writes.
+    """
+    result: dict[str, Any] = {"dry_run": True, "mode": mode}
+    if mode == "light":
+        result["would_clear_caches"] = True
+        return result
+    loop = asyncio.get_running_loop()
+    palace_path = _mp._config.palace_path
+    async with _read_sem:
+        if mode in ("scan", "prune"):
+            corrupt_file = os.path.join(palace_path, "corrupt_ids.txt")
+            count = await loop.run_in_executor(None, _scan_and_count_corrupt, palace_path, corrupt_file)
+            result["corrupt_file"] = corrupt_file
+            result["corrupt_ids_found" if mode == "scan" else "would_prune"] = count
+        else:  # rebuild
+            col = await loop.run_in_executor(None, _mp._get_collection)
+            result["would_rebuild_drawers"] = (
+                0 if col is None else await loop.run_in_executor(None, col.count)
+            )
+    return result
+
+
 @app.post("/repair")
-async def repair(request: Request, x_api_key: str | None = Header(default=None)):
+async def repair(
+    request: Request,
+    dry_run: Annotated[bool, Query()] = False,
+    x_api_key: str | None = Header(default=None),
+):
     """
     Coordinate a repair with daemon-mediated traffic.
 
@@ -5289,6 +5358,11 @@ async def repair(request: Request, x_api_key: str | None = Header(default=None))
                 drains automatically on completion.
 
     Only one repair at a time. Second call while one is in-flight → 409.
+
+    ``?dry_run=true`` changes nothing and starts no repair (#329): light
+    answers ``would_clear_caches``; scan and prune run the read-only scan and
+    answer the count prune would delete (``would_prune``); rebuild answers
+    the drawer count it would rebuild (``would_rebuild_drawers``).
     """
     _check_auth(x_api_key)
     try:
@@ -5301,6 +5375,9 @@ async def repair(request: Request, x_api_key: str | None = Header(default=None))
             status_code=400,
             detail="mode must be one of: light, scan, prune, rebuild",
         )
+
+    if dry_run:
+        return await _repair_preview(mode)
 
     # Start transition — guarded so two /repair callers can't both begin.
     async with _repair_lock:

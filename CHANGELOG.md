@@ -63,6 +63,22 @@
   production to the fork is a separate deploy decision.
 - `chroma-hnswlib`, the other half of #269, was already declared in `requirements.txt` (461eddd).
 
+### Added — *a `dry_run` preview on the destructive routes (#329)*
+
+- `DELETE /memory/{id}?dry_run=true` deletes nothing. It answers `{"dry_run": true, "would_delete": <the
+  drawer>}`, read through `mempalace_get_drawer`.
+- `POST /repair?dry_run=true` changes nothing and starts no repair. It holds a read slot only, never the
+  repair lock, so it neither waits for a running repair nor marks one in progress. `light` answers
+  `would_clear_caches`; `scan` and `prune` run the read-only scan and answer the count (`would_prune` for
+  prune); `rebuild` answers the drawer count it would rebuild (`would_rebuild_drawers`). The mode is still
+  validated: an unknown mode is a 400.
+- `POST /mine?dry_run=true` passes `--dry-run` to `mempalace mine` (its own no-write mode: the miner skips
+  the upserts, and the transcript checkpoint is not saved). It runs blocking and answers `dry_run: true`. It is never queued (not during a rebuild, and a
+  `background` dry run is a 400) and skips the low-disk floor, since it writes nothing. The pause gates
+  (`PALACE_DISABLE_AUTOMINE`, the bench lock) still answer `skipped`.
+- Tests: `tests/test_dry_run_routes.py`, 15 cases. Each route has a control that proves the same stubs see
+  the mutation when `dry_run` is absent.
+
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
 - The breakdown's anti-join reads every drawer. On a palace of 1.9M drawers (2.8 GB, larger than
