@@ -772,6 +772,33 @@ class PalaceChecks(unittest.TestCase):
         assert split[1] == 0, "not joined: the deadline passed inside the run"
         assert split[2].get("out_of_time") == 1, split
 
+    def test_a_run_the_deadline_passes_in_its_final_placement_is_not_joined(self):
+        """Round 4: the last clock read was before the whole's placement and the comparison, so a run the deadline
+        passed there was published as joined. Here only the whole-text placement moves the clock."""
+        import time as _time
+
+        now = [0.0]
+        real_place = secrets._place
+
+        def place(text, cleaned):
+            if text == "a SECRET b":
+                now[0] = 5.0  # the deadline passes during the whole's placement
+            return real_place(text, cleaned)
+
+        rows = self._chunks("p1", "w1", None, ["a SECRET", " b"])  # the chunk hides what the whole hides
+        raw, older = collections.Counter(), collections.Counter()
+        real = _time.monotonic
+        _time.monotonic = lambda: now[0]
+        secrets._place = place
+        try:
+            split = secrets.scan_split_drawers(rows, self._stub, None, raw, older, deadline=1.0)
+        finally:
+            _time.monotonic = real
+            secrets._place = real_place
+        assert split[1] == 0, f"published as joined past the deadline: {split}"
+        assert split[2].get("out_of_time") == 1, split
+        assert raw == {} and older == {}
+
     def test_a_split_drawer_seen_with_one_chunk_is_counted_not_joined(self):
         """Round 3: a lone chunk row of a split drawer appeared in no count, so zero boundaries read as clean."""
         rows = self._chunks("p1", "w1", None, ["only chunk"])

@@ -408,6 +408,10 @@ def _straddles(docs: list[str], redact, late=None):
             found[kind] += 1  # hides a character the chunks certainly left raw
         elif pb > pa and _gap(sure_u, pa, pb):
             uncertain = True  # might hide one: the placements cannot say
+    # Once more after the placement and the comparison, before anything is published: a run the deadline
+    # passed inside is out_of_time, wherever in the run it passed (xreview r4).
+    if late is not None and late():
+        raise _Late
     return found, uncertain
 
 
