@@ -14,6 +14,20 @@
   named only for a vault cause (or refused writes, which the journal names by vault item); a
   configuration or value cause (`config-invalid`, `value-too-short` …) names itself.
 
+### Fixed — *the mine drain waits for memory, as it waits for disk*
+
+- A drain mine of a 133 MB transcript held 1.4 GB, and its postgres backend 1.3 GB more, while the
+  host had 3.3 GB available; the next drain child started the moment it ended (1.73 GB at one
+  minute old), and the host began killing other jobs.
+- The drain now checks `MemAvailable` before each entry and again at the spawn. Below
+  `PALACE_MINE_MIN_AVAIL_GB` (default 4; 0 turns it off) it requeues the entry instead of spawning,
+  as it does under the disk floor. Nothing is dropped; a mine already running finishes. An
+  unreadable `/proc/meminfo` lets the mine go ahead.
+- CHECK palace-mine-lag names the holds: `mines held for memory n time(s) in the last 24 h
+  (queued, not dropped)`, and an ok line becomes a warn.
+- A single pass over a very large transcript is not bounded yet; that needs an incremental mine on
+  the mempalace side.
+
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
 - The breakdown's anti-join reads every drawer. On a palace of 1.9M drawers (2.8 GB, larger than
