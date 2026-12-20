@@ -78,6 +78,18 @@ def rerank_model_status(cache_dir=None, model=None):
             "would download it, and this suite is network-free (daemon#273)"
         )
 
+    if _is_listwise(model):
+        # The listwise branch of `Ranker.__init__` loads the weights through
+        # llama_cpp instead of onnxruntime; without it the load raises
+        # ImportError, so a complete cache alone would be a false "available".
+        try:
+            import llama_cpp  # noqa: F401
+        except Exception as exc:
+            return False, (
+                f"rerank model {model!r} is listwise and needs llama_cpp, which is "
+                f"not importable ({type(exc).__name__}) (daemon#280)"
+            )
+
     missing = [name for name in _required_files(model) if not (model_dir / name).is_file()]
     if missing:
         # A directory that exists but is incomplete is the interrupted-download
@@ -93,6 +105,16 @@ def rerank_model_status(cache_dir=None, model=None):
     return True, ""
 
 
+def _is_listwise(model):
+    """Does FlashRank load ``model`` through its listwise (llama_cpp) branch?"""
+    try:
+        from flashrank.Config import listwise_rankers
+
+        return model in listwise_rankers
+    except Exception:
+        return False
+
+
 def _required_files(model):
     """Every file FlashRank opens unconditionally when loading ``model``.
 
@@ -102,13 +124,22 @@ def _required_files(model):
     ``special_tokens_map.json`` and ``tokenizer.json``. ``vocab.txt`` is
     deliberately absent: that one is guarded by ``if vocab_file.exists()``,
     so requiring it would refuse a complete model.
+
+    A listwise ranker (``model_name in listwise_rankers``, e.g. the gguf
+    ``rank_zephyr_7b_v1_full``) takes the other branch: llama_cpp opens the
+    weights file and ``_get_tokenizer`` is never called, so none of the four
+    tokenizer files is required — demanding them would report a complete
+    model as uncached (daemon#280).
     """
-    names = [
-        "config.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "tokenizer.json",
-    ]
+    if _is_listwise(model):
+        names = []
+    else:
+        names = [
+            "config.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "tokenizer.json",
+        ]
     try:
         from flashrank.Config import model_file_map
 
