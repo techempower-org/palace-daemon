@@ -324,3 +324,56 @@ def count_missing_filed_at_sql(*, wing: Optional[str] = None) -> tuple[str, list
         sql += " AND d.wing = %s"
         params.append(wing)
     return sql, params
+
+
+# ── by session (#240) ────────────────────────────────────────────────────────
+#
+# ``session_id`` is a drawer metadata key (mempalace ``tool_diary_write``
+# stores it; ``/silent-save`` passes it through). The lookup is
+# ``metadata->>'session_id' = %s``, which the metadata GIN index cannot serve
+# (it serves ``@>``), so without its own expression index it is a sequential
+# scan of every drawer: at production size that is the 30 s statement
+# timeout. The route therefore refuses unless this index is present and
+# valid, rather than scanning. The name follows mempalace's lookup-index
+# convention (``backends/postgres.py lookup_index_name``: ``<table>_meta_<key>_idx``)
+# so a later ``LOOKUP_INDEX_KEYS`` entry upstream finds it under the same
+# name. Run-book: docs/ops/mempalace-drawers-session-id-index.md.
+
+SESSION_INDEX = f"{TABLE}_meta_session_id_idx"
+SESSION_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY {SESSION_INDEX} ON {TABLE} ((metadata->>'session_id'))"
+)
+#: A session id is opaque, but bounded: the hooks write a Claude Code session
+#: UUID (36 chars), sanitized to ``[A-Za-z0-9_-]``.
+SESSION_ID_MAX_LEN = 256
+
+#: One row (valid and ready) when the index exists on the table; no row when
+#: it is absent. Both names resolve through search_path, as the page query does.
+SESSION_INDEX_STATE_SQL = (
+    "SELECT i.indisvalid AND i.indisready FROM pg_index i "
+    "WHERE i.indexrelid = to_regclass(%s) AND i.indrelid = to_regclass(%s)"
+)
+
+
+def session_index_state_params() -> list:
+    return [SESSION_INDEX, TABLE]
+
+
+def build_session_sql(*, session_id: str, limit: int = MAX_PAGE) -> tuple[str, list]:
+    """Every drawer (diary entries included) carrying ``session_id``, in filed order.
+
+    Ordered by ``filed_at`` then id, never by id alone: an ``ORDER BY id
+    LIMIT n`` invites the planner to walk the primary key and filter, which
+    is the scan the index exists to avoid (mempalace's 2026-11-24
+    source_file lesson). With this order the matches come from the index and
+    are sorted, and one session's drawers are few.
+    """
+    if not session_id or not session_id.strip():
+        raise ValueError("session_id must not be blank")
+    if len(session_id) > SESSION_ID_MAX_LEN:
+        raise ValueError(f"session_id is longer than {SESSION_ID_MAX_LEN} characters")
+    sql = (
+        f"{_SELECT} FROM {TABLE} d WHERE d.metadata->>'session_id' = %s"
+        f" ORDER BY {_FILED_AT} ASC NULLS LAST, d.id ASC LIMIT %s"
+    )
+    return sql, [session_id, max(1, min(int(limit), MAX_PAGE))]
