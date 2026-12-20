@@ -28,6 +28,17 @@
 - A single pass over a very large transcript is not bounded yet; that needs an incremental mine on
   the mempalace side.
 
+### Fixed — *a test venv built from the repo can run the suite (#269)*
+
+- New `requirements-dev.txt`: `-r requirements.txt` plus the mempalace fork from
+  `git+https://github.com/techempower-org/mempalace@main`. `requirements.txt` asks for `mempalace>=3.3.2`,
+  which resolves to upstream on PyPI (3.12.0 on 2026-12-20), and upstream has neither
+  `mempalace.kg_predicate_norm` nor `mempalace.knowledge_graph_age`, so 8 tests errored at import. The
+  developer venvs had the fork installed editable, which hid it.
+- `requirements.txt` is unchanged, so the deploy to the palace host installs what it did before. Moving
+  production to the fork is a separate deploy decision.
+- `chroma-hnswlib`, the other half of #269, was already declared in `requirements.txt` (461eddd).
+
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
 - The breakdown's anti-join reads every drawer. On a palace of 1.9M drawers (2.8 GB, larger than

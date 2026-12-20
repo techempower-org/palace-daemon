@@ -191,6 +191,9 @@ uv venv venv
 uv pip install --python venv/bin/python -r requirements.txt
 ```
 
+To run the test suite, install `requirements-dev.txt` instead: it adds the mempalace fork, whose
+fork-only modules the tests import (#269).
+
 <details>
 <summary>pip fallback (if uv unavailable)</summary>
 
