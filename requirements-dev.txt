@@ -1,0 +1,15 @@
+# Test / development environment (#269). Build a venv that can run the suite with:
+#
+#   pip install -r requirements-dev.txt
+#   python -m unittest discover -s tests -t .
+#
+# requirements.txt asks for `mempalace>=3.3.2`, which resolves to UPSTREAM mempalace on PyPI. The tests
+# need the FORK (techempower-org/mempalace): `mempalace.kg_predicate_norm` and
+# `mempalace.knowledge_graph_age` are fork-only modules, and without them 8 tests error at import.
+# The developer venvs had the fork installed editable from a local checkout, which hid this.
+#
+# The fork is declared here and NOT in requirements.txt on purpose: requirements.txt also drives the
+# deploy to the palace host, and turning its mempalace line into a git URL would change what production
+# installs. That is a deploy decision; this file only changes what a test venv gets.
+-r requirements.txt
+mempalace @ git+https://github.com/techempower-org/mempalace@main
