@@ -91,6 +91,12 @@ Changes:
   - Durations (`PALACE_*_TTL_S`) that are unreadable, NaN, infinite or negative fall back to their default, so bad input can neither stop the daemon from starting nor make a cache permanent. `PALACE_WINDOW_WORKERS` falls back to its default when unreadable, NaN, infinite or fractional, and is otherwise clamped to 1–8, so a negative value means 1.
 - Tests: `tests/test_status_off_loop.py`, `tests/test_window_off_loop.py`, `tests/test_bg_cache.py`.
 
+### Fixed — *the backfill priority test reads the parent's niceness before the spawn*
+
+`tests/test_backfill_low_priority.py` computed the child's expected niceness from `os.nice(0)` read after the route had run, so a spawn that reniced the daemon itself would have moved the expectation with it. The parent's niceness is now read once before any spawn; the child must be at that +10 (capped at 19), and the parent must still be at it afterwards. The #401 entry's wording is corrected from "nice 10" to "niceness +10, capped at 19": `nice -n 10` adds 10 to the parent's niceness, it does not set 10.
+
+At parent nice 19 the CPU check could not fail: `min(19, nice + 10)` is 19, which a child that only inherits its niceness also has. That case now skips the CPU check with that reason, as a subtest, and still checks the I/O class; below 19 it is strict (equal to the expectation and above the parent). A second test runs it at nice 19 in a child interpreter and checks the skip is reported, not a pass; and `main._low_priority` without its `nice -n 10` turns the check red at parent nice 10.
+
 ### Fixed — *backfill hardening after the DSN change: the DSN replaced in the DB-error preview, a bounded and cancellation-safe probe*
 
 - **DB-error preview:** `record_db_error` takes the secrets to replace, and `/backfill-age`'s two `psycopg2.connect` failure paths pass the DSN and its password spellings. They are replaced before the 200-character cut, so a cut cannot leave a piece of one. This is exact replacement of the strings supplied: a spelling the driver re-encodes, escapes or only partly quotes is not covered. The preview is kept in memory only; nothing returns it today.
@@ -130,12 +136,12 @@ Changes:
   - **Password spellings, by libpq's rules:** a query-string password in the status warning; repeated query passwords; a percent-encoded query key; the userinfo ending at the first `@`; a key/value password with an escaped space; a key/value password straight after a quoted value; a query password after a `?` in the userinfo; libpq's own parser as the oracle for 10 DSN shapes (skips without psycopg); a fragment of the password is left alone.
   - **Probe, against a real interpreter** from a throwaway virtualenv holding a fake `mempalace`: the marker present, missing, different or raising; an import error quoting a fake password (no secret logged); non-JSON output. A `mempalace` package in the working directory shadows neither the probe nor the child. Output printed before the JSON is a refusal. End to end, each failing marker gives a 503 with no spawn, the probe's own warning in the log, and no secret in the detail or logs; so do a probe that hangs past a short timeout (refused within 3 s; an instrumented stand-in shows kill() called and wait() awaited, and a real process is reaped), a probe that cannot be launched (an OSError or a RuntimeError quoting the DSN; checked after yielding to the loop with the spawn patch still active), and a request cancelled mid-probe (the probe killed and awaited, the lock released, nothing started). A config lookup that raises with the password in its message logs only its class.
 
-### Fixed — *a backfill child runs at mine-child priority: idle I/O class, nice 10*
+### Fixed — *a backfill child runs at mine-child priority: idle I/O class, niceness +10 (capped at 19)*
 
 - **`POST /backfill-age` now starts `mempalace.backfill_age` through `main._low_priority`**, the same wrapper every `/mine` and drain-mine child already gets. Before, it was the one mine-like spawn outside it and ran at the daemon's own I/O priority. `PALACE_MINE_LOW_PRIORITY=0` turns it off for the backfill too.
   - The daemon process itself is not lowered, so `/search` keeps the unit's priority.
   - The environment is unchanged: the backfill child keeps the daemon's own environment plus the DSN (above). The mine children's allowlist (`main._mine_child_env`) is deliberately not applied to it, because an allowlist drops TLS settings.
-- Tests: `tests/test_backfill_low_priority.py` starts a real child through the route handler. A stand-in prints its own I/O class, niceness and a few chosen environment names. The tests check that the child is idle and niced, that the parent's class is unchanged, that the child keeps names an allowlist would drop, and that the switch turns the priority off.
+- Tests: `tests/test_backfill_low_priority.py` starts a real child through the route handler. A stand-in prints its own I/O class, niceness and a few chosen environment names. The tests check that the child is idle and its niceness is the parent's +10 (capped at 19), that the parent's class and niceness, both read before the spawn, are unchanged, that the child keeps names an allowlist would drop, and that the switch turns the priority off.
 
 ### Fixed — *a fresh install resolves `tokenizers` below 1.0*
 
