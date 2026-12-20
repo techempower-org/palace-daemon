@@ -203,8 +203,9 @@ class TestLogLinesThroughRealHandlers(unittest.TestCase):
         log_redaction._invalidate()
         self.assertEqual(err.getvalue(), "")  # no logging error
         self.assertEqual([len(a) for a in seen], [5, 5])
-        self.assertIn('127.0.0.1:4567 - "GET /health HTTP/1.1" 200', out.getvalue())
-        self.assertIn('127.0.0.1:4567 - "GET /items/[REDACTED] HTTP/1.1" 200', out.getvalue())
+        # the record keeps status 200 as a number; the written line is redacted as text (xreview r5)
+        self.assertIn('127.0.0.1:4567 - "GET /health HTTP/1.1" [REDACTED]', out.getvalue())
+        self.assertIn('127.0.0.1:4567 - "GET /items/[REDACTED] HTTP/1.1" [REDACTED]', out.getvalue())
 
     def test_a_record_without_a_secret_keeps_its_message_and_args(self):
         with patch.dict(os.environ, ENV), \
@@ -270,7 +271,7 @@ class TestLogLinesThroughRealHandlers(unittest.TestCase):
         self.assertEqual(len(seen[0]), 5)
         self.assertEqual(seen[0][4], 200)
         self.assertEqual(line.count("\n"), 1)
-        self.assertIn(' 127.[REDACTED].[REDACTED].1:4567 - "GET /health HTTP/1.1" 200 OK\n', line)
+        self.assertIn(' 127.[REDACTED].[REDACTED].1:4567 - "GET /health HTTP/1.1" 2[REDACTED][REDACTED] OK\n', line)
 
     def test_an_access_record_keeps_its_shape_when_the_password_is_s(self):
         """Password ``s``: the template's ``%s`` conversions are not touched; the path loses its ``s``."""
@@ -284,14 +285,102 @@ class TestLogLinesThroughRealHandlers(unittest.TestCase):
     def test_an_access_record_keeps_its_args_when_a_secret_shows_only_joined(self):
         """Password ``HTTP/1.1``: it shows only when the template's `` HTTP/`` and the version argument are
         joined, so the message falls back to the flat text and the five arguments are kept: the access line
-        is still written. (The access formatter lays the arguments out itself; a secret made only by joining
-        them is a stated limit.)"""
+        is still written. The access formatter lays the line out itself from the arguments, so the password
+        reappears there; the output pass at ``Handler.format`` redacts it (xreview r5)."""
         line, err, seen = self._access_line("HTTP%2F1.1")
         self.assertEqual(err, "")
         self.assertEqual([len(a) for a in seen], [5])
         self.assertEqual(seen[0][4], 200)
         self.assertEqual(line.count("\n"), 1)
-        self.assertIn(' 127.0.0.1:4567 - "GET /health', line)
+        self.assertNotIn("HTTP/1.1", line)
+        self.assertIn(' 127.0.0.1:4567 - "GET /health [REDACTED]" 200 OK\n', line)
+
+
+class TestTheWrittenLine(unittest.TestCase):
+    """xreview r5: what a formatter writes, beyond the record's message."""
+
+    def setUp(self):
+        log_redaction._invalidate()
+
+    def tearDown(self):
+        log_redaction._invalidate()
+
+    def test_a_secret_hidden_by_the_message_is_not_shown_by_args(self):
+        """``%.0s`` renders the DSN as nothing, so the message is clean; ``%(args)s`` would print it."""
+        fmt = logging.Formatter("%(message)s|%(args)s")
+        with patch.dict(os.environ, ENV), _handler_on("palace-daemon.r5-args", fmt) as out:
+            logging.getLogger("palace-daemon.r5-args").warning("probe%.0s", DSN)
+        self.assertIn("probe|", out.getvalue())
+        self.assertNotIn(PW_MARK, out.getvalue())
+
+    def test_with_patterns_only_an_argument_is_not_shown_out_of_its_context(self):
+        """No good list (no DSN): ``password=%s`` is caught in the message by its pattern, but the argument
+        alone has no ``password=`` before it, so it must not reach ``%(args)s``."""
+        fmt = logging.Formatter("%(message)s|%(args)s")
+        unknown = "zq" + secrets.token_hex(6)
+        env = {k: v for k, v in os.environ.items() if k != "MEMPALACE_POSTGRES_DSN"}
+        with patch.dict(os.environ, env, clear=True), \
+                _handler_on("palace-daemon.r5-pattern", fmt) as out:
+            factory = logging.getLogRecordFactory()
+            saved = factory.provider
+            factory.provider = lambda: None
+            log_redaction._cache["entry"] = ((), float("-inf"), True)
+            try:
+                logging.getLogger("palace-daemon.r5-pattern").warning("login password=%s", unknown)
+            finally:
+                factory.provider = saved
+        self.assertIn("login password=[REDACTED]", out.getvalue())
+        self.assertNotIn(unknown, out.getvalue())
+
+    def test_a_logger_name_holding_the_password_is_redacted_in_the_line(self):
+        fmt = logging.Formatter("%(name)s: %(message)s")
+        name = f"palace-daemon.r5-{PASSWORD}"
+        with patch.dict(os.environ, ENV), _handler_on(name, fmt) as out:
+            logging.getLogger(name).warning("hello")
+        self.assertNotIn(PW_MARK, out.getvalue())
+        self.assertIn("hello", out.getvalue())
+
+    def test_last_resort_writes_through_the_output_pass(self):
+        """``logging.lastResort`` is a Handler too: an ``extra=`` field (added after the factory) that a
+        format string does not name never shows, and the message line is redacted."""
+        with patch.dict(os.environ, ENV), _daemon_logging_as_deployed() as err:
+            main._log.warning("r5 last resort %s", DSN)
+        self.assertIn("r5 last resort [REDACTED]", err.getvalue())
+        self.assertNotIn(PW_MARK, err.getvalue())
+
+    def test_the_output_pass_is_installed_once_and_never_raises(self):
+        self.assertTrue(getattr(logging.Handler.format, log_redaction._MARK, False))
+        before = logging.Handler.format
+        log_redaction.install(logging.getLogRecordFactory().provider)
+        self.assertIs(logging.Handler.format, before)
+        with patch.object(log_redaction, "_redactor", side_effect=RuntimeError("boom " + PASSWORD)), \
+                _handler_on("palace-daemon.r5-boom", logging.Formatter("%(message)s")) as out:
+            logging.getLogger("palace-daemon.r5-boom").warning("x")
+        self.assertIn("[log line withheld, redaction failed: RuntimeError]", out.getvalue())
+        self.assertNotIn(PW_MARK, out.getvalue())
+
+    def test_a_non_str_access_template_keeps_its_arguments(self):
+        """A template object whose ``str()`` is uvicorn's access template, with a secret in the path: the
+        five arguments stay, the line is written, and no logging error is printed."""
+        import uvicorn.logging
+
+        class Template:
+            def __str__(self):
+                return '%s - "%s %s HTTP/%s" %d'
+
+        fmt = uvicorn.logging.AccessFormatter(
+            '%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False
+        )
+        seen = []
+        with patch.dict(os.environ, ENV), _handler_on("uvicorn.access", fmt, logging.INFO) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            log_redaction._invalidate()
+            logging.getLogger("uvicorn.access").handlers[0].addFilter(lambda r: seen.append(r.args) or True)
+            logging.getLogger("uvicorn.access").info(Template(), "127.0.0.1:4567", "GET", f"/x/{PASSWORD}", "1.1", 200)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual([len(a) for a in seen], [5])
+        self.assertEqual(out.getvalue().count("\n"), 1)
+        self.assertIn('127.0.0.1:4567 - "GET /x/[REDACTED] HTTP/1.1" 200', out.getvalue())
 
 
 class TestTheFactory(unittest.TestCase):
@@ -583,8 +672,8 @@ class TestTheFactory(unittest.TestCase):
         self.assertEqual((record.msg, record.args), ("database credential: %s", ("[REDACTED]",)))
         log_redaction.install(lambda: "postgresql://palace:31.41@db.invalid/palace")
         self.assertEqual(self._make("took %.2f s", (31.41,)).getMessage(), "took [REDACTED] s")
-        record = self._make("took %.2f s", (31.4159,))  # prints 31.42: no secret shows, so it is untouched
-        self.assertEqual((record.getMessage(), record.args), ("took 31.42 s", (31.4159,)))
+        record = self._make("took %.2f s", (31.4159,))  # prints 31.42, but the argument itself holds 31.41
+        self.assertEqual((record.getMessage(), record.args), ("took 31.42 s", ()))  # %(args)s cannot show it
         log_redaction.install(lambda: "postgresql://palace:ff@db.invalid/palace")
         self.assertEqual(self._make("flags %x", (255,)).getMessage(), "flags [REDACTED]")
         log_redaction.install(lambda: "postgresql://palace:200@db.invalid/palace")
@@ -604,7 +693,7 @@ class TestTheFactory(unittest.TestCase):
         log_redaction.install(lambda: "postgresql://palace:ab@db.invalid/palace")
         record = self._make("%s%s 100%%", ("a", "b"))
         self.assertEqual(record.getMessage(), "[REDACTED] 100%")
-        self.assertEqual(record.args, ("a", "b"))
+        self.assertEqual(record.args, ())  # not an access record: its arguments are dropped (xreview r5)
 
     def test_a_record_that_cannot_be_built_is_replaced_by_a_class_only_one(self):
         import collections.abc

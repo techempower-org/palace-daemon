@@ -1,4 +1,5 @@
-"""Every log record the daemon makes has the Postgres DSN and each spelling of its password replaced.
+"""Log records the daemon makes have the Postgres DSN and each spelling of its password replaced, and so do
+the lines a standard handler writes (the output pass at ``logging.Handler.format``).
 
 A driver error's message can quote the DSN, password included, and about 40 places log such an error with
 its message or traceback (``_log.warning("...: %s", e)``, ``_log.exception(...)``). Rather than rewrite each
@@ -67,16 +68,17 @@ Limits:
 - The password is replaced at any length. A 1- to 3-character password also rewrites ordinary text that
   contains it; that is the safe side, and such a password is the thing to fix.
 - A new DSN is picked up within ``TTL_S``.
-- Not covered: fields passed with ``extra=`` (``Logger.makeRecord`` adds them after the factory has run).
-  No daemon code passes ``extra=`` as a keyword, and a test fails if a call starts to; that test does not
-  see ``extra`` inside ``**kwargs`` or fields added by a ``LoggerAdapter``. A ``LogRecord`` built directly and
-  passed to ``handler.handle()`` (it never passes through
-  the factory; nothing in the daemon or uvicorn does that); a record factory set after ``install`` that does
-  not call the one it replaces; an argument whose ``__str__`` returns something different on each call
-  (the record is checked on one rendering); a secret made only by joining two arguments, in a formatter that
-  lays the arguments out itself (uvicorn's access line: client, request line, status), since each argument is
-  checked on its own there. Records made before ``install`` (``main`` installs it at
-  import) are not covered either.
+- The output pass: every line formatted through ``logging.Handler.format`` is redacted once more as text.
+  It covers what the record's message cannot: a line a formatter lays out itself from the arguments
+  (uvicorn's access line), ``%(name)s``, ``%(pathname)s``, ``%(args)s``, and ``extra=`` fields a format
+  string names (``Logger.makeRecord`` adds them after the factory has run). As text it also redacts a
+  number that spells the password, the access status included (the record keeps the number).
+- Not covered: a handler that writes record attributes without ``Handler.format`` (a custom ``emit``, or a
+  ``format`` override that does not call it); a record factory set after ``install`` that does not call
+  the one it replaces; ``logging.Handler.format`` replaced after ``install``; an argument whose ``__str__``
+  returns something different on each call (the record is checked on one rendering). No daemon code passes
+  ``extra=`` as a keyword, and a test fails if a call starts to. Records made before ``install`` (``main``
+  installs it at import) skip the factory, but their lines still pass the output pass.
 """
 
 from __future__ import annotations
@@ -278,9 +280,11 @@ def _redact_message(record: logging.LogRecord, redact: Callable[[str], str], fla
     still finds them. A record whose ``args`` are not a tuple (a mapping) falls back to the flat text with
     no arguments."""
     msg, args = record.msg, record.args
-    if not (isinstance(args, tuple) and args and isinstance(msg, str)):
+    if not (isinstance(args, tuple) and args):
         record.msg, record.args = flat, ()
         return
+    if not isinstance(msg, str):
+        msg = str(msg)  # getMessage() has just rendered it this way, so the template is its str (xreview r5)
     try:
         specs = list(_SPEC.finditer(msg))
         takes = [m.group() for m in specs if m.group() != "%%"]
@@ -316,8 +320,13 @@ def _redact_message(record: logging.LogRecord, redact: Callable[[str], str], fla
 
 
 def _flat_keeping_args(record: logging.LogRecord, redact: Callable[[str], str], flat: str, args: tuple) -> None:
-    """The redacted flat text as the message, and each argument kept, secret-free on its own: one ``%.0s``
-    per argument renders it as nothing, so ``getMessage()`` gives the flat text."""
+    """The redacted flat text as the message. A ``uvicorn.access`` record keeps each argument, secret-free on
+    its own (its formatter unpacks them): one ``%.0s`` per argument renders it as nothing, so ``getMessage()``
+    gives the flat text. Any other record drops its arguments: checked one by one, an argument loses the
+    context a pattern needs (``password=``), and a formatter with ``%(args)s`` would print it (xreview r5)."""
+    if record.name != "uvicorn.access":
+        record.msg, record.args = flat, ()
+        return
     record.msg = flat.replace("%", "%%") + "%.0s" * len(args)
     record.args = _safe_args(record, args, redact)
 
@@ -331,6 +340,9 @@ def _scrub(record: logging.LogRecord, redact: Callable[[str], str]) -> None:
         redacted = redact(message)
         if redacted != message:
             _redact_message(record, redact, redacted)
+        elif isinstance(record.args, tuple) and any(redact(str(a)) != str(a) for a in record.args):
+            # the message hides it (``"%.0s"``), but ``%(args)s`` would not (xreview r5)
+            _flat_keeping_args(record, redact, message, record.args)
     if record.exc_text:
         record.exc_text = redact(record.exc_text)
     if record.exc_info:
@@ -345,9 +357,35 @@ def _scrub(record: logging.LogRecord, redact: Callable[[str], str]) -> None:
             record.stack_info = redacted
 
 
+def _install_output_pass() -> None:
+    """Redact every line a handler formats, once, at ``logging.Handler.format`` (xreview r5).
+
+    The factory cleans the record; a formatter can still build text the record never held: uvicorn's access
+    formatter lays out its own line from the arguments (a password ``HTTP/1.1`` appears only there), and a
+    format string can name ``%(name)s``, ``%(pathname)s`` or a field added with ``extra=``. Every handler in
+    the standard library, ``logging.lastResort`` included, formats through ``Handler.format``, so the final
+    text is redacted with the current list and the patterns. It reads the cached list and never rebuilds it
+    (the factory does that), and never raises: if redaction fails, the line is withheld by class."""
+    current = logging.Handler.format
+    if getattr(current, _MARK, False):
+        return
+
+    def format(self, record):
+        text = current(self, record)
+        try:
+            return _redactor(_cache["entry"][0])(text)
+        except Exception as exc:  # noqa: BLE001 - never raise from a handler; fail closed
+            return _class_line("line withheld, redaction failed", exc)
+
+    setattr(format, _MARK, True)
+    format.wrapped = current
+    logging.Handler.format = format
+
+
 def install(provider: Callable[[], Optional[str]]) -> Callable:
     """Build the first list, then wrap the current record factory once. A second call wraps nothing: it
     replaces the DSN provider and rebuilds the list from it."""
+    _install_output_pass()
     current = logging.getLogRecordFactory()
     if getattr(current, _MARK, False):
         if current.provider is not provider:

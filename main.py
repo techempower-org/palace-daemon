@@ -329,9 +329,10 @@ def _begin_repair(mode: str) -> None:
 
 _log = logging.getLogger("palace-daemon")
 
-# Every log record has the Postgres DSN and each spelling of its password replaced before any logger filter
-# or handler sees it, lastResort and uvicorn's included (log_redaction.py says why a record factory). The
-# provider looks up postgres.postgres_dsn when a record is made, so a test's patch of it applies.
+# Each log record has the Postgres DSN and each spelling of its password replaced before any logger filter
+# or handler sees it, and each line a standard handler formats is redacted again as text, lastResort and
+# uvicorn's included (log_redaction.py says why, and lists what is not covered). The provider looks up
+# postgres.postgres_dsn when a record is made, so a test's patch of it applies.
 import log_redaction as _log_redaction  # noqa: E402
 import postgres as _postgres_module  # noqa: E402
 
