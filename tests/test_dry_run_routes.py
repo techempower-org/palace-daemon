@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import stat
+import time
 import sys
 import tempfile
 import types
@@ -63,9 +64,23 @@ class _Base(unittest.TestCase):
         p = patch.object(main, "_call", side_effect=_capture)
         p.start()
         self.addCleanup(p.stop)
+        q = patch.object(main, "_open_collection_or_none", lambda: object())
+        q.start()
+        self.addCleanup(q.stop)
 
 
 class TestDeleteDryRun(_Base):
+    def test_a_preview_on_a_cold_daemon_reads_nothing(self):
+        """Review round 4: with no open collection the drawer read would open one; the preview never does."""
+        with patch.object(main, "_open_collection_or_none", lambda: None):
+            r = self.client.delete("/memory/drawer_fake_1", params={"dry_run": "true"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            r.json(),
+            {"dry_run": True, "would_delete": {"drawer_id": "drawer_fake_1", "found": None}, "collection_open": False},
+        )
+        self.assertEqual(self.calls, [], "nothing was read, nothing deleted")
+
     def test_dry_run_previews_and_never_deletes(self):
         r = self.client.delete("/memory/drawer_fake_1", params={"dry_run": "true"})
         self.assertEqual(r.status_code, 200, r.text)
@@ -149,8 +164,8 @@ class TestRepairDryRun(_Base):
         files are read (a FIFO would block the snapshot itself, a link is not followed). A preview must leave
         it equal."""
         out = {}
-        for dirpath, _dirs, files in os.walk(self.tmp):
-            for name in files:
+        for dirpath, dirs, files in os.walk(self.tmp):
+            for name in dirs + files:  # a new empty directory counts too (review round 4)
                 fp = os.path.join(dirpath, name)
                 st = os.lstat(fp)
                 data = b""
@@ -370,8 +385,14 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
             fh.write("# sample built for the test\n")
         self.argv = []
 
-        async def _spawn(cmd, *a, **k):
+        self.spawn_env = []
+
+        async def _spawn(cmd, extra_env=None, *a, **k):
             self.argv.append(list(cmd))
+            self.spawn_env.append(dict(extra_env or {}))
+            store = (extra_env or {}).get("MEMPALACE_MINE_CHECKPOINT_DIR")
+            self.store_seen = (store, os.path.isdir(store) if store else None,
+                               stat.S_IMODE(os.stat(store).st_mode) if store else None)
             return _FakeProc()
 
         self.enq = AsyncMock()
@@ -431,6 +452,27 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
         self.enq.assert_not_called()
         self.assertEqual(self.argv, [])
 
+    async def test_a_preview_uses_a_throwaway_checkpoint_store_removed_after(self):
+        """Review round 4: enforced, not only tested: the miner's store for a preview is a fresh private
+        directory, present while it runs and gone afterwards; a plain mine gets none."""
+        await self._mine(True)
+        store, existed, mode = self.store_seen
+        self.assertTrue(store and existed, "the preview had no throwaway store")
+        self.assertEqual(mode, 0o700, "the throwaway store is private")
+        self.assertFalse(os.path.exists(store), "the throwaway store was left behind")
+        await self._mine(None)
+        self.assertNotIn("MEMPALACE_MINE_CHECKPOINT_DIR", self.spawn_env[-1])
+
+    async def test_a_chroma_preview_never_drops_or_reopens_the_client(self):
+        """Review round 4: the reopen after a mine creates the collection when missing; a preview skips it."""
+        dropped, opened = [], []
+        with patch.object(main._mp, "_config", types.SimpleNamespace(backend="chroma", palace_path=self.dir)), \
+                patch.object(main, "_drop_chroma_client", side_effect=lambda *a, **k: dropped.append(1)), \
+                patch.object(main._mp, "_get_collection", side_effect=lambda *a, **k: opened.append(a)):
+            result = await self._mine(True)
+        self.assertTrue(result.get("dry_run"))
+        self.assertEqual((dropped, opened), ([], []))
+
     async def test_a_preview_keeps_the_disk_floor(self):
         """Review round 3: the floor is not waived on the no-write claim."""
         with patch.object(main, "_mine_disk_floor_problem", return_value="disk below floor"):
@@ -483,9 +525,12 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                 fp = os.path.join(dirpath, name)
                 st = os.lstat(fp)
                 data = b""
-                if os.path.isfile(fp) and not os.path.islink(fp):
-                    with open(fp, "rb") as f:
-                        data = f.read()
+                if stat.S_ISREG(st.st_mode):
+                    try:
+                        with open(fp, "rb") as f:
+                            data = f.read()
+                    except PermissionError:  # a fixture made unreadable on purpose: its stat still counts
+                        data = b"<unreadable>"
                 out[os.path.relpath(fp, root)] = (st.st_mode, st.st_size, st.st_mtime_ns, hash(data))
         return out
 
@@ -602,6 +647,44 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
 
     def test_convos_with_an_old_checkpoint_store(self):
         self._run("convos", self._big_convo, "session.jsonl", seed=self._seed_old_checkpoint)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
+    def test_a_convos_preview_that_fails_part_way_changes_nothing(self):
+        """Review round 4: one transcript the miner can read and one it cannot (mode 000): the run reports the
+        readable one and fails on the other; nothing under HOME or the work tree changes."""
+
+        def make(src):
+            self._convo(src)
+            bad = os.path.join(src, "locked.jsonl")
+            with open(bad, "w", encoding="utf-8") as f:
+                f.write("{}\n")
+            os.chmod(bad, 0)
+
+        self._run("convos", make, "session.jsonl")
+
+    def test_a_preview_killed_mid_run_changes_nothing(self):
+        """Review round 4: a preview's process is killed while it reads a large transcript (as shutdown or a
+        cancelled request does); nothing under HOME or the work tree changes."""
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
+            src = os.path.join(work, "src")
+            os.makedirs(src)
+            self._big_convo(src)
+            env = {
+                "HOME": home,
+                "PATH": "/usr/bin:/bin",
+                "MEMPALACE_BACKEND": "chroma",
+                "MEMPALACE_MINE_CHECKPOINT_DIR": os.path.join(home, ".mempalace", "mine_checkpoints"),
+            }
+            before = (self._tree(home), self._tree(work))
+            cmd = main._mine_command(
+                _MP_BIN, src, source=None, mode="convos", wing="w", extract=None, limit=None,
+                no_tunnels=True, dry_run=True,
+            )
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, cwd=work)
+            time.sleep(1.0)
+            proc.kill()
+            proc.wait(timeout=60)
+            self.assertEqual((self._tree(home), self._tree(work)), before, "a killed preview changed a file")
 
     def test_a_preview_of_a_missing_directory_changes_nothing(self):
         """A preview of a directory that is not there: nothing under HOME or the work tree changes."""

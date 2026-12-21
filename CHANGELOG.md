@@ -73,10 +73,11 @@
 - **What "writes nothing" covers:** no database row, palace file, checkpoint or lock file is written by the
   preview paths this PR adds. A preview still holds the read semaphore, and a `/mine` preview's subprocess is
   tracked so shutdown can stop it; both end with the request. A preview never opens the collection on a cold
-  daemon. The DELETE preview reads through `mempalace_get_drawer`, the tool every drawer read uses.
+  daemon: the DELETE and rebuild previews read only a collection that is already open.
 - `DELETE /memory/{id}?dry_run=true` deletes nothing. It answers `{"dry_run": true, "would_delete":
   {"drawer_id", "found"}}`, read through `mempalace_get_drawer`: whether a delete would find the drawer, never
-  its text, metadata, wing, room or length.
+  its text, metadata, wing, room or length. On a cold daemon it reads nothing: `found: null`,
+  `collection_open: false`.
 - `POST /repair?dry_run=true` writes no file and starts no repair. It holds a read slot only, never the repair
   lock, so it neither waits for a running repair nor marks one in progress, and it returns no server path.
   - `light` answers `would_clear_caches`.
@@ -90,6 +91,10 @@
   - The mode is still validated: an unknown mode is a 400.
 - `POST /mine?dry_run=true` passes `--dry-run` to `mempalace mine` and runs blocking; it answers `dry_run:
   true`.
+  - Enforced, not only tested: the miner's checkpoint store for a preview is a fresh private directory
+    (`MEMPALACE_MINE_CHECKPOINT_DIR`), removed afterwards, so even an installed miner without the upstream
+    checkpoint fix cannot lock or prune the real store; and a preview never drops or reopens the daemon's chroma
+    client (that reopen creates the collection when it is missing).
   - It is never queued: not during a rebuild, and a `background` dry run is a 400 (before the pause gates are
     read).
   - A `source` mine refuses a preview (400): only the file modes' `--dry-run` is proven to write nothing.
@@ -107,8 +112,9 @@
     fixture file it would mine, every file under a temporary HOME and the project tree must be unchanged, and
     no file may appear. In CI (`CI` set) a missing miner CLI fails the class instead of skipping it. It found
     a real write: a convos preview created the checkpoint store and pruned it (fixed in mempalace's
-    jsonl_checkpoint; the deployed mempalace must include that fix). Not covered: writes made and removed
-    within the run, a miner that fails part way, and a preview cancelled mid-run.
+    jsonl_checkpoint; a preview's throwaway store now contains it either way). Also: a convos preview over a
+    file it cannot read (the miner fails part way), and a preview killed mid-run, both changing nothing. Not
+    covered: writes made and removed within a run, and writes outside HOME and the work tree.
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 

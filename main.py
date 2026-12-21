@@ -3569,13 +3569,19 @@ async def delete_memory(
     """Delete a drawer by id. Wraps mempalace_delete_drawer.
 
     ``?dry_run=true`` deletes nothing: it answers whether the drawer exists,
-    read through mempalace_get_drawer (#329). It returns only the id and that
-    yes or no (review rounds 1-2: the real delete returns the id and its
-    outcome, never the drawer's text, metadata, place or length).
+    read through mempalace_get_drawer from the collection the daemon already
+    has open (#329). It returns only the id and that yes or no (review rounds
+    1-2: the real delete returns the id and its outcome, never the drawer's
+    text, metadata, place or length). On a cold daemon it reads nothing and
+    answers ``found: null`` with ``collection_open: false`` (round 4).
     """
     _check_auth(x_api_key)
     dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
     if dry_run:
+        if _open_collection_or_none() is None:
+            # Review round 4: on a cold daemon the drawer read would open the collection (which may initialize
+            # storage); a preview is never the request that does that, so it answers without reading.
+            return {"dry_run": True, "would_delete": {"drawer_id": drawer_id, "found": None}, "collection_open": False}
         got = await _call({
             "jsonrpc": "2.0", "id": 1,
             "method": "tools/call",
@@ -4984,6 +4990,8 @@ async def mine(
 
     ``?dry_run=true`` passes ``--dry-run`` to the mine (#329): it runs blocking
     and writes nothing, and never queues (a ``background`` dry run is a 400).
+    Its checkpoint store is a throwaway directory, and it never drops or
+    reopens the chroma client (review round 4).
     The low-disk floor still applies (review round 3: it is not skipped on the
     strength of the no-write claim). The command is built by ``_mine_command``,
     the same builder the tests run for real.
@@ -5162,8 +5170,8 @@ async def mine(
         dry_run=dry_run,
     )
 
-    async def _run_mine_subprocess():
-        proc = await _spawn_mine(cmd)
+    async def _run_mine_subprocess(extra_env=None):
+        proc = await _spawn_mine(cmd, extra_env)
         # Track the proc so lifespan shutdown can terminate it cleanly
         # (#136 problem B). The watcher's auto-mine path tracks via the
         # same set in app.state.active_mines.
@@ -5180,7 +5188,18 @@ async def mine(
         return proc, stdout, stderr
 
     backend = getattr(_mp._config, "backend", "chroma")
-    if backend == "chroma":
+    if dry_run:
+        # Review round 4: enforced, not only tested. The preview's checkpoint store is a fresh private directory
+        # removed afterwards, so whatever the installed miner does with its store (an older one locked and
+        # pruned it on a preview), the real store is never touched. And a dry-run miner opens no palace client,
+        # so the chroma client is neither dropped nor reopened (the reopen creates the collection if missing).
+        scratch_store = tempfile.mkdtemp(prefix="mine-preview-ckpt-")
+        try:
+            async with _mine_sem:
+                proc, stdout, stderr = await _run_mine_subprocess({"MEMPALACE_MINE_CHECKPOINT_DIR": scratch_store})
+        finally:
+            shutil.rmtree(scratch_store, ignore_errors=True)
+    elif backend == "chroma":
         # Two PersistentClient instances on one chroma path corrupt the Rust
         # log store, in- or cross-process (#29). The mine subprocess opens its
         # own client, so we make it the *sole* client for the job's duration:
