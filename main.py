@@ -329,6 +329,15 @@ def _begin_repair(mode: str) -> None:
 
 _log = logging.getLogger("palace-daemon")
 
+# Each log record has the Postgres DSN and each spelling of its password replaced before any logger filter
+# or handler sees it, and each line a standard handler formats is redacted again as text, lastResort and
+# uvicorn's included (log_redaction.py says why, and lists what is not covered). The provider looks up
+# postgres.postgres_dsn when a record is made, so a test's patch of it applies.
+import log_redaction as _log_redaction  # noqa: E402
+import postgres as _postgres_module  # noqa: E402
+
+_log_redaction.install(lambda: _postgres_module.postgres_dsn())
+
 # ── Crash-loop detection (#101 eighth slice) ───────────────────────────────
 # Lives in crash_loop.py now. main.py keeps the `_`-prefixed names alive via
 # re-export so the lifespan handler and /health endpoint keep working
