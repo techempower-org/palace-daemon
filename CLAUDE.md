@@ -16,7 +16,7 @@
 
 ### 4. Memory Protocol
 - **Silent Mode:** Ensure `silent_save` is enabled in MemPalace settings to prevent blocking the chat flow.
-- **Roadmap Sync:** Before finishing, check `wing=palace_daemon, room=planning` to ensure the next steps are documented for the next session. Mechanism: none yet (2026-12-10).
+- **Roadmap Sync:** Before finishing, check `wing=palace_daemon, room=planning` to ensure the next steps are documented for the next session. Mechanism: CHECK palace-roadmap-sync (`scripts/checks/roadmap_sync.py`, daily 07:25) warns when main's head is more than 7 days newer than the newest drawer there (docs/CHECKS.md).
 - **Wing/room layout:** Per the palace-taxonomy spec, `wing = project slug` (no `wing_` prefix), `room ∈ {architecture, decisions, problems, planning, sessions, references, discoveries}`. The session hooks already enforce this on auto-saves.
 
 ### 5. Upgrading mempalace
