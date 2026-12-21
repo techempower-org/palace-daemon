@@ -222,12 +222,21 @@ class SnapshotCache:
             # BaseException too: in this thread anything uncaught goes to threading.excepthook, which
             # prints the traceback, message included (xreview r4).
             # Keep serving the last good snapshot (marked stale past max_age_s).
-            try:
-                # the class only: a traceback's text quotes the message
-                _log.error("status snapshot refresh failed (%s); serving the previous one", _class_text(e))
-            except Exception:  # noqa: BLE001
-                pass
-            self._notify_failure(e)
+            failed = e
+        else:
+            failed = None
+        try:
+            if failed is not None:
+                # Out of the except block (xreview r2 on #428): a log handler that fails here, even with a
+                # BaseException, carries no driver error as its context. The class only: a traceback's text
+                # quotes the message.
+                try:
+                    _log.error("status snapshot refresh failed (%s); serving the previous one", _class_text(failed))
+                except BaseException:  # noqa: BLE001 - logging is best-effort in this thread
+                    pass
+                failure, failed = failed, None
+                self._notify_failure(failure)
+                failure = None
         finally:
             with self._lock:
                 self._refreshing = False

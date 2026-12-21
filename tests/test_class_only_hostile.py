@@ -19,6 +19,7 @@ import time
 import traceback
 import types
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -260,6 +261,58 @@ class TestClassNames(unittest.TestCase):
 
 class _ServerErr(Exception):
     """A server-shaped error, at module level so its module holds it by name (xreview r5)."""
+
+
+class TestTheScanRunsNoHook(unittest.TestCase):
+    """xreview r2 on #428: the scan reads a module's ``__spec__`` only as an exact ``ModuleSpec``, and only for a
+    module it would table; a call that re-enters ``class_name`` during a scan answers instead of deadlocking."""
+
+    def _module(self, name, spec, file=None):
+        mod = types.ModuleType(name)
+        if file is not None:
+            mod.__file__ = file
+        mod.__spec__ = spec
+        sys.modules[name] = mod
+        self.addCleanup(sys.modules.pop, name, None)
+        return mod
+
+    def _in_a_thread(self, fn):
+        out = []
+        th = threading.Thread(target=lambda: out.append(fn()), daemon=True)
+        th.start()
+        th.join(10)
+        self.assertFalse(th.is_alive(), "class_name never answered (a deadlock)")
+        return out[0]
+
+    def test_a_spec_property_never_runs(self):
+        ran = []
+
+        class _HookSpec:
+            @property
+            def _initializing(self):
+                ran.append(1)
+                class_only_errors.class_name(ValueError())  # the re-entry the review found
+                return False
+
+        for i, file in enumerate((class_only_errors.__file__, None)):  # a trusted file, and no file at all
+            self._module(f"_hookspec_module_{i}_{os.getpid()}", _HookSpec(), file)
+        self.assertEqual(self._in_a_thread(lambda: class_only_errors.class_name(ValueError())), "ValueError")
+        self.assertEqual(ran, [], "a namespace-provided spec ran code during the scan")
+
+    def test_a_scan_that_reenters_class_name_does_not_deadlock(self):
+        real = class_only_errors._scan_modules
+        inner = []
+
+        def _reentering():
+            inner.append(class_only_errors.class_name(KeyError()))
+            real()
+
+        self._module(f"_reentry_module_{os.getpid()}", None)  # sys.modules grew: the next call scans
+        with unittest.mock.patch.object(class_only_errors, "_scan_modules", _reentering):
+            got = self._in_a_thread(lambda: class_only_errors.class_name(ValueError()))
+        self.assertEqual(got, "ValueError")
+        self.assertEqual(inner, ["KeyError"], "the re-entrant call answered from the table as it stood")
+        self.assertFalse(getattr(class_only_errors._SCANNING, "on", False))
 
 
 class TestServerMessage(unittest.TestCase):
@@ -604,6 +657,36 @@ class TestTheMiddleware(unittest.TestCase):
         self.assertEqual([m.get("status") for m in sent if m.get("type") == "http.response.start"], [500])
         self._assert_clean(raised, err, sent)
 
+    def test_a_handler_raising_a_base_exception_never_stops_the_500(self):
+        """xreview r2 on #428: a handler that raises KeyboardInterrupt (or SystemExit) out of emit is contained by
+        every log line of the error path, so the 500 still goes out by class and nothing escapes."""
+        import psycopg2
+
+        self.pw = _password()
+        pw = self.pw
+
+        for kind in (KeyboardInterrupt, SystemExit):
+            with self.subTest(kind=kind.__name__):
+
+                class _Raising(logging.Handler):
+                    def emit(self, record):
+                        raise kind()
+
+                handler = _Raising()
+                logger = logging.getLogger("palace-daemon.errors")
+                logger.addHandler(handler)
+                try:
+
+                    async def app(scope, receive, send):
+                        raise psycopg2.OperationalError(_dsn(pw))
+
+                    sent, raised, err = self._call(app)
+                finally:
+                    logger.removeHandler(handler)
+                self.assertIsNone(raised)
+                self.assertEqual([m.get("status") for m in sent if m.get("type") == "http.response.start"], [500])
+                self._assert_clean(raised, err, sent)
+
     def test_install_turns_logging_error_reports_off(self):
         """xreview r6.3: every other call site logs inside an except block; install() silences logging's own
         report, so a failing handler there prints nothing."""
@@ -750,6 +833,45 @@ class TestTheMiddleware(unittest.TestCase):
         self.assertIsNone(raised)
         self.assertEqual(sent[0]["status"], 500)
         self._assert_clean(raised, err, sent)
+
+
+class TestTheSnapshotThreadLogging(unittest.TestCase):
+    def test_a_handler_raising_a_base_exception_reaches_no_excepthook(self):
+        """xreview r2 on #428: the refresh logs its failure out of the except block, and a handler that raises
+        KeyboardInterrupt there is contained: threading.excepthook never sees the driver error as context."""
+        pw = _password()
+        calls = {"n": 0}
+
+        def compute():
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise RuntimeError(_dsn(pw))
+            return {"n": 1}
+
+        class _Raising(logging.Handler):
+            def emit(self, record):
+                raise KeyboardInterrupt()
+
+        handler = _Raising()
+        logger = logging.getLogger("palace-daemon")
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        hooked = []
+        saved = threading.excepthook
+        threading.excepthook = lambda args: hooked.append(args)
+        self.addCleanup(setattr, threading, "excepthook", saved)
+        cache = status_snapshot.SnapshotCache(compute, ttl_s=0.0)
+        cache.get()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            cache.get()
+            deadline = time.monotonic() + 5
+            while (calls["n"] < 2 or cache._refreshing) and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertGreaterEqual(calls["n"], 2, "the failing refresh never ran")
+        self.assertFalse(cache._refreshing, "the refresh did not finish")
+        self.assertEqual(hooked, [], "an exception escaped the refresh thread")
+        self.assertNotIn(pw, err.getvalue())
 
 
 class TestTheSnapshotThread(unittest.TestCase):

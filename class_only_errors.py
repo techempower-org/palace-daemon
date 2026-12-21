@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import importlib.machinery
 import itertools
 import logging
 import os
@@ -146,6 +147,8 @@ _SCANNED: set = set()
 _SCANNED_COUNT = -1
 _PENDING = False  # a module was still importing at the last scan: look again on the next call
 _NAMES_LOCK = threading.Lock()
+_SCANNING = threading.local()  # .on while this thread scans: a re-entrant call never waits on the lock it holds
+_ModuleSpec = importlib.machinery.ModuleSpec  # read only as this exact type
 
 
 def _ns_items(namespace: dict) -> list:
@@ -183,11 +186,14 @@ def _table_module(modname: str, items: list) -> bool:
 
 
 def _still_importing(items: list) -> bool:
+    """Whether the import system is still running the module's code. Only an exact ``ModuleSpec`` is read, and
+    through its instance ``__dict__`` (xreview r2 on #428: a spec object from the namespace could carry a
+    property that runs code, re-entering the scan); any other spec is not an import in progress."""
     spec = _ns_get(items, "__spec__")
-    try:
-        return spec is not None and getattr(spec, "_initializing", False) is True
-    except Exception:  # noqa: BLE001 - an unreadable spec: not scanned now
-        return True
+    if type(spec) is not _ModuleSpec:
+        return False
+    state = object.__getattribute__(spec, "__dict__")
+    return type(state) is dict and dict.get(state, "_initializing", False) is True
 
 
 def _scan_modules() -> None:
@@ -205,12 +211,13 @@ def _scan_modules() -> None:
         if type(namespace) is not dict:
             continue
         items = _ns_items(namespace)
+        if not _table_module(modname, items):  # first: an untrusted module's spec is never read
+            _SCANNED.add(modname)
+            continue
         if _still_importing(items):
             pending = True
             continue
         _SCANNED.add(modname)
-        if not _table_module(modname, items):
-            continue
         for key, value in items:
             if len(key) > _NAME_MAX or not str.isidentifier(key):
                 continue
@@ -223,11 +230,27 @@ def _scan_modules() -> None:
     _PENDING = pending
 
 
+def _stale() -> bool:
+    return _PENDING or len(sys.modules) != _SCANNED_COUNT
+
+
+def _locked_scan(only_if_stale: bool = False) -> None:
+    """Scan under the lock, marking this thread as scanning: a call that reaches ``class_name`` again from
+    inside the scan (xreview r2 on #428) answers from the table as it stands instead of waiting on the lock this
+    thread holds."""
+    with _NAMES_LOCK:
+        if only_if_stale and not _stale():
+            return
+        _SCANNING.on = True
+        try:
+            _scan_modules()
+        finally:
+            _SCANNING.on = False
+
+
 def _refresh_names() -> None:
-    if _PENDING or len(sys.modules) != _SCANNED_COUNT:
-        with _NAMES_LOCK:
-            if _PENDING or len(sys.modules) != _SCANNED_COUNT:
-                _scan_modules()
+    if not getattr(_SCANNING, "on", False) and _stale():
+        _locked_scan(only_if_stale=True)
 
 
 def _lookup(mro: tuple):
@@ -333,8 +356,8 @@ def _say(level: int, msg: str, *args) -> None:
     ``handleError``) is contained here (xreview r1 on #428), so a failing log never stops a 500 or a fallback."""
     try:
         _log.log(level, msg, *args)
-    except Exception:  # noqa: BLE001 - logging is best-effort; the answer still goes out
-        pass
+    except BaseException:  # noqa: BLE001 - logging is best-effort; the answer still goes out (xreview r2 on #428:
+        pass  # a handler raising KeyboardInterrupt or SystemExit is contained too; a log line is no control flow)
 
 
 def _route(scope) -> str:
@@ -592,6 +615,5 @@ def install(app, dsn: Callable[[], str | None]) -> None:
     forty call sites log inside an ``except`` block whose exception can quote the DSN. A failing handler is
     then silent. And it fills the name table once, at startup, so the first 500 does not pay for the scan."""
     logging.raiseExceptions = False
-    with _NAMES_LOCK:
-        _scan_modules()
+    _locked_scan()
     app.add_middleware(ClassOnlyErrors, dsn=dsn)
