@@ -359,6 +359,34 @@ class TestTheWrittenLine(unittest.TestCase):
         self.assertIn("[log line withheld, redaction failed: RuntimeError]", out.getvalue())
         self.assertNotIn(PW_MARK, out.getvalue())
 
+    def test_a_formatter_that_raises_withholds_the_line_and_logging_prints_no_report(self):
+        """xreview r6: a field the format string names whose ``str()`` raises, quoting the DSN. The factory
+        cannot see that field; the formatter raises; logging's error report would print the exception. The
+        output pass catches the formatter itself: one class-only line, nothing on stderr."""
+
+        class Credential:
+            def __str__(self):
+                raise ValueError("could not render " + DSN)
+
+        fmt = logging.Formatter("%(message)s %(credential)s")
+        err = io.StringIO()
+        with patch.dict(os.environ, ENV), _handler_on("palace-daemon.r6-fmt", fmt) as out, \
+                contextlib.redirect_stderr(err):
+            logging.getLogger("palace-daemon.r6-fmt").warning("hello", extra={"credential": Credential()})
+        self.assertEqual(out.getvalue(), "[log line withheld, formatting failed: ValueError]\n")
+        self.assertEqual(err.getvalue(), "", "logging's error report ran")
+        self.assertNotIn(PW_MARK, out.getvalue() + err.getvalue())
+
+    def test_a_named_extra_field_is_redacted_in_the_written_line(self):
+        """xreview r6: an ``extra=`` field the format string names, holding the DSN: the factory does not
+        clean extra fields, so only the output pass can; the line is written, redacted."""
+        fmt = logging.Formatter("%(message)s via %(credential)s")
+        with patch.dict(os.environ, ENV), _handler_on("palace-daemon.r6-extra", fmt) as out:
+            logging.getLogger("palace-daemon.r6-extra").warning("connect", extra={"credential": DSN})
+        self.assertIn("connect via ", out.getvalue())
+        self.assertIn("[REDACTED]", out.getvalue())
+        self.assertNotIn(PW_MARK, out.getvalue())
+
     def test_a_non_str_access_template_keeps_its_arguments(self):
         """A template object whose ``str()`` is uvicorn's access template, with a secret in the path: the
         five arguments stay, the line is written, and no logging error is printed."""

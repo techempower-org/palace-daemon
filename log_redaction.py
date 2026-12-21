@@ -365,13 +365,18 @@ def _install_output_pass() -> None:
     format string can name ``%(name)s``, ``%(pathname)s`` or a field added with ``extra=``. Every handler in
     the standard library, ``logging.lastResort`` included, formats through ``Handler.format``, so the final
     text is redacted with the current list and the patterns. It reads the cached list and never rebuilds it
-    (the factory does that), and never raises: if redaction fails, the line is withheld by class."""
+    (the factory does that), and never raises: if the formatter itself raises (a field named by the format
+    string whose ``str()`` raises, quoting the DSN), or redaction fails, the line is withheld by class, so
+    logging's own error report (which prints the exception) is never reached (xreview r6)."""
     current = logging.Handler.format
     if getattr(current, _MARK, False):
         return
 
     def format(self, record):
-        text = current(self, record)
+        try:
+            text = current(self, record)
+        except Exception as exc:  # noqa: BLE001 - its text may quote the DSN; logging's report would print it
+            return _class_line("line withheld, formatting failed", exc)
         try:
             return _redactor(_cache["entry"][0])(text)
         except Exception as exc:  # noqa: BLE001 - never raise from a handler; fail closed
