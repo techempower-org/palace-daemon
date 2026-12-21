@@ -140,7 +140,9 @@ def _driver_classes() -> tuple:
 # The name table: id(cls) -> (cls, name). An entry is added once, when its module is first scanned, and never
 # changed; the table holds each class, so an id is never reused while it is in the table.
 _NAMES: dict = {}
-_SCANNED: set = set()
+# module name -> the size of its namespace when last scanned: a module first seen half imported (one that ran
+# a class_name call while importing) is scanned again once it has grown, adding entries only
+_SCANNED: dict = {}
 _SCANNED_COUNT = -1
 _NAMES_LOCK = threading.Lock()
 
@@ -154,19 +156,23 @@ def _table_module(modname: str, namespace: dict) -> bool:
 
 
 def _scan_modules() -> None:
-    """Add the exception classes of every loaded module not scanned before: each one its module holds at
-    module level under its own name at this moment (an alias, held under another name, is skipped). Only exact
-    modules, read through ``ModuleType``'s own ``__dict__`` descriptor (a module subclass's hooks never run)."""
+    """Add the exception classes of every loaded module not scanned before, or grown since: each one its module
+    holds at module level under its own name at this moment (an alias, held under another name, is skipped).
+    An entry already in the table is never changed. Only exact modules, read through ``ModuleType``'s own
+    ``__dict__`` descriptor (a module subclass's hooks never run)."""
     global _SCANNED_COUNT
     modules = dict.copy(sys.modules)
     for modname, mod in modules.items():
-        if modname in _SCANNED:
-            continue
-        _SCANNED.add(modname)
         if type(modname) is not str or type(mod) is not types.ModuleType:
             continue
         namespace = _module_dict(mod)
-        if type(namespace) is not dict or not _table_module(modname, namespace):
+        if type(namespace) is not dict:
+            continue
+        size = len(namespace)
+        if _SCANNED.get(modname) == size:
+            continue
+        _SCANNED[modname] = size
+        if not _table_module(modname, namespace):
             continue
         for key, value in dict.copy(namespace).items():
             if type(key) is not str or len(key) > _NAME_MAX or not str.isidentifier(key):
@@ -186,22 +192,32 @@ def _refresh_names() -> None:
                 _scan_modules()
 
 
+def _lookup(mro: tuple):
+    for cls in mro:
+        entry = _NAMES.get(id(cls))
+        if entry is not None and entry[0] is cls:
+            return entry[1]
+    return None
+
+
 def class_name(exc: BaseException) -> str:
     """The name the table holds for the exception's class, or for its nearest base class in the table; else
     ``Exception``. Never a name read from the class itself (xreview r6: ``__name__`` is writable even on a
-    module-held class). Total: whatever the class or its metaclass does, this answers and never raises."""
+    module-held class). The exact class missing from the table rescans the modules that grew (a module first
+    seen half imported), then answers. Total: whatever the class or its metaclass does, this answers and
+    never raises."""
     try:
         _refresh_names()
         mro = _type_mro(type(exc))
-        if type(mro) is not tuple:
+        if type(mro) is not tuple or not mro:
             return "Exception"
-        for cls in mro:
-            entry = _NAMES.get(id(cls))
-            if entry is not None and entry[0] is cls:
-                return entry[1]
+        if _NAMES.get(id(mro[0])) is None:
+            with _NAMES_LOCK:
+                _scan_modules()
+        found = _lookup(mro)
     except BaseException:  # noqa: BLE001 - whatever the class does, this answers
         return "Exception"
-    return "Exception"
+    return found if found is not None else "Exception"
 
 
 def _chain(exc: BaseException, limit: int = _CHAIN_MAX) -> list:

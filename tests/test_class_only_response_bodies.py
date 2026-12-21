@@ -609,14 +609,16 @@ class TestAnExceptionGroup(_Case):
     def test_a_wide_group_is_read_only_as_far_as_the_walk_goes(self):
         """Review round 2: every member was copied into the queue, a million of them for a million-member
         group, whatever the bound."""
+        # The model after #408's review: members are read as the interpreter stores them (an exact tuple,
+        # through BaseExceptionGroup's own descriptor), by index as the walk reaches them; a look-alike class
+        # with an ``exceptions`` attribute is no group at all.
         limit = class_only_errors._SEARCH_MAX
-        wide = _Group([ValueError(str(i)) for i in range(100_000)])
+        wide = ExceptionGroup("wide", [ValueError(str(i)) for i in range(100_000)])
         self.assertEqual(len(class_only_errors._chain(wide, limit)), limit)
-        self.assertLessEqual(wide.exceptions.read, limit)
         same = ValueError("the same one")
-        repeats = _Group([same] * 100_000)  # repeats count against the bound too
+        repeats = ExceptionGroup("repeats", [same] * 100_000)  # repeats count against the bound too
         self.assertEqual(class_only_errors._chain(repeats, limit), [repeats, same])
-        self.assertLessEqual(repeats.exceptions.read, 4 * limit)
+        self.assertEqual(class_only_errors._chain(_Group([ValueError("x")]), limit)[1:], [], "not a group")
 
 
 class _Members(list):
