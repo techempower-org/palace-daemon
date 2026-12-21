@@ -63,6 +63,64 @@
   production to the fork is a separate deploy decision.
 - `chroma-hnswlib`, the other half of #269, was already declared in `requirements.txt` (461eddd).
 
+### Added — *a `dry_run` preview on the destructive routes (#329)*
+
+- `?dry_run=` takes exactly `true` or `false`, given once; absent is false. Any other spelling (`1`, `yes`,
+  `on`, an empty value, the parameter twice) is a 422, and the route runs nothing. The flag's 422 comes after
+  the route's auth check, so a malformed flag tells a request without a valid key nothing (FastAPI's own body
+  validation still runs before any handler, as before). The flag is the last parameter, so a positional Python
+  call keeps its old meaning.
+- **What "writes nothing" covers:** no database row, palace file, checkpoint or lock file is written by the
+  preview paths this PR adds. A preview still holds the read semaphore, and a `/mine` preview's subprocess is
+  tracked so shutdown can stop it; both end with the request. A preview never opens the collection on a cold
+  daemon: the DELETE and rebuild previews read only a collection that is already open.
+- `DELETE /memory/{id}?dry_run=true` deletes nothing. It answers `{"dry_run": true, "would_delete":
+  {"drawer_id", "found"}}`: whether a delete would find the drawer, never its text, metadata, wing, room or
+  length. It reads through the collection the daemon already has open, captured once (mempalace's own drawer
+  resolver, so a logical drawer's chunk group counts), never through the tool, whose getter could open one. On a
+  cold daemon it reads nothing: `found: null`, `collection_open: false`. A failed read answers `found: null`,
+  `read_failed: true`.
+- `POST /repair?dry_run=true` writes no file and starts no repair. It holds a read slot only, never the repair
+  lock, so it neither waits for a running repair nor marks one in progress, and it returns no server path.
+  - `light` answers `would_clear_caches`.
+  - `scan` answers `would_scan` and runs no scan (the scan writes `corrupt_ids.txt`).
+  - `prune` counts the ids an existing `corrupt_ids.txt` lists (`would_prune`), and says the file's state
+    (`scan_file`: `absent`, `present`, `not_a_regular_file` or `unreadable`). A symlink is never followed, and a
+    FIFO, device or directory is never read (a FIFO would block).
+  - `rebuild` answers the drawer count of the collection the daemon already has open
+    (`would_rebuild_drawers`). On a cold daemon it answers `collection_open: false` and no count: opening the
+    collection may initialize storage, and a preview is never the request that does that.
+  - The mode is still validated: an unknown mode is a 400.
+- `POST /mine?dry_run=true` passes `--dry-run` to `mempalace mine` and runs blocking; it answers `dry_run:
+  true`.
+  - Enforced, not only tested: the miner's checkpoint store for a preview is a fresh private directory
+    (`MEMPALACE_MINE_CHECKPOINT_DIR`), removed afterwards, so even an installed miner without the upstream
+    checkpoint fix cannot lock or prune the real store; and a preview never drops or reopens the daemon's chroma
+    client (that reopen creates the collection when it is missing).
+  - The preview owns its child: any exit from the wait, a cancelled request included, kills the child and waits
+    for it before the store is removed. A store that cannot be removed is logged by error class and answered
+    `scratch_store_removed: false`, not hidden.
+  - It is never queued: not during a rebuild, and a `background` dry run is a 400 (before the pause gates are
+    read).
+  - A `source` mine refuses a preview (400): only the file modes' `--dry-run` is proven to write nothing.
+  - It skips the rebuild queue (it never queues). The low-disk floor and the pause gates
+    (`PALACE_DISABLE_AUTOMINE`, the bench lock) still answer `skipped`: none is waived on the no-write claim.
+- Tests: `tests/test_dry_run_routes.py`.
+  - Each route's preview is checked against its effects. The palace dir must be byte-for-byte unchanged,
+    with no scan and no prune; the DELETE answer must hold no text; every other spelling must be a 422 that
+    runs nothing.
+  - Each route has a control that proves the same stubs see the mutation when `dry_run` is absent.
+  - `TestRealDryRunMineWritesNothing` runs the command `/mine` builds (`_mine_command`, the route's own
+    builder), the real `mempalace mine … --dry-run`, for `projects`, `convos` and `session`, with and without
+    `--no-tunnels`; for `convos`, also with an existing checkpoint store whose checkpoint is past the prune age;
+    and a preview of a missing directory, which must change nothing. The miner must report the
+    fixture file it would mine, every file under a temporary HOME and the project tree must be unchanged, and
+    no file may appear. In CI (`CI` set) a missing miner CLI fails the class instead of skipping it. It found
+    a real write: a convos preview created the checkpoint store and pruned it (fixed in mempalace's
+    jsonl_checkpoint; a preview's throwaway store now contains it either way). Also: a convos preview over a
+    file it cannot read (the miner fails part way), and a preview killed mid-run, both changing nothing. Not
+    covered: writes made and removed within a run, and writes outside HOME and the work tree.
+
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
 - The breakdown's anti-join reads every drawer. On a palace of 1.9M drawers (2.8 GB, larger than

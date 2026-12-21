@@ -263,14 +263,14 @@ This installs `mempal-fast.py` as the Stop/PreCompact hook handler and `palace-m
 | `/viz` | GET | Self-contained HTML status dashboard (D3 + Mermaid). Optional `?refresh=N`, `?key=…` |
 | `/cypher` | POST | Run a Cypher query against the AGE knowledge-graph; returns aliased rows (no SQL wrapper needed) |
 | `/embed` | POST | Embed a list of texts via the daemon's configured embedding function; returns vectors + dim + model |
-| `/repair` | POST | Coordinate repair (`mode=light\|scan\|prune\|rebuild`) |
+| `/repair` | POST | Coordinate repair (`mode=light\|scan\|prune\|rebuild`). `?dry_run=true` changes nothing and starts no repair: prune answers `would_prune`, rebuild `would_rebuild_drawers`, light `would_clear_caches` |
 | `/repair/status` | GET | Current repair state + pending-writes queue depth |
 | `/silent-save` | POST | Stop-hook save path with queue-and-drain during rebuild |
 | `/memory` | POST | Store a drawer with taxonomy enforcement (wing normalization + canonical room validation) |
-| `/memory/{id}` | DELETE | Drop a drawer — wraps `mempalace_delete_drawer` |
+| `/memory/{id}` | DELETE | Drop a drawer — wraps `mempalace_delete_drawer`. `?dry_run=true` deletes nothing and answers `would_delete` (the drawer id and whether a delete would find it, read from the already-open collection) |
 | `/memory/{id}` | PATCH | Update drawer `content` / `wing` / `room` (all optional in body) — wraps `mempalace_update_drawer` |
 | `/admin/refresh-rooms` | POST | Clear + eagerly rebuild the canonical rooms cache (after `mempalace rooms add`); returns `{refreshed, rooms, count}` |
-| `/mine` | POST | Bulk import a directory (validated absolute path only) |
+| `/mine` | POST | Bulk import a directory (validated absolute path only). `?dry_run=true` runs `mempalace mine --dry-run`, blocking, and answers `dry_run: true`; it never queues, and a `background` dry run is a 400 |
 | `/watch` | GET | List directories the file-watcher is currently monitoring (configured via `PALACE_WATCH_DIRS`) |
 | `/flush` | POST | Force checkpoint of pending writes |
 | `/reload` | POST | Invalidate cached client + collection |

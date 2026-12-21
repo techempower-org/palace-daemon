@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import stat
 import re
 import subprocess
 import tempfile
@@ -36,7 +37,7 @@ import time as _time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import uvicorn
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request
@@ -3543,16 +3544,81 @@ async def list_drawers(
     return _unwrap(result)
 
 
+def _dry_run_param(request: Request) -> bool | None:
+    """``?dry_run=`` parsed strictly (#329, review round 1): exactly ``true`` or ``false``, at most once.
+
+    FastAPI's bool coercion also takes ``1``, ``yes`` and ``on``; a preview flag that changes what a mutating route
+    does must not be guessed at. Absent means false. Anything else (an empty value, another spelling, the parameter
+    given twice) is None here, and the handler answers 422 after its auth check (``_preview_flag``; review round 2:
+    a request without a key learns nothing, not even the flag's grammar), so a mistyped preview never runs as the
+    real thing.
+    """
+    vals = request.query_params.getlist("dry_run")
+    if not vals:
+        return False
+    if len(vals) == 1 and vals[0] in ("true", "false"):
+        return vals[0] == "true"
+    return None
+
+
+def _preview_flag(value: Any) -> bool:
+    """The handler's reading of ``dry_run``, after ``_check_auth``: None (a malformed flag) is a 422; True is a
+    preview; anything else (False, or the ``Depends`` default a direct Python call passes) is the real route."""
+    if value is None:
+        raise HTTPException(status_code=422, detail="dry_run must be given once, as 'true' or 'false'")
+    return value is True
+
+
 @app.delete("/memory/{drawer_id}")
-async def delete_memory(drawer_id: str, x_api_key: str | None = Header(default=None)):
-    """Delete a drawer by id. Wraps mempalace_delete_drawer."""
+async def delete_memory(
+    drawer_id: str,
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
+    """Delete a drawer by id. Wraps mempalace_delete_drawer.
+
+    ``?dry_run=true`` deletes nothing: it answers whether the drawer exists,
+    read from the collection the daemon already has open, captured once and
+    never through the tool's getter (#329; review round 5). It returns only the id and that yes or no (review rounds
+    1-2: the real delete returns the id and its outcome, never the drawer's
+    text, metadata, place or length). On a cold daemon it reads nothing and
+    answers ``found: null`` with ``collection_open: false`` (round 4).
+    """
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
+    if dry_run:
+        col = _open_collection_or_none()
+        if col is None:
+            # Review round 4: on a cold daemon the drawer read would open the collection (which may initialize
+            # storage); a preview is never the request that does that, so it answers without reading.
+            return {"dry_run": True, "would_delete": {"drawer_id": drawer_id, "found": None}, "collection_open": False}
+        # Review round 5: the read goes through the collection captured here, never through the tool (whose
+        # getter, after a reload or repair cleared the cache in between, would open one).
+        try:
+            found = await asyncio.get_running_loop().run_in_executor(None, _drawer_found_in, col, drawer_id)
+        except Exception as exc:  # a failed read is said, by class, never guessed as found or not
+            _log.warning("DELETE /memory preview: the drawer read failed (%s)", type(exc).__name__)
+            return {"dry_run": True, "would_delete": {"drawer_id": drawer_id, "found": None}, "read_failed": True}
+        return {"dry_run": True, "would_delete": {"drawer_id": drawer_id, "found": found}}
     result = await _call({
         "jsonrpc": "2.0", "id": 1,
         "method": "tools/call",
         "params": {"name": "mempalace_delete_drawer", "arguments": {"drawer_id": drawer_id}},
     })
     return _unwrap(result)
+
+
+def _drawer_found_in(col: Any, drawer_id: str) -> bool:
+    """Whether a delete would find ``drawer_id``, read from ``col`` only (review round 5): mempalace's own
+    resolver (a physical row, or a logical drawer's chunk group, as the delete tool resolves it) when the
+    installed version has it, else a direct id read without documents. The preview answers only this yes or
+    no: never the drawer's text, metadata, wing, room or length (review round 2)."""
+    resolve = getattr(_mp, "_collection_logical_drawer_record", None)  # tools_write is a fragment of mcp_server
+    if callable(resolve):
+        return resolve(col, drawer_id) is not None
+    got = col.get(ids=[drawer_id], include=[])
+    ids = got.get("ids") if isinstance(got, dict) else getattr(got, "ids", None)
+    return bool(ids)
 
 
 @app.patch("/memory/{drawer_id}")
@@ -4894,11 +4960,43 @@ async def create_backup(x_api_key: str | None = Header(default=None)):
 from search_models import MineBody  # noqa: E402
 
 
+def _mine_command(
+    mempalace_bin: str,
+    directory: str,
+    *,
+    source: str | None,
+    mode: str,
+    wing: str,
+    extract: str | None,
+    limit: int | None,
+    no_tunnels: bool,
+    dry_run: bool,
+) -> list[str]:
+    """The ``mempalace mine`` argv /mine runs: one builder, so the real-miner preview tests run the very command
+    a preview runs (review round 3), with and without ``--no-tunnels``."""
+    if source is not None:
+        # --wait-lock: a mine started outside the daemon may hold the palace lock; wait (bounded) as the
+        # timer's own direct run did, instead of failing the hour.
+        cmd = [mempalace_bin, "mine", directory, "--source", source, "--wait-lock", str(SOURCE_MINE_WAIT_LOCK_S)]
+    else:
+        cmd = [mempalace_bin, "mine", directory, "--mode", mode, "--wing", wing]
+        if extract:
+            cmd += ["--extract", extract]
+        if limit:
+            cmd += ["--limit", str(limit)]
+        if no_tunnels:
+            cmd += ["--no-tunnels"]
+    if dry_run:
+        cmd += ["--dry-run"]
+    return cmd
+
+
 @app.post("/mine")
 async def mine(
     request: Request,
     body: MineBody,
     x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
 ):
     """
     Run mempalace mine under _mine_sem (one job at a time). Normal read/write
@@ -4907,8 +5005,17 @@ async def mine(
 
     Body: { "dir": "/path/to/files", "wing": "general", "mode": "convos",
             "extract": "exchange", "limit": 100 }
+
+    ``?dry_run=true`` passes ``--dry-run`` to the mine (#329): it runs blocking
+    and writes nothing, and never queues (a ``background`` dry run is a 400).
+    Its checkpoint store is a throwaway directory, and it never drops or
+    reopens the chroma client (review round 4).
+    The low-disk floor still applies (review round 3: it is not skipped on the
+    strength of the no-write claim). The command is built by ``_mine_command``,
+    the same builder the tests run for real.
     """
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
     # palace-daemon#179: body fields (dir, wing, mode, extract, limit)
     # already validated + wing-canonicalized by MineBody at parse time.
     # Filesystem checks on dir stay here — pydantic can't probe the FS.
@@ -4960,6 +5067,13 @@ async def mine(
     # bench from ALL mining. Returns a 200 skipped-response (not an error)
     # so the conversation-mining hooks treat it as a clean no-op rather
     # than retrying or surfacing a failure.
+    if dry_run and body.background:
+        raise HTTPException(status_code=400, detail="'dry_run' mines are blocking: drop 'background'")
+    if dry_run and source is not None:
+        # Only the file modes' --dry-run is proven to write nothing (tests: TestRealDryRunMineWritesNothing);
+        # a source mine is not covered, so it gets no preview (review round 1).
+        raise HTTPException(status_code=400, detail="'dry_run' is for file mines only: drop 'source'")
+
     _amd, _amd_why = _automine_disabled()
     _blk, _blk_why = _bench_lock_active()
     if _amd or _blk:
@@ -4996,7 +5110,8 @@ async def mine(
             "systemMessage": "Source mine skipped — palace is rebuilding; the next scheduled run picks it up.",
         }
     if (
-        _repair_state["in_progress"]
+        not dry_run
+        and _repair_state["in_progress"]
         and _repair_state.get("mode") == "rebuild"
     ):
         await _enqueue_pending_mine({
@@ -5049,7 +5164,8 @@ async def mine(
         )
 
     # A blocking mine is skipped on low disk; background (hook) mines were
-    # queued above, and the drain holds them until space is freed.
+    # queued above, and the drain holds them until space is freed. A preview
+    # too (review round 3): the floor is never skipped on a no-write premise.
     _floor = _mine_disk_floor_problem()
     if _floor:
         _log.warning("POST /mine skipped: %s (dir=%s, wing=%s)", _floor, raw_dir, wing)
@@ -5060,21 +5176,20 @@ async def mine(
         }
 
     mempalace_bin = os.path.join(os.path.dirname(sys.executable), "mempalace")
-    if source is not None:
-        # --wait-lock: a mine started outside the daemon may hold the palace lock; wait (bounded) as the
-        # timer's own direct run did, instead of failing the hour.
-        cmd = [mempalace_bin, "mine", directory, "--source", source, "--wait-lock", str(SOURCE_MINE_WAIT_LOCK_S)]
-    else:
-        cmd = [mempalace_bin, "mine", directory, "--mode", mode, "--wing", wing]
-        if extract:
-            cmd += ["--extract", extract]
-        if limit:
-            cmd += ["--limit", str(limit)]
-        if not _tunnels_for_target(dir_path, tunnels):
-            cmd += ["--no-tunnels"]
+    cmd = _mine_command(
+        mempalace_bin,
+        directory,
+        source=source,
+        mode=mode,
+        wing=wing,
+        extract=extract,
+        limit=limit,
+        no_tunnels=source is None and not _tunnels_for_target(dir_path, tunnels),
+        dry_run=dry_run,
+    )
 
-    async def _run_mine_subprocess():
-        proc = await _spawn_mine(cmd)
+    async def _run_mine_subprocess(extra_env=None, own_child=False):
+        proc = await _spawn_mine(cmd, extra_env)
         # Track the proc so lifespan shutdown can terminate it cleanly
         # (#136 problem B). The watcher's auto-mine path tracks via the
         # same set in app.state.active_mines.
@@ -5082,7 +5197,12 @@ async def mine(
         if active_mines is not None:
             active_mines.add(proc)
         try:
-            stdout, stderr = await proc.communicate()
+            try:
+                stdout, stderr = await proc.communicate()
+            except BaseException:
+                if own_child:  # a preview (review round 5): its child never outlives the request
+                    await _kill_and_reap(proc)
+                raise
         finally:
             if active_mines is not None:
                 active_mines.discard(proc)
@@ -5091,7 +5211,24 @@ async def mine(
         return proc, stdout, stderr
 
     backend = getattr(_mp._config, "backend", "chroma")
-    if backend == "chroma":
+    if dry_run:
+        # Review round 4: enforced, not only tested. The preview's checkpoint store is a fresh private directory
+        # removed afterwards, so whatever the installed miner does with its store (an older one locked and
+        # pruned it on a preview), the real store is never touched. And a dry-run miner opens no palace client,
+        # so the chroma client is neither dropped nor reopened (the reopen creates the collection if missing).
+        # Review round 5: the preview owns its child (any exit from the wait, a cancelled request included,
+        # kills it and waits for it before the store is removed), and a store that cannot be removed is said in
+        # the answer and logged by class, not hidden.
+        scratch_store = tempfile.mkdtemp(prefix="mine-preview-ckpt-")
+        store_removed = False
+        try:
+            async with _mine_sem:
+                proc, stdout, stderr = await _run_mine_subprocess(
+                    {"MEMPALACE_MINE_CHECKPOINT_DIR": scratch_store}, own_child=True,
+                )
+        finally:
+            store_removed = _remove_preview_store(scratch_store)
+    elif backend == "chroma":
         # Two PersistentClient instances on one chroma path corrupt the Rust
         # log store, in- or cross-process (#29). The mine subprocess opens its
         # own client, so we make it the *sole* client for the job's duration:
@@ -5141,6 +5278,10 @@ async def mine(
         "stdout": out,
         "stderr": err,
     }
+    if dry_run:
+        result["dry_run"] = True
+        if not store_removed:
+            result["scratch_store_removed"] = False
     # mempalace's mcp_server.py redirects stdout → stderr at import time
     # (protects MCP JSON-RPC transport). When mine_sessions imports
     # _get_collection from mcp_server, all print() output lands on stderr.
@@ -5284,8 +5425,116 @@ async def silent_save(
     )
 
 
+async def _kill_and_reap(proc) -> None:
+    """Kill a child and wait until it is gone. A second cancellation during the wait does not leave it
+    running: the wait is shielded and repeated until the child has exited (the caller re-raises)."""
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+    while proc.returncode is None:
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(proc.wait())
+
+
+def _remove_preview_store(path: str) -> bool:
+    """Remove a mine preview's throwaway checkpoint store. True when it is gone; a failure is logged by its
+    class (never the path's contents) and returned, so the answer says it (review round 5)."""
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        _log.error("POST /mine preview: the throwaway checkpoint store was not removed (%s)", type(exc).__name__)
+        return False
+    return True
+
+
+def _open_collection_or_none():
+    """The collection the daemon already has open, or None: never opens one (review round 3). On a cold daemon
+    the getter would construct the backend and may initialize storage; a preview must not be the request that
+    does that, so it reads only mempalace's session cache."""
+    session = sys.modules.get("mempalace.mcp_server._session")
+    return getattr(session, "_collection_cache", None) if session is not None else None
+
+
+def _count_listed_corrupt(corrupt_file: str) -> tuple[str, int]:
+    """The ids a prune would act on: the non-blank lines of an existing corrupt_ids.txt, read only, as
+    ``(state, count)``. ``absent``: no file (a prune needs a scan first); ``present``: a regular file, counted;
+    ``not_a_regular_file``: a symlink (never followed), a FIFO, a device or a directory, never read (review
+    round 2: a FIFO would block the read); ``unreadable``: any other failure. The count is 0 unless present.
+    Opened read-only, without following a link and without blocking, then checked by fstat before any read."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        st = os.lstat(corrupt_file)
+    except FileNotFoundError:
+        return "absent", 0
+    except OSError:
+        return "unreadable", 0
+    if not stat.S_ISREG(st.st_mode):
+        return "not_a_regular_file", 0
+    try:
+        fd = os.open(corrupt_file, flags)
+    except FileNotFoundError:
+        return "absent", 0
+    except OSError:  # ELOOP (it became a link), EACCES, ...
+        return "unreadable", 0
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # replaced between the lstat and the open
+            return "not_a_regular_file", 0
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+            fd = -1
+            return "present", sum(1 for ln in f if ln.strip())
+    except (OSError, ValueError):
+        return "unreadable", 0
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+async def _repair_preview(mode: str) -> dict[str, Any]:
+    """What /repair <mode> would do, writing nothing (#329).
+
+    Holds a read slot only, never the repair lock: a preview neither waits for
+    nor blocks a real repair, and never marks one in progress. It runs no scan
+    (review round 1: mempalace's scan writes corrupt_ids.txt) and writes no
+    file: ``scan`` says only that it would scan; ``prune`` counts the ids an
+    existing corrupt_ids.txt lists, and says the file's state; ``rebuild``
+    counts the drawers of the collection the daemon already has open, and on
+    a cold daemon answers ``collection_open: false`` with no count rather than
+    open it (review round 3: opening may initialize storage). No server path
+    is returned. The read semaphore a preview holds is transient.
+    """
+    result: dict[str, Any] = {"dry_run": True, "mode": mode}
+    if mode == "light":
+        result["would_clear_caches"] = True
+        return result
+    if mode == "scan":
+        result["would_scan"] = True
+        return result
+    loop = asyncio.get_running_loop()
+    palace_path = _mp._config.palace_path
+    async with _read_sem:
+        if mode == "prune":
+            state, listed = await loop.run_in_executor(
+                None, _count_listed_corrupt, os.path.join(palace_path, "corrupt_ids.txt")
+            )
+            result["would_prune"] = listed
+            result["scan_file"] = state
+        else:  # rebuild
+            col = _open_collection_or_none()
+            result["collection_open"] = col is not None
+            result["would_rebuild_drawers"] = (
+                None if col is None else await loop.run_in_executor(None, col.count)
+            )
+    return result
+
+
 @app.post("/repair")
-async def repair(request: Request, x_api_key: str | None = Header(default=None)):
+async def repair(
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
     """
     Coordinate a repair with daemon-mediated traffic.
 
@@ -5298,8 +5547,16 @@ async def repair(request: Request, x_api_key: str | None = Header(default=None))
                 drains automatically on completion.
 
     Only one repair at a time. Second call while one is in-flight → 409.
+
+    ``?dry_run=true`` writes nothing and starts no repair (#329): light
+    answers ``would_clear_caches``; scan answers ``would_scan`` and runs no
+    scan; prune counts the ids an existing corrupt_ids.txt lists
+    (``would_prune``, ``scan_file``); rebuild answers the drawer count of the
+    open collection (``would_rebuild_drawers``; ``collection_open: false`` and
+    no count on a cold daemon, which a preview never opens).
     """
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
     try:
         body = await request.json() if await request.body() else {}
     except Exception:
@@ -5310,6 +5567,9 @@ async def repair(request: Request, x_api_key: str | None = Header(default=None))
             status_code=400,
             detail="mode must be one of: light, scan, prune, rebuild",
         )
+
+    if dry_run:
+        return await _repair_preview(mode)
 
     # Start transition — guarded so two /repair callers can't both begin.
     async with _repair_lock:

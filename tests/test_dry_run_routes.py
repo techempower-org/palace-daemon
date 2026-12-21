@@ -1,0 +1,867 @@
+"""A ``dry_run`` preview on the destructive HTTP routes (palace-daemon #329).
+
+``DELETE /memory/{id}`` and ``POST /repair`` (prune, rebuild, light) take
+``?dry_run=true``: the answer is 200 with what the call would do, and nothing
+changes. Each test asserts both halves: the preview payload, and that the
+mutating call never ran (no ``mempalace_delete_drawer`` dispatch, no
+``prune_corrupt`` / ``rebuild_index``, the client caches untouched, no repair
+marked in progress). A control per route proves the same stubs do see the
+mutation when ``dry_run`` is absent, so a preview that silently mutated would
+fail here, not pass.
+
+Run with::
+
+    python -m unittest tests.test_dry_run_routes -v
+"""
+import asyncio
+import json
+import os
+import signal
+import subprocess
+import stat
+import sys
+import tempfile
+import types
+import threading
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fastapi.testclient import TestClient
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+import main  # noqa: E402
+from search_models import MineBody  # noqa: E402
+
+
+def _envelope(payload: dict) -> dict:
+    """Shape _unwrap expects: result.content[0].text is a JSON string."""
+    return {"result": {"content": [{"text": json.dumps(payload)}]}}
+
+
+_DRAWER = {"drawer_id": "drawer_fake_1", "wing": "w", "room": "r", "content": "sample text built for the test"}
+
+
+class _FakeDrawerCol:
+    """An already-open collection, as the backends answer ``get``: the rows it holds, and every read it saw."""
+
+    def __init__(self, ids=("drawer_fake_1",), group=None, fail=None):
+        self.ids, self.group, self.fail, self.gets = set(ids), group, fail, []
+
+    def get(self, ids=None, where=None, include=None, **kw):
+        self.gets.append({"ids": ids, "where": where, "include": include})
+        if self.fail is not None:
+            raise self.fail
+        if ids is not None:
+            hit = [i for i in ids if i in self.ids]
+            return {"ids": hit, "documents": ["sample text built for the test"] * len(hit),
+                    "metadatas": [{"wing": "w"}] * len(hit)}
+        if where is not None and self.group:
+            return {"ids": [f"{self.group}_c0"], "documents": ["chunk built for the test"],
+                    "metadatas": [{"parent_drawer_id": self.group, "chunk_index": 0, "wing": "w"}]}
+        return {"ids": [], "documents": [], "metadatas": []}
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        self._env = patch.dict(os.environ, {"PALACE_API_KEY": ""}, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self.client = TestClient(main.app)
+        self.calls = []
+
+        async def _capture(request_dict, *a, **k):
+            name = request_dict["params"]["name"]
+            self.calls.append(name)
+            if name == "mempalace_get_drawer":
+                return _envelope(_DRAWER)
+            if name == "mempalace_delete_drawer":
+                return _envelope({"success": True, "drawer_id": _DRAWER["drawer_id"]})
+            return _envelope({})
+
+        p = patch.object(main, "_call", side_effect=_capture)
+        p.start()
+        self.addCleanup(p.stop)
+        self.col = _FakeDrawerCol()
+        q = patch.object(main, "_open_collection_or_none", lambda: self.col)
+        q.start()
+        self.addCleanup(q.stop)
+
+
+class TestDeleteDryRun(_Base):
+    def test_a_preview_on_a_cold_daemon_reads_nothing(self):
+        """Review round 4: with no open collection the drawer read would open one; the preview never does."""
+        with patch.object(main, "_open_collection_or_none", lambda: None):
+            r = self.client.delete("/memory/drawer_fake_1", params={"dry_run": "true"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            r.json(),
+            {"dry_run": True, "would_delete": {"drawer_id": "drawer_fake_1", "found": None}, "collection_open": False},
+        )
+        self.assertEqual(self.calls, [], "nothing was read, nothing deleted")
+
+    def test_dry_run_previews_and_never_deletes(self):
+        r = self.client.delete("/memory/drawer_fake_1", params={"dry_run": "true"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertIs(body["dry_run"], True)
+        # review round 2: the id and found only; no text, metadata, wing, room or length
+        self.assertEqual(body["would_delete"], {"drawer_id": "drawer_fake_1", "found": True})
+        self.assertNotIn(_DRAWER["content"], r.text, "a preview never returns the drawer's text")
+        self.assertNotIn("metadata", r.text)
+        for key in ("wing", "room", "chars"):
+            self.assertNotIn(key, body["would_delete"])
+        # review round 5: read from the open collection, no tool dispatched at all
+        self.assertEqual(self.calls, [], "a preview dispatches no tool")
+        self.assertTrue(self.col.gets, "the preview did not read the open collection")
+
+    def test_dry_run_of_a_missing_drawer_says_not_found(self):
+        r = self.client.delete("/memory/drawer_gone", params={"dry_run": "true"})
+        self.assertEqual(r.json()["would_delete"], {"drawer_id": "drawer_gone", "found": False})
+        self.assertEqual(self.calls, [])
+
+    def test_a_preview_reads_the_collection_it_captured_and_never_the_getter(self):
+        """Review round 5: the cache is read once; if a reload or repair clears it before the read, the read
+        still goes to the captured collection, and mempalace's getter (which would open one) is never called."""
+        seen = []
+
+        def _once():
+            seen.append(1)
+            return self.col if len(seen) == 1 else None
+
+        opened = []
+        with patch.object(main, "_open_collection_or_none", _once), \
+                patch.object(main._mp, "_get_collection", side_effect=lambda *a, **k: opened.append(a)):
+            r = self.client.delete("/memory/drawer_fake_1", params={"dry_run": "true"})
+        self.assertEqual(r.json()["would_delete"], {"drawer_id": "drawer_fake_1", "found": True})
+        self.assertEqual((len(seen), opened, self.calls), (1, [], []))
+        self.assertEqual(self.col.gets[0]["ids"], ["drawer_fake_1"])
+
+    def test_a_logical_drawer_is_found_as_the_delete_tool_finds_it(self):
+        """A logical drawer id has no row of its own, only its chunk group: mempalace's resolver finds it."""
+        self.col = _FakeDrawerCol(ids=(), group="drawer_logical_1")
+        r = self.client.delete("/memory/drawer_logical_1", params={"dry_run": "true"})
+        self.assertEqual(r.json()["would_delete"], {"drawer_id": "drawer_logical_1", "found": True})
+        self.assertNotIn("chunk built for the test", r.text)
+
+    def test_without_the_resolver_a_direct_read_without_documents(self):
+        """An installed mempalace without the resolver: one id read, documents not asked for."""
+        with patch.object(main._mp, "_collection_logical_drawer_record", None, create=True):
+            self.assertTrue(main._drawer_found_in(self.col, "drawer_fake_1"))
+            self.assertFalse(main._drawer_found_in(self.col, "drawer_gone"))
+        self.assertEqual(self.col.gets[-1], {"ids": ["drawer_gone"], "where": None, "include": []})
+
+    def test_a_failed_read_is_said_not_guessed(self):
+        self.col = _FakeDrawerCol(fail=RuntimeError("fake failure built for the test"))
+        r = self.client.delete("/memory/drawer_fake_1", params={"dry_run": "true"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            r.json(),
+            {"dry_run": True, "would_delete": {"drawer_id": "drawer_fake_1", "found": None}, "read_failed": True},
+        )
+        self.assertNotIn("fake failure built for the test", r.text)
+        self.assertEqual(self.calls, [])
+
+    def test_control_without_dry_run_deletes(self):
+        r = self.client.delete("/memory/drawer_fake_1")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("mempalace_delete_drawer", self.calls)
+        self.assertNotIn("dry_run", r.json())
+
+
+class _FakeCollection:
+    def count(self):
+        return 7
+
+
+class TestRepairDryRun(_Base):
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp(prefix="dryrun-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.mutations = []
+
+        def _scan(palace_path):
+            self.mutations.append("scan")
+            with open(os.path.join(palace_path, "corrupt_ids.txt"), "w", encoding="utf-8") as f:
+                f.write("id_a\nid_b\n\nid_c\n")
+
+        def _prune(palace_path=None, confirm=False):
+            self.mutations.append("prune")
+
+        def _rebuild(palace_path):
+            self.mutations.append("rebuild")
+
+        fake_repair = types.SimpleNamespace(scan_palace=_scan, prune_corrupt=_prune, rebuild_index=_rebuild)
+        for target, attr, value in (
+            (main, "_mp_repair", fake_repair),
+            (main._mp, "_config", types.SimpleNamespace(palace_path=self.tmp, backend="postgres")),
+            (main._mp, "_client_cache", "sentinel-client"),
+            (main._mp, "_collection_cache", "sentinel-collection"),
+            (main._mp, "_get_collection", lambda *a, **k: _FakeCollection()),
+            (main, "_open_collection_or_none", lambda: _FakeCollection()),
+        ):
+            p = patch.object(target, attr, value, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+
+        async def _noop():
+            return None
+
+        p = patch.object(main, "_warn_if_hnsw_threads_unset", _noop)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _caches_untouched(self):
+        self.assertEqual(main._mp._client_cache, "sentinel-client")
+        self.assertEqual(main._mp._collection_cache, "sentinel-collection")
+
+    def _tree(self):
+        """Every entry under the palace dir: (path, mode, size, mtime_ns, content hash), by lstat; only regular
+        files are read (a FIFO would block the snapshot itself, a link is not followed). A preview must leave
+        it equal."""
+        out = {}
+        for dirpath, dirs, files in os.walk(self.tmp):
+            for name in dirs + files:  # a new empty directory counts too (review round 4)
+                fp = os.path.join(dirpath, name)
+                st = os.lstat(fp)
+                data = b""
+                if stat.S_ISREG(st.st_mode):
+                    with open(fp, "rb") as f:
+                        data = f.read()
+                out[os.path.relpath(fp, self.tmp)] = (st.st_mode, st.st_size, st.st_mtime_ns, hash(data))
+        return out
+
+    def test_prune_dry_run_counts_and_never_prunes(self):
+        with open(os.path.join(self.tmp, "corrupt_ids.txt"), "w", encoding="utf-8") as f:
+            f.write("id_a\nid_b\n\nid_c\n")
+        before = self._tree()
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertIs(body["dry_run"], True)
+        self.assertEqual(body["mode"], "prune")
+        self.assertEqual(body["would_prune"], 3)
+        self.assertEqual(body["scan_file"], "present")
+        self.assertNotIn(self.tmp, r.text, "no server path in a preview")
+        self.assertEqual(self.mutations, [], "no scan, no prune")
+        self.assertEqual(self._tree(), before, "the palace dir is byte-for-byte unchanged")
+        self._caches_untouched()
+        self.assertFalse(main._repair_state["in_progress"])
+
+    def test_prune_dry_run_without_a_scan_file_creates_none(self):
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["would_prune"], r.json()["scan_file"]), (0, "absent"))
+        self.assertEqual(self._tree(), {}, "no file appears")
+        self.assertEqual(self.mutations, [])
+
+    def test_scan_dry_run_runs_no_scan_and_writes_nothing(self):
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "scan"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIs(r.json()["would_scan"], True)
+        self.assertEqual(self.mutations, [])
+        self.assertEqual(self._tree(), {})
+
+    def test_a_symlinked_scan_file_is_not_followed(self):
+        """Review round 2: a defined answer (200, ``not_a_regular_file``, 0), the target unread, nothing changed."""
+        target = os.path.join(self.tmp, "elsewhere.txt")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("x\n")
+        os.symlink(target, os.path.join(self.tmp, "corrupt_ids.txt"))
+        before = self._tree()
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["would_prune"], r.json()["scan_file"]), (0, "not_a_regular_file"))
+        self.assertEqual(self._tree(), before)
+        self.assertEqual(self.mutations, [])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
+    def test_a_fifo_scan_file_is_never_read(self):
+        """Review round 2: a FIFO named corrupt_ids.txt would block a read forever; it is answered, not read."""
+        os.mkfifo(os.path.join(self.tmp, "corrupt_ids.txt"))
+        before = self._tree()
+        done = []
+
+        def call():
+            done.append(self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"}))
+
+        t = threading.Thread(target=call, daemon=True)
+        t.start()
+        t.join(20)
+        self.assertFalse(t.is_alive(), "the preview blocked on the FIFO")
+        self.assertEqual(done[0].status_code, 200, done[0].text)
+        self.assertEqual((done[0].json()["would_prune"], done[0].json()["scan_file"]), (0, "not_a_regular_file"))
+        self.assertEqual(self._tree(), before)
+
+    def test_an_unreadable_scan_file_is_said_so(self):
+        with patch.object(main.os, "open", side_effect=PermissionError("denied")):
+            state, count = main._count_listed_corrupt(os.path.join(self.tmp, "nowhere-but-stat.txt"))
+        self.assertEqual((state, count), ("absent", 0))
+        path = os.path.join(self.tmp, "corrupt_ids.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("id_a\n")
+        with patch.object(main.os, "open", side_effect=PermissionError("denied")):
+            self.assertEqual(main._count_listed_corrupt(path), ("unreadable", 0))
+
+    def test_rebuild_dry_run_counts_and_never_rebuilds(self):
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "rebuild"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertIs(body["dry_run"], True)
+        self.assertEqual(body["mode"], "rebuild")
+        self.assertEqual(body["would_rebuild_drawers"], 7)
+        self.assertIs(body["collection_open"], True)
+        self.assertEqual(self.mutations, [])
+        self._caches_untouched()
+        self.assertFalse(main._repair_state["in_progress"])
+
+    def test_rebuild_dry_run_on_a_cold_daemon_never_opens_the_collection(self):
+        """Review round 3: opening may initialize storage; a preview on a cold daemon answers without a count."""
+
+        def _must_not_open(*a, **k):
+            raise AssertionError("a preview opened the collection")
+
+        with patch.object(main, "_open_collection_or_none", lambda: None), \
+                patch.object(main._mp, "_get_collection", _must_not_open):
+            r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "rebuild"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["would_rebuild_drawers"], r.json()["collection_open"]), (None, False))
+        self.assertEqual(self.mutations, [])
+
+
+    def test_light_dry_run_keeps_caches(self):
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "light"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertIs(body["dry_run"], True)
+        self.assertEqual(body["would_clear_caches"], True)
+        self._caches_untouched()
+
+    def test_control_prune_without_dry_run_prunes(self):
+        r = self.client.post("/repair", json={"mode": "prune"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.mutations, ["prune"])
+
+    def test_control_rebuild_without_dry_run_rebuilds(self):
+        r = self.client.post("/repair", json={"mode": "rebuild"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.mutations, ["rebuild"])
+
+    def test_dry_run_still_validates_mode(self):
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "nuke"})
+        self.assertEqual(r.status_code, 400)
+
+
+class TestOpenCollection(unittest.TestCase):
+    def test_the_open_collection_is_read_from_the_session_cache_only(self):
+        """Review round 3: the rebuild preview's source never opens a collection, it reads the cache."""
+        session = types.SimpleNamespace(_collection_cache=None)
+        with patch.dict(sys.modules, {"mempalace.mcp_server._session": session}):
+            self.assertIsNone(main._open_collection_or_none())
+            session._collection_cache = "the-open-one"
+            self.assertEqual(main._open_collection_or_none(), "the-open-one")
+
+
+class TestStrictGrammar(_Base):
+    """``dry_run`` is exactly ``true`` or ``false``, once (review round 1); anything else is a 422 that runs nothing."""
+
+    BAD = (["1"], ["yes"], ["on"], ["TRUE"], ["True"], [""], ["true", "true"], ["true", "false"], ["0"])
+
+    def test_delete_refuses_every_other_spelling(self):
+        for vals in self.BAD:
+            with self.subTest(vals=vals):
+                self.calls.clear()
+                r = self.client.delete("/memory/drawer_fake_1", params=[("dry_run", v) for v in vals])
+                self.assertEqual(r.status_code, 422, r.text)
+                self.assertEqual(self.calls, [], "nothing is read or deleted")
+
+    def test_repair_refuses_every_other_spelling(self):
+        for vals in self.BAD:
+            with self.subTest(vals=vals):
+                with patch.object(main, "_mp_repair") as rep_mod:
+                    r = self.client.post("/repair", params=[("dry_run", v) for v in vals], json={"mode": "prune"})
+                self.assertEqual(r.status_code, 422, r.text)
+                rep_mod.prune_corrupt.assert_not_called()
+
+    def test_mine_refuses_every_other_spelling(self):
+        for vals in self.BAD:
+            with self.subTest(vals=vals):
+                with patch.object(main, "_spawn_mine") as spawn:
+                    r = self.client.post("/mine", params=[("dry_run", v) for v in vals], json={"dir": "/nowhere"})
+                self.assertEqual(r.status_code, 422, r.text)
+                spawn.assert_not_called()
+
+    def test_a_malformed_flag_without_a_key_is_401_first(self):
+        """Review round 2: the 422 comes after the auth check, so a caller without a key learns nothing."""
+        with patch.dict(os.environ, {"PALACE_API_KEY": "fake-key-built-for-the-test"}):
+            for method, path, kw in (
+                ("delete", "/memory/drawer_fake_1", {}),
+                ("post", "/repair", {"json": {"mode": "prune"}}),
+                ("post", "/mine", {"json": {"dir": "/nowhere"}}),
+            ):
+                with self.subTest(path=path):
+                    r = getattr(self.client, method)(path, params={"dry_run": "yes"}, **kw)
+                    self.assertEqual(r.status_code, 401, r.text)
+                    r = getattr(self.client, method)(
+                        path, params={"dry_run": "yes"}, headers={"x-api-key": "fake-key-built-for-the-test"}, **kw
+                    )
+                    self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(self.calls, [], "nothing is read or deleted")
+
+    def test_the_flag_is_the_last_parameter(self):
+        """Review round 2: an old positional call (x_api_key after the route's own arguments) keeps its meaning."""
+        import inspect
+
+        for fn in (main.delete_memory, main.repair, main.mine):
+            with self.subTest(fn=fn.__name__):
+                names = list(inspect.signature(fn).parameters)
+                self.assertEqual(names[-2:], ["x_api_key", "dry_run"])
+
+    def test_explicit_false_is_the_real_delete(self):
+        r = self.client.delete("/memory/drawer_fake_1", params={"dry_run": "false"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("mempalace_delete_drawer", self.calls)
+        self.assertNotIn("dry_run", r.json())
+
+
+class _FakeProc:
+    returncode = 0
+
+    async def communicate(self):
+        return b"DRY RUN: 2 files would be mined\n", b""
+
+
+class _HangingProc:
+    """A mine child that runs until killed (or told to finish): records the kill, the reap, and whether the
+    preview's store still existed when the child was reaped."""
+
+    def __init__(self):
+        self.returncode = None
+        self.killed = self.reaped = False
+        self.store = None
+        self.store_at_reap = None
+        self._done = asyncio.Event()
+
+    def kill(self):  # as asyncio's Process: the signal is sent, the returncode comes with the reap
+        self.killed = True
+        self._exit = -signal.SIGKILL
+        self._done.set()
+
+    def finish(self):
+        self._exit = 0
+        self._done.set()
+
+    async def wait(self):
+        await self._done.wait()
+        self.returncode = self._exit
+        self.reaped = True
+        self.store_at_reap = bool(self.store) and os.path.isdir(self.store)
+        return self.returncode
+
+    async def communicate(self):
+        await self.wait()
+        return b"", b""
+
+
+class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
+    """``POST /mine?dry_run=true`` runs ``mempalace mine --dry-run``, blocking, and never queues."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        with open(os.path.join(self.dir, "notes.md"), "w", encoding="utf-8") as fh:
+            fh.write("# sample built for the test\n")
+        self.argv = []
+
+        self.spawn_env = []
+
+        async def _spawn(cmd, extra_env=None, *a, **k):
+            self.argv.append(list(cmd))
+            self.spawn_env.append(dict(extra_env or {}))
+            store = (extra_env or {}).get("MEMPALACE_MINE_CHECKPOINT_DIR")
+            self.store_seen = (store, os.path.isdir(store) if store else None,
+                               stat.S_IMODE(os.stat(store).st_mode) if store else None)
+            return _FakeProc()
+
+        self.enq = AsyncMock()
+        self._patches = [
+            patch.object(main, "_translate_client_path", side_effect=lambda p: p),
+            patch.object(main, "_check_auth", side_effect=lambda *_a, **_k: None),
+            patch.object(main, "_automine_disabled", return_value=(False, "")),
+            patch.object(main, "_bench_lock_active", return_value=(False, "")),
+            patch.object(main, "_spawn_mine", side_effect=_spawn),
+            patch.object(main, "_enqueue_pending_mine", new=self.enq),
+            patch.object(main, "_kick_mine_drain", return_value=None),
+            patch.object(main._mp, "_config", types.SimpleNamespace(backend="postgres", palace_path=self.dir)),
+            patch.object(main, "_mine_disk_floor_problem", return_value=None),
+        ]
+        for p in self._patches:
+            p.start()
+        self._orig_repair = dict(main._repair_state)
+        main._repair_state["in_progress"] = False
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        main._repair_state.clear()
+        main._repair_state.update(self._orig_repair)
+        self.tmp.cleanup()
+
+    async def _mine(self, dry_run, *, only=False, **overrides):
+        # only=True: the body is exactly the overrides plus dir (a source mine takes no mode or wing)
+        fields = {"dir": self.dir} if only else {"dir": self.dir, "mode": "projects", "wing": "w"}
+        fields.update(overrides)
+        req = MagicMock()
+        req.json = AsyncMock(return_value=fields)
+        req.app.state.active_mines = set()
+        if dry_run is None:
+            return await main.mine(req, MineBody(**fields), x_api_key=None)
+        return await main.mine(req, MineBody(**fields), dry_run=dry_run, x_api_key=None)
+
+    async def test_dry_run_passes_the_flag_and_marks_the_answer(self):
+        result = await self._mine(True)
+        self.assertEqual(len(self.argv), 1)
+        self.assertEqual(self.argv[0][-1], "--dry-run")
+        self.assertIs(result["dry_run"], True)
+        self.enq.assert_not_called()
+
+    async def test_dry_run_during_a_rebuild_previews_instead_of_queueing(self):
+        main._repair_state.update({"in_progress": True, "mode": "rebuild"})
+        result = await self._mine(True)
+        self.enq.assert_not_called()
+        self.assertEqual(self.argv[0][-1], "--dry-run")
+        self.assertIs(result["dry_run"], True)
+
+    async def test_background_dry_run_is_refused_and_queues_nothing(self):
+        from fastapi import HTTPException
+
+        with self.assertRaises(HTTPException) as cm:
+            await self._mine(True, background=True)
+        self.assertEqual(cm.exception.status_code, 400)
+        self.enq.assert_not_called()
+        self.assertEqual(self.argv, [])
+
+    async def test_a_preview_uses_a_throwaway_checkpoint_store_removed_after(self):
+        """Review round 4: enforced, not only tested: the miner's store for a preview is a fresh private
+        directory, present while it runs and gone afterwards; a plain mine gets none."""
+        await self._mine(True)
+        store, existed, mode = self.store_seen
+        self.assertTrue(store and existed, "the preview had no throwaway store")
+        self.assertEqual(mode, 0o700, "the throwaway store is private")
+        self.assertFalse(os.path.exists(store), "the throwaway store was left behind")
+        await self._mine(None)
+        self.assertNotIn("MEMPALACE_MINE_CHECKPOINT_DIR", self.spawn_env[-1])
+
+    async def _cancel_while_running(self, dry_run):
+        """Start a mine whose child never finishes on its own, cancel the request once the child runs, and
+        return the fake child (review round 5)."""
+        started = asyncio.Event()
+        child = _HangingProc()
+
+        async def _spawn(cmd, extra_env=None, *a, **k):
+            child.store = (extra_env or {}).get("MEMPALACE_MINE_CHECKPOINT_DIR")
+            started.set()
+            return child
+
+        with patch.object(main, "_spawn_mine", side_effect=_spawn):
+            task = asyncio.ensure_future(self._mine(dry_run))
+            await asyncio.wait_for(started.wait(), 10)
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        return child
+
+    async def test_a_cancelled_preview_kills_and_reaps_its_child_before_the_store_goes(self):
+        child = await self._cancel_while_running(True)
+        self.assertTrue(child.killed, "the preview's child outlived its request")
+        self.assertTrue(child.reaped, "the child was killed but not waited for")
+        self.assertTrue(child.store_at_reap, "the store went before the child was gone")
+        self.assertFalse(os.path.exists(child.store), "the throwaway store was left behind")
+
+    async def test_control_a_cancelled_plain_mine_keeps_its_old_handling(self):
+        """The kill is the preview's alone: a plain mine's cancellation is handled as before (shutdown's set)."""
+        child = await self._cancel_while_running(None)
+        self.assertFalse(child.killed)
+        child.finish()
+
+    async def test_a_store_that_cannot_be_removed_is_said(self):
+        stores = []
+        real_rmtree = main.shutil.rmtree
+
+        def _fail(path, *a, **k):
+            stores.append(path)
+            raise PermissionError("fake failure built for the test")
+
+        with patch.object(main.shutil, "rmtree", side_effect=_fail):
+            result = await self._mine(True)
+        self.assertIs(result["scratch_store_removed"], False)
+        self.assertEqual(len(stores), 1)
+        real_rmtree(stores[0])
+        result = await self._mine(True)
+        self.assertNotIn("scratch_store_removed", result, "a removed store adds nothing to the answer")
+
+    async def test_a_chroma_preview_never_drops_or_reopens_the_client(self):
+        """Review round 4: the reopen after a mine creates the collection when missing; a preview skips it."""
+        dropped, opened = [], []
+        with patch.object(main._mp, "_config", types.SimpleNamespace(backend="chroma", palace_path=self.dir)), \
+                patch.object(main, "_drop_chroma_client", side_effect=lambda *a, **k: dropped.append(1)), \
+                patch.object(main._mp, "_get_collection", side_effect=lambda *a, **k: opened.append(a)):
+            result = await self._mine(True)
+        self.assertTrue(result.get("dry_run"))
+        self.assertEqual((dropped, opened), ([], []))
+
+    async def test_a_preview_keeps_the_disk_floor(self):
+        """Review round 3: the floor is not waived on the no-write claim."""
+        with patch.object(main, "_mine_disk_floor_problem", return_value="disk below floor"):
+            result = await self._mine(True)
+        self.assertTrue(result.get("skipped"))
+        self.assertEqual(self.argv, [])
+
+    async def test_a_source_mine_refuses_a_preview(self):
+        from fastapi import HTTPException
+
+        # CodeRabbit on 49af4c27: a body a source mine accepts (dir and source only), so the refusal is the
+        # preview's own, not the source mine's field check
+        with self.assertRaises(HTTPException) as cm:
+            await self._mine(True, only=True, source="livekit-calls")
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(cm.exception.detail, "'dry_run' is for file mines only: drop 'source'")
+        self.assertEqual(self.argv, [])
+
+    async def test_control_the_same_source_body_without_the_flag_mines(self):
+        result = await self._mine(None, only=True, source="livekit-calls")
+        self.assertEqual(len(self.argv), 1, result)
+        self.assertNotIn("--dry-run", self.argv[0])
+        self.assertIn("livekit-calls", self.argv[0])
+
+    async def test_control_plain_mine_has_no_flag(self):
+        with patch.object(main, "_mine_disk_floor_problem", return_value=None):
+            result = await self._mine(None)
+        self.assertEqual(len(self.argv), 1)
+        self.assertNotIn("--dry-run", self.argv[0])
+        self.assertNotIn("dry_run", result)
+
+    async def test_control_rebuild_queues_a_plain_mine(self):
+        main._repair_state.update({"in_progress": True, "mode": "rebuild"})
+        result = await self._mine(None)
+        self.enq.assert_called_once()
+        self.assertTrue(result.get("queued"))
+
+
+
+_MP_BIN = os.path.join(os.path.dirname(sys.executable), "mempalace")
+# Review round 2: in CI the class may not skip itself away (the workflow installs the fork's CLI beside this
+# python); a missing CLI there is a failure. Elsewhere (a laptop without the CLI) it skips, said.
+_MP_REQUIRED = bool(os.environ.get("CI"))
+
+
+@unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
+class TestRealDryRunMineWritesNothing(unittest.TestCase):
+    """The command /mine builds for a preview, run for real (review round 1: a flag is not a proof).
+
+    A temporary HOME holds the palace and every config, cache and state path the CLI could default to; the project
+    and transcripts are fake files built here. Every file under both trees must be byte-for-byte unchanged, and no
+    file may appear, for each file mode the daemon mines.
+    """
+
+    def _tree(self, root):
+        out = {}
+        for dirpath, dirs, files in os.walk(root):
+            for name in dirs + files:
+                fp = os.path.join(dirpath, name)
+                st = os.lstat(fp)
+                data = b""
+                if stat.S_ISREG(st.st_mode):
+                    try:
+                        with open(fp, "rb") as f:
+                            data = f.read()
+                    except PermissionError:  # a fixture made unreadable on purpose: its stat still counts
+                        data = b"<unreadable>"
+                out[os.path.relpath(fp, root)] = (st.st_mode, st.st_size, st.st_mtime_ns, hash(data))
+        return out
+
+    def setUp(self):
+        self.assertTrue(os.access(_MP_BIN, os.X_OK), f"CI must have the mempalace CLI at {_MP_BIN}")
+
+    def _run(self, mode, make, mined, *, no_tunnels=True, seed=None, src_name="src", expect_ok=True):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
+            src = os.path.join(work, src_name)
+            if make is not None:
+                os.makedirs(src)
+                make(src)
+            env = {
+                "HOME": home,
+                "PATH": "/usr/bin:/bin",
+                "MEMPALACE_BACKEND": "chroma",
+                # where the miner's checkpoint store lives, set rather than defaulted, so a seed and the preview
+                # agree on it (and it is inside HOME, which is snapshotted)
+                "MEMPALACE_MINE_CHECKPOINT_DIR": os.path.join(home, ".mempalace", "mine_checkpoints"),
+            }
+            if seed is not None:
+                seed(src, home, env)
+            before = (self._tree(home), self._tree(work))
+            # the command /mine builds for a preview, from the route's own builder (review round 3)
+            cmd = main._mine_command(
+                _MP_BIN, src, source=None, mode=mode, wing="w", extract=None, limit=None,
+                no_tunnels=no_tunnels, dry_run=True,
+            )
+            self.assertEqual(cmd[-1], "--dry-run")
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300, cwd=work)
+            after = (self._tree(home), self._tree(work))
+            if not expect_ok:
+                # the miner reports nothing for a missing directory (it exits 0 today); whatever its exit,
+                # nothing may change
+                self.assertEqual(after, before, f"{mode}: a preview of a missing directory changed a file")
+                return
+            after = (self._tree(home), self._tree(work))
+            self.assertEqual(r.returncode, 0, r.stderr[-400:])
+            # the miner really took the fixture: an exit 0 that mined nothing would prove nothing (review round 2)
+            self.assertIn(f"[DRY RUN] {mined}", r.stdout, f"{mode}: the miner did not report the fixture")
+            self.assertEqual(after[1], before[1], f"{mode}: the project tree changed")
+            self.assertEqual(after[0], before[0], f"{mode}: HOME changed: {sorted(set(after[0]) ^ set(before[0]))[:5]}")
+            return r.stdout
+
+    def test_projects(self):
+        def make(src):
+            with open(os.path.join(src, "notes.md"), "w", encoding="utf-8") as f:
+                f.write("# notes built for the test\n\n" + "a line of text\n" * 40)
+
+        self._run("projects", make, "notes.md")
+
+    def _convo(self, src):
+        rows = []
+        for i in range(4):
+            rows.append({"type": "user", "timestamp": f"2026-12-21T10:0{i}:00Z",
+                         "message": {"role": "user", "content": f"question {i} built for the test"}})
+            rows.append({"type": "assistant", "timestamp": f"2026-12-21T10:0{i}:30Z",
+                         "message": {"role": "assistant", "content": [{"type": "text", "text": f"answer {i} " * 30}]}})
+        with open(os.path.join(src, "session.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    def test_convos(self):
+        self._run("convos", self._convo, "session.jsonl")
+
+    def test_session(self):
+        self._run("session", self._convo, "session.jsonl")
+
+    def test_with_tunnels_on(self):
+        """Review round 3: /mine omits --no-tunnels when tunnels are on for the target."""
+        for mode, make, mined in (
+            ("projects", self._notes, "notes.md"),
+            ("convos", self._convo, "session.jsonl"),
+            ("session", self._convo, "session.jsonl"),
+        ):
+            with self.subTest(mode=mode):
+                self._run(mode, make, mined, no_tunnels=False)
+
+    def _notes(self, src):
+        with open(os.path.join(src, "notes.md"), "w", encoding="utf-8") as f:
+            f.write("# notes built for the test\n\n" + "a line of text\n" * 40)
+
+    def _big_convo(self, src):
+        """A transcript past the checkpoint store's size threshold (4 MiB), so a real read saves a checkpoint."""
+        rows = []
+        i = 0
+        size = 0
+        while size < 4_400_000:
+            u = {"type": "user", "timestamp": f"2026-12-21T10:{i % 60:02d}:00Z",
+                 "message": {"role": "user", "content": f"question {i} built for the test"}}
+            a = {"type": "assistant", "timestamp": f"2026-12-21T10:{i % 60:02d}:30Z",
+                 "message": {"role": "assistant", "content": [{"type": "text", "text": f"answer {i} " * 200}]}}
+            for row in (u, a):
+                line = json.dumps(row)
+                rows.append(line)
+                size += len(line) + 1
+            i += 1
+        with open(os.path.join(src, "session.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
+
+    def _seed_old_checkpoint(self, src, home, env):
+        """A real (saving) read creates the checkpoint store under HOME; its files are then aged past the
+        prune age, so a preview that pruned would delete them (review round 3: existing state)."""
+        code = (
+            "import sys; from mempalace import jsonl_checkpoint as jc; "
+            "sys.exit(0 if jc.read_claude_code_jsonl(sys.argv[1]) is not None else 3)"
+        )
+        r = subprocess.run([sys.executable, "-c", code, os.path.join(src, "session.jsonl")],
+                           capture_output=True, text=True, env=env, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        store = env["MEMPALACE_MINE_CHECKPOINT_DIR"]
+        names = os.listdir(store)
+        self.assertTrue(any(n.endswith(".ckpt") for n in names), f"no checkpoint was saved: {sorted(names)}")
+        for n in names:
+            os.utime(os.path.join(store, n), (1_000_000_000, 1_000_000_000), follow_symlinks=False)
+
+    def test_convos_with_an_old_checkpoint_store(self):
+        self._run("convos", self._big_convo, "session.jsonl", seed=self._seed_old_checkpoint)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
+    def test_a_convos_preview_with_an_unreadable_transcript_changes_nothing(self):
+        """Review round 4: one transcript the miner can read and one it cannot (mode 000). The miner leaves the
+        unreadable one out at its listing (round 5: asserted, not assumed: it counts one file of the two and
+        reports only the readable one); nothing under HOME or the work tree changes."""
+
+        def make(src):
+            self._convo(src)
+            bad = os.path.join(src, "locked.jsonl")
+            with open(bad, "w", encoding="utf-8") as f:
+                f.write("{}\n")
+            os.chmod(bad, 0)
+
+        out = self._run("convos", make, "session.jsonl")
+        self.assertRegex(out, r"Files:\s+1\b", "the miner did not leave the unreadable transcript out")
+        self.assertNotIn("locked.jsonl", out)
+
+    def test_a_preview_killed_mid_run_changes_nothing(self):
+        """Review round 4: a preview's process is killed while it reads a large transcript (as shutdown or a
+        cancelled request does); nothing under HOME or the work tree changes. Round 5: the kill lands after the
+        miner has listed the transcript and printed its preview header (an unbuffered stdout barrier), it is the
+        kill that ends the process, and the transcript's own line was never printed."""
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
+            src = os.path.join(work, "src")
+            os.makedirs(src)
+            self._big_convo(src)
+            env = {
+                "HOME": home,
+                "PATH": "/usr/bin:/bin",
+                "MEMPALACE_BACKEND": "chroma",
+                "MEMPALACE_MINE_CHECKPOINT_DIR": os.path.join(home, ".mempalace", "mine_checkpoints"),
+                "PYTHONUNBUFFERED": "1",
+            }
+            before = (self._tree(home), self._tree(work))
+            cmd = main._mine_command(
+                _MP_BIN, src, source=None, mode="convos", wing="w", extract=None, limit=None,
+                no_tunnels=True, dry_run=True,
+            )
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=work,
+                                    text=True)
+            seen = []
+            try:
+                for line in proc.stdout:  # the barrier: the header comes after the listing, before any file
+                    seen.append(line)
+                    if "DRY RUN" in line:
+                        break
+                proc.kill()
+                rest = proc.stdout.read()
+                proc.wait(timeout=60)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=60)
+            self.assertTrue(seen and "DRY RUN" in seen[-1], f"the miner never printed its preview header: {seen[-3:]}")
+            self.assertEqual(proc.returncode, -signal.SIGKILL, "the miner had already ended: the kill proved nothing")
+            self.assertNotIn("[DRY RUN] session.jsonl", rest, "the transcript was finished before the kill")
+            self.assertEqual((self._tree(home), self._tree(work)), before, "a killed preview changed a file")
+
+    def test_a_preview_of_a_missing_directory_changes_nothing(self):
+        """A preview of a directory that is not there: nothing under HOME or the work tree changes."""
+        self._run("projects", None, None, src_name="not-there", expect_ok=False)
+
+
+if __name__ == "__main__":
+    unittest.main()
