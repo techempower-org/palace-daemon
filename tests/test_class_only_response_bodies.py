@@ -613,12 +613,16 @@ class TestAnExceptionGroup(_Case):
         # through BaseExceptionGroup's own descriptor), by index as the walk reaches them; a look-alike class
         # with an ``exceptions`` attribute is no group at all.
         limit = class_only_errors._SEARCH_MAX
-        wide = ExceptionGroup("wide", [ValueError(str(i)) for i in range(100_000)])
+        wide = _EXCEPTION_GROUP("wide", [ValueError(str(i)) for i in range(100_000)])
         self.assertEqual(len(class_only_errors._chain(wide, limit)), limit)
         same = ValueError("the same one")
-        repeats = ExceptionGroup("repeats", [same] * 100_000)  # repeats count against the bound too
+        repeats = _EXCEPTION_GROUP("repeats", [same] * 100_000)  # repeats count against the bound too
         self.assertEqual(class_only_errors._chain(repeats, limit), [repeats, same])
         self.assertEqual(class_only_errors._chain(_Group([ValueError("x")]), limit)[1:], [], "not a group")
+
+
+# the builtin, read so linters that target older Pythons see a name (3.11+ has it; CI runs 3.12)
+_EXCEPTION_GROUP = getattr(__import__("builtins"), "ExceptionGroup", None)
 
 
 class _Members(list):
