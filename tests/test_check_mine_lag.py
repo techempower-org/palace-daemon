@@ -439,6 +439,17 @@ class Body(unittest.TestCase):
         self.assertNotIn("neither shape", text)
         self.assertIn(f"SET statement_timeout = '{ml.QUERY_TIMEOUT_S}s'", cap["sql"])
 
+    def test_the_session_is_read_only_before_any_lookup(self):
+        # psycopg's read_only applies to the transactions it starts; under autocommit (this check's connection) a
+        # statement starts none, so only the session default makes the lookups read-only (found by review on #426)
+        p = _write(self.root / "-p" / "s.jsonl")
+        _text, cap = self._run(rows=[(p, dt.datetime.now().isoformat(), None, 0)])
+        sql = cap["sql"]
+        self.assertIn(ml.READ_ONLY_SQL, sql)
+        self.assertEqual(ml.READ_ONLY_SQL, "SET default_transaction_read_only = on")
+        first_read = min(i for i, s in enumerate(sql) if not s.startswith("SET "))
+        self.assertLess(sql.index(ml.READ_ONLY_SQL), first_read)
+
     def test_end_to_end_mines_held_for_memory_turn_an_ok_into_a_warn(self):
         p = _write(self.root / "-p" / "s.jsonl")
         held = ["drain-mine: pausing, 3.3 GB available is under the 4 GB mining memory floor; entries requeued"] * 2

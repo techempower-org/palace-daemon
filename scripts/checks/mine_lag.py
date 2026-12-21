@@ -78,6 +78,9 @@ FUTURE_SKEW_MIN = 10
 NAIVE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?$"
 AWARE_RX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:?[0-9]{2})$"
 TABLE = "mempalace_drawers"
+# psycopg's read_only applies to the transactions it starts, and this check connects with autocommit, where a statement
+# starts none: the session default is what makes every lookup read-only (found by review on #426)
+READ_ONLY_SQL = "SET default_transaction_read_only = on"
 QUERY_TIMEOUT_S = 20  # the check's own statement_timeout. Observed: the indexed lookup runs well under a second on
 #                       the test fixture; an inefficient lookup has a 20 s statement timeout; a cancellation gives a fail line
 
@@ -351,7 +354,7 @@ def body() -> None:
         import psycopg
 
         with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
-            conn.read_only = True
+            conn.execute(READ_ONLY_SQL)
             conn.execute(f"SET statement_timeout = '{QUERY_TIMEOUT_S}s'")
             newest, excluded = newest_drawers(conn, list(recent)) if recent else ({}, 0)
     except IndexesMissing as exc:
