@@ -257,12 +257,6 @@ class TestRepairDryRun(_Base):
         self.assertEqual((r.json()["would_rebuild_drawers"], r.json()["collection_open"]), (None, False))
         self.assertEqual(self.mutations, [])
 
-    def test_the_open_collection_is_read_from_the_session_cache_only(self):
-        session = types.SimpleNamespace(_collection_cache=None)
-        with patch.dict(sys.modules, {"mempalace.mcp_server._session": session}):
-            self.assertIsNone(main._open_collection_or_none())
-            session._collection_cache = "the-open-one"
-            self.assertEqual(main._open_collection_or_none(), "the-open-one")
 
     def test_light_dry_run_keeps_caches(self):
         r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "light"})
@@ -285,6 +279,16 @@ class TestRepairDryRun(_Base):
     def test_dry_run_still_validates_mode(self):
         r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "nuke"})
         self.assertEqual(r.status_code, 400)
+
+
+class TestOpenCollection(unittest.TestCase):
+    def test_the_open_collection_is_read_from_the_session_cache_only(self):
+        """Review round 3: the rebuild preview's source never opens a collection, it reads the cache."""
+        session = types.SimpleNamespace(_collection_cache=None)
+        with patch.dict(sys.modules, {"mempalace.mcp_server._session": session}):
+            self.assertIsNone(main._open_collection_or_none())
+            session._collection_cache = "the-open-one"
+            self.assertEqual(main._open_collection_or_none(), "the-open-one")
 
 
 class TestStrictGrammar(_Base):
