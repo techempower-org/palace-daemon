@@ -71,7 +71,7 @@ The remaining fork-only items that are not yet PR-able are tracked as separate i
 The fork's `/graph` endpoint replaces what an SME-style adapter would otherwise compose by serially calling `list_wings` + `list_rooms × N` + `list_tunnels` + `kg_stats` over MCP:
 
 ```bash
-$ time curl -sS -K <(printf 'header = "X-Api-Key: %s"\n' "$KEY") https://<palace-url>/graph | jq '{
+$ time curl -sS -K <(PALACE_API_KEY=$KEY scripts/key-cfg.sh) https://<palace-url>/graph | jq '{
     wings: (.wings | length),
     pairs: ([.rooms[] | .rooms | length] | add),
     tunnels: (.tunnels | length),
