@@ -166,7 +166,10 @@ def stamp(value) -> dt.datetime | None:
     """A filed_at of one of the two strict shapes that is also a real date and time, as an instant; else None."""
     if not isinstance(value, str) or not (re.fullmatch(NAIVE_RX, value) or re.fullmatch(AWARE_RX, value)):
         return None
-    return instant(value)
+    try:
+        return instant(value)
+    except (ValueError, OverflowError):  # a naive year 1 or 9999 has no local time at the range's edge
+        return None
 
 
 def newest_planning(conn, wing: str, room: str) -> tuple[int, dt.datetime | None, int]:
@@ -196,8 +199,8 @@ def assess(s: dict, total: int, newest: dt.datetime | None, other: int, sha: str
     gap_d = (head - newest).total_seconds() / 86400
     fact = f"newest drawer in {where} {_day(newest)}, {total} drawers{odd}; {tip}"
     if gap_d > s["lag_days"]:
-        return "warn", f"{fact}: the roadmap is {gap_d:.1f} d behind main (limit {s['lag_days']:g} d)"
-    return "ok", f"{fact}: within {s['lag_days']:g} d of main"
+        return "warn", f"{fact}: the roadmap is {gap_d:.1f} d behind {s['branch']} (limit {s['lag_days']:g} d)"
+    return "ok", f"{fact}: within {s['lag_days']:g} d of {s['branch']}"
 
 
 def body() -> None:

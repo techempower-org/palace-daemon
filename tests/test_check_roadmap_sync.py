@@ -283,9 +283,6 @@ class Units(unittest.TestCase):
         self.assertIn("CHECK palace-roadmap-sync", (_ROOT / "CLAUDE.md").read_text(encoding="utf-8"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class Round1(unittest.TestCase):
     """xreview #426 round 1 blockers 1-3 and notes 4-5."""
@@ -317,10 +314,15 @@ class Round1(unittest.TestCase):
             gate.wait(5)
             return SHA, dt.datetime(2026, 12, 20, tzinfo=UTC)
 
+        import time
+
         with mock.patch.object(rs, "HTTP_DEADLINE_S", 0.2), mock.patch.object(rs, "_fetch_head", side_effect=slow):
+            t0 = time.monotonic()
             with self.assertRaises(rs.NoAnswer) as cm:
                 rs.fetch_head("example-org/example-repo", "main")
+            waited = time.monotonic() - t0
         gate.set()
+        self.assertLess(waited, 0.35, "the deadline is the advertised one, not a multiple of it")
         self.assertEqual(cm.exception.args[0], "no answer in 0.2 s")
 
     def test_a_redirect_is_not_followed(self):
@@ -340,3 +342,31 @@ class Round1(unittest.TestCase):
         state, fact = rs.assess(S, 3, NOW, 0, SHA, NOW + dt.timedelta(minutes=rs.FUTURE_SKEW_MIN + 1), NOW)
         self.assertEqual(state, "warn")
         self.assertIn("head is in the future", fact)
+
+
+class Round2(unittest.TestCase):
+    """CodeRabbit on #426 at 9f4f73da."""
+
+    def test_the_opener_carries_the_no_redirect_handler(self):
+        self.assertTrue(any(isinstance(h, rs._NoRedirect) for h in rs._OPENER.handlers))
+        self.assertFalse(any(type(h) is rs.urllib.request.HTTPRedirectHandler for h in rs._OPENER.handlers))
+
+    def test_a_stamp_with_no_local_time_is_unreadable_not_fatal(self):
+        for v in ("0001-01-01T00:00:00", "9999-12-31T23:59:59"):
+            with self.subTest(v=v):
+                self.assertIsNone(rs.stamp(v))
+        conn = FakeConn(rows=[("0001-01-01T00:00:00",), ("2026-12-19T10:00:00",)])
+        self.assertEqual(rs.newest_planning(conn, "w", "r")[2], 1)
+
+    def test_the_line_names_the_branch_it_measured(self):
+        s = {**S, "branch": "release/1"}
+        head = dt.datetime(2026, 12, 20, 17, 0, tzinfo=UTC)
+        for newest in (head - dt.timedelta(days=30), head):
+            with self.subTest(newest=newest):
+                fact = rs.assess(s, 3, newest, 0, SHA, head, NOW)[1]
+                self.assertNotIn("main", fact.replace("release/1", ""))
+                self.assertIn("release/1", fact.split(":")[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()
