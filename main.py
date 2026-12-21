@@ -4936,6 +4936,37 @@ async def create_backup(x_api_key: str | None = Header(default=None)):
 from search_models import MineBody  # noqa: E402
 
 
+def _mine_command(
+    mempalace_bin: str,
+    directory: str,
+    *,
+    source: str | None,
+    mode: str,
+    wing: str,
+    extract: str | None,
+    limit: int | None,
+    no_tunnels: bool,
+    dry_run: bool,
+) -> list[str]:
+    """The ``mempalace mine`` argv /mine runs: one builder, so the real-miner preview tests run the very command
+    a preview runs (review round 3), with and without ``--no-tunnels``."""
+    if source is not None:
+        # --wait-lock: a mine started outside the daemon may hold the palace lock; wait (bounded) as the
+        # timer's own direct run did, instead of failing the hour.
+        cmd = [mempalace_bin, "mine", directory, "--source", source, "--wait-lock", str(SOURCE_MINE_WAIT_LOCK_S)]
+    else:
+        cmd = [mempalace_bin, "mine", directory, "--mode", mode, "--wing", wing]
+        if extract:
+            cmd += ["--extract", extract]
+        if limit:
+            cmd += ["--limit", str(limit)]
+        if no_tunnels:
+            cmd += ["--no-tunnels"]
+    if dry_run:
+        cmd += ["--dry-run"]
+    return cmd
+
+
 @app.post("/mine")
 async def mine(
     request: Request,
@@ -4952,8 +4983,10 @@ async def mine(
             "extract": "exchange", "limit": 100 }
 
     ``?dry_run=true`` passes ``--dry-run`` to the mine (#329): it runs blocking
-    and writes nothing, never queues (a ``background`` dry run is a 400), and
-    skips the low-disk floor, since nothing is written.
+    and writes nothing, and never queues (a ``background`` dry run is a 400).
+    The low-disk floor still applies (review round 3: it is not skipped on the
+    strength of the no-write claim). The command is built by ``_mine_command``,
+    the same builder the tests run for real.
     """
     _check_auth(x_api_key)
     dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
@@ -5105,8 +5138,9 @@ async def mine(
         )
 
     # A blocking mine is skipped on low disk; background (hook) mines were
-    # queued above, and the drain holds them until space is freed.
-    _floor = None if dry_run else _mine_disk_floor_problem()
+    # queued above, and the drain holds them until space is freed. A preview
+    # too (review round 3): the floor is never skipped on a no-write premise.
+    _floor = _mine_disk_floor_problem()
     if _floor:
         _log.warning("POST /mine skipped: %s (dir=%s, wing=%s)", _floor, raw_dir, wing)
         return {
@@ -5116,21 +5150,17 @@ async def mine(
         }
 
     mempalace_bin = os.path.join(os.path.dirname(sys.executable), "mempalace")
-    if source is not None:
-        # --wait-lock: a mine started outside the daemon may hold the palace lock; wait (bounded) as the
-        # timer's own direct run did, instead of failing the hour.
-        cmd = [mempalace_bin, "mine", directory, "--source", source, "--wait-lock", str(SOURCE_MINE_WAIT_LOCK_S)]
-    else:
-        cmd = [mempalace_bin, "mine", directory, "--mode", mode, "--wing", wing]
-        if extract:
-            cmd += ["--extract", extract]
-        if limit:
-            cmd += ["--limit", str(limit)]
-        if not _tunnels_for_target(dir_path, tunnels):
-            cmd += ["--no-tunnels"]
-
-    if dry_run:
-        cmd += ["--dry-run"]
+    cmd = _mine_command(
+        mempalace_bin,
+        directory,
+        source=source,
+        mode=mode,
+        wing=wing,
+        extract=extract,
+        limit=limit,
+        no_tunnels=source is None and not _tunnels_for_target(dir_path, tunnels),
+        dry_run=dry_run,
+    )
 
     async def _run_mine_subprocess():
         proc = await _spawn_mine(cmd)
@@ -5345,6 +5375,14 @@ async def silent_save(
     )
 
 
+def _open_collection_or_none():
+    """The collection the daemon already has open, or None: never opens one (review round 3). On a cold daemon
+    the getter would construct the backend and may initialize storage; a preview must not be the request that
+    does that, so it reads only mempalace's session cache."""
+    session = sys.modules.get("mempalace.mcp_server._session")
+    return getattr(session, "_collection_cache", None) if session is not None else None
+
+
 def _count_listed_corrupt(corrupt_file: str) -> tuple[str, int]:
     """The ids a prune would act on: the non-blank lines of an existing corrupt_ids.txt, read only, as
     ``(state, count)``. ``absent``: no file (a prune needs a scan first); ``present``: a regular file, counted;
@@ -5387,10 +5425,10 @@ async def _repair_preview(mode: str) -> dict[str, Any]:
     (review round 1: mempalace's scan writes corrupt_ids.txt) and writes no
     file: ``scan`` says only that it would scan; ``prune`` counts the ids an
     existing corrupt_ids.txt lists, and says the file's state; ``rebuild``
-    counts drawers through the same collection getter every search uses (on a
-    cold daemon that getter opens the collection, as any search would). No
-    server path is returned. Transient state a read also takes (the read
-    semaphore, the getter's cache) is not counted as a change.
+    counts the drawers of the collection the daemon already has open, and on
+    a cold daemon answers ``collection_open: false`` with no count rather than
+    open it (review round 3: opening may initialize storage). No server path
+    is returned. The read semaphore a preview holds is transient.
     """
     result: dict[str, Any] = {"dry_run": True, "mode": mode}
     if mode == "light":
@@ -5409,9 +5447,10 @@ async def _repair_preview(mode: str) -> dict[str, Any]:
             result["would_prune"] = listed
             result["scan_file"] = state
         else:  # rebuild
-            col = await loop.run_in_executor(None, _mp._get_collection)
+            col = _open_collection_or_none()
+            result["collection_open"] = col is not None
             result["would_rebuild_drawers"] = (
-                0 if col is None else await loop.run_in_executor(None, col.count)
+                None if col is None else await loop.run_in_executor(None, col.count)
             )
     return result
 
@@ -5438,8 +5477,9 @@ async def repair(
     ``?dry_run=true`` writes nothing and starts no repair (#329): light
     answers ``would_clear_caches``; scan answers ``would_scan`` and runs no
     scan; prune counts the ids an existing corrupt_ids.txt lists
-    (``would_prune``, ``scan_file``); rebuild answers the drawer count it
-    would rebuild (``would_rebuild_drawers``).
+    (``would_prune``, ``scan_file``); rebuild answers the drawer count of the
+    open collection (``would_rebuild_drawers``; ``collection_open: false`` and
+    no count on a cold daemon, which a preview never opens).
     """
     _check_auth(x_api_key)
     dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key

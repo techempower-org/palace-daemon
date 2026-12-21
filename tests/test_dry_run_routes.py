@@ -126,6 +126,7 @@ class TestRepairDryRun(_Base):
             (main._mp, "_client_cache", "sentinel-client"),
             (main._mp, "_collection_cache", "sentinel-collection"),
             (main._mp, "_get_collection", lambda *a, **k: _FakeCollection()),
+            (main, "_open_collection_or_none", lambda: _FakeCollection()),
         ):
             p = patch.object(target, attr, value, create=True)
             p.start()
@@ -201,6 +202,7 @@ class TestRepairDryRun(_Base):
     def test_a_fifo_scan_file_is_never_read(self):
         """Review round 2: a FIFO named corrupt_ids.txt would block a read forever; it is answered, not read."""
         os.mkfifo(os.path.join(self.tmp, "corrupt_ids.txt"))
+        before = self._tree()
         done = []
 
         def call():
@@ -212,6 +214,7 @@ class TestRepairDryRun(_Base):
         self.assertFalse(t.is_alive(), "the preview blocked on the FIFO")
         self.assertEqual(done[0].status_code, 200, done[0].text)
         self.assertEqual((done[0].json()["would_prune"], done[0].json()["scan_file"]), (0, "not_a_regular_file"))
+        self.assertEqual(self._tree(), before)
 
     def test_an_unreadable_scan_file_is_said_so(self):
         with patch.object(main.os, "open", side_effect=PermissionError("denied")):
@@ -230,16 +233,30 @@ class TestRepairDryRun(_Base):
         self.assertIs(body["dry_run"], True)
         self.assertEqual(body["mode"], "rebuild")
         self.assertEqual(body["would_rebuild_drawers"], 7)
+        self.assertIs(body["collection_open"], True)
         self.assertEqual(self.mutations, [])
         self._caches_untouched()
         self.assertFalse(main._repair_state["in_progress"])
 
-    def test_rebuild_dry_run_with_no_collection_counts_zero(self):
-        with patch.object(main._mp, "_get_collection", lambda *a, **k: None):
+    def test_rebuild_dry_run_on_a_cold_daemon_never_opens_the_collection(self):
+        """Review round 3: opening may initialize storage; a preview on a cold daemon answers without a count."""
+
+        def _must_not_open(*a, **k):
+            raise AssertionError("a preview opened the collection")
+
+        with patch.object(main, "_open_collection_or_none", lambda: None), \
+                patch.object(main._mp, "_get_collection", _must_not_open):
             r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "rebuild"})
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["would_rebuild_drawers"], 0)
+        self.assertEqual((r.json()["would_rebuild_drawers"], r.json()["collection_open"]), (None, False))
         self.assertEqual(self.mutations, [])
+
+    def test_the_open_collection_is_read_from_the_session_cache_only(self):
+        session = types.SimpleNamespace(_collection_cache=None)
+        with patch.dict(sys.modules, {"mempalace.mcp_server._session": session}):
+            self.assertIsNone(main._open_collection_or_none())
+            session._collection_cache = "the-open-one"
+            self.assertEqual(main._open_collection_or_none(), "the-open-one")
 
     def test_light_dry_run_keeps_caches(self):
         r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "light"})
@@ -357,6 +374,7 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "_enqueue_pending_mine", new=self.enq),
             patch.object(main, "_kick_mine_drain", return_value=None),
             patch.object(main._mp, "_config", types.SimpleNamespace(backend="postgres", palace_path=self.dir)),
+            patch.object(main, "_mine_disk_floor_problem", return_value=None),
         ]
         for p in self._patches:
             p.start()
@@ -403,11 +421,12 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
         self.enq.assert_not_called()
         self.assertEqual(self.argv, [])
 
-    async def test_dry_run_ignores_the_disk_floor(self):
+    async def test_a_preview_keeps_the_disk_floor(self):
+        """Review round 3: the floor is not waived on the no-write claim."""
         with patch.object(main, "_mine_disk_floor_problem", return_value="disk below floor"):
             result = await self._mine(True)
-        self.assertNotIn("skipped", result)
-        self.assertEqual(self.argv[0][-1], "--dry-run")
+        self.assertTrue(result.get("skipped"))
+        self.assertEqual(self.argv, [])
 
     async def test_a_source_mine_refuses_a_preview(self):
         from fastapi import HTTPException
@@ -463,15 +482,28 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
     def setUp(self):
         self.assertTrue(os.access(_MP_BIN, os.X_OK), f"CI must have the mempalace CLI at {_MP_BIN}")
 
-    def _run(self, mode, make, mined):
+    def _run(self, mode, make, mined, *, no_tunnels=True, seed=None, src_name="src", expect_ok=True):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
-            src = os.path.join(work, "src")
-            os.makedirs(src)
-            make(src)
-            before = (self._tree(home), self._tree(work))
+            src = os.path.join(work, src_name)
+            if make is not None:
+                os.makedirs(src)
+                make(src)
             env = {"HOME": home, "PATH": "/usr/bin:/bin", "MEMPALACE_BACKEND": "chroma"}
-            cmd = [_MP_BIN, "mine", src, "--mode", mode, "--wing", "w", "--no-tunnels", "--dry-run"]
+            if seed is not None:
+                seed(src, home, env)
+            before = (self._tree(home), self._tree(work))
+            # the command /mine builds for a preview, from the route's own builder (review round 3)
+            cmd = main._mine_command(
+                _MP_BIN, src, source=None, mode=mode, wing="w", extract=None, limit=None,
+                no_tunnels=no_tunnels, dry_run=True,
+            )
+            self.assertEqual(cmd[-1], "--dry-run")
             r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300, cwd=work)
+            after = (self._tree(home), self._tree(work))
+            if not expect_ok:
+                self.assertNotEqual(r.returncode, 0, "a preview of a missing directory succeeded")
+                self.assertEqual(after, before, f"{mode}: a failing preview changed a file")
+                return
             after = (self._tree(home), self._tree(work))
             self.assertEqual(r.returncode, 0, r.stderr[-400:])
             # the miner really took the fixture: an exit 0 that mined nothing would prove nothing (review round 2)
@@ -501,6 +533,62 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
 
     def test_session(self):
         self._run("session", self._convo, "session.jsonl")
+
+    def test_with_tunnels_on(self):
+        """Review round 3: /mine omits --no-tunnels when tunnels are on for the target."""
+        for mode, make, mined in (
+            ("projects", self._notes, "notes.md"),
+            ("convos", self._convo, "session.jsonl"),
+            ("session", self._convo, "session.jsonl"),
+        ):
+            with self.subTest(mode=mode):
+                self._run(mode, make, mined, no_tunnels=False)
+
+    def _notes(self, src):
+        with open(os.path.join(src, "notes.md"), "w", encoding="utf-8") as f:
+            f.write("# notes built for the test\n\n" + "a line of text\n" * 40)
+
+    def _big_convo(self, src):
+        """A transcript past the checkpoint store's size threshold (4 MiB), so a real read saves a checkpoint."""
+        rows = []
+        i = 0
+        size = 0
+        while size < 4_400_000:
+            u = {"type": "user", "timestamp": f"2026-12-21T10:{i % 60:02d}:00Z",
+                 "message": {"role": "user", "content": f"question {i} built for the test"}}
+            a = {"type": "assistant", "timestamp": f"2026-12-21T10:{i % 60:02d}:30Z",
+                 "message": {"role": "assistant", "content": [{"type": "text", "text": f"answer {i} " * 200}]}}
+            for row in (u, a):
+                line = json.dumps(row)
+                rows.append(line)
+                size += len(line) + 1
+            i += 1
+        with open(os.path.join(src, "session.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
+
+    def _seed_old_checkpoint(self, src, home, env):
+        """A real (saving) read creates the checkpoint store under HOME; its files are then aged past the
+        prune age, so a preview that pruned would delete them (review round 3: existing state)."""
+        code = (
+            "import sys; from mempalace import jsonl_checkpoint as jc; "
+            "sys.exit(0 if jc.read_claude_code_jsonl(sys.argv[1]) is not None else 3)"
+        )
+        r = subprocess.run([sys.executable, "-c", code, os.path.join(src, "session.jsonl")],
+                           capture_output=True, text=True, env=env, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        store = os.path.join(home, ".mempalace", "mine_checkpoints")
+        names = os.listdir(store)
+        self.assertTrue(any(n.endswith(".ckpt") for n in names), f"no checkpoint was saved: {sorted(names)}")
+        for n in names:
+            os.utime(os.path.join(store, n), (1_000_000_000, 1_000_000_000), follow_symlinks=False)
+
+    def test_convos_with_an_old_checkpoint_store(self):
+        self._run("convos", self._big_convo, "session.jsonl", seed=self._seed_old_checkpoint)
+
+    def test_a_failing_preview_changes_nothing(self):
+        """A preview of a directory that is not there: the miner fails, and nothing under HOME or the work
+        tree changes."""
+        self._run("projects", None, None, src_name="not-there", expect_ok=False)
 
 
 if __name__ == "__main__":
