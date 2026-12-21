@@ -66,17 +66,23 @@
 ### Added — *a `dry_run` preview on the destructive routes (#329)*
 
 - `?dry_run=` takes exactly `true` or `false`, given once; absent is false. Any other spelling (`1`, `yes`,
-  `on`, an empty value, the parameter twice) is a 422, and the route runs nothing.
+  `on`, an empty value, the parameter twice) is a 422, and the route runs nothing. The 422 comes after the
+  route's auth check: a request without a valid key gets the 401 first. The flag is the last parameter, so a
+  positional Python call keeps its old meaning.
+- **What "writes nothing" covers:** no database row, palace file, checkpoint or lock file is written. A preview
+  still takes what a read takes (the read semaphore; on a cold daemon the collection getter opens the
+  collection, as a search would), and a `/mine` preview's subprocess is tracked so shutdown can stop it; these
+  end with the request.
 - `DELETE /memory/{id}?dry_run=true` deletes nothing. It answers `{"dry_run": true, "would_delete":
-  {"drawer_id", "found", "wing", "room", "chars"}}`, read through `mempalace_get_drawer`: whether the
-  drawer exists, where it is and its length, never its text or metadata (the real delete returns neither).
-- `POST /repair?dry_run=true` changes nothing, writes no file and starts no repair. It holds a read slot
-  only, never the repair lock, so it neither waits for a running repair nor marks one in progress, and it
-  returns no server path.
+  {"drawer_id", "found"}}`, read through `mempalace_get_drawer`: whether a delete would find the drawer, never
+  its text, metadata, wing, room or length.
+- `POST /repair?dry_run=true` writes no file and starts no repair. It holds a read slot only, never the repair
+  lock, so it neither waits for a running repair nor marks one in progress, and it returns no server path.
   - `light` answers `would_clear_caches`.
   - `scan` answers `would_scan` and runs no scan (the scan writes `corrupt_ids.txt`).
-  - `prune` counts the ids an existing `corrupt_ids.txt` lists (`would_prune`, `scan_file_present`), read
-    without following a symlink.
+  - `prune` counts the ids an existing `corrupt_ids.txt` lists (`would_prune`), and says the file's state
+    (`scan_file`: `absent`, `present`, `not_a_regular_file` or `unreadable`). A symlink is never followed, and a
+    FIFO, device or directory is never read (a FIFO would block).
   - `rebuild` answers the drawer count (`would_rebuild_drawers`) through the collection getter every search
     uses.
   - The mode is still validated: an unknown mode is a 400.
@@ -93,8 +99,10 @@
     runs nothing.
   - Each route has a control that proves the same stubs see the mutation when `dry_run` is absent.
   - `TestRealDryRunMineWritesNothing` runs the exact command a preview builds, the real `mempalace mine …
-    --dry-run`, for `projects`, `convos` and `session`. Every file under a temporary HOME and the project
-    tree must be unchanged, and no file may appear.
+    --dry-run`, for `projects`, `convos` and `session`. The miner must report the fixture file it would mine,
+    every file under a temporary HOME and the project tree must be unchanged, and no file may appear. In CI
+    (`CI` set) a missing miner CLI fails the class instead of skipping it. It found a real write: a convos
+    preview created the checkpoint store and pruned it (fixed in mempalace's jsonl_checkpoint).
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 

@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import stat
 import re
 import subprocess
 import tempfile
@@ -3534,36 +3535,46 @@ async def list_drawers(
     return _unwrap(result)
 
 
-def _dry_run_param(request: Request) -> bool:
+def _dry_run_param(request: Request) -> bool | None:
     """``?dry_run=`` parsed strictly (#329, review round 1): exactly ``true`` or ``false``, at most once.
 
     FastAPI's bool coercion also takes ``1``, ``yes`` and ``on``; a preview flag that changes what a mutating route
     does must not be guessed at. Absent means false. Anything else (an empty value, another spelling, the parameter
-    given twice) is a 422, so a mistyped preview never runs as the real thing.
+    given twice) is None here, and the handler answers 422 after its auth check (``_preview_flag``; review round 2:
+    a request without a key learns nothing, not even the flag's grammar), so a mistyped preview never runs as the
+    real thing.
     """
     vals = request.query_params.getlist("dry_run")
     if not vals:
         return False
     if len(vals) == 1 and vals[0] in ("true", "false"):
         return vals[0] == "true"
-    raise HTTPException(status_code=422, detail="dry_run must be given once, as 'true' or 'false'")
+    return None
+
+
+def _preview_flag(value: Any) -> bool:
+    """The handler's reading of ``dry_run``, after ``_check_auth``: None (a malformed flag) is a 422; True is a
+    preview; anything else (False, or the ``Depends`` default a direct Python call passes) is the real route."""
+    if value is None:
+        raise HTTPException(status_code=422, detail="dry_run must be given once, as 'true' or 'false'")
+    return value is True
 
 
 @app.delete("/memory/{drawer_id}")
 async def delete_memory(
     drawer_id: str,
-    dry_run: bool = Depends(_dry_run_param),
     x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
 ):
     """Delete a drawer by id. Wraps mempalace_delete_drawer.
 
-    ``?dry_run=true`` deletes nothing: it answers whether the drawer exists and
-    where, read through mempalace_get_drawer (#329). It never returns the
-    drawer's text or metadata (review round 1: the real delete returns
-    neither), only its id, wing, room and length.
+    ``?dry_run=true`` deletes nothing: it answers whether the drawer exists,
+    read through mempalace_get_drawer (#329). It returns only the id and that
+    yes or no (review rounds 1-2: the real delete returns the id and its
+    outcome, never the drawer's text, metadata, place or length).
     """
     _check_auth(x_api_key)
-    dry_run = dry_run is True  # a direct Python call gets the Depends default, which must not read as a preview
+    dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
     if dry_run:
         got = await _call({
             "jsonrpc": "2.0", "id": 1,
@@ -3580,17 +3591,10 @@ async def delete_memory(
 
 
 def _delete_preview_summary(drawer_id: str, got: Any) -> dict[str, Any]:
-    """What a DELETE preview may say: found, and if so wing, room and the text's length. Never the text."""
-    if not isinstance(got, dict) or "error" in got or "content" not in got:
-        return {"drawer_id": drawer_id, "found": False}
-    content = got.get("content")
-    return {
-        "drawer_id": drawer_id,
-        "found": True,
-        "wing": got.get("wing", ""),
-        "room": got.get("room", ""),
-        "chars": len(content) if isinstance(content, str) else 0,
-    }
+    """What a DELETE preview may say: the id, and whether a delete would find it (a real delete's outcome says
+    as much). Never its text, metadata, wing, room or length (review round 2)."""
+    found = isinstance(got, dict) and "error" not in got and "content" in got
+    return {"drawer_id": drawer_id, "found": found}
 
 
 @app.patch("/memory/{drawer_id}")
@@ -4936,8 +4940,8 @@ from search_models import MineBody  # noqa: E402
 async def mine(
     request: Request,
     body: MineBody,
-    dry_run: bool = Depends(_dry_run_param),
     x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
 ):
     """
     Run mempalace mine under _mine_sem (one job at a time). Normal read/write
@@ -4952,7 +4956,7 @@ async def mine(
     skips the low-disk floor, since nothing is written.
     """
     _check_auth(x_api_key)
-    dry_run = dry_run is True  # a direct Python call gets the Depends default, which must not read as a preview
+    dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
     # palace-daemon#179: body fields (dir, wing, mode, extract, limit)
     # already validated + wing-canonicalized by MineBody at parse time.
     # Filesystem checks on dir stay here — pydantic can't probe the FS.
@@ -5341,26 +5345,52 @@ async def silent_save(
     )
 
 
-def _count_listed_corrupt(corrupt_file: str) -> int | None:
-    """The ids a prune would act on: the non-blank lines of an existing corrupt_ids.txt, read only. None when the
-    file is absent (a prune would then do nothing: it needs a scan first). Opened without following a symlink."""
+def _count_listed_corrupt(corrupt_file: str) -> tuple[str, int]:
+    """The ids a prune would act on: the non-blank lines of an existing corrupt_ids.txt, read only, as
+    ``(state, count)``. ``absent``: no file (a prune needs a scan first); ``present``: a regular file, counted;
+    ``not_a_regular_file``: a symlink (never followed), a FIFO, a device or a directory, never read (review
+    round 2: a FIFO would block the read); ``unreadable``: any other failure. The count is 0 unless present.
+    Opened read-only, without following a link and without blocking, then checked by fstat before any read."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(corrupt_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        st = os.lstat(corrupt_file)
     except FileNotFoundError:
-        return None
-    with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
-        return sum(1 for ln in f if ln.strip())
+        return "absent", 0
+    except OSError:
+        return "unreadable", 0
+    if not stat.S_ISREG(st.st_mode):
+        return "not_a_regular_file", 0
+    try:
+        fd = os.open(corrupt_file, flags)
+    except FileNotFoundError:
+        return "absent", 0
+    except OSError:  # ELOOP (it became a link), EACCES, ...
+        return "unreadable", 0
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # replaced between the lstat and the open
+            return "not_a_regular_file", 0
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+            fd = -1
+            return "present", sum(1 for ln in f if ln.strip())
+    except (OSError, ValueError):
+        return "unreadable", 0
+    finally:
+        if fd != -1:
+            os.close(fd)
 
 
 async def _repair_preview(mode: str) -> dict[str, Any]:
-    """What /repair <mode> would do, changing nothing (#329).
+    """What /repair <mode> would do, writing nothing (#329).
 
     Holds a read slot only, never the repair lock: a preview neither waits for
     nor blocks a real repair, and never marks one in progress. It runs no scan
     (review round 1: mempalace's scan writes corrupt_ids.txt) and writes no
     file: ``scan`` says only that it would scan; ``prune`` counts the ids an
-    existing corrupt_ids.txt lists; ``rebuild`` counts drawers through the
-    same collection getter every search uses. No server path is returned.
+    existing corrupt_ids.txt lists, and says the file's state; ``rebuild``
+    counts drawers through the same collection getter every search uses (on a
+    cold daemon that getter opens the collection, as any search would). No
+    server path is returned. Transient state a read also takes (the read
+    semaphore, the getter's cache) is not counted as a change.
     """
     result: dict[str, Any] = {"dry_run": True, "mode": mode}
     if mode == "light":
@@ -5373,11 +5403,11 @@ async def _repair_preview(mode: str) -> dict[str, Any]:
     palace_path = _mp._config.palace_path
     async with _read_sem:
         if mode == "prune":
-            listed = await loop.run_in_executor(
+            state, listed = await loop.run_in_executor(
                 None, _count_listed_corrupt, os.path.join(palace_path, "corrupt_ids.txt")
             )
-            result["would_prune"] = listed or 0
-            result["scan_file_present"] = listed is not None
+            result["would_prune"] = listed
+            result["scan_file"] = state
         else:  # rebuild
             col = await loop.run_in_executor(None, _mp._get_collection)
             result["would_rebuild_drawers"] = (
@@ -5389,8 +5419,8 @@ async def _repair_preview(mode: str) -> dict[str, Any]:
 @app.post("/repair")
 async def repair(
     request: Request,
-    dry_run: bool = Depends(_dry_run_param),
     x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
 ):
     """
     Coordinate a repair with daemon-mediated traffic.
@@ -5405,13 +5435,14 @@ async def repair(
 
     Only one repair at a time. Second call while one is in-flight → 409.
 
-    ``?dry_run=true`` changes nothing and starts no repair (#329): light
-    answers ``would_clear_caches``; scan and prune run the read-only scan and
-    answer the count prune would delete (``would_prune``); rebuild answers
-    the drawer count it would rebuild (``would_rebuild_drawers``).
+    ``?dry_run=true`` writes nothing and starts no repair (#329): light
+    answers ``would_clear_caches``; scan answers ``would_scan`` and runs no
+    scan; prune counts the ids an existing corrupt_ids.txt lists
+    (``would_prune``, ``scan_file``); rebuild answers the drawer count it
+    would rebuild (``would_rebuild_drawers``).
     """
     _check_auth(x_api_key)
-    dry_run = dry_run is True  # a direct Python call gets the Depends default, which must not read as a preview
+    dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
     try:
         body = await request.json() if await request.body() else {}
     except Exception:

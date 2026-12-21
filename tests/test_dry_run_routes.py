@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import threading
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -69,12 +70,12 @@ class TestDeleteDryRun(_Base):
         self.assertEqual(r.status_code, 200, r.text)
         body = r.json()
         self.assertIs(body["dry_run"], True)
-        self.assertEqual(
-            body["would_delete"],
-            {"drawer_id": "drawer_fake_1", "found": True, "wing": "w", "room": "r", "chars": len(_DRAWER["content"])},
-        )
+        # review round 2: the id and found only; no text, metadata, wing, room or length
+        self.assertEqual(body["would_delete"], {"drawer_id": "drawer_fake_1", "found": True})
         self.assertNotIn(_DRAWER["content"], r.text, "a preview never returns the drawer's text")
         self.assertNotIn("metadata", r.text)
+        for key in ("wing", "room", "chars"):
+            self.assertNotIn(key, body["would_delete"])
         self.assertIn("mempalace_get_drawer", self.calls)
         self.assertNotIn("mempalace_delete_drawer", self.calls)
 
@@ -162,7 +163,7 @@ class TestRepairDryRun(_Base):
         self.assertIs(body["dry_run"], True)
         self.assertEqual(body["mode"], "prune")
         self.assertEqual(body["would_prune"], 3)
-        self.assertIs(body["scan_file_present"], True)
+        self.assertEqual(body["scan_file"], "present")
         self.assertNotIn(self.tmp, r.text, "no server path in a preview")
         self.assertEqual(self.mutations, [], "no scan, no prune")
         self.assertEqual(self._tree(), before, "the palace dir is byte-for-byte unchanged")
@@ -172,7 +173,7 @@ class TestRepairDryRun(_Base):
     def test_prune_dry_run_without_a_scan_file_creates_none(self):
         r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"})
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual((r.json()["would_prune"], r.json()["scan_file_present"]), (0, False))
+        self.assertEqual((r.json()["would_prune"], r.json()["scan_file"]), (0, "absent"))
         self.assertEqual(self._tree(), {}, "no file appears")
         self.assertEqual(self.mutations, [])
 
@@ -184,12 +185,43 @@ class TestRepairDryRun(_Base):
         self.assertEqual(self._tree(), {})
 
     def test_a_symlinked_scan_file_is_not_followed(self):
+        """Review round 2: a defined answer (200, ``not_a_regular_file``, 0), the target unread, nothing changed."""
         target = os.path.join(self.tmp, "elsewhere.txt")
         with open(target, "w", encoding="utf-8") as f:
             f.write("x\n")
         os.symlink(target, os.path.join(self.tmp, "corrupt_ids.txt"))
+        before = self._tree()
         r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"})
-        self.assertNotEqual(r.json().get("would_prune"), 1, "the link's target is not counted")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["would_prune"], r.json()["scan_file"]), (0, "not_a_regular_file"))
+        self.assertEqual(self._tree(), before)
+        self.assertEqual(self.mutations, [])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
+    def test_a_fifo_scan_file_is_never_read(self):
+        """Review round 2: a FIFO named corrupt_ids.txt would block a read forever; it is answered, not read."""
+        os.mkfifo(os.path.join(self.tmp, "corrupt_ids.txt"))
+        done = []
+
+        def call():
+            done.append(self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"}))
+
+        t = threading.Thread(target=call, daemon=True)
+        t.start()
+        t.join(20)
+        self.assertFalse(t.is_alive(), "the preview blocked on the FIFO")
+        self.assertEqual(done[0].status_code, 200, done[0].text)
+        self.assertEqual((done[0].json()["would_prune"], done[0].json()["scan_file"]), (0, "not_a_regular_file"))
+
+    def test_an_unreadable_scan_file_is_said_so(self):
+        with patch.object(main.os, "open", side_effect=PermissionError("denied")):
+            state, count = main._count_listed_corrupt(os.path.join(self.tmp, "nowhere-but-stat.txt"))
+        self.assertEqual((state, count), ("absent", 0))
+        path = os.path.join(self.tmp, "corrupt_ids.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("id_a\n")
+        with patch.object(main.os, "open", side_effect=PermissionError("denied")):
+            self.assertEqual(main._count_listed_corrupt(path), ("unreadable", 0))
 
     def test_rebuild_dry_run_counts_and_never_rebuilds(self):
         r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "rebuild"})
@@ -260,6 +292,32 @@ class TestStrictGrammar(_Base):
                     r = self.client.post("/mine", params=[("dry_run", v) for v in vals], json={"dir": "/nowhere"})
                 self.assertEqual(r.status_code, 422, r.text)
                 spawn.assert_not_called()
+
+    def test_a_malformed_flag_without_a_key_is_401_first(self):
+        """Review round 2: the 422 comes after the auth check, so a caller without a key learns nothing."""
+        with patch.dict(os.environ, {"PALACE_API_KEY": "fake-key-built-for-the-test"}):
+            for method, path, kw in (
+                ("delete", "/memory/drawer_fake_1", {}),
+                ("post", "/repair", {"json": {"mode": "prune"}}),
+                ("post", "/mine", {"json": {"dir": "/nowhere"}}),
+            ):
+                with self.subTest(path=path):
+                    r = getattr(self.client, method)(path, params={"dry_run": "yes"}, **kw)
+                    self.assertEqual(r.status_code, 401, r.text)
+                    r = getattr(self.client, method)(
+                        path, params={"dry_run": "yes"}, headers={"x-api-key": "fake-key-built-for-the-test"}, **kw
+                    )
+                    self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(self.calls, [], "nothing is read or deleted")
+
+    def test_the_flag_is_the_last_parameter(self):
+        """Review round 2: an old positional call (x_api_key after the route's own arguments) keeps its meaning."""
+        import inspect
+
+        for fn in (main.delete_memory, main.repair, main.mine):
+            with self.subTest(fn=fn.__name__):
+                names = list(inspect.signature(fn).parameters)
+                self.assertEqual(names[-2:], ["x_api_key", "dry_run"])
 
     def test_explicit_false_is_the_real_delete(self):
         r = self.client.delete("/memory/drawer_fake_1", params={"dry_run": "false"})
@@ -375,9 +433,12 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
 
 
 _MP_BIN = os.path.join(os.path.dirname(sys.executable), "mempalace")
+# Review round 2: in CI the class may not skip itself away (the workflow installs the fork's CLI beside this
+# python); a missing CLI there is a failure. Elsewhere (a laptop without the CLI) it skips, said.
+_MP_REQUIRED = bool(os.environ.get("CI"))
 
 
-@unittest.skipUnless(os.access(_MP_BIN, os.X_OK), "needs the mempalace CLI beside this python")
+@unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
 class TestRealDryRunMineWritesNothing(unittest.TestCase):
     """The command /mine builds for a preview, run for real (review round 1: a flag is not a proof).
 
@@ -399,7 +460,10 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                 out[os.path.relpath(fp, root)] = (st.st_mode, st.st_size, st.st_mtime_ns, hash(data))
         return out
 
-    def _run(self, mode, make):
+    def setUp(self):
+        self.assertTrue(os.access(_MP_BIN, os.X_OK), f"CI must have the mempalace CLI at {_MP_BIN}")
+
+    def _run(self, mode, make, mined):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
             src = os.path.join(work, "src")
             os.makedirs(src)
@@ -410,6 +474,8 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
             r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300, cwd=work)
             after = (self._tree(home), self._tree(work))
             self.assertEqual(r.returncode, 0, r.stderr[-400:])
+            # the miner really took the fixture: an exit 0 that mined nothing would prove nothing (review round 2)
+            self.assertIn(f"[DRY RUN] {mined}", r.stdout, f"{mode}: the miner did not report the fixture")
             self.assertEqual(after[1], before[1], f"{mode}: the project tree changed")
             self.assertEqual(after[0], before[0], f"{mode}: HOME changed: {sorted(set(after[0]) ^ set(before[0]))[:5]}")
 
@@ -418,7 +484,7 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
             with open(os.path.join(src, "notes.md"), "w", encoding="utf-8") as f:
                 f.write("# notes built for the test\n\n" + "a line of text\n" * 40)
 
-        self._run("projects", make)
+        self._run("projects", make, "notes.md")
 
     def _convo(self, src):
         rows = []
@@ -431,10 +497,10 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
             f.write("\n".join(json.dumps(r) for r in rows) + "\n")
 
     def test_convos(self):
-        self._run("convos", self._convo)
+        self._run("convos", self._convo, "session.jsonl")
 
     def test_session(self):
-        self._run("session", self._convo)
+        self._run("session", self._convo, "session.jsonl")
 
 
 if __name__ == "__main__":
