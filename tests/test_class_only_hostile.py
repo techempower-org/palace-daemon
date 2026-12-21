@@ -16,6 +16,7 @@ import secrets
 import sys
 import threading
 import time
+import traceback
 import types
 import unittest
 from contextlib import redirect_stderr
@@ -51,6 +52,10 @@ class _Capture(logging.Handler):
 def _foreign(name, base=Exception, module="hostile_driver", **ns):
     """A class built at run time in a module that is not trusted, as a hostile driver could make one."""
     return type(name, (base,), {"__module__": module, **ns})
+
+
+class _ModuleLevelError(Exception):
+    """Defined at module level in this daemon's own source tree: its module holds it by name."""
 
 
 class _LyingStr(str):
@@ -129,10 +134,30 @@ class TestClassNames(unittest.TestCase):
         self.assertEqual(class_only_errors.class_name(psycopg2.OperationalError("x")), "OperationalError")
         self.assertEqual(class_only_errors.class_name(KeyError("x")), "KeyError")
 
-        class _Local(Exception):  # defined in this daemon's own source tree
+        self.assertEqual(class_only_errors.class_name(_ModuleLevelError()), "_ModuleLevelError")
+
+        class _Local(KeyError):  # made inside a function: no module holds it by name (xreview r5)
             pass
 
-        self.assertEqual(class_only_errors.class_name(_Local()), "_Local")
+        self.assertEqual(class_only_errors.class_name(_Local()), "KeyError")
+
+    def test_a_class_claiming_a_trusted_module_is_not_believed(self):
+        """xreview r5: ``__module__`` is writable; a class built at run time can claim ``builtins``,
+        ``psycopg2`` or a daemon module. The module must hold that very class under its name."""
+        for module in ("builtins", "psycopg2", "class_only_errors", __name__):
+            pw = _password()
+            cls = type(pw, (RuntimeError,), {"__module__": module})
+            self.assertEqual(class_only_errors.class_name(cls(pw)), "RuntimeError", module)
+
+    def test_a_forged_class_borrowing_a_real_name_shows_its_real_base(self):
+        """A run-time class named ``KeyError`` claiming ``builtins``: builtins holds another KeyError."""
+        cls = type("KeyError", (OSError,), {"__module__": "builtins"})
+        self.assertEqual(class_only_errors.class_name(cls()), "OSError")
+
+    def test_a_forged_qualname_is_walked_by_exact_names(self):
+        """A qualified name pointing through a real class to a member that is not the class."""
+        cls = type("x", (ValueError,), {"__module__": __name__, "__qualname__": "_ModuleLevelError.__init__"})
+        self.assertEqual(class_only_errors.class_name(cls()), "ValueError")
 
     def test_a_metaclass_that_raises_base_exception_is_contained(self):
         pw = _password()
@@ -217,6 +242,32 @@ class TestFrames(unittest.TestCase):
         self.assertNotIn(pw, text)
         self.assertIn("test_class_only_hostile.py", text)
 
+    def test_code_compiled_under_a_daemon_file_name_shows_no_function_name(self):
+        """xreview r5: a function compiled at run time with the filename of a real daemon source file. The
+        file exists, but defines no function of that name: the name is not shown."""
+        pw = _password()
+        filename = os.path.join(class_only_errors._HERE, "class_only_errors.py")
+        code = compile(f"def f{pw}():\n    raise RuntimeError('x')\n", filename, "exec")
+        ns = {}
+        exec(code, ns)  # noqa: S102 - code compiled at run time is the case under test
+        try:
+            ns[f"f{pw}"]()
+        except RuntimeError as e:
+            text = class_only_errors._frames(e)
+        self.assertNotIn(pw, text)
+        self.assertIn("class_only_errors.py:", text)
+
+    def test_a_file_name_under_the_daemon_that_is_no_file_is_not_shown(self):
+        pw = _password()
+        code = compile("def g():\n    raise RuntimeError('x')\n", os.path.join(class_only_errors._HERE, f"{pw}.py"), "exec")
+        ns = {}
+        exec(code, ns)  # noqa: S102 - code compiled at run time is the case under test
+        try:
+            ns["g"]()
+        except RuntimeError as e:
+            text = class_only_errors._frames(e)
+        self.assertNotIn(pw, text)
+
     def test_plain_frames_still_show(self):
         def inner():
             raise RuntimeError("x")
@@ -262,7 +313,10 @@ class TestTheMiddleware(unittest.TestCase):
         if raised is not None:
             self.assertEqual(raised.args, ())
             self.assertIsNone(raised.__cause__)
+            self.assertIsNone(raised.__context__, "the original exception rides along as the context")
             self.assertTrue(raised.__suppress_context__)
+            text = "".join(traceback.format_exception(type(raised), raised, raised.__traceback__))
+            self.assertNotIn(self.pw, text)
 
     def test_a_base_exception_group_with_a_cancellation_and_a_driver_error(self):
         import psycopg2
@@ -287,6 +341,99 @@ class TestTheMiddleware(unittest.TestCase):
         sent, raised, err = self._call(app)
         self.assertIsInstance(raised, asyncio.CancelledError)
         self._assert_clean(raised, err, sent)
+
+    def _call_failing_send(self, app, fail_with):
+        """As ``_call``, but the server's ``send`` raises ``fail_with`` (a client gone, say)."""
+
+        async def receive():
+            return {"type": "http.request", "body": b""}
+
+        async def send(message):
+            raise fail_with
+
+        mw = class_only_errors.ClassOnlyErrors(app, dsn=lambda: _dsn(self.pw))
+        scope = {"type": "http", "method": "GET", "path": "/r"}
+        err = io.StringIO()
+        with redirect_stderr(err):
+            try:
+                asyncio.run(mw(scope, receive, send))
+                raised = None
+            except BaseException as e:  # noqa: BLE001
+                raised = e
+        return raised, err.getvalue()
+
+    def test_a_send_that_fails_carries_no_driver_error(self):
+        """xreview r5: the 500 answer's send raises; nothing escapes holding the driver error (its DSN) as
+        context, and the failure is said by class."""
+        import psycopg2
+
+        self.pw = _password()
+        pw = self.pw
+
+        async def app(scope, receive, send):
+            raise psycopg2.OperationalError(_dsn(pw))
+
+        raised, err = self._call_failing_send(app, RuntimeError("client gone"))
+        self.assertIsNone(raised)
+        self._assert_clean(raised, err)
+        self.assertTrue(any("the 500 answer could not be sent (RuntimeError)" in t for t in self.capture.texts))
+
+    def test_a_cancellation_while_sending_propagates_with_no_context(self):
+        import psycopg2
+
+        self.pw = _password()
+        pw = self.pw
+
+        async def app(scope, receive, send):
+            raise psycopg2.OperationalError(_dsn(pw))
+
+        raised, err = self._call_failing_send(app, asyncio.CancelledError())
+        self.assertIsInstance(raised, asyncio.CancelledError)
+        self._assert_clean(raised, err)
+
+    def test_a_late_cancellation_in_a_large_group_propagates(self):
+        """xreview r5: the control-flow search reads the whole tree, past the diagnostic bound."""
+        self.pw = _password()
+        pw = self.pw
+        bound = class_only_errors._SEARCH_MAX
+
+        async def app(scope, receive, send):
+            raise BaseExceptionGroup("batch", [*(ValueError(pw) for _ in range(bound + 10)), asyncio.CancelledError()])
+
+        sent, raised, err = self._call(app)
+        self.assertIsInstance(raised, asyncio.CancelledError)
+        self._assert_clean(raised, err, sent)
+
+    def test_an_interrupt_wins_over_an_earlier_cancellation(self):
+        self.pw = _password()
+
+        async def app(scope, receive, send):
+            raise BaseExceptionGroup("batch", [asyncio.CancelledError(), KeyboardInterrupt()])
+
+        sent, raised, err = self._call(app)
+        self.assertIsInstance(raised, KeyboardInterrupt)
+        self._assert_clean(raised, err, sent)
+
+    def test_a_late_exit_in_a_large_group_propagates(self):
+        self.pw = _password()
+        bound = class_only_errors._SEARCH_MAX
+
+        async def app(scope, receive, send):
+            raise BaseExceptionGroup("batch", [*(ValueError("x") for _ in range(bound + 10)), SystemExit(3)])
+
+        _sent, raised, _err = self._call(app)
+        self.assertIsInstance(raised, SystemExit)
+        self.assertEqual(raised.code, 3)
+
+    def test_a_plain_system_exit_keeps_its_clean_code(self):
+        self.pw = _password()
+
+        async def app(scope, receive, send):
+            raise SystemExit()
+
+        _sent, raised, _err = self._call(app)
+        self.assertIsInstance(raised, SystemExit)
+        self.assertIsNone(raised.code)
 
     def test_system_exit_keeps_an_int_code_only(self):
         self.pw = _password()

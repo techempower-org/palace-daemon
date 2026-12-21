@@ -36,8 +36,10 @@ in the daemon or its packages does that.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import builtins
+import functools
 import itertools
 import logging
 import os
@@ -77,8 +79,14 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 _type_name = type.__dict__["__name__"].__get__
 _type_module = type.__dict__["__module__"].__get__
 _type_mro = type.__dict__["__mro__"].__get__
-# What a route may stop: cancellation and process exit propagate, as a fresh instance (xreview r4)
-_CONTROL_FLOW = (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit)
+_type_qualname = type.__dict__["__qualname__"].__get__
+_type_dict = type.__dict__["__dict__"].__get__
+# What a route may not stop: process exit and cancellation propagate, as a fresh instance (xreview r4). When a
+# group holds several, the first kind here wins: an interrupt or an exit is never lost behind a cancellation (r5).
+_CONTROL_FLOW = (KeyboardInterrupt, SystemExit, asyncio.CancelledError, GeneratorExit)
+# The control-flow search reads the whole group tree, not the diagnostic bound; a tree larger than this (or one
+# that cannot be read) is treated as a cancellation, the safe side for a server (xreview r5)
+_CONTROL_SEARCH_MAX = 100_000
 _BASE_GROUP = getattr(builtins, "BaseExceptionGroup", ())  # () where it does not exist: isinstance is False
 
 _BODY_TEMPLATE = '{"detail":"Internal Server Error","error_class":"%s"}'
@@ -111,6 +119,27 @@ def _trusted_module(module) -> bool:
     return type(source) is str and os.path.realpath(source).startswith(_HERE + os.sep)
 
 
+def _held_by_its_module(cls, module) -> bool:
+    """The class is the very object its module holds under its qualified name. ``__module__`` is writable
+    metadata: a class built at run time can claim ``builtins`` or ``psycopg2`` (xreview r5). Only the module's
+    own namespace, walked by exact names through plain dict lookups (no ``__getattr__``, no descriptor of the
+    class), shows where the class lives; a class made inside a function (``<locals>``) is never found."""
+    mod = sys.modules.get(module)
+    qual = _type_qualname(cls)
+    if mod is None or type(qual) is not str:
+        return False
+    holder = getattr(mod, "__dict__", None)
+    if type(holder) is not dict:
+        return False
+    parts = str.split(qual, ".")
+    obj = dict.get(holder, parts[0])
+    for part in parts[1:]:
+        if not isinstance(obj, type):
+            return False
+        obj = _type_dict(obj).get(part)
+    return obj is cls
+
+
 def class_name(exc: BaseException) -> str:
     """The name of the exception's class, or of its nearest base class, defined in a trusted place (a listed
     package, the standard library, or this daemon's own source), when that name is a plain identifier of at
@@ -119,14 +148,16 @@ def class_name(exc: BaseException) -> str:
     Syntax alone cannot show a name holds no secret: a class built at run time can be named after the
     password it carries (``SecretPassword123``), and a metaclass can hand back a str subclass that lies about
     its own text. So the name and module are read through ``type``'s descriptors, must be exact ``str``, and
-    the module must be trusted (xreview r4). Total: whatever the class or its metaclass does, this answers
-    and never raises."""
+    the module must be trusted (xreview r4), and the module must hold that very class under its qualified
+    name: a module string alone is no proof (xreview r5). Total: whatever the class or its metaclass does,
+    this answers and never raises."""
     try:
         for cls in _type_mro(type(exc)):
             name = _type_name(cls)
             if type(name) is not str or len(name) > _NAME_MAX or not str.isidentifier(name):
                 continue
-            if _trusted_module(_type_module(cls)):
+            module = _type_module(cls)
+            if _trusted_module(module) and _held_by_its_module(cls, module):
                 return name
     except BaseException:  # noqa: BLE001 - whatever the class does, this answers
         return "Exception"
@@ -181,13 +212,38 @@ def _trusted_file(filename) -> bool:
     return any(real.startswith(root) for root in _SOURCE_ROOTS)
 
 
+_SOURCE_MAX = 4 * 1024 * 1024
+
+
+@functools.lru_cache(maxsize=512)
+def _defined_names(real: str) -> frozenset:
+    """Every function and class name defined in the source file at ``real``, read and parsed once; empty when
+    the file cannot be read or parsed (then no function name from it is shown)."""
+    try:
+        if os.path.getsize(real) > _SOURCE_MAX:
+            return frozenset()
+        with open(real, "rb") as fh:
+            tree = ast.parse(fh.read())
+    except Exception:  # noqa: BLE001 - unreadable or not Python: nothing from it is believed
+        return frozenset()
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    return frozenset(n.name for n in ast.walk(tree) if isinstance(n, kinds))
+
+
 def _frame_text(filename, lineno, name) -> str:
     line = lineno if type(lineno) is int else 0
     if not _trusted_file(filename):
         return f"?:{line} ?"
-    base = os.path.basename(filename)
+    real = os.path.realpath(filename)
+    if not os.path.isfile(real):
+        # a path under a trusted root that names no file: code compiled at run time can claim it (r5)
+        return f"?:{line} ?"
+    base = os.path.basename(real)
     base = base if _FILE_NAME.fullmatch(base) else "?"
-    ok = type(name) is str and len(name) <= _NAME_MAX and (str.isidentifier(name) or _FUNC_NAME.fullmatch(name))
+    ok = type(name) is str and (
+        _FUNC_NAME.fullmatch(name) is not None
+        or (len(name) <= _NAME_MAX and str.isidentifier(name) and name in _defined_names(real))
+    )
     return f"{base}:{line} {name if ok else '?'}"
 
 
@@ -195,9 +251,11 @@ def _frames(exc: BaseException) -> str:
     """Where ``exc`` was raised: file base name, line and function, for the last frames. Shown only for a
     frame whose file is a real source file of this daemon or of the interpreter's own prefixes (standard
     library, installed packages); any other frame is ``?:<line> ?``: code compiled at run time can name its
-    file or function anything, a password included (xreview r4). Within a trusted file, a file name that is
-    not a plain base name and a function name that is not an identifier or a ``<module>``-style name are
-    ``?`` too. No source line is read."""
+    file or function anything, a password included (xreview r4). The file must exist, and a function name is
+    shown only when that real file defines a function or class of that name (or it is a ``<module>``-style
+    name): code compiled at run time under a daemon file's name, or under a name that is no file, shows
+    ``?`` (xreview r5). A file name that is not a plain base name is ``?`` too. No source line is shown; the
+    file is parsed once, for its definitions only."""
     walk = traceback.walk_tb(exc.__traceback__)
     frames = list(traceback.StackSummary.extract(walk, lookup_lines=False))[-_FRAMES_MAX:]
     return " > ".join(_frame_text(f.filename, f.lineno, f.name) for f in frames)
@@ -325,26 +383,36 @@ def dsn_secrets(dsn: Callable[[], str | None]) -> list:
 
 
 def control_flow(exc: BaseException) -> BaseException | None:
-    """A fresh exception to propagate when ``exc`` is, or a group holding (at any depth, within the search
-    bound) a cancellation, ``KeyboardInterrupt``, ``SystemExit`` or ``GeneratorExit``: a new instance of that
-    builtin class, with no message (a ``SystemExit`` keeps an int code only). None for anything else, which
-    the caller answers by class. Causes and contexts are not followed: a route that failed while handling a
-    cancellation has still failed."""
+    """A fresh exception to propagate when ``exc`` is, or a group holding at any depth, a ``KeyboardInterrupt``,
+    ``SystemExit``, cancellation or ``GeneratorExit``: a new instance of that builtin class, with no message.
+    The whole group tree is read (xreview r5: the diagnostic bound once hid a late cancellation); several
+    kinds present: the first in ``_CONTROL_FLOW`` wins, so an interrupt or exit is never lost behind a
+    cancellation. ``SystemExit`` keeps a code of None (a clean exit) or an int; any other code (text can quote
+    anything) becomes 1, the status the interpreter exits with for it. A tree over ``_CONTROL_SEARCH_MAX``
+    nodes, or one that cannot be read, is a cancellation, the safe side for a server. None for anything
+    else, which the caller answers by class. Causes and contexts are not followed: a route that failed while
+    handling a cancellation has still failed."""
     try:
+        found: dict = {}
         frontier: deque = deque([exc])
         looked = 0
-        while frontier and looked < _SEARCH_MAX:
-            cur = frontier.popleft()
+        while frontier:
             looked += 1
+            if looked > _CONTROL_SEARCH_MAX:
+                return asyncio.CancelledError()
+            cur = frontier.popleft()
             for kind in _CONTROL_FLOW:
-                if isinstance(cur, kind):
-                    if kind is SystemExit:
-                        code = getattr(cur, "code", None)
-                        return SystemExit(code if type(code) is int else 1)
-                    return kind()
+                if kind not in found and isinstance(cur, kind):
+                    found[kind] = cur
             members = getattr(cur, "exceptions", None) if isinstance(cur, _BASE_GROUP) else None
             if isinstance(members, (tuple, list)):
-                frontier.extend(itertools.islice(members, _SEARCH_MAX))
+                frontier.extend(members)
+        for kind in _CONTROL_FLOW:
+            if kind in found:
+                if kind is SystemExit:
+                    code = getattr(found[kind], "code", None)
+                    return SystemExit() if code is None else SystemExit(code if type(code) is int else 1)
+                return kind()
     except BaseException:  # noqa: BLE001 - an unreadable group: cancel, the safe side for a server
         return asyncio.CancelledError()
     return None
@@ -372,6 +440,7 @@ class ClassOnlyErrors:
 
         try:
             await self.app(scope, receive, _send)
+            return
         except BaseException as exc:  # noqa: BLE001 - the point: nothing escapes to the server's traceback
             name = "Exception"
             try:
@@ -381,14 +450,19 @@ class ClassOnlyErrors:
             except BaseException:  # noqa: BLE001 - describing the failure must not raise out of here either
                 _log.error("an exception escaped a route and could not be described")
             fresh = control_flow(exc)
-            if fresh is not None:
-                # Cancellation and exit still propagate, as a fresh instance with no message, cause, context
-                # or group members: the server's traceback can show nothing of the original (xreview r4).
-                raise fresh from None
-            if started:
-                # Too late for a status: the response is cut short and the server closes it.
-                return
-            body = (_BODY_TEMPLATE % name).encode()
+        # Out of the handler (xreview r5): the original exception is no longer being handled, so nothing raised
+        # or sent from here carries it as ``__context__`` (a send that fails, or the fresh control-flow
+        # exception, would otherwise take the driver error, DSN and all, into the server's traceback).
+        if fresh is not None:
+            # Cancellation and exit still propagate, as a fresh instance with no message, cause, context or
+            # group members: the server's traceback can show nothing of the original (xreview r4).
+            raise fresh from None
+        if started:
+            # Too late for a status: the response is cut short and the server closes it.
+            return
+        body = (_BODY_TEMPLATE % name).encode()
+        again = None
+        try:
             await send(
                 {
                     "type": "http.response.start",
@@ -400,6 +474,12 @@ class ClassOnlyErrors:
                 }
             )
             await send({"type": "http.response.body", "body": body})
+        except BaseException as send_exc:  # noqa: BLE001 - the answer could not be sent: said by class
+            again = control_flow(send_exc)
+            if again is None:
+                _log.error("the 500 answer could not be sent (%s)", class_name(send_exc))
+        if again is not None:
+            raise again from None
 
 
 def install(app, dsn: Callable[[], str | None]) -> None:
