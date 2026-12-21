@@ -10,6 +10,12 @@
   more than 7 days ahead (`PALACE_ROADMAP_LAG_DAYS`). It is an activity heuristic: any drawer filed to that room
   resets it. Install with `sudo scripts/systemd/install-system-checks.sh roadmap-sync`.
 
+### Fixed — *CHECK palace-mine-lag's session is really read-only*
+
+- The check connects with autocommit and set psycopg's `read_only`, which applies only to the transactions
+  psycopg starts; under autocommit a statement starts none, so the lookup ran in a writable session. It now sets
+  `default_transaction_read_only = on` before any lookup (found by the review of #426, which had the same pattern).
+
 ### Fixed — *the mining memory floor reads only a finite number of GB >= 0*
 
 - `PALACE_MINE_MIN_AVAIL_GB` was read with a bare `float()`. `NaN` parsed, compared false against every
