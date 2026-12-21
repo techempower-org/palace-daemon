@@ -26,26 +26,37 @@ It catches ``BaseException``. A cancellation, ``KeyboardInterrupt``, ``SystemExi
 (alone, or in a ``BaseExceptionGroup``) still propagates, as a fresh instance with no message, cause,
 context or members; anything else is answered 500 by class (xreview r4).
 
-What a line can still show, and so is constrained rather than trusted: a class name is shown only for a
-class defined in a listed package, the standard library or this daemon's own source (else its nearest
-such base class); a frame's file and function names only for a frame in a source file of this daemon or
-of the interpreter's own prefixes, and only when they are plain names (else ``?``). A password that is
-itself a plain identifier and also names a class or function in one of those files would show; nothing
-in the daemon or its packages does that.
+The model (after six review rounds of edge cases on reading names from the class itself):
+
+- **A class name comes from a table, never from the class.** The table holds the exception classes that the
+  standard library, the listed packages and this daemon's own modules hold at module level, each with the
+  name it was held under when its module was first scanned; a later write to ``__name__``, a forged
+  ``__module__`` or ``__qualname__``, a metaclass, or a class built at run time cannot change what is shown.
+  A class not in the table answers its nearest base that is, else ``Exception``. Entries are matched by
+  identity (``id`` plus ``is``), so no hook of the class runs.
+- **A frame shows its file's base name and line only**, for a real file under the daemon's or the
+  interpreter's own directories; no function name (it could be anything code compiled at run time chose).
+- **Every walk reads through the base classes' own descriptors** (a group's members, ``__cause__``,
+  ``__context__``, ``__traceback__``, ``SystemExit.code``), so a subclass property never runs; the
+  control-flow walk reads exact tuples only, within a hard node budget.
+- **Nothing is logged or sent while the original exception is being handled**: the middleware leaves its
+  ``except`` block first, so neither a failing send nor a failing log handler carries the driver error as
+  ``__context__``; and ``install`` turns logging's own error report off (``logging.raiseExceptions``), so a
+  handler that fails while any call site is inside an ``except`` block prints nothing.
 """
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import builtins
-import functools
 import itertools
 import logging
 import os
 import re
 import sys
+import threading
 import traceback
+import types
 from collections import deque
 from collections.abc import Callable
 
@@ -62,11 +73,10 @@ _LOOK_FACTOR = 4
 _END = object()
 _NAME_MAX = 64
 _FILE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-_FUNC_NAME = re.compile(r"<[a-z]{1,16}>")  # <module>, <lambda>, <listcomp>, <genexpr>
 
-# A class name is shown only when the class is defined in one of these packages, the standard library, or a
-# source file of this daemon: an identifier can still spell a secret, and a class built at run time can be
-# named anything (xreview r4). Otherwise the nearest base class that is, else ``Exception``.
+# The modules whose exception classes go in the name table: these packages, the standard library, and the
+# daemon's own source files (an identifier can still spell a secret, and a class built at run time can be named
+# anything: xreview r4-r6).
 _TRUSTED_PACKAGES = frozenset(
     {
         "anyio", "chromadb", "fastapi", "flashrank", "h11", "httpcore", "httpx", "mempalace", "networkx",
@@ -74,20 +84,38 @@ _TRUSTED_PACKAGES = frozenset(
     }
 )
 _HERE = os.path.dirname(os.path.realpath(__file__))
-# Read through ``type``'s own descriptors: a metaclass cannot override them, and each returns what the
-# interpreter holds (a str subclass stored as a name is refused below by ``type(...) is str``).
+# Read through the base classes' own descriptors: a metaclass or subclass cannot override them, and each returns
+# what the interpreter holds.
 _type_name = type.__dict__["__name__"].__get__
-_type_module = type.__dict__["__module__"].__get__
 _type_mro = type.__dict__["__mro__"].__get__
-_type_qualname = type.__dict__["__qualname__"].__get__
-_type_dict = type.__dict__["__dict__"].__get__
+_module_dict = types.ModuleType.__dict__["__dict__"].__get__
+_exc_cause = BaseException.__dict__["__cause__"].__get__
+_exc_context = BaseException.__dict__["__context__"].__get__
+_exc_traceback = BaseException.__dict__["__traceback__"].__get__
+_exit_code = SystemExit.__dict__["code"].__get__
 # What a route may not stop: process exit and cancellation propagate, as a fresh instance (xreview r4). When a
 # group holds several, the first kind here wins: an interrupt or an exit is never lost behind a cancellation (r5).
 _CONTROL_FLOW = (KeyboardInterrupt, SystemExit, asyncio.CancelledError, GeneratorExit)
 # The control-flow search reads the whole group tree, not the diagnostic bound; a tree larger than this (or one
 # that cannot be read) is treated as a cancellation, the safe side for a server (xreview r5)
 _CONTROL_SEARCH_MAX = 100_000
-_BASE_GROUP = getattr(builtins, "BaseExceptionGroup", ())  # () where it does not exist: isinstance is False
+_BASE_GROUP = getattr(builtins, "BaseExceptionGroup", None)
+# a group's members as the interpreter stores them (an exact tuple), never a subclass's ``exceptions`` property
+_group_members = _BASE_GROUP.__dict__["exceptions"].__get__ if _BASE_GROUP is not None else None
+
+
+def _is(cls, kind) -> bool:
+    """``issubclass(cls, kind)`` for a real class ``cls`` (``type(obj)``) and a builtin ``kind``: the
+    interpreter's own subtype check, so neither ``__instancecheck__`` nor a ``__class__`` property runs."""
+    return kind is not None and issubclass(cls, kind)
+
+
+def _members(exc) -> tuple:
+    """A group's members, or () for anything else; never a subclass's property."""
+    if _BASE_GROUP is None or not _is(type(exc), _BASE_GROUP):
+        return ()
+    members = _group_members(exc)
+    return members if type(members) is tuple else ()
 
 _BODY_TEMPLATE = '{"detail":"Internal Server Error","error_class":"%s"}'
 
@@ -109,56 +137,68 @@ def _driver_classes() -> tuple:
     return tuple(found)
 
 
-def _trusted_module(module) -> bool:
-    if type(module) is not str:
-        return False
-    top = str.partition(module, ".")[0]
-    if top in sys.stdlib_module_names or top in _TRUSTED_PACKAGES:
+# The name table: id(cls) -> (cls, name). An entry is added once, when its module is first scanned, and never
+# changed; the table holds each class, so an id is never reused while it is in the table.
+_NAMES: dict = {}
+_SCANNED: set = set()
+_SCANNED_COUNT = -1
+_NAMES_LOCK = threading.Lock()
+
+
+def _table_module(modname: str, namespace: dict) -> bool:
+    top = str.partition(modname, ".")[0]
+    if modname == "builtins" or top in sys.stdlib_module_names or top in _TRUSTED_PACKAGES:
         return True
-    source = getattr(sys.modules.get(module), "__file__", None)
+    source = dict.get(namespace, "__file__")
     return type(source) is str and os.path.realpath(source).startswith(_HERE + os.sep)
 
 
-def _held_by_its_module(cls, module) -> bool:
-    """The class is the very object its module holds under its qualified name. ``__module__`` is writable
-    metadata: a class built at run time can claim ``builtins`` or ``psycopg2`` (xreview r5). Only the module's
-    own namespace, walked by exact names through plain dict lookups (no ``__getattr__``, no descriptor of the
-    class), shows where the class lives; a class made inside a function (``<locals>``) is never found."""
-    mod = sys.modules.get(module)
-    qual = _type_qualname(cls)
-    if mod is None or type(qual) is not str:
-        return False
-    holder = getattr(mod, "__dict__", None)
-    if type(holder) is not dict:
-        return False
-    parts = str.split(qual, ".")
-    obj = dict.get(holder, parts[0])
-    for part in parts[1:]:
-        if not isinstance(obj, type):
-            return False
-        obj = _type_dict(obj).get(part)
-    return obj is cls
+def _scan_modules() -> None:
+    """Add the exception classes of every loaded module not scanned before: each one its module holds at
+    module level under its own name at this moment (an alias, held under another name, is skipped). Only exact
+    modules, read through ``ModuleType``'s own ``__dict__`` descriptor (a module subclass's hooks never run)."""
+    global _SCANNED_COUNT
+    modules = dict.copy(sys.modules)
+    for modname, mod in modules.items():
+        if modname in _SCANNED:
+            continue
+        _SCANNED.add(modname)
+        if type(modname) is not str or type(mod) is not types.ModuleType:
+            continue
+        namespace = _module_dict(mod)
+        if type(namespace) is not dict or not _table_module(modname, namespace):
+            continue
+        for key, value in dict.copy(namespace).items():
+            if type(key) is not str or len(key) > _NAME_MAX or not str.isidentifier(key):
+                continue
+            if not _is(type(value), type) or not _is(value, BaseException) or id(value) in _NAMES:
+                continue
+            held = _type_name(value)
+            if type(held) is str and held == key:  # exact str first: a str subclass's __eq__ never runs
+                _NAMES[id(value)] = (value, key)
+    _SCANNED_COUNT = len(modules)
+
+
+def _refresh_names() -> None:
+    if len(sys.modules) != _SCANNED_COUNT:
+        with _NAMES_LOCK:
+            if len(sys.modules) != _SCANNED_COUNT:
+                _scan_modules()
 
 
 def class_name(exc: BaseException) -> str:
-    """The name of the exception's class, or of its nearest base class, defined in a trusted place (a listed
-    package, the standard library, or this daemon's own source), when that name is a plain identifier of at
-    most 64 characters; else ``Exception``.
-
-    Syntax alone cannot show a name holds no secret: a class built at run time can be named after the
-    password it carries (``SecretPassword123``), and a metaclass can hand back a str subclass that lies about
-    its own text. So the name and module are read through ``type``'s descriptors, must be exact ``str``, and
-    the module must be trusted (xreview r4), and the module must hold that very class under its qualified
-    name: a module string alone is no proof (xreview r5). Total: whatever the class or its metaclass does,
-    this answers and never raises."""
+    """The name the table holds for the exception's class, or for its nearest base class in the table; else
+    ``Exception``. Never a name read from the class itself (xreview r6: ``__name__`` is writable even on a
+    module-held class). Total: whatever the class or its metaclass does, this answers and never raises."""
     try:
-        for cls in _type_mro(type(exc)):
-            name = _type_name(cls)
-            if type(name) is not str or len(name) > _NAME_MAX or not str.isidentifier(name):
-                continue
-            module = _type_module(cls)
-            if _trusted_module(module) and _held_by_its_module(cls, module):
-                return name
+        _refresh_names()
+        mro = _type_mro(type(exc))
+        if type(mro) is not tuple:
+            return "Exception"
+        for cls in mro:
+            entry = _NAMES.get(id(cls))
+            if entry is not None and entry[0] is cls:
+                return entry[1]
     except BaseException:  # noqa: BLE001 - whatever the class does, this answers
         return "Exception"
     return "Exception"
@@ -184,14 +224,15 @@ def _chain(exc: BaseException, limit: int = _CHAIN_MAX) -> list:
             frontier.popleft()
             continue
         looked += 1
-        if not isinstance(cur, BaseException) or id(cur) in seen:
+        if not _is(type(cur), BaseException) or id(cur) in seen:
             continue
         seen.add(id(cur))  # every exception in ``seen`` is held by ``out``, so its id is not reused
         out.append(cur)
-        nxt = cur.__cause__ if cur.__cause__ is not None else cur.__context__
-        members = getattr(cur, "exceptions", None)  # ExceptionGroup and BaseExceptionGroup
+        cause = _exc_cause(cur)
+        nxt = cause if cause is not None else _exc_context(cur)
+        members = _members(cur)  # ExceptionGroup and BaseExceptionGroup, as stored
         children = (nxt,) if nxt is not None else ()
-        if isinstance(members, (tuple, list)):
+        if members:
             frontier.append(itertools.chain(children, members))
         elif children:
             frontier.append(iter(children))
@@ -212,53 +253,29 @@ def _trusted_file(filename) -> bool:
     return any(real.startswith(root) for root in _SOURCE_ROOTS)
 
 
-_SOURCE_MAX = 4 * 1024 * 1024
-
-
-@functools.lru_cache(maxsize=512)
-def _defined_names(real: str) -> frozenset:
-    """Every function and class name defined in the source file at ``real``, read and parsed once; empty when
-    the file cannot be read or parsed (then no function name from it is shown)."""
-    try:
-        if os.path.getsize(real) > _SOURCE_MAX:
-            return frozenset()
-        with open(real, "rb") as fh:
-            tree = ast.parse(fh.read())
-    except Exception:  # noqa: BLE001 - unreadable or not Python: nothing from it is believed
-        return frozenset()
-    kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-    return frozenset(n.name for n in ast.walk(tree) if isinstance(n, kinds))
-
-
-def _frame_text(filename, lineno, name) -> str:
+def _frame_text(filename, lineno) -> str:
     line = lineno if type(lineno) is int else 0
     if not _trusted_file(filename):
-        return f"?:{line} ?"
+        return f"?:{line}"
     real = os.path.realpath(filename)
     if not os.path.isfile(real):
         # a path under a trusted root that names no file: code compiled at run time can claim it (r5)
-        return f"?:{line} ?"
+        return f"?:{line}"
     base = os.path.basename(real)
-    base = base if _FILE_NAME.fullmatch(base) else "?"
-    ok = type(name) is str and (
-        _FUNC_NAME.fullmatch(name) is not None
-        or (len(name) <= _NAME_MAX and str.isidentifier(name) and name in _defined_names(real))
-    )
-    return f"{base}:{line} {name if ok else '?'}"
+    return f"{base if _FILE_NAME.fullmatch(base) else '?'}:{line}"
 
 
 def _frames(exc: BaseException) -> str:
-    """Where ``exc`` was raised: file base name, line and function, for the last frames. Shown only for a
-    frame whose file is a real source file of this daemon or of the interpreter's own prefixes (standard
-    library, installed packages); any other frame is ``?:<line> ?``: code compiled at run time can name its
-    file or function anything, a password included (xreview r4). The file must exist, and a function name is
-    shown only when that real file defines a function or class of that name (or it is a ``<module>``-style
-    name): code compiled at run time under a daemon file's name, or under a name that is no file, shows
-    ``?`` (xreview r5). A file name that is not a plain base name is ``?`` too. No source line is shown; the
-    file is parsed once, for its definitions only."""
-    walk = traceback.walk_tb(exc.__traceback__)
-    frames = list(traceback.StackSummary.extract(walk, lookup_lines=False))[-_FRAMES_MAX:]
-    return " > ".join(_frame_text(f.filename, f.lineno, f.name) for f in frames)
+    """Where ``exc`` was raised: file base name and line, for the last ``_FRAMES_MAX`` frames (kept as the
+    walk goes, never the whole traceback at once). A frame shows its file only when that is a real file under
+    the daemon's or the interpreter's own directories, else ``?``; no function name is shown at all (r4-r6:
+    code compiled at run time names its file and function as it likes, and only the file can be checked)."""
+    last = deque(traceback.walk_tb(_exc_traceback(exc)), maxlen=_FRAMES_MAX)
+    out = []
+    for frame, lineno in last:
+        filename = frame.f_code.co_filename
+        out.append(_frame_text(filename if type(filename) is str else None, lineno))
+    return " > ".join(out)
 
 
 def _route(scope) -> str:
@@ -276,7 +293,7 @@ def record_driver_error(exc: BaseException, dsn: Callable[[], str | None]) -> No
     drivers = _driver_classes()
     if not drivers:
         return
-    driver = next((e for e in _chain(exc, _SEARCH_MAX) if isinstance(e, drivers)), None)
+    driver = next((e for e in _chain(exc, _SEARCH_MAX) if _is(type(e), drivers)), None)
     if driver is None:
         return
     try:
@@ -389,28 +406,33 @@ def control_flow(exc: BaseException) -> BaseException | None:
     kinds present: the first in ``_CONTROL_FLOW`` wins, so an interrupt or exit is never lost behind a
     cancellation. ``SystemExit`` keeps a code of None (a clean exit) or an int; any other code (text can quote
     anything) becomes 1, the status the interpreter exits with for it. A tree over ``_CONTROL_SEARCH_MAX``
-    nodes, or one that cannot be read, is a cancellation, the safe side for a server. None for anything
+    nodes (a group's tuple longer than what is left counts at once), or one that cannot be read, is a
+    cancellation, the safe side for a server. Members are read as the interpreter stores them (an exact tuple,
+    through ``BaseExceptionGroup``'s own descriptor): no subclass property or iterator runs. None for anything
     else, which the caller answers by class. Causes and contexts are not followed: a route that failed while
     handling a cancellation has still failed."""
     try:
         found: dict = {}
-        frontier: deque = deque([exc])
-        looked = 0
-        while frontier:
-            looked += 1
-            if looked > _CONTROL_SEARCH_MAX:
+        stack: list = [exc]
+        budget = _CONTROL_SEARCH_MAX
+        while stack:
+            budget -= 1
+            if budget < 0:
                 return asyncio.CancelledError()
-            cur = frontier.popleft()
+            cur = stack.pop()
+            t = type(cur)
             for kind in _CONTROL_FLOW:
-                if kind not in found and isinstance(cur, kind):
+                if kind not in found and _is(t, kind):
                     found[kind] = cur
-            members = getattr(cur, "exceptions", None) if isinstance(cur, _BASE_GROUP) else None
-            if isinstance(members, (tuple, list)):
-                frontier.extend(members)
+            if _BASE_GROUP is not None and _is(t, _BASE_GROUP):
+                members = _group_members(cur)  # the stored tuple: no subclass property, no user iterator
+                if type(members) is not tuple or len(members) > budget:
+                    return asyncio.CancelledError()  # unreadable, or over the budget: the safe side
+                stack.extend(members)
         for kind in _CONTROL_FLOW:
             if kind in found:
                 if kind is SystemExit:
-                    code = getattr(found[kind], "code", None)
+                    code = _exit_code(found[kind])
                     return SystemExit() if code is None else SystemExit(code if type(code) is int else 1)
                 return kind()
     except BaseException:  # noqa: BLE001 - an unreadable group: cancel, the safe side for a server
@@ -438,21 +460,29 @@ class ClassOnlyErrors:
                 started = True
             await send(message)
 
+        failure = None
         try:
             await self.app(scope, receive, _send)
             return
         except BaseException as exc:  # noqa: BLE001 - the point: nothing escapes to the server's traceback
-            name = "Exception"
-            try:
-                name = class_name(exc)
-                log_failure(exc, scope.get("method", ""), _route(scope))
-                record_driver_error(exc, self.dsn)
-            except BaseException:  # noqa: BLE001 - describing the failure must not raise out of here either
-                _log.error("an exception escaped a route and could not be described")
-            fresh = control_flow(exc)
-        # Out of the handler (xreview r5): the original exception is no longer being handled, so nothing raised
-        # or sent from here carries it as ``__context__`` (a send that fails, or the fresh control-flow
-        # exception, would otherwise take the driver error, DSN and all, into the server's traceback).
+            failure = exc
+        # Out of the handler (xreview r5-r6): the original exception is no longer being handled, so nothing
+        # logged, raised or sent from here carries it as ``__context__``: a log handler whose write fails, a send
+        # that fails, or the fresh control-flow exception would otherwise take the driver error, DSN and all,
+        # into a printed traceback.
+        name = "Exception"
+        try:
+            name = class_name(failure)
+            log_failure(failure, scope.get("method", ""), _route(scope))
+            record_driver_error(failure, self.dsn)
+        except BaseException:  # noqa: BLE001 - describing the failure must not raise out of here either
+            described = False
+        else:
+            described = True
+        if not described:
+            _log.error("an exception escaped a route and could not be described")
+        fresh = control_flow(failure)
+        failure = None
         if fresh is not None:
             # Cancellation and exit still propagate, as a fresh instance with no message, cause, context or
             # group members: the server's traceback can show nothing of the original (xreview r4).
@@ -462,6 +492,7 @@ class ClassOnlyErrors:
             return
         body = (_BODY_TEMPLATE % name).encode()
         again = None
+        unsent = None
         try:
             await send(
                 {
@@ -476,12 +507,22 @@ class ClassOnlyErrors:
             await send({"type": "http.response.body", "body": body})
         except BaseException as send_exc:  # noqa: BLE001 - the answer could not be sent: said by class
             again = control_flow(send_exc)
-            if again is None:
-                _log.error("the 500 answer could not be sent (%s)", class_name(send_exc))
+            unsent = class_name(send_exc) if again is None else None
+        # logged out of the send's handler too, for the same reason
+        if unsent is not None:
+            _log.error("the 500 answer could not be sent (%s)", unsent)
         if again is not None:
             raise again from None
 
 
 def install(app, dsn: Callable[[], str | None]) -> None:
-    """Add the middleware as the app's outermost: call it after every other ``add_middleware``."""
+    """Add the middleware as the app's outermost: call it after every other ``add_middleware``.
+
+    It also turns logging's own error report off (``logging.raiseExceptions = False``, xreview r6): when a log
+    handler fails, that report prints a traceback whose context is the exception being handled, and about
+    forty call sites log inside an ``except`` block whose exception can quote the DSN. A failing handler is
+    then silent. And it fills the name table once, at startup, so the first 500 does not pay for the scan."""
+    logging.raiseExceptions = False
+    with _NAMES_LOCK:
+        _scan_modules()
     app.add_middleware(ClassOnlyErrors, dsn=dsn)

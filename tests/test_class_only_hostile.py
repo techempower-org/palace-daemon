@@ -58,6 +58,14 @@ class _ModuleLevelError(Exception):
     """Defined at module level in this daemon's own source tree: its module holds it by name."""
 
 
+class _RenamedLater(ValueError):
+    """Module level, so the name table holds it; tests then write its ``__name__`` (xreview r6)."""
+
+
+class _LyingNameLater(ValueError):
+    """Module level; a test sets its ``__name__`` to a str subclass after the table holds it."""
+
+
 class _LyingStr(str):
     def isidentifier(self):
         return True
@@ -103,19 +111,43 @@ class TestClassNames(unittest.TestCase):
         self.assertNotIn(pw, got)
 
     def test_a_str_subclass_stored_as_the_name_is_refused(self):
-        """A class in a trusted file (this one) whose ``__name__`` was set to a str subclass: type keeps the
-        subclass as is, so only the exact-``str`` check stands between it and the line."""
+        """xreview r6.6: a module-held class (the table holds it) whose ``__name__`` is then set to a str
+        subclass that lies: the answer is the table's exact str, never the class's own name."""
         pw = _password()
+        self.assertEqual(class_only_errors.class_name(_LyingNameLater()), "_LyingNameLater")
+        lying = _LyingStr("_LyingNameLater")
+        lying.payload = pw
+        saved = _LyingNameLater.__name__
+        _LyingNameLater.__name__ = lying  # type accepts a str subclass here and keeps it
+        self.addCleanup(setattr, _LyingNameLater, "__name__", saved)
+        got = class_only_errors.class_name(_LyingNameLater())
+        self.assertIs(type(got), str)
+        self.assertEqual(got, "_LyingNameLater")
+        self.assertNotIn(pw, got)
 
-        class Plain(ValueError):
+    def test_a_name_written_after_the_table_is_never_shown(self):
+        """xreview r6.2: ``__name__`` is writable even on a module-held class; the table's name stands."""
+        pw = _password()
+        self.assertEqual(class_only_errors.class_name(_RenamedLater()), "_RenamedLater")
+        saved = _RenamedLater.__name__
+        _RenamedLater.__name__ = pw
+        self.addCleanup(setattr, _RenamedLater, "__name__", saved)
+        self.assertEqual(class_only_errors.class_name(_RenamedLater()), "_RenamedLater")
+
+    def test_a_module_level_class_first_seen_renamed_shows_its_base(self):
+        """A module scanned after the rename holds the class under a name the class no longer has: skipped."""
+        pw = _password()
+        mod = types.ModuleType("class_only_late_" + secrets.token_hex(4))
+        mod.__file__ = os.path.join(class_only_errors._HERE, "late_module.py")  # a daemon file, by its path
+
+        class Late(KeyError):
             pass
 
-        lying = _LyingStr("Plain")
-        lying.payload = pw
-        Plain.__name__ = lying  # type accepts a str subclass here and keeps it
-        got = class_only_errors.class_name(Plain())
-        self.assertIs(type(got), str)
-        self.assertEqual(got, "ValueError")
+        Late.__name__ = pw
+        mod.Late = Late
+        sys.modules[mod.__name__] = mod
+        self.addCleanup(sys.modules.pop, mod.__name__, None)
+        self.assertEqual(class_only_errors.class_name(Late()), "KeyError")
 
     def test_exact_makes_a_plain_str_of_a_lying_subclass(self):
         pw = _password()
@@ -159,7 +191,8 @@ class TestClassNames(unittest.TestCase):
         cls = type("x", (ValueError,), {"__module__": __name__, "__qualname__": "_ModuleLevelError.__init__"})
         self.assertEqual(class_only_errors.class_name(cls()), "ValueError")
 
-    def test_a_metaclass_that_raises_base_exception_is_contained(self):
+    def test_a_metaclass_mro_property_is_never_asked(self):
+        """The type's own descriptor is read, so the metaclass's property never runs (avoidance)."""
         pw = _password()
 
         class _Meta(type):
@@ -168,7 +201,15 @@ class TestClassNames(unittest.TestCase):
                 raise KeyboardInterrupt(pw)
 
         cls = _Meta("X", (Exception,), {})
-        self.assertIn(class_only_errors.class_name(cls()), ("X", "Exception"))
+        self.assertEqual(class_only_errors.class_name(cls()), "Exception")
+
+    def test_a_base_exception_while_reading_is_contained(self):
+        """xreview r6.6: containment proper: the read itself raises a ``BaseException``; the answer is
+        ``Exception`` and nothing propagates."""
+        from unittest.mock import patch
+
+        with patch.object(class_only_errors, "_type_mro", side_effect=KeyboardInterrupt("x")):
+            self.assertEqual(class_only_errors.class_name(ValueError()), "Exception")
 
 
 class _ServerErr(Exception):
@@ -270,15 +311,29 @@ class TestFrames(unittest.TestCase):
         self.assertNotIn(pw, text)
 
     def test_plain_frames_still_show(self):
-        def inner():
+        """A real daemon file's base name and line; never a function name (the model after r6)."""
+
+        def inner_function_name_never_shown():
             raise RuntimeError("x")
 
         try:
-            inner()
+            inner_function_name_never_shown()
         except RuntimeError as e:
             text = class_only_errors._frames(e)
-        self.assertIn("test_class_only_hostile.py:", text)
-        self.assertIn(" inner", text)
+        self.assertRegex(text, r"test_class_only_hostile\.py:\d+")
+        self.assertNotIn("inner_function_name_never_shown", text)
+
+    def test_only_the_last_frames_are_kept(self):
+        def deep(n):
+            if n == 0:
+                raise RuntimeError("x")
+            deep(n - 1)
+
+        try:
+            deep(50)
+        except RuntimeError as e:
+            text = class_only_errors._frames(e)
+        self.assertEqual(len(text.split(" > ")), class_only_errors._FRAMES_MAX)
 
 
 @unittest.skipIf(BaseExceptionGroup is None, "no BaseExceptionGroup on this Python")
@@ -426,6 +481,105 @@ class TestTheMiddleware(unittest.TestCase):
         self.assertIsInstance(raised, SystemExit)
         self.assertEqual(raised.code, 3)
 
+    def test_a_log_handler_that_fails_prints_no_driver_error(self):
+        """xreview r6.3: a standard StreamHandler whose stream's write raises: logging's error report prints a
+        traceback whose context would be the exception being handled. The middleware logs after its except
+        block, so the report (if any) carries no driver error."""
+        import psycopg2
+
+        self.pw = _password()
+        pw = self.pw
+
+        class _Broken(io.StringIO):
+            def write(self, text):
+                raise OSError("disk full")
+
+        handler = logging.StreamHandler(_Broken())
+        logger = logging.getLogger("palace-daemon.errors")
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        saved = logging.raiseExceptions
+        logging.raiseExceptions = True  # the default, so the report prints
+        self.addCleanup(setattr, logging, "raiseExceptions", saved)
+
+        async def app(scope, receive, send):
+            raise psycopg2.OperationalError(_dsn(pw))
+
+        sent, raised, err = self._call(app)
+        self.assertIsNone(raised)
+        self.assertIn("OSError", err, "the instrument: logging's report did print")
+        self.assertNotIn(pw, err)
+        self.assertNotIn("OperationalError: ", err)
+        self._assert_clean(raised, err, sent)
+
+    def test_install_turns_logging_error_reports_off(self):
+        """xreview r6.3: every other call site logs inside an except block; install() silences logging's own
+        report, so a failing handler there prints nothing."""
+        saved = logging.raiseExceptions
+        self.addCleanup(setattr, logging, "raiseExceptions", saved)
+        logging.raiseExceptions = True
+
+        class _App:
+            def add_middleware(self, *a, **k):
+                pass
+
+        class_only_errors.install(_App(), dsn=lambda: None)
+        self.assertFalse(logging.raiseExceptions)
+        pw = _password()
+
+        class _Broken(io.StringIO):
+            def write(self, text):
+                raise OSError("disk full")
+
+        handler = logging.StreamHandler(_Broken())
+        logger = logging.getLogger("palace-daemon.r6-site")
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            try:
+                raise RuntimeError(_dsn(pw))
+            except RuntimeError:
+                logger.error("a site's line")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_a_group_whose_exceptions_property_never_ends_is_not_iterated(self):
+        """xreview r6.4: a BaseExceptionGroup subclass whose ``exceptions`` property returns an endless list;
+        the walk reads the stored tuple through the base descriptor, so it ends at once, by the real members."""
+
+        class _Endless(list):
+            def __iter__(self):
+                while True:
+                    yield ValueError("x")
+
+        class _Group(BaseExceptionGroup):
+            @property
+            def exceptions(self):
+                return _Endless()
+
+        group = _Group("g", [ValueError("a"), KeyboardInterrupt()])
+        t0 = time.monotonic()
+        fresh = class_only_errors.control_flow(group)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertIsInstance(fresh, KeyboardInterrupt)
+
+    def test_a_group_over_the_budget_is_a_cancellation_at_once(self):
+        """xreview r6.4: a tuple longer than what is left of the budget counts at once (no copy of it)."""
+        group = BaseExceptionGroup("g", [ValueError("x")] * (class_only_errors._CONTROL_SEARCH_MAX + 1))
+        self.assertIsInstance(class_only_errors.control_flow(group), asyncio.CancelledError)
+
+    def test_a_system_exit_code_property_is_never_asked(self):
+        pw = _password()
+
+        class _Exit(SystemExit):
+            @property
+            def code(self):
+                raise KeyboardInterrupt(pw)
+
+        fresh = class_only_errors.control_flow(_Exit(4))
+        self.assertIsInstance(fresh, SystemExit)
+        self.assertEqual(fresh.code, 4)
+
     def test_a_plain_system_exit_keeps_its_clean_code(self):
         self.pw = _password()
 
@@ -509,8 +663,12 @@ class TestTheSnapshotThread(unittest.TestCase):
         with redirect_stderr(err):
             self.assertEqual(cache.get()[0], {"n": 1})
             deadline = time.monotonic() + 5
-            while cache._refreshing and time.monotonic() < deadline:
+            while (calls["n"] < 2 or cache._refreshing) and time.monotonic() < deadline:
                 time.sleep(0.01)
+        # xreview r6.6: the instrument: the failing computation ran, the refresh finished, the failure is held
+        self.assertGreaterEqual(calls["n"], 2, "the failing refresh never ran")
+        self.assertFalse(cache._refreshing, "the refresh did not finish")
+        self.assertIsNotNone(cache._last_error, "no failure was recorded")
         self.assertEqual(hooked, [])
         self.assertNotIn(pw, err.getvalue())
         self.assertNotIn(pw, cache._last_error or "")
