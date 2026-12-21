@@ -203,10 +203,11 @@ class TestCypherStructuredErrors(unittest.TestCase):
         self.assertIn("LIMIT", err.detail["hint"])
 
     def test_syntax_error_returns_400(self):
-        """Bad Cypher → 400 with the postgres message."""
-        err = self._run_with_error(
-            psycopg2.errors.SyntaxError('syntax error at or near "AS"')
-        )
+        """Bad Cypher → 400 with the postgres message. The message is kept only for an error the server
+        raised (it carries a SQLSTATE in ``diag``), so the stand-in carries one."""
+        from_server = type("ServerSyntaxError", (psycopg2.errors.SyntaxError,),
+                           {"diag": types.SimpleNamespace(sqlstate="42601")})
+        err = self._run_with_error(from_server('syntax error at or near "AS"'))
         self.assertEqual(err.status_code, 400)
         self.assertEqual(err.detail["error"], "bad-query")
         self.assertIn("AS", err.detail["postgres"])
@@ -224,7 +225,8 @@ class TestCypherStructuredErrors(unittest.TestCase):
         err = self._run_with_error(psycopg2.Error("connection reset"))
         self.assertEqual(err.status_code, 502)
         self.assertEqual(err.detail["error"], "postgres-error")
-        self.assertIn("connection reset", err.detail["postgres"])
+        self.assertNotIn("connection reset", err.detail["postgres"])  # the class only: a driver message can quote the DSN
+        self.assertEqual(err.detail["postgres"], "Error")
 
 
 class TestCypherStructuredErrorsPsycopg3(unittest.TestCase):
@@ -326,7 +328,8 @@ class TestCypherStructuredErrorsPsycopg3(unittest.TestCase):
         err = self._run_with_error(pg.Error("connection lost"))
         self.assertEqual(err.status_code, 502)
         self.assertEqual(err.detail["error"], "postgres-error")
-        self.assertIn("connection lost", err.detail["postgres"])
+        self.assertNotIn("connection lost", err.detail["postgres"])  # the class only: a driver message can quote the DSN
+        self.assertEqual(err.detail["postgres"], "Error")
 
     def test_psycopg3_read_only_returns_403(self):
         """v3 ReadOnlySqlTransaction must still hit the 403 path —
@@ -386,7 +389,8 @@ class TestCypherConstructorErrors(unittest.TestCase):
         )
         self.assertEqual(err.status_code, 502)
         self.assertEqual(err.detail["error"], "postgres-error")
-        self.assertIn("connection refused", err.detail["postgres"])
+        self.assertNotIn("connection refused", err.detail["postgres"])  # the class only: a driver message can quote the DSN
+        self.assertEqual(err.detail["postgres"], "postgres connect failed (OperationalError)")
 
     def test_psycopg3_constructor_error_mapped(self):
         """psycopg.OperationalError at construct → 502 postgres-error
@@ -400,7 +404,8 @@ class TestCypherConstructorErrors(unittest.TestCase):
         )
         self.assertEqual(err.status_code, 502)
         self.assertEqual(err.detail["error"], "postgres-error")
-        self.assertIn("network unreachable", err.detail["postgres"])
+        self.assertNotIn("network unreachable", err.detail["postgres"])  # the class only: a driver message can quote the DSN
+        self.assertEqual(err.detail["postgres"], "postgres connect failed (OperationalError)")
 
 
 if __name__ == "__main__":

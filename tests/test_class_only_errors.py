@@ -56,6 +56,19 @@ def _driver_error(dsn: str) -> Exception:
     return psycopg2.OperationalError(f'connection to server at "h" failed: invalid connection string "{dsn}"')
 
 
+class _NamelessMeta(type):
+    """A metaclass whose ``__name__`` getter raises: class_name must not ask it."""
+
+    def __getattribute__(cls, name):
+        if name == "__name__":
+            raise ValueError("no name")
+        return super().__getattribute__(name)
+
+
+class _Nameless(Exception, metaclass=_NamelessMeta):
+    """At module level so its module holds it by name (xreview r5: a function-local class shows its base)."""
+
+
 class _Capture(logging.Handler):
     def __init__(self):
         super().__init__(level=logging.DEBUG)
@@ -313,35 +326,18 @@ class TestWhatAClassHandlerWouldMiss(_Case):
     def test_a_class_whose_name_cannot_be_read_still_answers_by_class(self):
         password = self.password
 
-        class _NamelessMeta(type):
-            def __getattribute__(cls, name):
-                if name == "__name__":
-                    raise ValueError("no name")
-                return super().__getattribute__(name)
-
-        class _Nameless(Exception, metaclass=_NamelessMeta):
-            pass
-
         def route():
             raise _Nameless(f"secret {password}")
 
         response = self.get(_app_with(route), "/r")
         self.assertEqual(response.status_code, 500)
         self.assert_no_secret(response)
-        self.assertEqual(response.json()["error_class"], "Exception")
+        # read through type's own descriptor, never the metaclass's getter (xreview r4)
+        self.assertEqual(response.json()["error_class"], "_Nameless")
         self.assertFalse(any("Exception in ASGI application" in t for t in self.capture.texts))
 
     def test_class_name_is_total(self):
-        class _Meta(type):
-            def __getattribute__(cls, name):
-                if name == "__name__":
-                    raise ValueError("no name")
-                return super().__getattribute__(name)
-
-        class _Nameless(Exception, metaclass=_Meta):
-            pass
-
-        self.assertEqual(class_only_errors.class_name(_Nameless()), "Exception")
+        self.assertEqual(class_only_errors.class_name(_Nameless()), "_Nameless")  # the metaclass is not asked
 
     def test_a_failure_while_describing_the_error_still_answers_500_and_logs_no_secret(self):
         dsn = self.dsn

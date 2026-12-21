@@ -250,7 +250,8 @@ class TestMcpProxyInterception(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("result", envelope)
         self.assertEqual(envelope["error"]["code"], -32004)
-        self.assertIn("AGE down", envelope["error"]["message"])
+        self.assertNotIn("AGE down", envelope["error"]["message"])  # the class only: a driver message can quote the DSN
+        self.assertIn("(RuntimeError)", envelope["error"]["message"])
         self.assertIn("#323", envelope["error"]["message"])
         slow.assert_not_called()
 

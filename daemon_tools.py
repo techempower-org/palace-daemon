@@ -334,8 +334,10 @@ def fast_mcp_wakeup(arguments: dict) -> dict:
         # MemoryStack path can fail for many reasons (config missing,
         # identity file unreadable, backend down) and the message is the
         # most useful signal for triage.
+        import class_only_errors
+
         raise _DaemonToolError(
-            _RPC_INTERNAL, f"wake_up failed: {e}"
+            _RPC_INTERNAL, f"wake_up failed ({class_only_errors.class_name(e)})"
         )
     tokens = len(text) // 4  # match the CLI's rough estimate
     return {"text": text, "tokens": tokens, "wing": wing}
