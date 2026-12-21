@@ -16,6 +16,7 @@ Run with::
 import json
 import os
 import subprocess
+import stat
 import sys
 import tempfile
 import types
@@ -144,14 +145,19 @@ class TestRepairDryRun(_Base):
         self.assertEqual(main._mp._collection_cache, "sentinel-collection")
 
     def _tree(self):
-        """Every file under the palace dir: (path, size, mtime_ns, content hash). A preview must leave it equal."""
+        """Every entry under the palace dir: (path, mode, size, mtime_ns, content hash), by lstat; only regular
+        files are read (a FIFO would block the snapshot itself, a link is not followed). A preview must leave
+        it equal."""
         out = {}
         for dirpath, _dirs, files in os.walk(self.tmp):
             for name in files:
                 fp = os.path.join(dirpath, name)
-                st = os.stat(fp)
-                with open(fp, "rb") as f:
-                    out[os.path.relpath(fp, self.tmp)] = (st.st_size, st.st_mtime_ns, hash(f.read()))
+                st = os.lstat(fp)
+                data = b""
+                if stat.S_ISREG(st.st_mode):
+                    with open(fp, "rb") as f:
+                        data = f.read()
+                out[os.path.relpath(fp, self.tmp)] = (st.st_mode, st.st_size, st.st_mtime_ns, hash(data))
         return out
 
     def test_prune_dry_run_counts_and_never_prunes(self):
