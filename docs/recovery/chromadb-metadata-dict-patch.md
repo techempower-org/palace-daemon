@@ -169,7 +169,7 @@ running `rebuild_index` (carefully — see palace-daemon#9 fix) for those.
 ```bash
 # Confirm vector search returns real similarity scores (not BM25 fallback)
 curl -sS "http://localhost:8085/search?q=test&limit=1" \
-  -H "X-API-Key: $PALACE_API_KEY" | jq '.fallback, .results[0].similarity'
+  -K <(scripts/key-cfg.sh) | jq '.fallback, .results[0].similarity'
 # fallback should be null; similarity should be a real float
 
 # Once confirmed working, the preserved/backup files are safe to delete:

@@ -305,7 +305,7 @@ Once deployed:
 
 ```bash
 set -a; source ~/.config/palace-daemon/env; set +a
-curl -sS --max-time 60 -H "X-API-Key: $PALACE_API_KEY" \
+curl -sS --max-time 60 -K <(scripts/key-cfg.sh) \
     "$PALACE_DAEMON_URL/graph" | python3 -m json.tool | head -50
 ```
 

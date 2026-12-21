@@ -13,8 +13,26 @@
 # lock-held (up to 30×20s), so the write→index step is reliable.
 set -u
 set -a; source ~/.config/palace-daemon/env 2>/dev/null; set +a
+# The key reaches curl as a config read from a pipe (bash's printf is a builtin, so no process gets the key in
+# its argv, which every local user can read through /proc/<pid>/cmdline and ps). Quotes and backslashes are
+# escaped for curl's config syntax; no key, an empty config. A key holding a control character is refused before
+# any curl runs (key_check, in this shell: a newline would start another config line, and a failure inside <( )
+# would not stop the curl reading it); key_cfg prints nothing for one too. scripts/key-cfg.sh is the same code.
+key_check() {
+  case ${KEY:-} in
+    *[[:cntrl:]]*) echo "refusing: PALACE_API_KEY holds a control character" >&2; return 1 ;;
+  esac
+}
+key_cfg() {
+  [ -n "${KEY:-}" ] || return 0
+  key_check 2>/dev/null || return 0
+  local k=${KEY//\\/\\\\}
+  printf 'header = "x-api-key: %s"\n' "${k//\"/\\\"}"
+}
+KEY=${PALACE_API_KEY:-}
+key_check || exit 2
 DAEMON="${PALACE_DAEMON_URL:-http://127.0.0.1:8085}"
-LOG=/var/tmp/ftarget/palace-memory-sweep.log
+LOG=${PALACE_SWEEP_LOG:-/var/tmp/ftarget/palace-memory-sweep.log}
 mkdir -p /var/tmp/ftarget
 wing_for() {  # -home-jp-Projects-foo-bar -> foo_bar ; -home-jp -> jp ; -home-jp-Projects -> projects ; -home-jp-lights -> lights
   local b="$1"
@@ -38,7 +56,7 @@ for b in "${dirs[@]}"; do
   printf '[%s] queue %s -> wing=%s (%s files)\n' "$(date -Is)" "$b" "$w" "$n" >> "$LOG"
   body=$(printf '{"dir":"%s","wing":"%s","mode":"projects","background":true}' "$d" "$w")
   code=$(curl -s -m 20 -o /tmp/pms-resp.$$ -w '%{http_code}' -X POST "$DAEMON/mine" \
-           -H "Content-Type: application/json" -H "X-API-Key: ${PALACE_API_KEY:-}" -d "$body")
+           -H "Content-Type: application/json" -K <(key_cfg) -d "$body")
   if [ "$code" = "200" ] || [ "$code" = "202" ]; then ok=$((ok+1)); printf '  -> %s %s\n' "$code" "$(head -c 160 /tmp/pms-resp.$$)" >> "$LOG"
   else fail=$((fail+1)); printf '[%s] FAILED %s http=%s %s\n' "$(date -Is)" "$b" "$code" "$(head -c 200 /tmp/pms-resp.$$)" >> "$LOG"; fi
   rm -f /tmp/pms-resp.$$
