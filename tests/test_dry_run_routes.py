@@ -511,8 +511,9 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
         main._repair_state.update(self._orig_repair)
         self.tmp.cleanup()
 
-    async def _mine(self, dry_run, **overrides):
-        fields = {"dir": self.dir, "mode": "projects", "wing": "w"}
+    async def _mine(self, dry_run, *, only=False, **overrides):
+        # only=True: the body is exactly the overrides plus dir (a source mine takes no mode or wing)
+        fields = {"dir": self.dir} if only else {"dir": self.dir, "mode": "projects", "wing": "w"}
         fields.update(overrides)
         req = MagicMock()
         req.json = AsyncMock(return_value=fields)
@@ -624,10 +625,19 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
     async def test_a_source_mine_refuses_a_preview(self):
         from fastapi import HTTPException
 
+        # CodeRabbit on 49af4c27: a body a source mine accepts (dir and source only), so the refusal is the
+        # preview's own, not the source mine's field check
         with self.assertRaises(HTTPException) as cm:
-            await self._mine(True, source="livekit-calls")
+            await self._mine(True, only=True, source="livekit-calls")
         self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(cm.exception.detail, "'dry_run' is for file mines only: drop 'source'")
         self.assertEqual(self.argv, [])
+
+    async def test_control_the_same_source_body_without_the_flag_mines(self):
+        result = await self._mine(None, only=True, source="livekit-calls")
+        self.assertEqual(len(self.argv), 1, result)
+        self.assertNotIn("--dry-run", self.argv[0])
+        self.assertIn("livekit-calls", self.argv[0])
 
     async def test_control_plain_mine_has_no_flag(self):
         with patch.object(main, "_mine_disk_floor_problem", return_value=None):
