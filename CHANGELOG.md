@@ -103,12 +103,12 @@
   - `TestRealDryRunMineWritesNothing` runs the command `/mine` builds (`_mine_command`, the route's own
     builder), the real `mempalace mine … --dry-run`, for `projects`, `convos` and `session`, with and without
     `--no-tunnels`; for `convos`, also with an existing checkpoint store whose checkpoint is past the prune age;
-    and a preview of a missing directory, which must fail and still change nothing. The miner must report the
+    and a preview of a missing directory, which must change nothing. The miner must report the
     fixture file it would mine, every file under a temporary HOME and the project tree must be unchanged, and
     no file may appear. In CI (`CI` set) a missing miner CLI fails the class instead of skipping it. It found
     a real write: a convos preview created the checkpoint store and pruned it (fixed in mempalace's
     jsonl_checkpoint; the deployed mempalace must include that fix). Not covered: writes made and removed
-    within the run, and a preview cancelled mid-run.
+    within the run, a miner that fails part way, and a preview cancelled mid-run.
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
