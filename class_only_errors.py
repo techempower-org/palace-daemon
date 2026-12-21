@@ -137,45 +137,82 @@ def _driver_classes() -> tuple:
     return tuple(found)
 
 
-# The name table: id(cls) -> (cls, name). An entry is added once, when its module is first scanned, and never
-# changed; the table holds each class, so an id is never reused while it is in the table.
+# The name table: id(cls) -> (cls, name). Admission is closed per module (xreview r1 on #428): a module is
+# scanned once, when it is first seen fully imported, and never again, so a class bound into it later (a name
+# planted at run time) is never admitted; an entry is never changed; the table holds each class, so an id is never
+# reused while it is in the table.
 _NAMES: dict = {}
-# module name -> the size of its namespace when last scanned: a module first seen half imported (one that ran
-# a class_name call while importing) is scanned again once it has grown, adding entries only
-_SCANNED: dict = {}
+_SCANNED: set = set()
 _SCANNED_COUNT = -1
+_PENDING = False  # a module was still importing at the last scan: look again on the next call
 _NAMES_LOCK = threading.Lock()
 
 
-def _table_module(modname: str, namespace: dict) -> bool:
-    top = str.partition(modname, ".")[0]
-    if modname == "builtins" or top in sys.stdlib_module_names or top in _TRUSTED_PACKAGES:
+def _ns_items(namespace: dict) -> list:
+    """A namespace's (name, value) pairs with exact-str names, read by iterating the dict: a lookup by key would
+    hash the probe and could call a colliding key's ``__eq__`` (xreview r1 on #428)."""
+    return [(k, v) for k, v in list(dict.items(namespace)) if type(k) is str]
+
+
+def _ns_get(items: list, name: str):
+    for k, v in items:
+        if k == name:  # both exact str
+            return v
+    return None
+
+
+def _table_module(modname: str, items: list) -> bool:
+    """A module whose exception classes go in the table: a builtin module, or one with a real source file under
+    the daemon's or the interpreter's own directories whose top-level name is in the standard library, the listed
+    packages, or the daemon's own (a module object made at run time, or one claiming a path that is no file, is
+    not: xreview r1 on #428)."""
+    if modname in sys.builtin_module_names:
         return True
-    source = dict.get(namespace, "__file__")
-    return type(source) is str and os.path.realpath(source).startswith(_HERE + os.sep)
+    source = _ns_get(items, "__file__")
+    if type(source) is not str or not os.path.isabs(source):
+        return False
+    real = os.path.realpath(source)
+    if not os.path.isfile(real):
+        return False
+    top = str.partition(modname, ".")[0]
+    if real.startswith(_HERE + os.sep):
+        return True
+    return (top in sys.stdlib_module_names or top in _TRUSTED_PACKAGES) and any(
+        real.startswith(root) for root in _SOURCE_ROOTS
+    )
+
+
+def _still_importing(items: list) -> bool:
+    spec = _ns_get(items, "__spec__")
+    try:
+        return spec is not None and getattr(spec, "_initializing", False) is True
+    except Exception:  # noqa: BLE001 - an unreadable spec: not scanned now
+        return True
 
 
 def _scan_modules() -> None:
-    """Add the exception classes of every loaded module not scanned before, or grown since: each one its module
-    holds at module level under its own name at this moment (an alias, held under another name, is skipped).
-    An entry already in the table is never changed. Only exact modules, read through ``ModuleType``'s own
-    ``__dict__`` descriptor (a module subclass's hooks never run)."""
-    global _SCANNED_COUNT
-    modules = dict.copy(sys.modules)
-    for modname, mod in modules.items():
-        if type(modname) is not str or type(mod) is not types.ModuleType:
+    """Add the exception classes of every loaded module not scanned before: each one its module holds at module
+    level under its own name (an alias, held under another name, is skipped). A module still importing is left
+    for a later scan; once scanned, a module is never scanned again. Only exact modules, read through
+    ``ModuleType``'s own ``__dict__`` descriptor (a module subclass's hooks never run)."""
+    global _SCANNED_COUNT, _PENDING
+    modules = list(dict.items(sys.modules))
+    pending = False
+    for modname, mod in modules:
+        if type(modname) is not str or modname in _SCANNED or type(mod) is not types.ModuleType:
             continue
         namespace = _module_dict(mod)
         if type(namespace) is not dict:
             continue
-        size = len(namespace)
-        if _SCANNED.get(modname) == size:
+        items = _ns_items(namespace)
+        if _still_importing(items):
+            pending = True
             continue
-        _SCANNED[modname] = size
-        if not _table_module(modname, namespace):
+        _SCANNED.add(modname)
+        if not _table_module(modname, items):
             continue
-        for key, value in dict.copy(namespace).items():
-            if type(key) is not str or len(key) > _NAME_MAX or not str.isidentifier(key):
+        for key, value in items:
+            if len(key) > _NAME_MAX or not str.isidentifier(key):
                 continue
             if not _is(type(value), type) or not _is(value, BaseException) or id(value) in _NAMES:
                 continue
@@ -183,12 +220,13 @@ def _scan_modules() -> None:
             if type(held) is str and held == key:  # exact str first: a str subclass's __eq__ never runs
                 _NAMES[id(value)] = (value, key)
     _SCANNED_COUNT = len(modules)
+    _PENDING = pending
 
 
 def _refresh_names() -> None:
-    if len(sys.modules) != _SCANNED_COUNT:
+    if _PENDING or len(sys.modules) != _SCANNED_COUNT:
         with _NAMES_LOCK:
-            if len(sys.modules) != _SCANNED_COUNT:
+            if _PENDING or len(sys.modules) != _SCANNED_COUNT:
                 _scan_modules()
 
 
@@ -203,17 +241,13 @@ def _lookup(mro: tuple):
 def class_name(exc: BaseException) -> str:
     """The name the table holds for the exception's class, or for its nearest base class in the table; else
     ``Exception``. Never a name read from the class itself (xreview r6: ``__name__`` is writable even on a
-    module-held class). The exact class missing from the table rescans the modules that grew (a module first
-    seen half imported), then answers. Total: whatever the class or its metaclass does, this answers and
-    never raises."""
+    module-held class). Only a newly loaded module is scanned at request time (never one scanned before), so a
+    miss costs no scan. Total: whatever the class or its metaclass does, this answers and never raises."""
     try:
         _refresh_names()
         mro = _type_mro(type(exc))
         if type(mro) is not tuple or not mro:
             return "Exception"
-        if _NAMES.get(id(mro[0])) is None:
-            with _NAMES_LOCK:
-                _scan_modules()
         found = _lookup(mro)
     except BaseException:  # noqa: BLE001 - whatever the class does, this answers
         return "Exception"
@@ -294,6 +328,15 @@ def _frames(exc: BaseException) -> str:
     return " > ".join(out)
 
 
+def _say(level: int, msg: str, *args) -> None:
+    """A log line that cannot break the caller: a handler that raises out of ``emit`` (not through
+    ``handleError``) is contained here (xreview r1 on #428), so a failing log never stops a 500 or a fallback."""
+    try:
+        _log.log(level, msg, *args)
+    except Exception:  # noqa: BLE001 - logging is best-effort; the answer still goes out
+        pass
+
+
 def _route(scope) -> str:
     route = scope.get("route") if scope else None
     path = getattr(route, "path", None)
@@ -322,7 +365,10 @@ def record_driver_error(exc: BaseException, dsn: Callable[[], str | None]) -> No
         value = dsn()
         record_db_error(driver, secrets=_dsn_secrets(value) if value else ())
     except BaseException as failure:  # noqa: BLE001 - recording is best-effort; the class is all it logs
-        _log.warning("a DB error was not recorded: %s", class_name(failure))
+        unrecorded = class_name(failure)
+    else:
+        return
+    _say(logging.WARNING, "a DB error was not recorded: %s", unrecorded)
 
 
 def log_failure(exc: BaseException, method: str, route: str) -> None:
@@ -331,9 +377,10 @@ def log_failure(exc: BaseException, method: str, route: str) -> None:
         chain = _chain(exc)
         names = " <- ".join(class_name(e) for e in chain)
         where = " | ".join(f"{class_name(e)} at {_frames(e) or '?'}" for e in chain)
-        _log.error("%s %s failed: %s (chain: %s; raised at: %s)", method, route, class_name(exc), names, where)
+        line = ("%s %s failed: %s (chain: %s; raised at: %s)", method, route, class_name(exc), names, where)
     except BaseException:  # noqa: BLE001 - never let the log line raise, whatever a getter raises
-        _log.error("%s %s failed (the error line could not be built)", method, route)
+        line = ("%s %s failed (the error line could not be built)", method, route)
+    _say(logging.ERROR, *line)
 
 
 def client_detail(exc: BaseException, method: str, route: str) -> str:
@@ -351,13 +398,17 @@ def server_sqlstate(exc: BaseException) -> str | None:
     Matching a SQLSTATE class (``psycopg2.errors.SyntaxError``) does not show where an instance came from:
     one built in Python carries no SQLSTATE. psycopg2 fills ``pgcode`` and ``diag.sqlstate`` only from a
     server result; psycopg 3 sets ``sqlstate`` on the class itself, so only ``diag.sqlstate`` (from the
-    server's result) tells. Never raises."""
+    server's result) tells. A SQLSTATE-shaped gate, not proof of origin (a Python object can carry a forged
+    ``diag``); the message it lets through is still redacted. Never raises: the whole check is guarded and the
+    code must be an exact str (xreview r1 on #428)."""
     try:
         diag = getattr(exc, "diag", None)
         code = getattr(diag, "sqlstate", None) if diag is not None else getattr(exc, "pgcode", None)
+        if type(code) is not str or _SQLSTATE.fullmatch(code) is None:
+            return None
+        return str.__str__(code)
     except BaseException:  # noqa: BLE001 - an unreadable diag is not a server error
         return None
-    return code if isinstance(code, str) and _SQLSTATE.fullmatch(code) else None
 
 
 def _exact(text) -> str:
@@ -422,7 +473,8 @@ def control_flow(exc: BaseException) -> BaseException | None:
     kinds present: the first in ``_CONTROL_FLOW`` wins, so an interrupt or exit is never lost behind a
     cancellation. ``SystemExit`` keeps a code of None (a clean exit) or an int; any other code (text can quote
     anything) becomes 1, the status the interpreter exits with for it. A tree over ``_CONTROL_SEARCH_MAX``
-    nodes (a group's tuple longer than what is left counts at once), or one that cannot be read, is a
+    nodes, counting what is still waiting (a group whose tuple would take the pending work past it counts at
+    once, so the walk never holds more than the budget), or one that cannot be read, is a
     cancellation, the safe side for a server. Members are read as the interpreter stores them (an exact tuple,
     through ``BaseExceptionGroup``'s own descriptor): no subclass property or iterator runs. None for anything
     else, which the caller answers by class. Causes and contexts are not followed: a route that failed while
@@ -442,7 +494,8 @@ def control_flow(exc: BaseException) -> BaseException | None:
                     found[kind] = cur
             if _BASE_GROUP is not None and _is(t, _BASE_GROUP):
                 members = _group_members(cur)  # the stored tuple: no subclass property, no user iterator
-                if type(members) is not tuple or len(members) > budget:
+                # the budget counts what is already waiting too (xreview r1 on #428): pending work never exceeds it
+                if type(members) is not tuple or len(stack) + len(members) > budget:
                     return asyncio.CancelledError()  # unreadable, or over the budget: the safe side
                 stack.extend(members)
         for kind in _CONTROL_FLOW:
@@ -496,7 +549,7 @@ class ClassOnlyErrors:
         else:
             described = True
         if not described:
-            _log.error("an exception escaped a route and could not be described")
+            _say(logging.ERROR, "an exception escaped a route and could not be described")
         fresh = control_flow(failure)
         failure = None
         if fresh is not None:
@@ -526,7 +579,7 @@ class ClassOnlyErrors:
             unsent = class_name(send_exc) if again is None else None
         # logged out of the send's handler too, for the same reason
         if unsent is not None:
-            _log.error("the 500 answer could not be sent (%s)", unsent)
+            _say(logging.ERROR, "the 500 answer could not be sent (%s)", unsent)
         if again is not None:
             raise again from None
 

@@ -145,6 +145,7 @@ class TestClassNames(unittest.TestCase):
 
         Late.__name__ = pw
         mod.Late = Late
+        setattr(mod, pw, Late)  # bound under the password too: a module made at run time is never admitted
         sys.modules[mod.__name__] = mod
         self.addCleanup(sys.modules.pop, mod.__name__, None)
         self.assertEqual(class_only_errors.class_name(Late()), "KeyError")
@@ -190,6 +191,51 @@ class TestClassNames(unittest.TestCase):
         """A qualified name pointing through a real class to a member that is not the class."""
         cls = type("x", (ValueError,), {"__module__": __name__, "__qualname__": "_ModuleLevelError.__init__"})
         self.assertEqual(class_only_errors.class_name(cls()), "ValueError")
+
+    def test_a_name_planted_into_a_trusted_module_after_its_scan_is_never_admitted(self):
+        """xreview r1 on #428: a class named after the password, bound into psycopg2 after the table holds it."""
+        import psycopg2
+
+        self.assertEqual(class_only_errors.class_name(psycopg2.OperationalError()), "OperationalError")
+        pw = _password()
+        cls = type(pw, (RuntimeError,), {})
+        setattr(psycopg2, pw, cls)
+        self.addCleanup(delattr, psycopg2, pw)
+        self.assertEqual(class_only_errors.class_name(cls()), "RuntimeError")
+
+    def test_a_module_object_claiming_a_trusted_name_and_no_real_file_is_never_admitted(self):
+        """xreview r1 on #428: an exact ModuleType under a listed package's name, its __file__ naming no file."""
+        import psycopg2
+
+        pw = _password()
+        mod = types.ModuleType("psycopg2.planted_" + secrets.token_hex(4))
+        mod.__file__ = os.path.join(os.path.dirname(psycopg2.__file__), "planted_" + pw + ".py")
+        cls = type(pw, (LookupError,), {})
+        setattr(mod, pw, cls)
+        sys.modules[mod.__name__] = mod
+        self.addCleanup(sys.modules.pop, mod.__name__, None)
+        self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
+
+    def test_a_key_colliding_with_dunder_file_is_never_compared(self):
+        """xreview r1 on #428: a namespace key whose hash equals hash("__file__"): reading the namespace by
+        iteration never calls its __eq__ (a dict lookup would, and a hook there could re-enter the lock)."""
+        calls = []
+
+        class _Collider:
+            def __hash__(self):
+                return hash("__file__")
+
+            def __eq__(self, other):
+                calls.append(other)
+                return False
+
+        mod = types.ModuleType("class_only_collider_" + secrets.token_hex(4))
+        del mod.__dict__["__spec__"]
+        mod.__dict__[_Collider()] = 1
+        sys.modules[mod.__name__] = mod
+        self.addCleanup(sys.modules.pop, mod.__name__, None)
+        self.assertEqual(class_only_errors.class_name(KeyError()), "KeyError")
+        self.assertEqual(calls, [])
 
     def test_a_metaclass_mro_property_is_never_asked(self):
         """The type's own descriptor is read, so the metaclass's property never runs (avoidance)."""
@@ -269,6 +315,27 @@ class TestServerMessage(unittest.TestCase):
         self.assertIs(type(got), str)
         self.assertNotIn(pw, got)
         self.assertEqual(got, "near [REDACTED]")
+
+
+class TestServerSqlstate(unittest.TestCase):
+    def test_a_hostile_sqlstate_object_never_raises(self):
+        """xreview r1 on #428: a code object whose __class__ property raises, or a str subclass; the whole
+        check is guarded, and only an exact str counts."""
+
+        class _Hostile:
+            @property
+            def __class__(self):
+                raise KeyboardInterrupt("x")
+
+        class _StrSub(str):
+            pass
+
+        for code in (_Hostile(), _StrSub("42601")):
+            e = _ServerErr("near something")
+            e.diag = types.SimpleNamespace(sqlstate=code)
+            with self.subTest(code=type(code).__name__):
+                self.assertIsNone(class_only_errors.server_sqlstate(e))
+                self.assertEqual(class_only_errors.server_message(e, lambda: _dsn(_password())), "_ServerErr")
 
 
 class TestFrames(unittest.TestCase):
@@ -512,6 +579,31 @@ class TestTheMiddleware(unittest.TestCase):
         self.assertNotIn("OperationalError: ", err)
         self._assert_clean(raised, err, sent)
 
+    def test_a_handler_that_raises_out_of_emit_never_stops_the_500(self):
+        """xreview r1 on #428: a handler whose emit raises (not through handleError) makes every log line fail;
+        the middleware still answers 500 by class, and nothing escapes."""
+        import psycopg2
+
+        self.pw = _password()
+        pw = self.pw
+
+        class _Raising(logging.Handler):
+            def emit(self, record):
+                raise RuntimeError("handler down")
+
+        handler = _Raising()
+        logger = logging.getLogger("palace-daemon.errors")
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+
+        async def app(scope, receive, send):
+            raise psycopg2.OperationalError(_dsn(pw))
+
+        sent, raised, err = self._call(app)
+        self.assertIsNone(raised)
+        self.assertEqual([m.get("status") for m in sent if m.get("type") == "http.response.start"], [500])
+        self._assert_clean(raised, err, sent)
+
     def test_install_turns_logging_error_reports_off(self):
         """xreview r6.3: every other call site logs inside an except block; install() silences logging's own
         report, so a failing handler there prints nothing."""
@@ -562,6 +654,28 @@ class TestTheMiddleware(unittest.TestCase):
         fresh = class_only_errors.control_flow(group)
         self.assertLess(time.monotonic() - t0, 5)
         self.assertIsInstance(fresh, KeyboardInterrupt)
+
+    def test_the_budget_counts_pending_work(self):
+        """xreview r1 on #428: nested groups whose tuples each fit the budget but pile up pending work: the walk
+        stops as soon as pending work would pass the budget, after looking at a handful of nodes."""
+        from unittest.mock import patch
+
+        leaf = ValueError("x")
+        inner = BaseExceptionGroup("g", [leaf])
+        for _ in range(50):
+            inner = BaseExceptionGroup("g", [leaf] * 60 + [inner])
+        looked = []
+        real_is = class_only_errors._is
+
+        def counting(cls, kind):
+            looked.append(1)
+            return real_is(cls, kind)
+
+        with patch.object(class_only_errors, "_CONTROL_SEARCH_MAX", 100), \
+                patch.object(class_only_errors, "_is", counting):
+            fresh = class_only_errors.control_flow(inner)
+        self.assertIsInstance(fresh, asyncio.CancelledError)
+        self.assertLess(len(looked), 40, "the walk kept going past the pending budget")
 
     def test_a_group_over_the_budget_is_a_cancellation_at_once(self):
         """xreview r6.4: a tuple longer than what is left of the budget counts at once (no copy of it)."""
