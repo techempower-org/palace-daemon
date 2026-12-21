@@ -243,7 +243,9 @@ class TestCypherAnswers(_Case):
         for code in (None, "", "4260", "426011", "42 01", "abcde"):
             with self.subTest(sqlstate=code):
                 e = self._raising(_from_server(psycopg2.errors.SyntaxError, "near " + self.dsn, code))
-                self.assertEqual(e.detail, {"error": "bad-query", "postgres": "ServerSyntaxError"})
+                # the server subclass is built at run time, so no module holds it: its driver base is named
+                # (xreview r5 on class identity)
+                self.assertEqual(e.detail, {"error": "bad-query", "postgres": "SyntaxError"})
 
     def test_a_server_instance_of_each_kind_keeps_its_message_redacted(self):
         for kind, status, cls2, name3, code in self.SERVER_KINDS:

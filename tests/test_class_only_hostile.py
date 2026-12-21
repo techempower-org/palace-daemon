@@ -171,11 +171,12 @@ class TestClassNames(unittest.TestCase):
         self.assertIn(class_only_errors.class_name(cls()), ("X", "Exception"))
 
 
+class _ServerErr(Exception):
+    """A server-shaped error, at module level so its module holds it by name (xreview r5)."""
+
+
 class TestServerMessage(unittest.TestCase):
     def _exc(self, text):
-        class _ServerErr(Exception):
-            pass
-
         e = _ServerErr(text)
         e.diag = types.SimpleNamespace(sqlstate="42601")
         return e
