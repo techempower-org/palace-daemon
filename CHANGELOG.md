@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added — *CHECK palace-roadmap-sync: the Roadmap Sync rule gets a mechanism*
+
+- CLAUDE.md asks each session to leave its next steps in wing `palace_daemon`, room `planning`; nothing measured
+  it, and on 2026-12-20 the newest drawer there was from 2026-05-29. A daily system-unit check now compares the
+  newest drawer's `filed_at` there with the committer time of `main`'s head on GitHub and warns when main is
+  more than 7 days ahead (`PALACE_ROADMAP_LAG_DAYS`). It is an activity heuristic: any drawer filed to that room
+  resets it. Install with `sudo scripts/systemd/install-system-checks.sh roadmap-sync`.
+
 ### Fixed — *the mining memory floor reads only a finite number of GB >= 0*
 
 - `PALACE_MINE_MIN_AVAIL_GB` was read with a bare `float()`. `NaN` parsed, compared false against every

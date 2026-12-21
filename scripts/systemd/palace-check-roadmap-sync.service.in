@@ -1,0 +1,35 @@
+[Unit]
+Description=palace lane check: are the next steps in the planning room as recent as main (daily)
+Documentation=file://@HOME@/Projects/palace-daemon/docs/CHECKS.md
+
+# A SYSTEM unit run as the checks owner (User=), not a user unit (Flow 971f6aa7): on this host
+# kernel.apparmor_restrict_unprivileged_userns=1 stops a user manager from building namespaces, so a user unit's
+# ProtectSystem=, ReadWritePaths= and PrivateTmp= were silently skipped (CHECK user-unit-sandbox). The system manager
+# builds them for real; install-system-checks.sh proves it before enabling the timer.
+# It reads the database over the network and asks GitHub's REST API for one commit (no token).
+# @USER@/@HOME@/@UID@/@GID@ are filled in by install-system-checks.sh, so no account name is in this repo.
+[Service]
+Type=oneshot
+User=@USER@
+# PATH named (a system unit gets a bare one).
+Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=@HOME@
+# Paths and hosts only (PALACE_ROADMAP_* if set). Never a secrets file: systemd logs a line it cannot parse in full.
+EnvironmentFile=@HOME@/.config/palace-checks/env
+ExecStart=@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/roadmap_sync.py
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=2min
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+# No PrivateNetwork: it reaches the database and GitHub over the network.
+# Only its line dir.
+ReadWritePaths=@HOME@/.local/state/checks

@@ -112,7 +112,7 @@ class SystemUnits(unittest.TestCase):
     def test_the_five_are_system_templates_and_nothing_else_moved(self):
         templates = sorted(p.name.removeprefix("palace-check-").removesuffix(".service.in")
                            for p in SYS.glob("palace-check-*.service.in"))
-        self.assertEqual(templates, sorted((*MIGRATED, "nvme-endurance")))
+        self.assertEqual(templates, sorted((*MIGRATED, "nvme-endurance", "roadmap-sync")))
         for n in MIGRATED:
             with self.subTest(check=n):
                 self.assertFalse((SYS / f"palace-check-{n}.service").exists(), "a user-unit copy is still here")
@@ -733,7 +733,8 @@ class InstallerRun(unittest.TestCase):
         fn = src[a: src.index("\n}\n", a) + 3]
         scripts = {"palace-backup": "palace_backup.py", "palace-backup-integrity": "palace_backup.py",
                    "palace-secrets": "palace_secrets.py", "secret-drawers": "secret_drawers.py",
-                   "unit-drift": "unit_drift.py", "nvme-endurance": "nvme_endurance.py"}
+                   "unit-drift": "unit_drift.py", "nvme-endurance": "nvme_endurance.py",
+                   "roadmap-sync": "roadmap_sync.py"}
         for n, s in scripts.items():
             with self.subTest(check=n):
                 name = re.search(r'^NAME = "([a-z-]+)"', (CHECKS / s).read_text(encoding="utf-8"), re.M).group(1)
