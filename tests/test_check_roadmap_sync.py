@@ -76,7 +76,7 @@ class Head(unittest.TestCase):
         return r
 
     def test_fetch_reads_one_commit_without_a_token(self):
-        with mock.patch.object(rs.urllib.request, "urlopen", return_value=self._resp(commit())) as uo:
+        with mock.patch.object(rs._OPENER, "open", return_value=self._resp(commit())) as uo:
             self.assertEqual(rs.fetch_head("example-org/example-repo", "main")[0], SHA)
         req = uo.call_args.args[0]
         self.assertEqual(req.full_url, "https://api.github.com/repos/example-org/example-repo/commits/main")
@@ -84,7 +84,7 @@ class Head(unittest.TestCase):
         self.assertEqual(uo.call_args.kwargs["timeout"], rs.HTTP_TIMEOUT_S)
 
     def test_fetch_quotes_a_branch_with_a_slash(self):
-        with mock.patch.object(rs.urllib.request, "urlopen", return_value=self._resp(commit())) as uo:
+        with mock.patch.object(rs._OPENER, "open", return_value=self._resp(commit())) as uo:
             rs.fetch_head("example-org/example-repo", "release/1")
         self.assertTrue(uo.call_args.args[0].full_url.endswith("/commits/release%2F1"))
 
@@ -98,15 +98,23 @@ class Head(unittest.TestCase):
             (dict(side_effect=TimeoutError()), "TimeoutError"),
         )
         for kw, why in cases:
-            with self.subTest(why=why), mock.patch.object(rs.urllib.request, "urlopen", **kw):
+            with self.subTest(why=why), mock.patch.object(rs._OPENER, "open", **kw):
                 with self.assertRaises(rs.NoAnswer) as cm:
                     rs.fetch_head("example-org/example-repo", "main")
                 self.assertEqual(cm.exception.args[0], why)
 
 
 class FakeConn:
-    def __init__(self, row=None, exc=None):
-        self.row, self.exc, self.sql, self.read_only = row, exc, [], False
+    def __init__(self, row=None, exc=None, rows=None):
+        # row: the old aggregate shape (total, naive, aware, other), turned into stamp rows; rows: stamp rows as given
+        if rows is None and row is not None:
+            total, naive, aware, other = row
+            rows = [(naive,)] if naive else []
+            if aware:
+                rows.append((aware.isoformat() if isinstance(aware, dt.datetime) else aware,))
+            rows += [("odd",)] * (other or 0)
+            rows += [(naive,)] * max(0, (total or 0) - len(rows))
+        self.rows, self.exc, self.sql, self.read_only = rows or [], exc, [], False
 
     def __enter__(self):
         return self
@@ -118,7 +126,7 @@ class FakeConn:
         self.sql.append((sql, params))
         if self.exc and sql.startswith("SELECT"):
             raise self.exc
-        return types.SimpleNamespace(fetchone=lambda: self.row)
+        return types.SimpleNamespace(fetchall=lambda: list(self.rows))
 
 
 class Planning(unittest.TestCase):
@@ -170,14 +178,14 @@ class Assess(unittest.TestCase):
         state, fact = self.a(None, other=2, total=2)
         self.assertEqual(state, "warn")
         self.assertIn("blind", fact)
-        self.assertIn("2 with a filed_at of neither shape not counted", fact)
+        self.assertIn("2 with an unreadable filed_at not counted", fact)
         state, fact = self.a(NOW + dt.timedelta(minutes=rs.FUTURE_SKEW_MIN + 1))
         self.assertEqual(state, "warn")
         self.assertIn("clock skew", fact)
         self.assertEqual(self.a(NOW + dt.timedelta(minutes=rs.FUTURE_SKEW_MIN - 1))[0], "ok")
 
     def test_odd_stamps_are_said(self):
-        self.assertIn("3 with a filed_at of neither shape", self.a(self.head, other=3)[1])
+        self.assertIn("3 with an unreadable filed_at", self.a(self.head, other=3)[1])
 
 
 class Body(unittest.TestCase):
@@ -209,8 +217,8 @@ class Body(unittest.TestCase):
         conn = FakeConn((147, "2026-05-29T07:23:20.762109", None, 0))
         saved = self.run_body(conn)
         self.assertTrue(saved.startswith("CHECK palace-roadmap-sync warn · newest drawer in wing palace_daemon room planning"))
-        self.assertTrue(conn.read_only)
-        self.assertEqual(conn.sql[0][0], f"SET statement_timeout = '{rs.QUERY_TIMEOUT_S}s'")
+        self.assertEqual([s for s, _p in conn.sql[:2]],
+                         ["SET default_transaction_read_only = on", f"SET statement_timeout = '{rs.QUERY_TIMEOUT_S}s'"])
 
     def test_ok_line(self):
         saved = self.run_body(FakeConn((5, "2026-12-19T10:00:00", None, 0)))
@@ -277,3 +285,58 @@ class Units(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Round1(unittest.TestCase):
+    """xreview #426 round 1 blockers 1-3 and notes 4-5."""
+
+    def test_the_session_is_read_only_before_the_lookup(self):
+        # psycopg's read_only applies to the transactions it starts; under autocommit a SELECT starts none
+        conn = FakeConn((1, "2026-12-19T10:00:00", None, 0))
+        Body().run_body(conn)
+        sqls = [s for s, _p in conn.sql]
+        ro = [i for i, s in enumerate(sqls) if s == "SET default_transaction_read_only = on"]
+        look = [i for i, s in enumerate(sqls) if s.startswith("SELECT")]
+        self.assertTrue(ro and look and ro[0] < look[0], sqls)
+
+    def test_a_calendar_invalid_stamp_is_counted_not_fatal(self):
+        rows = [("2026-02-30T10:00:00",), ("2026-02-30T10:00:00+00:00",), ("2026-12-19T10:00:00",),
+                ("2026-12-01T09:00:00Z",), (None,), ("yesterday",)]
+        conn = FakeConn(rows=rows)
+        total, newest, other = rs.newest_planning(conn, "w", "r")
+        self.assertEqual((total, other), (6, 4))
+        self.assertEqual(newest, rs.instant("2026-12-19T10:00:00"))
+        self.assertNotIn("::timestamptz", conn.sql[0][0], "no cast in SQL: one bad stamp must not fail the lookup")
+
+    def test_the_whole_fetch_has_a_deadline(self):
+        import threading
+
+        gate = threading.Event()
+
+        def slow(*a, **k):
+            gate.wait(5)
+            return SHA, dt.datetime(2026, 12, 20, tzinfo=UTC)
+
+        with mock.patch.object(rs, "HTTP_DEADLINE_S", 0.2), mock.patch.object(rs, "_fetch_head", side_effect=slow):
+            with self.assertRaises(rs.NoAnswer) as cm:
+                rs.fetch_head("example-org/example-repo", "main")
+        gate.set()
+        self.assertEqual(cm.exception.args[0], "no answer in 0.2 s")
+
+    def test_a_redirect_is_not_followed(self):
+        handler = rs._NoRedirect()
+        req = rs.urllib.request.Request("https://api.github.com/repos/a/b/commits/main")
+        self.assertIsNone(handler.redirect_request(req, None, 301, "Moved", {}, "https://example.invalid/x"))
+
+    def test_settings_refuse_a_trailing_newline(self):
+        for env in ({"PALACE_ROADMAP_BRANCH": "main\n"}, {"PALACE_ROADMAP_REPO": "a/b\n"}, {"PALACE_ROADMAP_WING": "w\n"}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(ValueError):
+                    rs.settings()
+        with self.assertRaises(rs.NoAnswer):
+            rs.parse_head(commit(sha=SHA + "\n"))
+
+    def test_a_future_head_warns(self):
+        state, fact = rs.assess(S, 3, NOW, 0, SHA, NOW + dt.timedelta(minutes=rs.FUTURE_SKEW_MIN + 1), NOW)
+        self.assertEqual(state, "warn")
+        self.assertIn("head is in the future", fact)
