@@ -57,7 +57,6 @@ def fast_status_payload(statement_timeout_s: float = 3) -> dict:
     keep working.
     """
     from postgres import postgres_dsn
-    from class_only_errors import dsn_secrets
     from db_errors import record_db_error
 
     # Validate the seconds as given, then convert: whole milliseconds, at least 1.
@@ -122,7 +121,6 @@ def fast_mcp_list_wings_payload() -> dict:
 
 def fast_mcp_get_taxonomy_payload() -> dict:
     """``tool_get_taxonomy`` shape (per-wing × per-room counts) via direct SQL (#239)."""
-    from class_only_errors import dsn_secrets
     from db_errors import record_db_error
     from postgres import postgres_dsn
 
@@ -468,7 +466,6 @@ def fast_list_payload(wing=None, room=None, limit=20, offset=0) -> dict:
     pattern), recording the error for /health observability (#108).
     """
     from postgres import postgres_dsn
-    from class_only_errors import dsn_secrets
     from db_errors import record_db_error
 
     dsn = postgres_dsn()
