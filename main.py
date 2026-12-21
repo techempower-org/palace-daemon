@@ -3569,8 +3569,8 @@ async def delete_memory(
     """Delete a drawer by id. Wraps mempalace_delete_drawer.
 
     ``?dry_run=true`` deletes nothing: it answers whether the drawer exists,
-    read through mempalace_get_drawer from the collection the daemon already
-    has open (#329). It returns only the id and that yes or no (review rounds
+    read from the collection the daemon already has open, captured once and
+    never through the tool's getter (#329; review round 5). It returns only the id and that yes or no (review rounds
     1-2: the real delete returns the id and its outcome, never the drawer's
     text, metadata, place or length). On a cold daemon it reads nothing and
     answers ``found: null`` with ``collection_open: false`` (round 4).
@@ -3578,16 +3578,19 @@ async def delete_memory(
     _check_auth(x_api_key)
     dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
     if dry_run:
-        if _open_collection_or_none() is None:
+        col = _open_collection_or_none()
+        if col is None:
             # Review round 4: on a cold daemon the drawer read would open the collection (which may initialize
             # storage); a preview is never the request that does that, so it answers without reading.
             return {"dry_run": True, "would_delete": {"drawer_id": drawer_id, "found": None}, "collection_open": False}
-        got = await _call({
-            "jsonrpc": "2.0", "id": 1,
-            "method": "tools/call",
-            "params": {"name": "mempalace_get_drawer", "arguments": {"drawer_id": drawer_id}},
-        })
-        return {"dry_run": True, "would_delete": _delete_preview_summary(drawer_id, _unwrap(got))}
+        # Review round 5: the read goes through the collection captured here, never through the tool (whose
+        # getter, after a reload or repair cleared the cache in between, would open one).
+        try:
+            found = await asyncio.get_running_loop().run_in_executor(None, _drawer_found_in, col, drawer_id)
+        except Exception as exc:  # a failed read is said, by class, never guessed as found or not
+            _log.warning("DELETE /memory preview: the drawer read failed (%s)", type(exc).__name__)
+            return {"dry_run": True, "would_delete": {"drawer_id": drawer_id, "found": None}, "read_failed": True}
+        return {"dry_run": True, "would_delete": {"drawer_id": drawer_id, "found": found}}
     result = await _call({
         "jsonrpc": "2.0", "id": 1,
         "method": "tools/call",
@@ -3596,11 +3599,17 @@ async def delete_memory(
     return _unwrap(result)
 
 
-def _delete_preview_summary(drawer_id: str, got: Any) -> dict[str, Any]:
-    """What a DELETE preview may say: the id, and whether a delete would find it (a real delete's outcome says
-    as much). Never its text, metadata, wing, room or length (review round 2)."""
-    found = isinstance(got, dict) and "error" not in got and "content" in got
-    return {"drawer_id": drawer_id, "found": found}
+def _drawer_found_in(col: Any, drawer_id: str) -> bool:
+    """Whether a delete would find ``drawer_id``, read from ``col`` only (review round 5): mempalace's own
+    resolver (a physical row, or a logical drawer's chunk group, as the delete tool resolves it) when the
+    installed version has it, else a direct id read without documents. The preview answers only this yes or
+    no: never the drawer's text, metadata, wing, room or length (review round 2)."""
+    resolve = getattr(_mp, "_collection_logical_drawer_record", None)  # tools_write is a fragment of mcp_server
+    if callable(resolve):
+        return resolve(col, drawer_id) is not None
+    got = col.get(ids=[drawer_id], include=[])
+    ids = got.get("ids") if isinstance(got, dict) else getattr(got, "ids", None)
+    return bool(ids)
 
 
 @app.patch("/memory/{drawer_id}")
@@ -5170,7 +5179,7 @@ async def mine(
         dry_run=dry_run,
     )
 
-    async def _run_mine_subprocess(extra_env=None):
+    async def _run_mine_subprocess(extra_env=None, own_child=False):
         proc = await _spawn_mine(cmd, extra_env)
         # Track the proc so lifespan shutdown can terminate it cleanly
         # (#136 problem B). The watcher's auto-mine path tracks via the
@@ -5179,7 +5188,12 @@ async def mine(
         if active_mines is not None:
             active_mines.add(proc)
         try:
-            stdout, stderr = await proc.communicate()
+            try:
+                stdout, stderr = await proc.communicate()
+            except BaseException:
+                if own_child:  # a preview (review round 5): its child never outlives the request
+                    await _kill_and_reap(proc)
+                raise
         finally:
             if active_mines is not None:
                 active_mines.discard(proc)
@@ -5193,12 +5207,18 @@ async def mine(
         # removed afterwards, so whatever the installed miner does with its store (an older one locked and
         # pruned it on a preview), the real store is never touched. And a dry-run miner opens no palace client,
         # so the chroma client is neither dropped nor reopened (the reopen creates the collection if missing).
+        # Review round 5: the preview owns its child (any exit from the wait, a cancelled request included,
+        # kills it and waits for it before the store is removed), and a store that cannot be removed is said in
+        # the answer and logged by class, not hidden.
         scratch_store = tempfile.mkdtemp(prefix="mine-preview-ckpt-")
+        store_removed = False
         try:
             async with _mine_sem:
-                proc, stdout, stderr = await _run_mine_subprocess({"MEMPALACE_MINE_CHECKPOINT_DIR": scratch_store})
+                proc, stdout, stderr = await _run_mine_subprocess(
+                    {"MEMPALACE_MINE_CHECKPOINT_DIR": scratch_store}, own_child=True,
+                )
         finally:
-            shutil.rmtree(scratch_store, ignore_errors=True)
+            store_removed = _remove_preview_store(scratch_store)
     elif backend == "chroma":
         # Two PersistentClient instances on one chroma path corrupt the Rust
         # log store, in- or cross-process (#29). The mine subprocess opens its
@@ -5251,6 +5271,8 @@ async def mine(
     }
     if dry_run:
         result["dry_run"] = True
+        if not store_removed:
+            result["scratch_store_removed"] = False
     # mempalace's mcp_server.py redirects stdout → stderr at import time
     # (protects MCP JSON-RPC transport). When mine_sessions imports
     # _get_collection from mcp_server, all print() output lands on stderr.
@@ -5392,6 +5414,30 @@ async def silent_save(
         status_code=500,
         detail=f"silent save failed: {result.get('error', 'unknown')}",
     )
+
+
+async def _kill_and_reap(proc) -> None:
+    """Kill a child and wait until it is gone. A second cancellation during the wait does not leave it
+    running: the wait is shielded and repeated until the child has exited (the caller re-raises)."""
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+    while proc.returncode is None:
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(proc.wait())
+
+
+def _remove_preview_store(path: str) -> bool:
+    """Remove a mine preview's throwaway checkpoint store. True when it is gone; a failure is logged by its
+    class (never the path's contents) and returned, so the answer says it (review round 5)."""
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        _log.error("POST /mine preview: the throwaway checkpoint store was not removed (%s)", type(exc).__name__)
+        return False
+    return True
 
 
 def _open_collection_or_none():

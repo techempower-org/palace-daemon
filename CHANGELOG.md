@@ -75,9 +75,11 @@
   tracked so shutdown can stop it; both end with the request. A preview never opens the collection on a cold
   daemon: the DELETE and rebuild previews read only a collection that is already open.
 - `DELETE /memory/{id}?dry_run=true` deletes nothing. It answers `{"dry_run": true, "would_delete":
-  {"drawer_id", "found"}}`, read through `mempalace_get_drawer`: whether a delete would find the drawer, never
-  its text, metadata, wing, room or length. On a cold daemon it reads nothing: `found: null`,
-  `collection_open: false`.
+  {"drawer_id", "found"}}`: whether a delete would find the drawer, never its text, metadata, wing, room or
+  length. It reads through the collection the daemon already has open, captured once (mempalace's own drawer
+  resolver, so a logical drawer's chunk group counts), never through the tool, whose getter could open one. On a
+  cold daemon it reads nothing: `found: null`, `collection_open: false`. A failed read answers `found: null`,
+  `read_failed: true`.
 - `POST /repair?dry_run=true` writes no file and starts no repair. It holds a read slot only, never the repair
   lock, so it neither waits for a running repair nor marks one in progress, and it returns no server path.
   - `light` answers `would_clear_caches`.
@@ -95,6 +97,9 @@
     (`MEMPALACE_MINE_CHECKPOINT_DIR`), removed afterwards, so even an installed miner without the upstream
     checkpoint fix cannot lock or prune the real store; and a preview never drops or reopens the daemon's chroma
     client (that reopen creates the collection when it is missing).
+  - The preview owns its child: any exit from the wait, a cancelled request included, kills the child and waits
+    for it before the store is removed. A store that cannot be removed is logged by error class and answered
+    `scratch_store_removed: false`, not hidden.
   - It is never queued: not during a rebuild, and a `background` dry run is a 400 (before the pause gates are
     read).
   - A `source` mine refuses a preview (400): only the file modes' `--dry-run` is proven to write nothing.
