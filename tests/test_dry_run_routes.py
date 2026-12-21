@@ -15,6 +15,7 @@ Run with::
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -68,8 +69,23 @@ class TestDeleteDryRun(_Base):
         self.assertEqual(r.status_code, 200, r.text)
         body = r.json()
         self.assertIs(body["dry_run"], True)
-        self.assertEqual(body["would_delete"], _DRAWER)
+        self.assertEqual(
+            body["would_delete"],
+            {"drawer_id": "drawer_fake_1", "found": True, "wing": "w", "room": "r", "chars": len(_DRAWER["content"])},
+        )
+        self.assertNotIn(_DRAWER["content"], r.text, "a preview never returns the drawer's text")
+        self.assertNotIn("metadata", r.text)
         self.assertIn("mempalace_get_drawer", self.calls)
+        self.assertNotIn("mempalace_delete_drawer", self.calls)
+
+    def test_dry_run_of_a_missing_drawer_says_not_found(self):
+        async def _missing(request_dict, *a, **k):
+            self.calls.append(request_dict["params"]["name"])
+            return _envelope({"error": "Drawer not found: drawer_gone"})
+
+        with patch.object(main, "_call", side_effect=_missing):
+            r = self.client.delete("/memory/drawer_gone", params={"dry_run": "true"})
+        self.assertEqual(r.json()["would_delete"], {"drawer_id": "drawer_gone", "found": False})
         self.assertNotIn("mempalace_delete_drawer", self.calls)
 
     def test_control_without_dry_run_deletes(self):
@@ -92,6 +108,7 @@ class TestRepairDryRun(_Base):
         self.mutations = []
 
         def _scan(palace_path):
+            self.mutations.append("scan")
             with open(os.path.join(palace_path, "corrupt_ids.txt"), "w", encoding="utf-8") as f:
                 f.write("id_a\nid_b\n\nid_c\n")
 
@@ -124,16 +141,55 @@ class TestRepairDryRun(_Base):
         self.assertEqual(main._mp._client_cache, "sentinel-client")
         self.assertEqual(main._mp._collection_cache, "sentinel-collection")
 
+    def _tree(self):
+        """Every file under the palace dir: (path, size, mtime_ns, content hash). A preview must leave it equal."""
+        out = {}
+        for dirpath, _dirs, files in os.walk(self.tmp):
+            for name in files:
+                fp = os.path.join(dirpath, name)
+                st = os.stat(fp)
+                with open(fp, "rb") as f:
+                    out[os.path.relpath(fp, self.tmp)] = (st.st_size, st.st_mtime_ns, hash(f.read()))
+        return out
+
     def test_prune_dry_run_counts_and_never_prunes(self):
+        with open(os.path.join(self.tmp, "corrupt_ids.txt"), "w", encoding="utf-8") as f:
+            f.write("id_a\nid_b\n\nid_c\n")
+        before = self._tree()
         r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"})
         self.assertEqual(r.status_code, 200, r.text)
         body = r.json()
         self.assertIs(body["dry_run"], True)
         self.assertEqual(body["mode"], "prune")
         self.assertEqual(body["would_prune"], 3)
-        self.assertEqual(self.mutations, [])
+        self.assertIs(body["scan_file_present"], True)
+        self.assertNotIn(self.tmp, r.text, "no server path in a preview")
+        self.assertEqual(self.mutations, [], "no scan, no prune")
+        self.assertEqual(self._tree(), before, "the palace dir is byte-for-byte unchanged")
         self._caches_untouched()
         self.assertFalse(main._repair_state["in_progress"])
+
+    def test_prune_dry_run_without_a_scan_file_creates_none(self):
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["would_prune"], r.json()["scan_file_present"]), (0, False))
+        self.assertEqual(self._tree(), {}, "no file appears")
+        self.assertEqual(self.mutations, [])
+
+    def test_scan_dry_run_runs_no_scan_and_writes_nothing(self):
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "scan"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIs(r.json()["would_scan"], True)
+        self.assertEqual(self.mutations, [])
+        self.assertEqual(self._tree(), {})
+
+    def test_a_symlinked_scan_file_is_not_followed(self):
+        target = os.path.join(self.tmp, "elsewhere.txt")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("x\n")
+        os.symlink(target, os.path.join(self.tmp, "corrupt_ids.txt"))
+        r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "prune"})
+        self.assertNotEqual(r.json().get("would_prune"), 1, "the link's target is not counted")
 
     def test_rebuild_dry_run_counts_and_never_rebuilds(self):
         r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "rebuild"})
@@ -174,6 +230,42 @@ class TestRepairDryRun(_Base):
     def test_dry_run_still_validates_mode(self):
         r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "nuke"})
         self.assertEqual(r.status_code, 400)
+
+
+class TestStrictGrammar(_Base):
+    """``dry_run`` is exactly ``true`` or ``false``, once (review round 1); anything else is a 422 that runs nothing."""
+
+    BAD = (["1"], ["yes"], ["on"], ["TRUE"], ["True"], [""], ["true", "true"], ["true", "false"], ["0"])
+
+    def test_delete_refuses_every_other_spelling(self):
+        for vals in self.BAD:
+            with self.subTest(vals=vals):
+                self.calls.clear()
+                r = self.client.delete("/memory/drawer_fake_1", params=[("dry_run", v) for v in vals])
+                self.assertEqual(r.status_code, 422, r.text)
+                self.assertEqual(self.calls, [], "nothing is read or deleted")
+
+    def test_repair_refuses_every_other_spelling(self):
+        for vals in self.BAD:
+            with self.subTest(vals=vals):
+                with patch.object(main, "_mp_repair") as rep_mod:
+                    r = self.client.post("/repair", params=[("dry_run", v) for v in vals], json={"mode": "prune"})
+                self.assertEqual(r.status_code, 422, r.text)
+                rep_mod.prune_corrupt.assert_not_called()
+
+    def test_mine_refuses_every_other_spelling(self):
+        for vals in self.BAD:
+            with self.subTest(vals=vals):
+                with patch.object(main, "_spawn_mine") as spawn:
+                    r = self.client.post("/mine", params=[("dry_run", v) for v in vals], json={"dir": "/nowhere"})
+                self.assertEqual(r.status_code, 422, r.text)
+                spawn.assert_not_called()
+
+    def test_explicit_false_is_the_real_delete(self):
+        r = self.client.delete("/memory/drawer_fake_1", params={"dry_run": "false"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("mempalace_delete_drawer", self.calls)
+        self.assertNotIn("dry_run", r.json())
 
 
 class _FakeProc:
@@ -259,6 +351,14 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("skipped", result)
         self.assertEqual(self.argv[0][-1], "--dry-run")
 
+    async def test_a_source_mine_refuses_a_preview(self):
+        from fastapi import HTTPException
+
+        with self.assertRaises(HTTPException) as cm:
+            await self._mine(True, source="livekit-calls")
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(self.argv, [])
+
     async def test_control_plain_mine_has_no_flag(self):
         with patch.object(main, "_mine_disk_floor_problem", return_value=None):
             result = await self._mine(None)
@@ -271,6 +371,70 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
         result = await self._mine(None)
         self.enq.assert_called_once()
         self.assertTrue(result.get("queued"))
+
+
+
+_MP_BIN = os.path.join(os.path.dirname(sys.executable), "mempalace")
+
+
+@unittest.skipUnless(os.access(_MP_BIN, os.X_OK), "needs the mempalace CLI beside this python")
+class TestRealDryRunMineWritesNothing(unittest.TestCase):
+    """The command /mine builds for a preview, run for real (review round 1: a flag is not a proof).
+
+    A temporary HOME holds the palace and every config, cache and state path the CLI could default to; the project
+    and transcripts are fake files built here. Every file under both trees must be byte-for-byte unchanged, and no
+    file may appear, for each file mode the daemon mines.
+    """
+
+    def _tree(self, root):
+        out = {}
+        for dirpath, dirs, files in os.walk(root):
+            for name in dirs + files:
+                fp = os.path.join(dirpath, name)
+                st = os.lstat(fp)
+                data = b""
+                if os.path.isfile(fp) and not os.path.islink(fp):
+                    with open(fp, "rb") as f:
+                        data = f.read()
+                out[os.path.relpath(fp, root)] = (st.st_mode, st.st_size, st.st_mtime_ns, hash(data))
+        return out
+
+    def _run(self, mode, make):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
+            src = os.path.join(work, "src")
+            os.makedirs(src)
+            make(src)
+            before = (self._tree(home), self._tree(work))
+            env = {"HOME": home, "PATH": "/usr/bin:/bin", "MEMPALACE_BACKEND": "chroma"}
+            cmd = [_MP_BIN, "mine", src, "--mode", mode, "--wing", "w", "--no-tunnels", "--dry-run"]
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300, cwd=work)
+            after = (self._tree(home), self._tree(work))
+            self.assertEqual(r.returncode, 0, r.stderr[-400:])
+            self.assertEqual(after[1], before[1], f"{mode}: the project tree changed")
+            self.assertEqual(after[0], before[0], f"{mode}: HOME changed: {sorted(set(after[0]) ^ set(before[0]))[:5]}")
+
+    def test_projects(self):
+        def make(src):
+            with open(os.path.join(src, "notes.md"), "w", encoding="utf-8") as f:
+                f.write("# notes built for the test\n\n" + "a line of text\n" * 40)
+
+        self._run("projects", make)
+
+    def _convo(self, src):
+        rows = []
+        for i in range(4):
+            rows.append({"type": "user", "timestamp": f"2026-12-21T10:0{i}:00Z",
+                         "message": {"role": "user", "content": f"question {i} built for the test"}})
+            rows.append({"type": "assistant", "timestamp": f"2026-12-21T10:0{i}:30Z",
+                         "message": {"role": "assistant", "content": [{"type": "text", "text": f"answer {i} " * 30}]}})
+        with open(os.path.join(src, "session.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    def test_convos(self):
+        self._run("convos", self._convo)
+
+    def test_session(self):
+        self._run("session", self._convo)
 
 
 if __name__ == "__main__":

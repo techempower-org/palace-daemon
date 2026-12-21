@@ -3534,31 +3534,63 @@ async def list_drawers(
     return _unwrap(result)
 
 
+def _dry_run_param(request: Request) -> bool:
+    """``?dry_run=`` parsed strictly (#329, review round 1): exactly ``true`` or ``false``, at most once.
+
+    FastAPI's bool coercion also takes ``1``, ``yes`` and ``on``; a preview flag that changes what a mutating route
+    does must not be guessed at. Absent means false. Anything else (an empty value, another spelling, the parameter
+    given twice) is a 422, so a mistyped preview never runs as the real thing.
+    """
+    vals = request.query_params.getlist("dry_run")
+    if not vals:
+        return False
+    if len(vals) == 1 and vals[0] in ("true", "false"):
+        return vals[0] == "true"
+    raise HTTPException(status_code=422, detail="dry_run must be given once, as 'true' or 'false'")
+
+
 @app.delete("/memory/{drawer_id}")
 async def delete_memory(
     drawer_id: str,
-    dry_run: Annotated[bool, Query()] = False,
+    dry_run: bool = Depends(_dry_run_param),
     x_api_key: str | None = Header(default=None),
 ):
     """Delete a drawer by id. Wraps mempalace_delete_drawer.
 
-    ``?dry_run=true`` deletes nothing: it answers with the drawer it would
-    delete, read through mempalace_get_drawer (#329).
+    ``?dry_run=true`` deletes nothing: it answers whether the drawer exists and
+    where, read through mempalace_get_drawer (#329). It never returns the
+    drawer's text or metadata (review round 1: the real delete returns
+    neither), only its id, wing, room and length.
     """
     _check_auth(x_api_key)
+    dry_run = dry_run is True  # a direct Python call gets the Depends default, which must not read as a preview
     if dry_run:
         got = await _call({
             "jsonrpc": "2.0", "id": 1,
             "method": "tools/call",
             "params": {"name": "mempalace_get_drawer", "arguments": {"drawer_id": drawer_id}},
         })
-        return {"dry_run": True, "would_delete": _unwrap(got)}
+        return {"dry_run": True, "would_delete": _delete_preview_summary(drawer_id, _unwrap(got))}
     result = await _call({
         "jsonrpc": "2.0", "id": 1,
         "method": "tools/call",
         "params": {"name": "mempalace_delete_drawer", "arguments": {"drawer_id": drawer_id}},
     })
     return _unwrap(result)
+
+
+def _delete_preview_summary(drawer_id: str, got: Any) -> dict[str, Any]:
+    """What a DELETE preview may say: found, and if so wing, room and the text's length. Never the text."""
+    if not isinstance(got, dict) or "error" in got or "content" not in got:
+        return {"drawer_id": drawer_id, "found": False}
+    content = got.get("content")
+    return {
+        "drawer_id": drawer_id,
+        "found": True,
+        "wing": got.get("wing", ""),
+        "room": got.get("room", ""),
+        "chars": len(content) if isinstance(content, str) else 0,
+    }
 
 
 @app.patch("/memory/{drawer_id}")
@@ -4904,7 +4936,7 @@ from search_models import MineBody  # noqa: E402
 async def mine(
     request: Request,
     body: MineBody,
-    dry_run: Annotated[bool, Query()] = False,
+    dry_run: bool = Depends(_dry_run_param),
     x_api_key: str | None = Header(default=None),
 ):
     """
@@ -4920,6 +4952,7 @@ async def mine(
     skips the low-disk floor, since nothing is written.
     """
     _check_auth(x_api_key)
+    dry_run = dry_run is True  # a direct Python call gets the Depends default, which must not read as a preview
     # palace-daemon#179: body fields (dir, wing, mode, extract, limit)
     # already validated + wing-canonicalized by MineBody at parse time.
     # Filesystem checks on dir stay here — pydantic can't probe the FS.
@@ -4973,6 +5006,10 @@ async def mine(
     # than retrying or surfacing a failure.
     if dry_run and body.background:
         raise HTTPException(status_code=400, detail="'dry_run' mines are blocking: drop 'background'")
+    if dry_run and source is not None:
+        # Only the file modes' --dry-run is proven to write nothing (tests: TestRealDryRunMineWritesNothing);
+        # a source mine is not covered, so it gets no preview (review round 1).
+        raise HTTPException(status_code=400, detail="'dry_run' is for file mines only: drop 'source'")
 
     _amd, _amd_why = _automine_disabled()
     _blk, _blk_why = _bench_lock_active()
@@ -5304,12 +5341,14 @@ async def silent_save(
     )
 
 
-def _scan_and_count_corrupt(palace_path: str, corrupt_file: str) -> int:
-    """Run the read-only scan, then count the non-blank ids it wrote (off the event loop)."""
-    _mp_repair.scan_palace(palace_path)
-    if not os.path.isfile(corrupt_file):
-        return 0
-    with open(corrupt_file, encoding="utf-8") as f:
+def _count_listed_corrupt(corrupt_file: str) -> int | None:
+    """The ids a prune would act on: the non-blank lines of an existing corrupt_ids.txt, read only. None when the
+    file is absent (a prune would then do nothing: it needs a scan first). Opened without following a symlink."""
+    try:
+        fd = os.open(corrupt_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
         return sum(1 for ln in f if ln.strip())
 
 
@@ -5317,21 +5356,28 @@ async def _repair_preview(mode: str) -> dict[str, Any]:
     """What /repair <mode> would do, changing nothing (#329).
 
     Holds a read slot only, never the repair lock: a preview neither waits for
-    nor blocks a real repair, and never marks one in progress. The scan writes
-    corrupt_ids.txt, the same file the read-only ``scan`` mode writes.
+    nor blocks a real repair, and never marks one in progress. It runs no scan
+    (review round 1: mempalace's scan writes corrupt_ids.txt) and writes no
+    file: ``scan`` says only that it would scan; ``prune`` counts the ids an
+    existing corrupt_ids.txt lists; ``rebuild`` counts drawers through the
+    same collection getter every search uses. No server path is returned.
     """
     result: dict[str, Any] = {"dry_run": True, "mode": mode}
     if mode == "light":
         result["would_clear_caches"] = True
         return result
+    if mode == "scan":
+        result["would_scan"] = True
+        return result
     loop = asyncio.get_running_loop()
     palace_path = _mp._config.palace_path
     async with _read_sem:
-        if mode in ("scan", "prune"):
-            corrupt_file = os.path.join(palace_path, "corrupt_ids.txt")
-            count = await loop.run_in_executor(None, _scan_and_count_corrupt, palace_path, corrupt_file)
-            result["corrupt_file"] = corrupt_file
-            result["corrupt_ids_found" if mode == "scan" else "would_prune"] = count
+        if mode == "prune":
+            listed = await loop.run_in_executor(
+                None, _count_listed_corrupt, os.path.join(palace_path, "corrupt_ids.txt")
+            )
+            result["would_prune"] = listed or 0
+            result["scan_file_present"] = listed is not None
         else:  # rebuild
             col = await loop.run_in_executor(None, _mp._get_collection)
             result["would_rebuild_drawers"] = (
@@ -5343,7 +5389,7 @@ async def _repair_preview(mode: str) -> dict[str, Any]:
 @app.post("/repair")
 async def repair(
     request: Request,
-    dry_run: Annotated[bool, Query()] = False,
+    dry_run: bool = Depends(_dry_run_param),
     x_api_key: str | None = Header(default=None),
 ):
     """
@@ -5365,6 +5411,7 @@ async def repair(
     the drawer count it would rebuild (``would_rebuild_drawers``).
     """
     _check_auth(x_api_key)
+    dry_run = dry_run is True  # a direct Python call gets the Depends default, which must not read as a preview
     try:
         body = await request.json() if await request.body() else {}
     except Exception:

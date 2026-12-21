@@ -65,19 +65,36 @@
 
 ### Added — *a `dry_run` preview on the destructive routes (#329)*
 
-- `DELETE /memory/{id}?dry_run=true` deletes nothing. It answers `{"dry_run": true, "would_delete": <the
-  drawer>}`, read through `mempalace_get_drawer`.
-- `POST /repair?dry_run=true` changes nothing and starts no repair. It holds a read slot only, never the
-  repair lock, so it neither waits for a running repair nor marks one in progress. `light` answers
-  `would_clear_caches`; `scan` and `prune` run the read-only scan and answer the count (`would_prune` for
-  prune); `rebuild` answers the drawer count it would rebuild (`would_rebuild_drawers`). The mode is still
-  validated: an unknown mode is a 400.
-- `POST /mine?dry_run=true` passes `--dry-run` to `mempalace mine` (its own no-write mode: the miner skips
-  the upserts, and the transcript checkpoint is not saved). It runs blocking and answers `dry_run: true`. It is never queued (not during a rebuild, and a
-  `background` dry run is a 400) and skips the low-disk floor, since it writes nothing. The pause gates
-  (`PALACE_DISABLE_AUTOMINE`, the bench lock) still answer `skipped`.
-- Tests: `tests/test_dry_run_routes.py`, 15 cases. Each route has a control that proves the same stubs see
-  the mutation when `dry_run` is absent.
+- `?dry_run=` takes exactly `true` or `false`, given once; absent is false. Any other spelling (`1`, `yes`,
+  `on`, an empty value, the parameter twice) is a 422, and the route runs nothing.
+- `DELETE /memory/{id}?dry_run=true` deletes nothing. It answers `{"dry_run": true, "would_delete":
+  {"drawer_id", "found", "wing", "room", "chars"}}`, read through `mempalace_get_drawer`: whether the
+  drawer exists, where it is and its length, never its text or metadata (the real delete returns neither).
+- `POST /repair?dry_run=true` changes nothing, writes no file and starts no repair. It holds a read slot
+  only, never the repair lock, so it neither waits for a running repair nor marks one in progress, and it
+  returns no server path.
+  - `light` answers `would_clear_caches`.
+  - `scan` answers `would_scan` and runs no scan (the scan writes `corrupt_ids.txt`).
+  - `prune` counts the ids an existing `corrupt_ids.txt` lists (`would_prune`, `scan_file_present`), read
+    without following a symlink.
+  - `rebuild` answers the drawer count (`would_rebuild_drawers`) through the collection getter every search
+    uses.
+  - The mode is still validated: an unknown mode is a 400.
+- `POST /mine?dry_run=true` passes `--dry-run` to `mempalace mine` and runs blocking; it answers `dry_run:
+  true`.
+  - It is never queued: not during a rebuild, and a `background` dry run is a 400 (before the pause gates are
+    read).
+  - A `source` mine refuses a preview (400): only the file modes' `--dry-run` is proven to write nothing.
+  - It skips the low-disk floor and the rebuild queue, because it writes nothing. Otherwise the pause gates
+    (`PALACE_DISABLE_AUTOMINE`, the bench lock) still answer `skipped`.
+- Tests: `tests/test_dry_run_routes.py`.
+  - Each route's preview is checked against its effects. The palace dir must be byte-for-byte unchanged,
+    with no scan and no prune; the DELETE answer must hold no text; every other spelling must be a 422 that
+    runs nothing.
+  - Each route has a control that proves the same stubs see the mutation when `dry_run` is absent.
+  - `TestRealDryRunMineWritesNothing` runs the exact command a preview builds, the real `mempalace mine …
+    --dry-run`, for `projects`, `convos` and `session`. Every file under a temporary HOME and the project
+    tree must be unchanged, and no file may appear.
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
