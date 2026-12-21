@@ -24,7 +24,7 @@ Vocab source:
 Capture frequencies live::
 
     set -a; source ~/.config/palace-daemon/env; set +a
-    curl -sS -H "X-Api-Key: $PALACE_API_KEY" -H "Content-Type: application/json" \\
+    curl -sS -K <(printf 'header = "X-Api-Key: %s"\\n' "$PALACE_API_KEY") -H "Content-Type: application/json" \\
          "$PALACE_DAEMON_URL/cypher" \\
          -d '{"cypher":"MATCH ()-[r:RELATION]->() RETURN r.relation_type AS rt, count(*) AS n"}' \\
       | jq '[.rows[] | select(.rt != null) | {rt:(.rt|tostring), n:.n}]' > freq.json

@@ -42,6 +42,15 @@
 # shellcheck disable=SC2029
 set -euo pipefail
 
+# The key reaches curl as a config read from a pipe (bash's printf is a builtin, so no process gets the key in
+# its argv, which every local user can read through /proc/<pid>/cmdline and ps). Quotes and backslashes are
+# escaped for curl's config syntax; no key, an empty config.
+key_cfg() {
+  [ -n "${KEY:-}" ] || return 0
+  local k=${KEY//\\/\\\\}
+  printf 'header = "x-api-key: %s"\n' "${k//\"/\\\"}"
+}
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
 
 # ---------------------------------------------------------------- config file
@@ -353,8 +362,7 @@ if [ "$RUN_VERIFY" = "1" ]; then
     # any real problem with a more detailed error.
     nstep "warm /graph cache"
     warm_args=(-s -o /dev/null -w "%{http_code}" --max-time 120)
-    [ -n "$KEY" ] && warm_args+=(-H "X-API-Key: $KEY")
-    warm_code=$(curl "${warm_args[@]}" "$URL/graph" 2>/dev/null || echo "000")
+    warm_code=$(curl "${warm_args[@]}" -K <(key_cfg) "$URL/graph" 2>/dev/null || echo "000")
     if [ "$warm_code" = "200" ]; then
         ok "/graph warmed (HTTP $warm_code)"
     else

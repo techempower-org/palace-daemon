@@ -132,7 +132,7 @@ the new operator-triggered route, which uses `CREATE INDEX CONCURRENTLY` so the
 build never takes a table lock against live `/search/hybrid` reads:
 
 ```
-curl -X POST http://familiar:8085/backfill-age/indexes -H "X-API-Key: $PALACE_API_KEY"
+curl -X POST http://<palace-host>:8085/backfill-age/indexes -K <(printf 'header = "X-Api-Key: %s"\n' "$PALACE_API_KEY")
 # -> {"status":"ok","created":[...],"already_present":[...],"errors":{}}
 ```
 

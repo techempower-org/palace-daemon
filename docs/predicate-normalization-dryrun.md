@@ -30,7 +30,7 @@ transaction `READ ONLY`; the script never writes the graph):
 set -a; source ~/.config/palace-daemon/env; set +a
 venv/bin/python scripts/predicate_norm_report.py --live
 # or, decoupled from the daemon being up at report time:
-curl -sS -H "X-Api-Key: $PALACE_API_KEY" -H "Content-Type: application/json" \
+curl -sS -K <(printf 'header = "X-Api-Key: %s"\n' "$PALACE_API_KEY") -H "Content-Type: application/json" \
      "$PALACE_DAEMON_URL/cypher" \
      -d '{"cypher":"MATCH ()-[r:RELATION]->() RETURN DISTINCT r.relation_type AS rt"}' \
   | jq '[.rows[].rt | select(. != null) | tostring]' > vocab.json
@@ -51,7 +51,7 @@ mutation):
 
 ```bash
 set -a; source ~/.config/palace-daemon/env; set +a
-curl -sS -H "X-Api-Key: $PALACE_API_KEY" -H "Content-Type: application/json" \
+curl -sS -K <(printf 'header = "X-Api-Key: %s"\n' "$PALACE_API_KEY") -H "Content-Type: application/json" \
      "$PALACE_DAEMON_URL/cypher" \
      -d '{"cypher":"MATCH ()-[r:RELATION]->() RETURN DISTINCT r.relation_type AS rt"}' \
   | jq '[.rows[].rt | select(. != null) | tostring]' > live_vocab.json

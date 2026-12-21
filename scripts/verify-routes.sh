@@ -15,8 +15,14 @@ set -e
 
 URL="${PALACE_DAEMON_URL:-http://localhost:8085}"
 KEY="${PALACE_API_KEY:-}"
-H_AUTH=()
-[ -n "$KEY" ] && H_AUTH=(-H "x-api-key: $KEY")
+# The key reaches curl as a config read from a pipe (bash's printf is a builtin, so no process gets the key in
+# its argv, which every local user can read through /proc/<pid>/cmdline and ps). Quotes and backslashes are
+# escaped for curl's config syntax; no key, an empty config.
+key_cfg() {
+  [ -n "${KEY:-}" ] || return 0
+  local k=${KEY//\\/\\\\}
+  printf 'header = "x-api-key: %s"\n' "${k//\"/\\\"}"
+}
 
 pass() { echo "  ✓ $1"; }
 fail() { echo "  ✗ $1" >&2; exit 1; }
@@ -26,7 +32,7 @@ probe() {
   local expected="$2"
   shift 2
   local resp
-  resp=$(curl -sS --max-time 90 "${H_AUTH[@]}" "$@" 2>&1) || fail "$label — curl error"
+  resp=$(curl -sS --max-time 90 -K <(key_cfg) "$@" 2>&1) || fail "$label — curl error"
   if echo "$resp" | grep -q "$expected"; then
     pass "$label"
   else
@@ -46,7 +52,7 @@ probe_status() {
   local expected_code="$2"
   shift 2
   local code
-  code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 90 "${H_AUTH[@]}" "$@" 2>/dev/null) \
+  code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 90 -K <(key_cfg) "$@" 2>/dev/null) \
     || fail "$label — curl error"
   if [ "$code" = "$expected_code" ]; then
     pass "$label (HTTP $code)"
@@ -60,7 +66,7 @@ probe_json_field() {
   local field="$2"
   shift 2
   local resp val
-  if ! resp=$(curl -fsS --max-time 90 "${H_AUTH[@]}" "$@" 2>&1); then
+  if ! resp=$(curl -fsS --max-time 90 -K <(key_cfg) "$@" 2>&1); then
     fail "$label — curl failed (HTTP non-2xx or connection error)"
   fi
   val=$(echo "$resp" | python3 -c "
@@ -138,7 +144,7 @@ probe_status "canary: POST /memory bad room → 400" "400" \
 # fail-shaped only when the daemon returns valid JSON with a result
 # count that is neither the requested 3 nor 0. Connection or parse
 # errors `?`-flag rather than fail.
-if ! resp=$(curl -fsS --max-time 90 "${H_AUTH[@]}" "$URL/search?q=palace&limit=3" 2>&1); then
+if ! resp=$(curl -fsS --max-time 90 -K <(key_cfg) "$URL/search?q=palace&limit=3" 2>&1); then
   echo "  ? limit=3 — curl failed (HTTP error or unreachable), can't confirm"
 elif COUNT=$(echo "$resp" | python3 -c "import json, sys; print(len(json.load(sys.stdin).get('results', [])))" 2>/dev/null); then
   if [ "$COUNT" = "3" ]; then

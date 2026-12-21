@@ -48,14 +48,20 @@ if [ -r "$ENV_FILE" ]; then
   set +a
 fi
 KEY="${PALACE_API_KEY:-}"
-HEADERS=()
-[ -n "$KEY" ] && HEADERS=(-H "x-api-key: $KEY")
+# The key reaches curl as a config read from a pipe (bash's printf is a builtin, so no process gets the key in
+# its argv, which every local user can read through /proc/<pid>/cmdline and ps). Quotes and backslashes are
+# escaped for curl's config syntax; no key, an empty config.
+key_cfg() {
+  [ -n "${KEY:-}" ] || return 0
+  local k=${KEY//\\/\\\\}
+  printf 'header = "x-api-key: %s"\n' "${k//\"/\\\"}"
+}
 
 # Wait up to WAIT_SECS for the daemon to start responding to /health.
 WAIT_SECS="${PALACE_AUTO_REPAIR_WAIT_SECS:-240}"
 log "waiting up to ${WAIT_SECS}s for daemon on ${HOST}:${PORT}..."
 for i in $(seq 1 "$WAIT_SECS"); do
-  if curl -sS --max-time 2 "${HEADERS[@]}" "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
+  if curl -sS --max-time 2 -K <(key_cfg) "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
     log "daemon up after ${i}s"
     break
   fi
@@ -70,7 +76,7 @@ done
 # /search only accepts q, limit, wing, room (main.py:999-1006) — a previous
 # revision passed kind=content but FastAPI silently dropped it. Drop the
 # unsupported param so the URL matches what the endpoint actually parses.
-PROBE=$(curl -sS --max-time 10 "${HEADERS[@]}" \
+PROBE=$(curl -sS --max-time 10 -K <(key_cfg) \
   "http://${HOST}:${PORT}/search?q=auto-repair-probe&limit=1" 2>/dev/null)
 if [ -z "$PROBE" ]; then
   log "search probe returned nothing — bailing"
@@ -92,7 +98,7 @@ if echo "$WARN" | grep -qE 'vector ranked 0|vector ranked 1[^0-9]'; then
   # mktemp avoids the symlink-attack risk of a predictable /tmp filename.
   repair_log="$(mktemp "${TMPDIR:-/tmp}/palace-auto-repair-XXXXXX.log" 2>/dev/null || echo "/tmp/palace-auto-repair-$$.log")"
   nohup curl -sS --max-time 7200 -X POST \
-    "${HEADERS[@]}" \
+    -K <(key_cfg) \
     -H 'content-type: application/json' \
     "http://${HOST}:${PORT}/repair" -d '{"mode":"rebuild"}' \
     > "$repair_log" 2>&1 &

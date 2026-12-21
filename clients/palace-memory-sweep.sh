@@ -13,6 +13,14 @@
 # lock-held (up to 30×20s), so the write→index step is reliable.
 set -u
 set -a; source ~/.config/palace-daemon/env 2>/dev/null; set +a
+# The key reaches curl as a config read from a pipe (bash's printf is a builtin, so no process gets the key in
+# its argv, which every local user can read through /proc/<pid>/cmdline and ps). Quotes and backslashes are
+# escaped for curl's config syntax; no key, an empty config.
+key_cfg() {
+  [ -n "${KEY:-}" ] || return 0
+  local k=${KEY//\\/\\\\}
+  printf 'header = "x-api-key: %s"\n' "${k//\"/\\\"}"
+}
 DAEMON="${PALACE_DAEMON_URL:-http://127.0.0.1:8085}"
 LOG=/var/tmp/ftarget/palace-memory-sweep.log
 mkdir -p /var/tmp/ftarget
@@ -38,7 +46,7 @@ for b in "${dirs[@]}"; do
   printf '[%s] queue %s -> wing=%s (%s files)\n' "$(date -Is)" "$b" "$w" "$n" >> "$LOG"
   body=$(printf '{"dir":"%s","wing":"%s","mode":"projects","background":true}' "$d" "$w")
   code=$(curl -s -m 20 -o /tmp/pms-resp.$$ -w '%{http_code}' -X POST "$DAEMON/mine" \
-           -H "Content-Type: application/json" -H "X-API-Key: ${PALACE_API_KEY:-}" -d "$body")
+           -H "Content-Type: application/json" -K <(KEY=${PALACE_API_KEY:-} key_cfg) -d "$body")
   if [ "$code" = "200" ] || [ "$code" = "202" ]; then ok=$((ok+1)); printf '  -> %s %s\n' "$code" "$(head -c 160 /tmp/pms-resp.$$)" >> "$LOG"
   else fail=$((fail+1)); printf '[%s] FAILED %s http=%s %s\n' "$(date -Is)" "$b" "$code" "$(head -c 200 /tmp/pms-resp.$$)" >> "$LOG"; fi
   rm -f /tmp/pms-resp.$$
