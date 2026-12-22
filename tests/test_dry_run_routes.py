@@ -660,6 +660,52 @@ _MP_BIN = os.path.join(os.path.dirname(sys.executable), "mempalace")
 _MP_REQUIRED = bool(os.environ.get("CI"))
 
 
+def _shared_ancestor(path):
+    """The nearest directory at or above ``path`` that the miner's checkpoint store may not sit below, or None.
+
+    The miner keeps its store only below directories owned by root or this user that no one else can write to
+    (group- or other-writable is allowed only with the sticky bit, as on /tmp); otherwise it saves nothing."""
+    p = os.path.abspath(path)
+    while True:
+        st = os.stat(p)
+        if st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+            return p
+        parent = os.path.dirname(p)
+        if parent == p:
+            return None
+        p = parent
+
+
+class TestSharedAncestor(unittest.TestCase):
+    """The check that decides whether the old-checkpoint-store preview test can seed a store on this temp root."""
+
+    def test_a_private_chain_has_none(self):
+        with tempfile.TemporaryDirectory() as root:
+            inner = os.path.join(root, "a", "b")
+            os.makedirs(inner)
+            os.chmod(os.path.join(root, "a"), 0o700)
+            os.chmod(inner, 0o700)
+            self.assertEqual(_shared_ancestor(inner), _shared_ancestor(root))
+
+    def test_a_group_writable_parent_is_named(self):
+        with tempfile.TemporaryDirectory() as root:
+            shared = os.path.join(root, "shared")
+            inner = os.path.join(shared, "home")
+            os.makedirs(inner)
+            os.chmod(inner, 0o700)
+            os.chmod(shared, 0o775)
+            self.assertEqual(_shared_ancestor(inner), shared)
+
+    def test_a_sticky_writable_parent_is_allowed(self):
+        with tempfile.TemporaryDirectory() as root:
+            sticky = os.path.join(root, "sticky")
+            inner = os.path.join(sticky, "home")
+            os.makedirs(inner)
+            os.chmod(inner, 0o700)
+            os.chmod(sticky, 0o1777)
+            self.assertEqual(_shared_ancestor(inner), _shared_ancestor(root))
+
+
 @unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
 class TestRealDryRunMineWritesNothing(unittest.TestCase):
     """The command /mine builds for a preview, run for real (review round 1: a flag is not a proof).
@@ -783,7 +829,13 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
 
     def _seed_old_checkpoint(self, src, home, env):
         """A real (saving) read creates the checkpoint store under HOME; its files are then aged past the
-        prune age, so a preview that pruned would delete them (review round 3: existing state)."""
+        prune age, so a preview that pruned would delete them (review round 3: existing state).
+
+        The miner refuses a store with an ancestor another user could rename it out of, and then saves nothing,
+        so on such a temp root there is no existing state to keep: the test is skipped and names the directory."""
+        shared = _shared_ancestor(home)
+        if shared is not None:
+            self.skipTest(f"the miner refuses a checkpoint store below {shared} (group- or other-writable, not sticky)")
         code = (
             "import sys; from mempalace import jsonl_checkpoint as jc; "
             "sys.exit(0 if jc.read_claude_code_jsonl(sys.argv[1]) is not None else 3)"
@@ -792,6 +844,7 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                            capture_output=True, text=True, env=env, timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr[-400:])
         store = env["MEMPALACE_MINE_CHECKPOINT_DIR"]
+        self.assertTrue(os.path.isdir(store), f"the read made no checkpoint store: {r.stderr[-400:]}")
         names = os.listdir(store)
         self.assertTrue(any(n.endswith(".ckpt") for n in names), f"no checkpoint was saved: {sorted(names)}")
         for n in names:
