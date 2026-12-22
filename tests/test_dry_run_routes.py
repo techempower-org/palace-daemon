@@ -679,13 +679,39 @@ def _shared_ancestor(path):
 class TestSharedAncestor(unittest.TestCase):
     """The check that decides whether the old-checkpoint-store preview test can seed a store on this temp root."""
 
+    # a fake tree, so the expected answers do not depend on the machine's own temp root (review round 1)
+    _ME = os.geteuid()
+    _OTHER = _ME + 4242
+    _TREE = {
+        "/": (0, 0o755),
+        "/tmp": (0, 0o1777),            # root-owned, writable by all, sticky
+        "/tmp/h": (_ME, 0o700),
+        "/home": (0, 0o755),
+        "/home/me": (_ME, 0o750),
+        "/home/me/h": (_ME, 0o700),
+        "/home/me/srv": (_ME, 0o775),   # this user's, but group-writable without the sticky bit
+        "/home/me/srv/h": (_ME, 0o700),
+        "/opt": (_OTHER, 0o755),        # another user's
+        "/opt/h": (_ME, 0o700),
+        "/pub": (0, 0o757),             # other-writable, not sticky
+        "/pub/h": (_ME, 0o700),
+    }
+
+    def _fake(self, path):
+        with patch("os.stat", lambda p: types.SimpleNamespace(st_uid=self._TREE[p][0],
+                                                              st_mode=stat.S_IFDIR | self._TREE[p][1])):
+            return _shared_ancestor(path)
+
     def test_a_private_chain_has_none(self):
-        with tempfile.TemporaryDirectory() as root:
-            inner = os.path.join(root, "a", "b")
-            os.makedirs(inner)
-            os.chmod(os.path.join(root, "a"), 0o700)
-            os.chmod(inner, 0o700)
-            self.assertEqual(_shared_ancestor(inner), _shared_ancestor(root))
+        self.assertIsNone(self._fake("/home/me/h"))
+
+    def test_a_root_owned_sticky_tmp_is_allowed(self):
+        self.assertIsNone(self._fake("/tmp/h"))
+
+    def test_the_nearest_unsafe_ancestor_is_named(self):
+        self.assertEqual(self._fake("/home/me/srv/h"), "/home/me/srv")
+        self.assertEqual(self._fake("/opt/h"), "/opt")
+        self.assertEqual(self._fake("/pub/h"), "/pub")
 
     def test_a_group_writable_parent_is_named(self):
         with tempfile.TemporaryDirectory() as root:
@@ -695,15 +721,6 @@ class TestSharedAncestor(unittest.TestCase):
             os.chmod(inner, 0o700)
             os.chmod(shared, 0o775)
             self.assertEqual(_shared_ancestor(inner), shared)
-
-    def test_a_sticky_writable_parent_is_allowed(self):
-        with tempfile.TemporaryDirectory() as root:
-            sticky = os.path.join(root, "sticky")
-            inner = os.path.join(sticky, "home")
-            os.makedirs(inner)
-            os.chmod(inner, 0o700)
-            os.chmod(sticky, 0o1777)
-            self.assertEqual(_shared_ancestor(inner), _shared_ancestor(root))
 
 
 @unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
