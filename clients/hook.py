@@ -2264,7 +2264,7 @@ def hook_session_start(data: dict, harness: str):
 def _session_id_field(session_id: str) -> dict:
     """The diary payload's session_id (#259): the sanitized id, or no key at all. ``"unknown"`` is
     _sanitize_session_id's filename fallback, not an id: stored, it would pool every id-less session
-    under one name (and mempalace's own sanitizer refuses it)."""
+    under one name."""
     return {"session_id": session_id} if session_id and session_id != "unknown" else {}
 
 

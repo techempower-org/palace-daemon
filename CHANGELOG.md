@@ -232,13 +232,13 @@ Follow-up to the class-only middleware: thirteen answers still copied an excepti
 
 ### Fixed — *the session id travels as a field on every diary save (#259)*
 
-The Stop hook's checkpoint and the post-compact summary carried the session id only inside the entry text (`AUTO-SAVE:<id>|…`, `COMPACTION:<id>|…`), and `/silent-save` dropped the `session_id` its body model accepts. So no drawer's metadata had one, and a session index (#240) would have had nothing to index.
+The Stop hook's checkpoint and the post-compact summary carried the session id only inside the entry text (`AUTO-SAVE:<id>|…`, `COMPACTION:<id>|…`), and `/silent-save` dropped the `session_id` its body model accepts. So the drawers these saves wrote had no session id in their metadata, which is where a session index (#240) would look.
 
 - Both hook payloads to `mempalace_diary_write` now send `session_id` as a field too. `/mcp` passes a tool's arguments through, and mempalace declares `session_id` in that tool's schema. The entry text keeps its prefix, and the stale comment ("the daemon's diary executor whitelists … and drops the rest") is gone.
 - `/silent-save` passes `session_id` to `tool_diary_write`, so do saves replayed from the rebuild queue. An absent one is `""`, which mempalace does not store.
-- `"unknown"` is never stored as an id. It is the hook's filename fallback for a session with no usable id, and stored it would pool every such session under one name. So the hook omits the key, and `/silent-save` passes `""`. The entry text keeps its `AUTO-SAVE:unknown|` prefix, as before.
-- This relies on the fork of mempalace, which declares `session_id` in `tool_diary_write` and in `mempalace_diary_write`'s schema. Upstream mempalace does not. Two tests check the installed mempalace itself (no stand-in), so running on upstream fails in the tests rather than at every save.
-- Tests: `tests/test_session_id_field.py` drives `hook_stop` and `hook_postcompact` to their diary write, and `_do_silent_save_write` with a stand-in `tool_diary_write`.
+- These save paths never forward `"unknown"` as an id. It is the hook's filename fallback for a session with no usable id, and stored it would pool every such session under one name. So the hook omits the key, and `/silent-save` passes `""`. The entry text keeps its `AUTO-SAVE:unknown|` prefix, as before. Other `/mcp` callers' arguments are passed through as sent; this change does not filter them.
+- This relies on the fork of mempalace, which declares `session_id` in `tool_diary_write` and in `mempalace_diary_write`'s schema. Upstream mempalace does not. Two tests read the installed mempalace itself (no stand-in): that `tool_diary_write` has a `session_id` parameter and that the tool's schema names it. So running on upstream fails in the tests rather than at every save.
+- Tests: `tests/test_session_id_field.py` drives `hook_stop` and `hook_postcompact` to their diary write, and `_do_silent_save_write` with a stand-in `tool_diary_write`. They check what is forwarded, not the metadata mempalace stores; that part rests on the fork's own `tests/test_checkpoint_session_id.py`, which reads the stored id back.
 
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
