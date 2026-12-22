@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added — *the drain mines a large transcript in pieces*
+
+A first mine of a large transcript parsed and embedded all of it in one child: about 1 GB peak and 40+ minutes for a 50 MB file, while the palace write lock was held.
+
+- A `convos` source larger than `PALACE_MINE_CHUNK_BYTES` (default 50 MB; 0 turns it off) is mined with `mempalace mine --max-new-bytes <that size>`. The miner parses about that many new bytes, files that prefix, checkpoints there and counts the file in the phase file's `partial_files`.
+- A mine that ends partial saves no witness (the source is not mined yet) and goes back on the queue with a `pieces` count. A piece under way does not wait out `PALACE_MINE_MIN_INTERVAL_S`; a new Stop's entry still does. After 200 pieces the drain stops requeueing that entry and logs it; the next mine of the source continues from its checkpoint.
+- The flag is passed only when the installed mempalace has the bounded read (`mempalace.jsonl_checkpoint.read_bounded`): an older miner exits 2 on an unknown flag. A phase record without `partial_files` reads as whole, as before.
+- Not changed: `session` mode, and the memory and disk floors, which still gate each piece.
+- Tests: `tests/test_drain_mine_pieces.py` (a fake miner that writes the phase record).
+
 ### Added — *CHECK palace-roadmap-sync: the Roadmap Sync rule gets a mechanism*
 
 - CLAUDE.md asks each session to leave its next steps in wing `palace_daemon`, room `planning`; nothing measured
