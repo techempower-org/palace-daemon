@@ -81,7 +81,8 @@ class TestTheHookSendsTheSessionId(unittest.TestCase):
 
     def test_a_missing_id_omits_the_field_on_both_paths(self):
         # the hook's "unknown" is a filename fallback, not an id: storing it would pool every id-less session under
-        # one name, and mempalace's sanitizer refuses it. The entry text keeps the fallback, as before
+        # one name (the fork's own TestUnknownPlaceholderRejected covers mempalace's side; this test does not).
+        # The entry text keeps the fallback, as before
         with patch.object(hook, "STATE_DIR", Path(self.tmp.name)), \
              patch.object(hook, "_count_human_messages", return_value=40), \
              patch.object(hook, "_read_last_save_ts", return_value=0), \
