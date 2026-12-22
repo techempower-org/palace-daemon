@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed — *glibc malloc arenas capped at 2, not 8*
+
+- 28 h after a restart (2026-12-22) the daemon held 2146 MiB of RSS + swap. Its 64 MiB-aligned arena heaps held
+  255 MiB of that (12 %). Nine anonymous maps over 64 MiB held 1217 MiB (57 %). A glibc heap is at most 64 MiB,
+  so those nine are single mmaps that no arena cap shrinks.
+- `MALLOC_ARENA_MAX=2` (was 8) in `palace-daemon.service`, installed with
+  `scripts/systemd/install_daemon_unit.py --expect Environment` and a restart chosen separately.
+- The 11-20 bench of 2 arenas (8 threads × 15 searches) lowered RSS by about 9 % but could not rule out a hot-path
+  cost; the same `smaps` split is read before and after, at equal age, with `/search` latency alongside.
+
 ### Added — *CHECK palace-roadmap-sync: the Roadmap Sync rule gets a mechanism*
 
 - CLAUDE.md asks each session to leave its next steps in wing `palace_daemon`, room `planning`; nothing measured
