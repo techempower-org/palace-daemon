@@ -31,7 +31,11 @@ import hook  # noqa: E402
 
 class _StateDir(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="hook-drain-")
+        # Under TMPDIR, else the per-user runtime dir, never a bare /tmp (a small shared tmpfs on some hosts); the
+        # cleanup is registered at once, so a setUp that fails after this line still removes the dir.
+        base = os.environ.get("TMPDIR") or os.environ.get("XDG_RUNTIME_DIR") or None
+        self._tmp = tempfile.mkdtemp(prefix="hook-drain-", dir=base)
+        self.addCleanup(shutil.rmtree, self._tmp, True)
         self._orig = {"STATE_DIR": hook.STATE_DIR, "PENDING_DIR": hook.PENDING_DIR, "_DETACHED": hook._DETACHED}
         hook.STATE_DIR = Path(self._tmp)
         hook.PENDING_DIR = hook.STATE_DIR / "pending"
@@ -41,7 +45,6 @@ class _StateDir(unittest.TestCase):
     def tearDown(self):
         for k, v in self._orig.items():
             setattr(hook, k, v)
-        shutil.rmtree(self._tmp, ignore_errors=True)
 
     def transcript(self, name="t"):
         p = Path(self._tmp) / f"{name}.jsonl"
