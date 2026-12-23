@@ -94,5 +94,12 @@ WatchdogSec=180
 # invulnerable. See palace-daemon#154.
 OOMScoreAdjust=-500
 
+# I/O (2026-12-23, Sen 12:0x after the plan's iostall #5748): the daemon was nvme0n1's top reader at 34.9 MB/min
+# with the disk 70% busy (vault-locked mines re-reading their transcripts). Best-effort at the lowest priority
+# lets a lane's own I/O go first under contention; not the idle class, which can starve a search under load.
+# Mine children inherit it.
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
 [Install]
 WantedBy=multi-user.target

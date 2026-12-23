@@ -140,6 +140,13 @@ class FoldedDropIns(unittest.TestCase):
         """2026-12-10 (row d1a7cc71): MALLOC_ARENA_MAX=8 lived only in a host drop-in since 11-23."""
         self.assertEqual(_effective_environment().get("MALLOC_ARENA_MAX"), "8")
 
+    def test_io_is_best_effort_at_the_lowest_priority(self):
+        """2026-12-23 (Sen 12:0x, plan iostall #5748): the daemon was nvme0n1's top reader, 34.9 MB/min, the disk
+        70% busy. Best-effort 7 lets a lane's own I/O go first; the idle class could starve a search under load."""
+        s = _service()
+        self.assertEqual(s.get("IOSchedulingClass"), "best-effort")
+        self.assertEqual(s.get("IOSchedulingPriority"), "7")
+
     def test_onnxruntime_telemetry_is_off_in_the_unit(self):
         """2026-12-16 (row 1a2944a5): ONNX Runtime 1.29+ sends 1DS telemetry unless this is 1 when it loads."""
         self.assertEqual(_effective_environment().get("ORT_DISABLE_TELEMETRY"), "1")
