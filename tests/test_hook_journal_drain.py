@@ -29,12 +29,23 @@ if _CLIENTS not in sys.path:
 import hook  # noqa: E402
 
 
+def _mkdtemp_preferred(prefix):
+    for var in ("TMPDIR", "XDG_RUNTIME_DIR"):
+        base = os.environ.get(var)
+        if base:
+            try:
+                return tempfile.mkdtemp(prefix=prefix, dir=base)
+            except OSError:
+                continue
+    return tempfile.mkdtemp(prefix=prefix)
+
+
 class _StateDir(unittest.TestCase):
     def setUp(self):
-        # Under TMPDIR, else the per-user runtime dir, never a bare /tmp (a small shared tmpfs on some hosts); the
-        # cleanup is registered at once, so a setUp that fails after this line still removes the dir.
-        base = os.environ.get("TMPDIR") or os.environ.get("XDG_RUNTIME_DIR") or None
-        self._tmp = tempfile.mkdtemp(prefix="hook-drain-", dir=base)
+        # Under TMPDIR, else the per-user runtime dir, before tempfile's own default (a bare /tmp, a small shared tmpfs
+        # on some hosts); a base that is set but unusable is skipped. The cleanup is registered at once, so a setUp
+        # that fails after this line still removes the dir.
+        self._tmp = _mkdtemp_preferred("hook-drain-")
         self.addCleanup(shutil.rmtree, self._tmp, True)
         self._orig = {"STATE_DIR": hook.STATE_DIR, "PENDING_DIR": hook.PENDING_DIR, "_DETACHED": hook._DETACHED}
         hook.STATE_DIR = Path(self._tmp)
