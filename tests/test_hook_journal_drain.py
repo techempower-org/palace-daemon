@@ -29,9 +29,24 @@ if _CLIENTS not in sys.path:
 import hook  # noqa: E402
 
 
+def _mkdtemp_preferred(prefix):
+    for var in ("TMPDIR", "XDG_RUNTIME_DIR"):
+        base = os.environ.get(var)
+        if base:
+            try:
+                return tempfile.mkdtemp(prefix=prefix, dir=base)
+            except OSError:
+                continue
+    return tempfile.mkdtemp(prefix=prefix)
+
+
 class _StateDir(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="hook-drain-")
+        # Under TMPDIR, else the per-user runtime dir, before tempfile's own default (a bare /tmp, a small shared tmpfs
+        # on some hosts); a base that is set but unusable is skipped. The cleanup is registered at once, so a setUp
+        # that fails after this line still removes the dir.
+        self._tmp = _mkdtemp_preferred("hook-drain-")
+        self.addCleanup(shutil.rmtree, self._tmp, True)
         self._orig = {"STATE_DIR": hook.STATE_DIR, "PENDING_DIR": hook.PENDING_DIR, "_DETACHED": hook._DETACHED}
         hook.STATE_DIR = Path(self._tmp)
         hook.PENDING_DIR = hook.STATE_DIR / "pending"
@@ -41,7 +56,6 @@ class _StateDir(unittest.TestCase):
     def tearDown(self):
         for k, v in self._orig.items():
             setattr(hook, k, v)
-        shutil.rmtree(self._tmp, ignore_errors=True)
 
     def transcript(self, name="t"):
         p = Path(self._tmp) / f"{name}.jsonl"
