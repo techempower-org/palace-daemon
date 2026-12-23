@@ -1377,6 +1377,43 @@ _deferral_logged_at: dict = {}  # target key -> monotonic time of its last "defe
 _cap_skip_logged_at: dict = {}  # target key -> monotonic time of its last over-cap warning
 
 
+_MINE_CHUNK_BYTES_DEFAULT = 50 * 1024 * 1024
+# Pieces of one entry requeued before the drain stops and says so: a 4 GiB
+# transcript (the miner's cap) at the default chunk is 82 pieces.
+_PARTIAL_REQUEUE_MAX = 200
+
+
+def _mine_chunk_bytes() -> int:
+    """``PALACE_MINE_CHUNK_BYTES``: a convos source larger than this is mined in
+    pieces of about this many new bytes (``mempalace mine --max-new-bytes``).
+    0 turns it off; anything but a whole number >= 0 keeps the 50 MB default."""
+    raw = os.environ.get("PALACE_MINE_CHUNK_BYTES", "").strip()
+    if not raw.isdigit():
+        return _MINE_CHUNK_BYTES_DEFAULT
+    return int(raw)
+
+
+def _miner_takes_max_new_bytes() -> bool:
+    """Whether the installed mempalace has the bounded read behind
+    ``--max-new-bytes``. The mine child runs this same venv's mempalace, and an
+    older one exits 2 on the unknown flag, which would fail every large mine."""
+    try:
+        import mempalace.jsonl_checkpoint as _jc
+    except Exception:
+        return False
+    return callable(getattr(_jc, "read_bounded", None))
+
+
+def _phase_partial_files(phase_file: str | None) -> int:
+    """Files the mine cut short (the phase file's ``partial_files``); 0 when the
+    record has no such count (an older miner, an unbounded mine)."""
+    rec = _read_mine_phase(phase_file)
+    value = rec.get("partial_files") if rec else None
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
 def _mine_min_interval_s(mode: str = "convos") -> float:
     """The re-mine debounce for ``mode``, in seconds; 0 turns it off.
 
@@ -1980,7 +2017,11 @@ async def _drain_pending_mines() -> int:
                         mode,
                     )
                     continue
-                wait = _drain_recently_mined(directory, mode, mined_state)
+                # A piece under way (an entry requeued after a partial mine) is
+                # not a new Stop: it continues without waiting out the interval.
+                pieces = entry.get("pieces", 0)
+                pieces = pieces if isinstance(pieces, int) and not isinstance(pieces, bool) else 0
+                wait = None if pieces > 0 else _drain_recently_mined(directory, mode, mined_state)
                 if wait is not None:
                     requeue_lines.append(json.dumps(entry))
                     key = _mined_state_key(directory, mode)
@@ -2041,6 +2082,17 @@ async def _drain_pending_mines() -> int:
                     cmd += ["--extract", extract]
                 if limit:
                     cmd += ["--limit", str(limit)]
+                chunk = _mine_chunk_bytes()
+                if (
+                    mode == "convos"
+                    and chunk > 0
+                    and pre_mine_witness is not None
+                    and pre_mine_witness.get("size", 0) > chunk
+                    and _miner_takes_max_new_bytes()
+                ):
+                    # Mined in pieces: this mine parses about `chunk` new bytes
+                    # and checkpoints there; a partial result is requeued below.
+                    cmd += ["--max-new-bytes", str(chunk)]
                 if not _tunnels_for_target(dir_path, payload.get("tunnels")):
                     cmd += ["--no-tunnels"]
                     _log.info(
@@ -2072,17 +2124,37 @@ async def _drain_pending_mines() -> int:
                     active_mines = getattr(app.state, "active_mines", None)
                     if active_mines is not None:
                         active_mines.add(proc)
+                    partial_files = 0
                     try:
                         stdout, stderr = await _communicate_with_heartbeat(
                             proc, directory, phase_file
                         )
+                        partial_files = _phase_partial_files(phase_file)
                     finally:
                         if active_mines is not None:
                             active_mines.discard(proc)
                         _drop_mine_phase_file(phase_file)
                         _instruments.invalidate_source(directory)
                         _STATUS_SNAPSHOT.invalidate()
-                if proc.returncode == 0:
+                if proc.returncode == 0 and partial_files:
+                    # A prefix was filed and checkpointed; the rest is owed. No
+                    # witness (the source is not mined yet), and the entry goes
+                    # back on the queue, never dropped or quarantined.
+                    count += 1
+                    if pieces + 1 <= _PARTIAL_REQUEUE_MAX:
+                        entry["pieces"] = pieces + 1
+                        requeue_lines.append(json.dumps(entry))
+                        _log.info(
+                            "drain-mine: %s mined in part (piece %d); requeued for the rest",
+                            directory, pieces + 1,
+                        )
+                    else:
+                        _log.warning(
+                            "drain-mine: %s still partial after %d pieces; not requeued, "
+                            "the next mine of it continues from its checkpoint",
+                            directory, pieces + 1,
+                        )
+                elif proc.returncode == 0:
                     count += 1
                     if pre_mine_witness is not None:
                         mined_state[_mined_state_key(directory, mode)] = {
