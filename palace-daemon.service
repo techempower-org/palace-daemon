@@ -43,7 +43,13 @@ Environment=PALACE_RERANK_MODEL=ms-marco-TinyBERT-L-2-v2
 # backup that ended in a watchdog kill. With 8 arenas: no burst over the backup in the 24 h trial, and
 # 0.72 GB RSS + 1.25 GB swap after 5 d 23 h (2026-12-10). It did not remove the slow slope; jemalloc or a
 # malloc_trim after index builds is the next arm if that slope matters.
-Environment=MALLOC_ARENA_MAX=8
+# 2026-12-22, 28 h after a restart: 2146 MiB RSS + swap. The 64 MiB-aligned arena heaps held 255 MiB (12 %);
+# nine anonymous mappings over 64 MiB held 1217 MiB (57 %). An arena heap here is at most 64 MiB (glibc's
+# 64-bit default, no hugetlb tunable), so those nine are not arena heaps and a cap need not shrink them;
+# smaps does not say what made them. Fewer arenas can mean more allocator-lock contention between threads
+# that allocate outside the GIL (ONNX Runtime). 2 is measured against 8 on the arena share and /search
+# latency, at equal age; it takes effect at the next start.
+Environment=MALLOC_ARENA_MAX=2
 # ONNX Runtime 1.29+ sends 1DS telemetry to Microsoft from its Linux wheels; this is its opt-out, read when it
 # loads (row 1a2944a5). mempalace also sets it on import (setdefault), but the reranker and the embedder load
 # ONNX Runtime in this process and in every mine child, so it is set here whatever the import order. The mine
