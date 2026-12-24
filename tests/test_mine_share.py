@@ -902,6 +902,7 @@ class TestMineShare(unittest.TestCase):
             return 200, {"path": path, "exists": False, "drawers": 0}
 
         self.srv.status = status
+        before = time.time()
         rc, out, err = self.run_sweep()
         self.assertEqual(rc, 1, out + err)
         self.assertEqual(self.posted(), [])
@@ -909,7 +910,11 @@ class TestMineShare(unittest.TestCase):
         self.assertNotIn(str(s0), state)
         self.assertEqual([k for k in state if not k.startswith("_")], [])
         self.assertEqual(set(state.get("_checks", {})), {"s0.jsonl"})
-        self.assertNotIn("failed", state["_checks"]["s0.jsonl"])
+        # the empty check's record exactly as written before the POST (xreview r1 on #440): only its time
+        record = state["_checks"]["s0.jsonl"]
+        self.assertEqual(set(record), {"asked"}, record)
+        self.assertGreaterEqual(record["asked"], before)
+        self.assertLessEqual(record["asked"], time.time())
 
     def test_a_backoff_that_ends_during_the_run_does_not_fail_it(self):
         """xreview r2 #3 on b8cf2af6 (Sen 00:3x): deferred is counted again at the end of the run, so a backoff
