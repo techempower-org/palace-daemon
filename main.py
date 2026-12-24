@@ -2254,6 +2254,7 @@ async def _drain_pending_mines() -> int:
                 raise
             line, entry = owned.pop(0)
             consumed += 1
+            cancelling = False
             try:
                 # Low disk, the bench lock, or PALACE_DISABLE_AUTOMINE: put the
                 # entry back for a later pass instead of spawning. Not
@@ -2391,19 +2392,14 @@ async def _drain_pending_mines() -> int:
                         requeue_lines.append(json.dumps(entry))
                         _log.warning("drain-mine: pausing, %s; entry requeued", late_pause)
                         continue
-                    try:
-                        # The needle wait first (up to NEEDLE_WAIT_S after a start): reads
-                        # other backends make during it are not this mine's. Then the read
-                        # before. The entry is popped already, so a cancel in either puts
-                        # it back with what earlier entries owe (CodeRabbit on #445).
-                        await _await_needles()
-                        blks_before = await _drain_blks_read()
-                    except asyncio.CancelledError:
-                        requeue_lines.append(json.dumps(entry))
-                        _drain_write_owed_on_cancel(path, proc_path, failed_lines, requeue_lines)
-                        raise
-                    # And once more after those waits, at the spawn itself: a lock set
-                    # while the read waited holds this mine (CodeRabbit on #445).
+                    # The needle wait first (up to NEEDLE_WAIT_S after a start): reads other
+                    # backends make during it are not this mine's. Then the read before.
+                    await _await_needles()
+                    blks_before = await _drain_blks_read()
+                    # And once more after those waits, just before the spawn: a lock set
+                    # while the read waited holds this mine (CodeRabbit on #445). A narrower
+                    # window, not a handshake: a lock set after this check still lets
+                    # this one spawn run.
                     late_pause = _mine_pause_problem() or _mine_memory_floor_problem()
                     if late_pause:
                         requeue_lines.append(json.dumps(entry))
@@ -2510,24 +2506,41 @@ async def _drain_pending_mines() -> int:
                         _stderr_excerpt(stderr),
                     )
                     failed_lines.append(line)
+            except asyncio.CancelledError:
+                # A cancel between the pop and the mine's result (the slot wait, the
+                # needle wait, the read before, the spawn, the mine itself: every await
+                # in this block comes before its outcome is recorded) leaves the entry
+                # owed. It goes back on the queue; the boundary below then rewrites
+                # .processing without it (Flow ab227c3c; xreview r4 on #445).
+                requeue_lines.append(json.dumps(entry))
+                cancelling = True
+                raise
             except Exception:
                 _log.exception("drain-mine: entry replay raised")
                 failed_lines.append(line)
             finally:
-                # Budget is entries CONSUMED, matching #261's "deduped targets
-                # per drain pass" — a boundary may swap what is left, never add
-                # to it, so a pass still runs at most `_cap` entries.
-                owned, _absorbed, _displaced = _rebalance_claim(
-                    owned, _cap - consumed, path, proc_path, pass_deferred
-                )
-                pass_deferred.extend(_displaced)
-                if _absorbed:
-                    _log.info(
-                        "drain-mine: boundary absorbed %d higher-priority arrival(s); "
-                        "%d entr(ies) still owed this pass",
-                        _absorbed,
-                        len(owned),
+                try:
+                    # Budget is entries CONSUMED, matching #261's "deduped targets
+                    # per drain pass" — a boundary may swap what is left, never add
+                    # to it, so a pass still runs at most `_cap` entries.
+                    owned, _absorbed, _displaced = _rebalance_claim(
+                        owned, _cap - consumed, path, proc_path, pass_deferred
                     )
+                    pass_deferred.extend(_displaced)
+                    if _absorbed:
+                        _log.info(
+                            "drain-mine: boundary absorbed %d higher-priority arrival(s); "
+                            "%d entr(ies) still owed this pass",
+                            _absorbed,
+                            len(owned),
+                        )
+                finally:
+                    if cancelling:
+                        # After the boundary rewrite, so what .processing holds is
+                        # what it will hold: a line it no longer holds is written here
+                        # (xreview r4 on #445: decided before, a malformed line
+                        # dropped by the rewrite was in neither place).
+                        _drain_write_owed_on_cancel(path, proc_path, failed_lines, requeue_lines)
         if pass_deferred:
             _defer_entries(pass_deferred, path)
             _log.info(

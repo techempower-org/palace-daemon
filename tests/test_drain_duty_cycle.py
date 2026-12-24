@@ -12,6 +12,7 @@ its floors are checked. Fixtures are fake files and a fake miner.
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import tempfile
@@ -845,6 +846,118 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
             await self._drain(self.srcs[:1])
         self.assertIn("read in slot", self.order, self.order)
         self.assertLess(self.order.index("needles"), self.order.index("read in slot"), self.order)
+
+
+    def _queued_after_recovery(self):
+        main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+        with open(self.queue) as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
+
+    async def _partial_first_then_cancel(self, **patches):
+        """Two entries; the first mine is partial (its next piece is owed, in memory only); the patches cancel
+        somewhere in the second entry. Afterwards, recovered: the piece once, the second entry once."""
+        self.blks = 1_000
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        partial = iter([1])
+        spawn = patches.pop("spawn", self._spawn)
+        with patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+                patch.object(main, "_phase_partial_files", side_effect=lambda _p: next(partial, 0)), \
+                patch.object(main, "_drain_rest", side_effect=self._rest), \
+                patch.multiple(main, **patches) if patches else contextlib.nullcontext(), \
+                self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        queued = self._queued_after_recovery()
+        first = self.events[0][1]
+        (second,) = [s for s in self.srcs if s != first]
+        self.assertEqual([q.get("pieces") for q in queued if q["payload"]["dir"] == first], [1], queued)
+        self.assertEqual(len([q for q in queued if q["payload"]["dir"] == second]), 1, queued)
+
+    async def test_a_cancel_in_the_slot_wait_keeps_the_entry_and_what_is_owed(self):
+        """xreview r4 on #445 (and Flow ab227c3c, pre-existing): a cancel while the popped entry waits for
+        _mine_sem loses neither it nor an earlier partial mine's owed piece."""
+        real = main._mine_sem
+
+        class CancelSecondAcquire:
+            n = 0
+
+            def locked(self):
+                return real.locked()
+
+            async def __aenter__(self):
+                CancelSecondAcquire.n += 1
+                if CancelSecondAcquire.n == 2:
+                    raise asyncio.CancelledError
+                return await real.__aenter__()
+
+            async def __aexit__(self, *a):
+                return await real.__aexit__(*a)
+
+        await self._partial_first_then_cancel(_mine_sem=CancelSecondAcquire())
+
+    async def test_a_cancel_in_the_spawn_keeps_the_entry_and_what_is_owed(self):
+        """xreview r4 on #445: a cancel while the child is being started."""
+        calls = []
+
+        async def spawn(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:
+                raise asyncio.CancelledError
+            return await self._spawn(*a, **k)
+
+        await self._partial_first_then_cancel(spawn=spawn)
+
+    async def test_a_cancel_in_the_needle_wait_keeps_the_entry_and_what_is_owed(self):
+        """xreview r4 on #445: the needle wait can last NEEDLE_WAIT_S; a cancel in it on the second entry."""
+        calls = []
+
+        async def needles():
+            calls.append(1)
+            if len(calls) == 3:  # the first entry's own wait and its spawn's, then the second entry's
+                raise asyncio.CancelledError
+
+        await self._partial_first_then_cancel(_await_needles=needles)
+
+    async def test_a_cancel_during_the_mine_keeps_the_entry(self):
+        """Flow ab227c3c (xreview r1 on #438, folded into #445 by r4): a mine cancelled before it returned (a
+        shutdown) has filed nothing that settles its entry, so the entry goes back on the queue."""
+        async def spawn(*a, **k):
+            proc = await self._spawn(*a, **k)
+
+            async def cancelled(*_a, **_k):
+                raise asyncio.CancelledError
+
+            proc.communicate = cancelled
+            return proc
+
+        await main._enqueue_pending_mine({"dir": self.srcs[0], "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+                patch.object(main, "_drain_rest", side_effect=self._rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([q["payload"]["dir"] for q in self._queued_after_recovery()], self.srcs[:1])
+
+    async def test_a_cancel_at_the_first_read_before_keeps_a_malformed_line_once(self):
+        """xreview r4 on #445: with no deferral, .processing still holds a malformed line when the first entry's
+        read is cancelled; the boundary rewrite then drops it, so what is owed is decided after that rewrite."""
+        needle = "not json at all, first read r4"
+
+        async def cancel_read():
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with open(self.queue, "a") as f:
+            f.write(needle + "\n")
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_blks_read", side_effect=cancel_read), \
+                patch.object(main, "_drain_rest", side_effect=self._rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual(self._spawned(), [])
+        main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+        self.assertEqual(await self._kept_count(needle), 1)
+        with open(self.queue) as f:
+            queued = sorted(json.loads(ln)["payload"]["dir"] for ln in f if ln.strip() and needle not in ln)
+        self.assertEqual(queued, sorted(self.srcs))
 
 
 if __name__ == "__main__":
