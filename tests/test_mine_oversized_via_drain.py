@@ -132,19 +132,42 @@ class TestMineOversizedViaDrain(unittest.IsolatedAsyncioTestCase):
             [{"dir": self.big, "wing": "money", "mode": "convos", "extract": "exchange", "limit": 7, "tunnels": True}],
         )
 
-    async def test_chroma_stays_blocking(self):
-        """The blocking path closes and reopens the chroma client around its mine; the drain does not."""
+    async def test_the_queued_entry_keeps_the_callers_untranslated_dir(self):
+        """xreview r2 on #436: the drain translates the path itself, as for a background mine, so the queued entry
+        carries the dir the caller sent, not the translated one."""
+        raw = "/client-home/jp/.claude/projects/x/big.jsonl"
+        with patch.object(main, "_translate_client_path", side_effect=lambda p: self.big if p == raw else p):
+            result, spawn, _ = await self._post(dir=raw)
+        spawn.assert_not_called()
+        self.assertEqual(getattr(result, "status_code", None), 202)
+        self.assertEqual([q["dir"] for q in self.queued], [raw])
+
+    async def test_chroma_reaches_the_blocking_mine(self):
+        """xreview r2 on #436: not only is nothing queued; the blocking mine subprocess runs."""
         with patch.object(main, "_exclusive_palace") as excl:
             excl.return_value.__aenter__ = AsyncMock(return_value=None)
             excl.return_value.__aexit__ = AsyncMock(return_value=False)
             with patch.object(main._mp, "_get_client", create=True), patch.object(
                 main._mp, "_reset_client", create=True
             ):
-                try:
-                    await self._post(backend="chroma")
-                except Exception:
-                    pass  # the chroma choreography is not under test; only that nothing was queued
+                result, spawn, kick = await self._post(backend="chroma")
+        spawn.assert_called_once()
+        kick.assert_not_called()
         self.assertEqual(self.queued, [])
+        self.assertEqual(result.get("returncode"), 0)
+
+    def test_the_drains_captured_witness_of_none_is_not_stated_again(self):
+        """xreview r2 on #436: the drain passes the stat it took before spawning; when that stat found nothing
+        (None) the decision is no, with no second stat. Omitting the witness (the /mine route) stats here."""
+        with patch.dict(os.environ, {"PALACE_MINE_CHUNK_BYTES": "1000"}), patch.object(
+            main, "_miner_takes_max_new_bytes", return_value=True
+        ), patch.object(main, "_source_witness", return_value={"size": 5000}) as sw:
+            self.assertFalse(main._oversized_for_drain(self.big, "convos", None))
+            sw.assert_not_called()
+            self.assertTrue(main._oversized_for_drain(self.big, "convos"))
+            sw.assert_called_once_with(self.big)
+            self.assertTrue(main._oversized_for_drain(self.big, "convos", {"size": 5000}))
+            self.assertFalse(main._oversized_for_drain(self.big, "convos", {"size": 10}))
 
     async def test_a_chunk_of_0_or_a_file_of_exactly_the_chunk_runs_blocking(self):
         with patch.dict(os.environ, {"PALACE_MINE_CHUNK_BYTES": "0"}):

@@ -385,15 +385,42 @@ class TestMineShare(unittest.TestCase):
 
     def test_an_oversized_transcript_queued_by_the_daemon_is_not_a_failure(self):
         """POST /mine answers 202 queued/oversized for a convos file over the mine chunk (the drain mines it in
-        pieces): not a failure, not recorded, asked again next run."""
-        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        pieces): not a failure, and not recorded as a mine."""
+        p = self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
         rc, out, err = self.run_sweep()
         self.assertEqual(rc, 0, err)
         self.assertIn("queued", out)
-        self.assertFalse(self.state.exists())
+        self.assertNotEqual(json.loads(self.state.read_text()).get(str(p)), [p.stat().st_size, p.stat().st_mtime_ns])
+
+    def test_queued_oversized_files_do_not_take_every_run(self):
+        """xreview r2 on #436: a file the daemon queued is left to the drain for a while, so with more oversized
+        files than --max the later candidates are reached the next run."""
+        raven = self.home / "Projects" / "raven"
+        big = [self.put(f"lane-{i}", raven, f"big{i}.jsonl", mtime=OLD + i) for i in range(2)]
+        small = self.put("lane-z", raven, "small.jsonl", mtime=OLD + 100)
+        self.srv.answer = lambda body: ((202, {"queued": True, "reason": "oversized"}) if "big" in body["dir"]
+                                        else (200, {"returncode": 0, "stdout": "", "stderr": ""}))
+        self.assertEqual(self.run_sweep("--max", "2")[0], 0)
+        self.assertEqual(self.posted(), [str(b) for b in big])
+        self.assertEqual(self.run_sweep("--max", "2")[0], 0)
+        self.assertEqual(self.posted(), [str(b) for b in big] + [str(small)])
+
+    def test_a_queued_file_is_asked_again_after_a_while_or_when_it_changes(self):
+        """The record is not a mine: after QUEUED_RECHECK_S, or once the file changes, it is posted again (a
+        drain that dropped it is retried; a drain that finished makes the repost a quick skip)."""
+        p = self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
         self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.seen), 1)
+        with patch.object(mine_share, "_now", return_value=time.time() + mine_share.QUEUED_RECHECK_S + 60):
+            self.assertEqual(self.run_sweep()[0], 0)
         self.assertEqual(len(self.srv.seen), 2)
+        p.write_text('{"type":"user"}\n{"type":"assistant"}\n')
+        os.utime(p, (OLD, OLD))
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.seen), 3)
 
     def test_dry_run_posts_and_records_nothing(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")

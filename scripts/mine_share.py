@@ -37,6 +37,11 @@ A share that cannot be read (a soft NFS mount whose server is away answers with 
 A file mined with rc 0 is recorded by (size, mtime_ns) in the state file (0600) and not posted again until
 it changes. The miner is idempotent anyway (file_already_mined with check_mtime), so the state only saves a
 subprocess and the mine lock per settled file per run.
+
+A file the daemon answers 202 queued (an oversized transcript it mines in pieces through its drain) is recorded as
+queued, not mined: it is left alone for QUEUED_RECHECK_S (6 h), so a few oversized files cannot take every run's
+--max posts, and then posted again (a drain that dropped it is retried; one that finished makes it a quick skip),
+or at once if it changes.
 """
 from __future__ import annotations
 
@@ -58,6 +63,7 @@ from mine_source import guarded, load_key, post_body, say, shown  # noqa: E402
 
 WHO = "mine_share"
 _CONFLICT = ".sync-conflict-"  # Syncthing's conflict-copy infix
+QUEUED_RECHECK_S = 6 * 3600.0  # a file the daemon queued for its drain is posted again after this (or on a change)
 TIMEOUT_S = 3600.0  # urllib socket timeout: per blocking read, not a whole-request deadline (the unit has that)
 TAIL = 300
 
@@ -65,6 +71,19 @@ TAIL = 300
 def _default_state() -> Path:
     base = os.environ.get("STATE_DIRECTORY") or str(Path.home() / ".local" / "state" / "palace-share-mine")
     return Path(base) / "mined.json"
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _queued_recently(entry, st: os.stat_result, now: float) -> bool:
+    """A queued record ({"queued": [size, mtime_ns], "at": t}) for this very file, inside QUEUED_RECHECK_S. A
+    time that is not a number, or in the future, does not count (a clock that went back must not hold it)."""
+    if not isinstance(entry, dict) or entry.get("queued") != [st.st_size, st.st_mtime_ns]:
+        return False
+    at = entry.get("at")
+    return type(at) in (int, float) and 0 <= now - at < QUEUED_RECHECK_S
 
 
 def _load_state(path: Path) -> dict:
@@ -162,15 +181,18 @@ def main(argv: list[str]) -> int:
     state = _load_state(state_path)
 
     try:
-        found = candidates(share, local, args.settle_min * 60, time.time())
+        found = candidates(share, local, args.settle_min * 60, _now())
     except OSError as exc:  # a soft NFS mount whose server is away; retried by the unit, nothing recorded
         say(f"{WHO}: the share or the local projects dir could not be read: {type(exc).__name__}: {exc.strerror}",
             err=True)
         return 1
+    now = _now()
     todo = []
     for mtime, f, wing, st in found:
         if state.get(str(f)) == [st.st_size, st.st_mtime_ns]:
             continue
+        if _queued_recently(state.get(str(f)), st, now):
+            continue  # left to the daemon's drain for now (xreview r2 on #436)
         todo.append((f, wing, st))
     say(f"{WHO}: {len(todo)} to mine (cap {args.max}){' [dry run]' if args.dry_run else ''}")
 
@@ -185,8 +207,16 @@ def main(argv: list[str]) -> int:
             failed += 1
             break  # the daemon cannot be asked: the rest would fail the same way
         if status == 202 and doc is not None and doc.get("queued") is True:
-            # The daemon took an oversized transcript into its drain, which mines it in pieces; next run re-asks.
+            # The daemon took an oversized transcript into its drain, which mines it in pieces. Recorded as queued,
+            # not mined: left alone for QUEUED_RECHECK_S so it does not take this run's --max budget every run
+            # (xreview r2 on #436), then posted again (a dropped drain entry is retried; a finished one skips).
             skipped += 1
+            state[str(f)] = {"queued": [st.st_size, st.st_mtime_ns], "at": now}
+            try:
+                _save_state(state_path, state)
+            except OSError as exc:
+                say(f"{WHO}: state {state_path} not written: {type(exc).__name__}: {exc.strerror}; stopping", err=True)
+                return 1
             say(f"  queued {label}: {shown(doc.get('reason', ''), head=200)}")
             continue
         if status != 200 or doc is None:

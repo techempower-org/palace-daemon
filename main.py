@@ -1404,15 +1404,19 @@ def _miner_takes_max_new_bytes() -> bool:
     return callable(getattr(_jc, "read_bounded", None))
 
 
-def _oversized_for_drain(directory: str, mode: str, witness: "dict | None" = None) -> bool:
+_STAT_HERE = object()  # _oversized_for_drain's default: no witness was captured, stat the file now
+
+
+def _oversized_for_drain(directory: str, mode: str, witness: "dict | None | object" = _STAT_HERE) -> bool:
     """Whether a mine of ``directory`` is one the drain cuts into pieces: a convos mine of one FILE over
     ``PALACE_MINE_CHUNK_BYTES``, with a miner that has the bounded read. The drain's own test, in one place.
     ``witness``: the drain passes the stat it took before spawning, so its decision describes what the mine
-    reads; /mine passes none and the file is stat'ed here."""
+    reads; a captured None (that stat found nothing) is no, with no second stat (xreview r2 on #436). /mine
+    passes none and the file is stat'ed here."""
     chunk = _mine_chunk_bytes()
     if mode != "convos" or chunk <= 0:
         return False
-    if witness is None:
+    if witness is _STAT_HERE:
         witness = _source_witness(directory)
     return witness is not None and witness.get("size", 0) > chunk and _miner_takes_max_new_bytes()
 
