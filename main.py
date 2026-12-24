@@ -2534,6 +2534,13 @@ async def _drain_pending_mines() -> int:
                             _absorbed,
                             len(owned),
                         )
+                except Exception:
+                    if not cancelling:
+                        raise
+                    # never in place of the cancel (xreview r5 on #445): an error
+                    # here would replace it, and the pass's except Exception would
+                    # swallow it, so the drainer ran on through a shutdown
+                    _log.exception("drain-mine: boundary failed during a cancel; the cancel goes on")
                 finally:
                     if cancelling:
                         # After the boundary rewrite, so what .processing holds is

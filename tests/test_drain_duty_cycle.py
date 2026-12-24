@@ -960,5 +960,24 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queued, sorted(self.srcs))
 
 
+    async def test_a_boundary_that_raises_during_a_cancel_does_not_swallow_the_cancel(self):
+        """xreview r5 on #445: _rebalance_claim raising in the per-entry finally must not replace the cancel (the
+        pass's except Exception would swallow it and the drainer would run on through a shutdown); the popped
+        entry and the rest stay recoverable."""
+        async def cancel_read():
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_blks_read", side_effect=cancel_read), \
+                patch.object(main, "_rebalance_claim", side_effect=ValueError("bad drain_deferrals")), \
+                patch.object(main, "_drain_rest", side_effect=self._rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual(self._spawned(), [])
+        dirs = [q["payload"]["dir"] for q in self._queued_after_recovery()]
+        self.assertEqual(sorted(set(dirs)), sorted(self.srcs), dirs)
+
+
 if __name__ == "__main__":
     unittest.main()
