@@ -1228,6 +1228,23 @@ async def _drain_rest(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
+def _drain_lines_not_on_disk(proc_path: str, lines: list) -> list:
+    """The lines of ``lines`` that ``proc_path`` does not hold, for a cancel to quarantine.
+
+    Recovery puts back whatever ``.processing`` still holds, so a cancel that also quarantined those
+    lines would leave two copies (Flow 1ff03802): the malformed lines a pass parsed stay in the file it
+    read until the deferral write or a boundary rewrites it, and either rewrite can fail and leave the
+    old file (``_write_processing`` logs an OSError and goes on; xreview r1 on #441). So the file is the
+    judge, not the attempt. A file that cannot be read or decoded keeps every line: a double, never a
+    loss (xreview r2 on #441: a decode error raised here would make the handler skip both writes)."""
+    try:
+        with open(proc_path, encoding="utf-8") as f:
+            held = {ln.rstrip("\n") for ln in f}
+    except (OSError, UnicodeError):
+        return list(lines)
+    return [ln for ln in lines if ln.rstrip("\n") not in held]
+
+
 def _drain_write_pass_lines(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> bool:
     """Write what a drain pass holds only in memory: failed lines to a quarantine file beside ``proc_path``, entries
     owed again (a lock-held retry, the next piece) appended to the live queue (appends coexist with new /mine posts).
@@ -2061,7 +2078,11 @@ async def _drain_pending_mines() -> int:
                     # never allowed to turn the cancel into an exception the
                     # pass would swallow (Flow b35f6598: not only an OSError)
                     try:
-                        _drain_write_pass_lines(path, proc_path, failed_lines, requeue_lines)
+                        _drain_write_pass_lines(
+                            path, proc_path,
+                            _drain_lines_not_on_disk(proc_path, failed_lines),
+                            requeue_lines,
+                        )
                     except Exception:  # noqa: BLE001
                         _log.exception("drain-mine: owed entries not written on cancel")
                     raise

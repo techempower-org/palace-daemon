@@ -53,6 +53,35 @@ class TestCooldownSeconds(unittest.TestCase):
                     self.assertEqual(main._drain_cooldown_s(t), 0.0)
 
 
+class TestLinesNotOnDisk(unittest.TestCase):
+    """Flow 1ff03802: the cancel path quarantines only what .processing does not hold."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.proc = os.path.join(self.tmp.name, "q.jsonl.processing")
+
+    def test_lines_the_file_holds_are_left_to_recovery(self):
+        with open(self.proc, "w") as f:
+            f.write("bad one\n{\"payload\": {}}\n")
+        self.assertEqual(main._drain_lines_not_on_disk(self.proc, ["bad one\n", "bad two\n"]), ["bad two\n"])
+
+    def test_a_line_without_its_newline_still_matches(self):
+        with open(self.proc, "w") as f:
+            f.write("bad one")
+        self.assertEqual(main._drain_lines_not_on_disk(self.proc, ["bad one\n"]), [])
+
+    def test_a_file_that_cannot_be_read_keeps_every_line(self):
+        self.assertEqual(main._drain_lines_not_on_disk(self.proc, ["bad one\n"]), ["bad one\n"])
+
+    def test_a_file_that_cannot_be_decoded_keeps_every_line(self):
+        """xreview r2 on #441: a decode error is a file that cannot be read too; raised, the cancel handler would
+        log it and skip both writes, losing what only memory holds."""
+        with open(self.proc, "wb") as f:
+            f.write(b"bad one\n\xff\xfe not utf-8\n")
+        self.assertEqual(main._drain_lines_not_on_disk(self.proc, ["bad one\n"]), ["bad one\n"])
+
+
 class TestDrainRests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -287,6 +316,116 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
                     await main._drain_pending_mines()
                 main._recover_orphaned_processing(self.queue, self.queue + ".processing")
                 main._drain_cooldown_until = 0.0
+
+    async def _quarantined_count(self, needle: str) -> int:
+        n = 0
+        for name in os.listdir(self.tmp.name):
+            if ".failed-" in name:
+                with open(os.path.join(self.tmp.name, name)) as f:
+                    n += sum(1 for ln in f if needle in ln)
+        return n
+
+    async def _kept_count(self, needle: str) -> int:
+        """Where a line can be after a cancel and recovery: in a quarantine file, or back on the queue (whose next
+        pass quarantines it again). Counted at once, not after another pass: quarantine files are named to the
+        second, so a second pass in the same second would overwrite the first file and hide the double."""
+        with open(self.queue) as f:
+            queued = sum(1 for ln in f if needle in ln)
+        return await self._quarantined_count(needle) + queued
+
+    async def _cancel_at_first_rest_then_recover(self, needle: str):
+        """A deadline carried in from an earlier pass, so the pass rests before its first entry; the rest is
+        cancelled; recovery runs."""
+        import asyncio
+
+        async def cancel(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with open(self.queue, "a") as f:
+            f.write(needle + "\n")
+        main._drain_cooldown_until = self.clock[0] + 60
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_rest", side_effect=cancel), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["sleep"], self.events)
+        main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+
+    async def test_a_cancel_at_the_first_rest_keeps_a_malformed_line_once(self):
+        """Flow 1ff03802 (xreview r3 (2) on #438): before the first boundary, .processing is still the file the pass
+        read, malformed lines included; a cancel there must leave them to recovery, not quarantine them as well."""
+        needle = "not json at all 1ff03802"
+        await self._cancel_at_first_rest_then_recover(needle)
+        self.assertEqual(await self._kept_count(needle), 1)
+
+    async def test_a_cancel_at_the_first_rest_after_a_deferral_still_keeps_a_malformed_line_once(self):
+        """The guard: with entries deferred, the pass rewrote .processing without the malformed lines before the
+        loop, so the cancel path is the only place they are written."""
+        needle = "not json at all, deferred 1ff03802"
+        with patch.object(main, "_drain_batch_size", return_value=1):
+            await self._cancel_at_first_rest_then_recover(needle)
+        self.assertEqual(await self._kept_count(needle), 1)
+        self.assertEqual(await self._quarantined_count(needle), 1)
+
+    async def test_a_failed_deferral_rewrite_still_keeps_a_malformed_line_once(self):
+        """xreview r1 on #441: _write_processing logs an OSError and returns, so the deferral rewrite can fail and
+        leave .processing holding the malformed line; the cancel path must judge by the file, not by the attempt."""
+        needle = "not json at all, failed rewrite 1ff03802"
+
+        def failed_write(proc_path, entries):  # what the real one leaves after a swallowed OSError: the old file
+            return None
+
+        with patch.object(main, "_drain_batch_size", return_value=1), \
+                patch.object(main, "_write_processing", side_effect=failed_write):
+            await self._cancel_at_first_rest_then_recover(needle)
+        self.assertEqual(await self._kept_count(needle), 1)
+
+    async def test_a_failed_boundary_rewrite_still_keeps_a_malformed_line_once(self):
+        """The same for the first boundary's rewrite, with the cancel at the next rest."""
+        import asyncio
+
+        needle = "not json at all, failed boundary 1ff03802"
+
+        async def cancel(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with open(self.queue, "a") as f:
+            f.write(needle + "\n")
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_write_processing", side_effect=lambda p, e: None), \
+                patch.object(main, "_drain_rest", side_effect=cancel), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+        self.assertEqual(await self._kept_count(needle), 1)
+
+    async def test_a_cancel_at_a_later_rest_quarantines_a_malformed_line_once(self):
+        """The other guard: after the first boundary, .processing no longer holds the malformed lines, so the cancel
+        path writes them."""
+        import asyncio
+
+        needle = "not json at all, later 1ff03802"
+
+        async def cancel(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with open(self.queue, "a") as f:
+            f.write(needle + "\n")
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_rest", side_effect=cancel), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+        self.assertEqual(await self._kept_count(needle), 1)
+        self.assertEqual(await self._quarantined_count(needle), 1)
 
     async def test_ratio_zero_restores_back_to_back_pieces(self):
         with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0"}):
