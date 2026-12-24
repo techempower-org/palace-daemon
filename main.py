@@ -1250,7 +1250,8 @@ def _quarantine_path(proc_path: str) -> str:
 
     Names were to the second, so a second quarantine in the same second replaced the first file and its lines
     were lost (Flow 87320cb0). The first in a second keeps that name, so whatever globs or sorts ``.failed-*``
-    sees no change; later ones add ``-001``, ``-002`` …, which sort after it in the order written. Each drain
+    sees no change; later ones add ``-001``, ``-002`` …, which sort after it in the order written up to ``-999``
+    (``-1000`` is still a new name, but sorts before ``-101``: xreview r1 on #444). Each drain
     is one coroutine of this one process and quarantines its own ``proc_path``, so no other writer can take
     the name between this check and the rename."""
     base = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")

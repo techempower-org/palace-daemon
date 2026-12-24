@@ -65,6 +65,37 @@ class TestQuarantineNames(unittest.TestCase):
         self.assertEqual([lines[0] for lines in files.values()], [f"bad {i}" for i in range(12)])
 
 
+class TestQuarantinePathPicksAFreeName(unittest.TestCase):
+    """xreview r1 on #444: what counts as taken, and what does not."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.proc = os.path.join(self.tmp.name, "q.jsonl.processing")
+        self.base = self.proc + ".failed-20261224030000"
+        patcher = patch.object(main, "datetime", _FrozenDatetime)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_taken_suffix_is_skipped(self):
+        for name in (self.base, self.base + "-001"):
+            open(name, "w").close()
+        self.assertEqual(main._quarantine_path(self.proc), self.base + "-002")
+
+    def test_a_dangling_symlink_counts_as_taken(self):
+        os.symlink(os.path.join(self.tmp.name, "gone"), self.base)
+        self.assertEqual(main._quarantine_path(self.proc), self.base + "-001")
+
+    def test_a_stray_temp_file_does_not(self):
+        open(self.base + ".tmp-12345", "w").close()
+        self.assertEqual(main._quarantine_path(self.proc), self.base)
+
+    def test_past_999_the_name_is_still_new(self):
+        open(self.base, "w").close()
+        for n in range(1, 1000):
+            open(f"{self.base}-{n:03d}", "w").close()
+        self.assertEqual(main._quarantine_path(self.proc), self.base + "-1000")
+
 class TestPendingWritesQuarantine(unittest.IsolatedAsyncioTestCase):
     async def test_a_quarantine_in_the_same_second_as_an_earlier_one_keeps_both(self):
         tmp = tempfile.TemporaryDirectory()
@@ -81,8 +112,8 @@ class TestPendingWritesQuarantine(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "_do_silent_save_write", failing):
             self.assertEqual(await main._drain_pending_writes(), 0)
         files = _quarantined(tmp.name)
-        self.assertEqual(files[os.path.basename(earlier)], ["an earlier failure"])
-        self.assertEqual(len(files), 2)
+        self.assertEqual(files.pop(os.path.basename(earlier)), ["an earlier failure"])
+        self.assertEqual(files, {os.path.basename(earlier) + "-001": [json.dumps({"payload": {"content": "x"}})]})
 
 
 if __name__ == "__main__":
