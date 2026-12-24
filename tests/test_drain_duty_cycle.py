@@ -1,0 +1,272 @@
+"""The drain rests after a long mine, so back-to-back pieces cannot starve other readers.
+
+2026-12-24 00:26 the palace-mine-lag check's drawer lookup (1.0 s between pieces) ran
+past its 20 s statement timeout while the drain mined big transcripts in pieces back to
+back (about 30 pieces an hour after a restart, against 10-13 the day before). The mine
+children already run at idle I/O priority, but the blocks are read by postgres, which
+that priority does not govern. So the drain now rests after a mine of at least
+_DRAIN_COOLDOWN_MIN_MINE_S seconds, for ratio x the mine's own time (at most
+_DRAIN_COOLDOWN_MAX_S), before it takes its next entry. The rest is taken without the
+mine semaphore, so a live /mine never waits on it, and before the entry is popped and
+its floors are checked. Fixtures are fake files and a fake miner.
+"""
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import main
+
+
+class TestCooldownSeconds(unittest.TestCase):
+    def test_a_long_mine_earns_a_rest_as_long_as_itself(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_cooldown_s(30.0), 30.0)
+
+    def test_a_short_mine_earns_no_rest(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_cooldown_s(main._DRAIN_COOLDOWN_MIN_MINE_S - 0.1), 0.0)
+            self.assertEqual(main._drain_cooldown_s(0.0), 0.0)
+
+    def test_the_rest_is_capped(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_cooldown_s(3600.0), main._DRAIN_COOLDOWN_MAX_S)
+
+    def test_the_ratio_scales_the_rest_and_zero_turns_it_off(self):
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0.5"}):
+            self.assertEqual(main._drain_cooldown_s(40.0), 20.0)
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0"}):
+            self.assertEqual(main._drain_cooldown_s(40.0), 0.0)
+
+    def test_bad_ratios_fall_back_to_the_default(self):
+        for raw in ("-1", "lots", "", "inf", "nan", "5"):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": raw}):
+                self.assertEqual(main._drain_cooldown_s(30.0), 30.0)
+
+    def test_a_negative_or_nonfinite_mine_time_earns_no_rest(self):
+        with patch.dict(os.environ, {}, clear=True):
+            for t in (-5.0, float("nan"), float("inf")):
+                with self.subTest(t=t):
+                    self.assertEqual(main._drain_cooldown_s(t), 0.0)
+
+
+class TestDrainRests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.queue = os.path.join(self.tmp.name, "pending-mines.jsonl")
+        self.srcs = []
+        for i in range(2):
+            p = os.path.join(self.tmp.name, f"s{i}.jsonl")
+            with open(p, "wb") as f:
+                f.write(b'{"type":"user"}\n' * 10)
+            self.srcs.append(p)
+        self.events = []  # ("spawn", src) and ("sleep", seconds, sem_locked), in order
+        self.clock = [1000.0]
+        self.mine_seconds = 30.0
+        self._patches = [
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(main, "_pending_mines_path", return_value=self.queue),
+            patch.object(main, "_translate_client_path", side_effect=lambda p: p),
+            patch.object(main, "_mineable_path_problem", return_value=None),
+            patch.object(main, "_LOCK_REQUEUE_DELAY_S", 0),
+            patch.object(main, "_drain_cooldown_until", 0.0),
+            patch.object(main, "_drain_now", side_effect=lambda: self.clock[0]),
+        ]
+        for p in self._patches:
+            p.start()
+        os.environ.pop("MEMPALACE_DRAIN_COOLDOWN_RATIO", None)  # after patch.dict started: it is restored
+
+    async def asyncTearDown(self):
+        for p in self._patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    async def _spawn(self, *args, **kwargs):
+        self.events.append(("spawn", args[list(args).index("mine") + 1]))
+        phase = (kwargs.get("env") or {}).get(main._MINE_PHASE_ENV)
+        if phase:
+            with open(phase, "w") as f:
+                json.dump({"phase": "done", "since": time.time(), "drawers_filed": 1}, f)
+        proc = MagicMock()
+
+        async def communicate(*a, **k):
+            self.clock[0] += self.mine_seconds  # the mine takes this long
+            return (b"", b"")
+
+        proc.communicate = communicate
+        proc.wait = AsyncMock(return_value=0)
+        proc.returncode = 0
+        proc.pid = 4242
+        return proc
+
+    async def _rest(self, seconds):
+        self.events.append(("sleep", seconds, main._mine_sem.locked()))
+        self.clock[0] += seconds
+
+    async def _drain(self, srcs=None):
+        for s in (self.srcs if srcs is None else srcs):
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_rest", side_effect=self._rest):
+            await main._drain_pending_mines()
+
+    def _spawned(self):
+        return [e[1] for e in self.events if e[0] == "spawn"]
+
+    async def test_the_drain_rests_between_two_long_mines(self):
+        await self._drain()
+        self.assertEqual(sorted(self._spawned()), sorted(self.srcs))
+        kinds = [e[0] for e in self.events]
+        self.assertEqual(kinds, ["spawn", "sleep", "spawn"], self.events)
+        self.assertAlmostEqual(self.events[1][1], 30.0)
+
+    async def test_the_rest_is_taken_without_the_mine_semaphore(self):
+        await self._drain()
+        rests = [e for e in self.events if e[0] == "sleep"]
+        self.assertTrue(rests, self.events)
+        self.assertFalse(any(locked for _, _, locked in rests), "the drain rested while holding _mine_sem")
+
+    async def test_short_mines_run_back_to_back(self):
+        self.mine_seconds = 1.0
+        await self._drain()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "spawn"], self.events)
+
+    async def test_the_rest_owed_carries_into_the_next_pass(self):
+        await self._drain(self.srcs[:1])  # one long mine, nothing after it in this pass: no trailing rest
+        self.assertEqual([e[0] for e in self.events], ["spawn"], self.events)
+        self.clock[0] += 5.0  # a new pass 5 s later still owes 25 s
+        await self._drain(self.srcs[1:])
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep", "spawn"], self.events)
+        self.assertAlmostEqual(self.events[1][1], 25.0)
+
+    async def test_a_disk_floor_reached_during_the_rest_stops_the_next_spawn(self):
+        """xreview r1 on #438: the floors are checked after the rest, so a floor reached while the drain rested
+        requeues the entry instead of spawning it."""
+        low = {"now": False}
+
+        async def rest(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            self.clock[0] += seconds
+            low["now"] = True  # the disk fills while the drain rests
+
+        with patch.object(main, "_mine_disk_floor_problem",
+                          side_effect=lambda *a, **k: "disk below the floor" if low["now"] else None):
+            for s in self.srcs:
+                await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+            with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                    patch.object(main, "_drain_rest", side_effect=rest):
+                await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        with open(self.queue) as f:
+            requeued = [json.loads(ln)["payload"]["dir"] for ln in f if ln.strip()]
+        self.assertIn(self._spawned_dirs_missing(), requeued)
+
+    def _spawned_dirs_missing(self):
+        spawned = set(self._spawned())
+        (missing,) = [s for s in self.srcs if s not in spawned]
+        return missing
+
+    async def test_a_cancel_during_the_rest_leaves_the_next_entry_recoverable(self):
+        """xreview r1 on #438: a drainer cancelled while it rests (a shutdown) has not popped the next entry, so the
+        .processing file the last boundary wrote still holds it, and recovery puts it back on the queue."""
+        import asyncio
+
+        async def rest(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_rest", side_effect=rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        missing = self._spawned_dirs_missing()
+        proc = self.queue + ".processing"
+        self.assertTrue(os.path.exists(proc))
+        main._recover_orphaned_processing(self.queue, proc)
+        with open(self.queue) as f:
+            queued = [json.loads(ln)["payload"]["dir"] for ln in f if ln.strip()]
+        self.assertIn(missing, queued)
+
+    async def test_a_cancel_during_the_rest_keeps_the_last_piece_owed(self):
+        """xreview r2 on #438: a partial first mine owes its next piece, held in memory until the end of the pass; a
+        cancel in the rest that follows writes it to the queue before it goes, so recovery holds both the piece owed
+        and the entry not yet run."""
+        import asyncio
+
+        async def rest(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        partial = iter([1])
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_phase_partial_files", side_effect=lambda _p: next(partial, 0)), \
+                patch.object(main, "_drain_rest", side_effect=rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        mined = self._spawned()[0]
+        main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+        with open(self.queue) as f:
+            queued = [json.loads(ln) for ln in f if ln.strip()]
+        owed = [q for q in queued if q["payload"]["dir"] == mined]
+        self.assertEqual(len(owed), 1, queued)
+        self.assertEqual(owed[0].get("pieces"), 1, queued)
+        self.assertIn(self._spawned_dirs_missing(), [q["payload"]["dir"] for q in queued])
+
+    async def test_a_cancel_during_the_rest_quarantines_a_failed_entry(self):
+        """The same window for a failed mine: its line, held in memory for the quarantine file, is written there
+        before the cancel goes on."""
+        import asyncio
+
+        async def rest(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            raise asyncio.CancelledError
+
+        orig = self._spawn
+
+        async def failing(*args, **kwargs):
+            proc = await orig(*args, **kwargs)
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            return proc
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=failing), \
+                patch.object(main, "_drain_rest", side_effect=rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        failed = [n for n in os.listdir(self.tmp.name) if ".failed-" in n]
+        self.assertEqual(len(failed), 1, os.listdir(self.tmp.name))
+        with open(os.path.join(self.tmp.name, failed[0])) as f:
+            self.assertIn(self._spawned()[0], f.read())
+
+    async def test_a_write_error_on_cancel_does_not_swallow_the_cancel(self):
+        """The pass catches Exception around its loop; an OSError from that write must not turn the cancel into an
+        error the pass logs and returns from."""
+        import asyncio
+
+        async def rest(seconds):
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_write_pass_lines", side_effect=OSError("disk full")), \
+                patch.object(main, "_drain_rest", side_effect=rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+
+    async def test_ratio_zero_restores_back_to_back_pieces(self):
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0"}):
+            await self._drain()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "spawn"], self.events)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1202,6 +1202,69 @@ _DRAIN_SMALL_WINGS = frozenset({"palace_probe"})
 _DRAIN_PRIORITY_ESCAPE_DEFERRALS = 5
 
 
+# The drain's duty cycle (2026-12-24 00:26: the palace-mine-lag drawer lookup, 1.0 s between
+# pieces, ran past its 20 s statement timeout while the drain mined big transcripts in pieces
+# back to back, about 30 an hour after a restart against 10-13 the day before). The mine
+# children already run at idle I/O priority (_low_priority), but most of a piece's reads are
+# postgres's, which that priority does not govern. So after a mine of at least
+# _DRAIN_COOLDOWN_MIN_MINE_S the drain rests ratio x that mine's time (at most
+# _DRAIN_COOLDOWN_MAX_S) before it takes its next entry: at the default ratio 1 a mine of up
+# to 120 s is followed by a rest as long, and a longer one by 120 s (capped relief, not a
+# general duty-cycle bound). The rest is owed as a deadline, so it carries into the next pass
+# and never trails the last mine, and it is taken outside the mine semaphore: a live /mine
+# never waits on it. MEMPALACE_DRAIN_COOLDOWN_RATIO (0 to 4; 0 turns it off).
+_DRAIN_COOLDOWN_RATIO_DEFAULT = 1.0
+_DRAIN_COOLDOWN_RATIO_MAX = 4.0
+_DRAIN_COOLDOWN_MIN_MINE_S = 10.0
+_DRAIN_COOLDOWN_MAX_S = 120.0
+_drain_cooldown_until = 0.0  # a _drain_now() deadline; 0 = nothing owed
+
+
+def _drain_now() -> float:
+    return _time.monotonic()
+
+
+async def _drain_rest(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _drain_write_pass_lines(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> bool:
+    """Write what a drain pass holds only in memory: failed lines to a quarantine file beside ``proc_path``, entries
+    owed again (a lock-held retry, the next piece) appended to the live queue (appends coexist with new /mine posts).
+    Clears both lists; True when anything was requeued. The end of a pass calls it, and so does a cancel during the
+    rest (xreview r2 on #438), which would otherwise lose them: ``.processing`` holds neither."""
+    if failed_lines:
+        qpath = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")
+        _atomic_write_lines(qpath, failed_lines)
+        _log.warning("drain-mine: %d entries quarantined at %s", len(failed_lines), qpath)
+        failed_lines.clear()
+    requeued = bool(requeue_lines)
+    if requeued:
+        with open(path, "a", encoding="utf-8") as f:
+            for ln in requeue_lines:
+                f.write(ln + "\n")
+        requeue_lines.clear()
+    return requeued
+
+
+def _drain_cooldown_ratio() -> float:
+    raw = os.environ.get("MEMPALACE_DRAIN_COOLDOWN_RATIO", "")
+    try:
+        ratio = float(raw)
+    except ValueError:
+        return _DRAIN_COOLDOWN_RATIO_DEFAULT
+    if not math.isfinite(ratio) or ratio < 0 or ratio > _DRAIN_COOLDOWN_RATIO_MAX:
+        return _DRAIN_COOLDOWN_RATIO_DEFAULT
+    return ratio
+
+
+def _drain_cooldown_s(mine_seconds: float) -> float:
+    """The rest a mine of ``mine_seconds`` earns: none for a short (or unmeasurable) mine."""
+    if not math.isfinite(mine_seconds) or mine_seconds < _DRAIN_COOLDOWN_MIN_MINE_S:
+        return 0.0
+    return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * mine_seconds)
+
+
 def _drain_entry_priority(entry: dict) -> int:
     """Sort key for one queue entry; lower runs first."""
     if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
@@ -1899,6 +1962,7 @@ async def _drain_pending_mines() -> int:
     /mine endpoint would, gated by _mine_sem. Failed entries are
     quarantined to a timestamped .failed-* file.
     """
+    global _drain_cooldown_until
     path = _pending_mines_path()
     proc_path = path + ".processing"
     _recover_orphaned_processing(path, proc_path)
@@ -1981,6 +2045,26 @@ async def _drain_pending_mines() -> int:
         consumed = 0
         floor_logged = _time.monotonic() - _floor_warned_at[0] < 300  # one line per 5 min
         while owned:
+            # The duty cycle: the rest an earlier long mine earned, taken before
+            # this entry is popped (a cancel here leaves it in .processing, which
+            # the last boundary wrote) and before every floor, pause and lock
+            # check below (xreview r1 on #438: a 120 s rest must not outrun the
+            # disk floor). Outside _mine_sem: a live /mine never waits on it.
+            owed = _drain_cooldown_until - _drain_now()
+            if owed > 0:
+                try:
+                    await _drain_rest(min(owed, _DRAIN_COOLDOWN_MAX_S))
+                except asyncio.CancelledError:
+                    # what earlier entries owe lives only in memory until the
+                    # end of the pass: write it before the cancel goes on
+                    # (xreview r2 on #438); a write error is logged, never
+                    # allowed to turn the cancel into an exception the pass
+                    # would swallow
+                    try:
+                        _drain_write_pass_lines(path, proc_path, failed_lines, requeue_lines)
+                    except OSError:
+                        _log.exception("drain-mine: owed entries not written on cancel")
+                    raise
             line, entry = owned.pop(0)
             consumed += 1
             try:
@@ -2136,12 +2220,15 @@ async def _drain_pending_mines() -> int:
                     if active_mines is not None:
                         active_mines.add(proc)
                     partial_files = 0
+                    mine_started = _drain_now()
                     try:
                         stdout, stderr = await _communicate_with_heartbeat(
                             proc, directory, phase_file
                         )
                         partial_files = _phase_partial_files(phase_file)
                     finally:
+                        ended = _drain_now()
+                        _drain_cooldown_until = ended + _drain_cooldown_s(ended - mine_started)
                         if active_mines is not None:
                             active_mines.discard(proc)
                         _drop_mine_phase_file(phase_file)
@@ -2235,15 +2322,7 @@ async def _drain_pending_mines() -> int:
             _log.info(
                 "drain-mine: %d entr(ies) deferred to the next pass", len(pass_deferred)
             )
-        if failed_lines:
-            qpath = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")
-            _atomic_write_lines(qpath, failed_lines)
-            _log.warning("drain-mine: %d entries quarantined at %s", len(failed_lines), qpath)
-        if requeue_lines:
-            # Back onto the live queue (appends coexist with new /mine posts).
-            with open(path, "a", encoding="utf-8") as f:
-                for ln in requeue_lines:
-                    f.write(ln + "\n")
+        if _drain_write_pass_lines(path, proc_path, failed_lines, requeue_lines):
             await asyncio.sleep(_LOCK_REQUEUE_DELAY_S)
         os.remove(proc_path)
     except Exception:
