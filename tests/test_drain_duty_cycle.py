@@ -53,6 +53,101 @@ class TestCooldownSeconds(unittest.TestCase):
                     self.assertEqual(main._drain_cooldown_s(t), 0.0)
 
 
+class TestBurstCooldownSeconds(unittest.TestCase):
+    """The rest keyed to the blocks a piece's window read (Sen 2026-12-24 06:33, Flow 8846ed23)."""
+
+    def test_a_600k_block_window_earns_a_minute_however_short_the_mine(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_burst_cooldown_s(1_000, 601_000, 5.0), 60.0)
+
+    def test_a_quiet_window_earns_no_rest_however_long_the_mine(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_burst_cooldown_s(0, 50_000, 3600.0), 0.0)
+
+    def test_the_floor(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_burst_cooldown_s(0, main._DRAIN_BURST_MIN_BLOCKS - 1, 60.0), 0.0)
+            self.assertEqual(main._drain_burst_cooldown_s(0, main._DRAIN_BURST_MIN_BLOCKS, 60.0), 10.0)
+
+    def test_the_rest_is_capped(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_burst_cooldown_s(0, 50_000_000, 1.0), main._DRAIN_COOLDOWN_MAX_S)
+
+    def test_the_ratio_scales_it_and_zero_turns_it_off(self):
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0.5"}):
+            self.assertEqual(main._drain_burst_cooldown_s(0, 600_000, 5.0), 30.0)
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0"}):
+            self.assertEqual(main._drain_burst_cooldown_s(0, 600_000, 5.0), 0.0)
+
+    def test_an_unmeasured_window_falls_back_to_the_wall_time_rule(self):
+        with patch.dict(os.environ, {}, clear=True):
+            for before, after in ((None, 600_000), (0, None), (None, None), ("0", 600_000), (700_000, 600_000)):
+                with self.subTest(before=before, after=after):
+                    self.assertEqual(main._drain_burst_cooldown_s(before, after, 30.0), 30.0)
+
+
+class TestBlksRead(unittest.IsolatedAsyncioTestCase):
+    """The drain's read of pg_stat_database.blks_read: a number, or None and the wall-time rest."""
+
+    def _fake_psycopg2(self, value=None, error=None):
+        import types
+
+        cur = MagicMock()
+        cur.fetchone.return_value = (value,)
+        cur.__enter__ = lambda s: cur
+        cur.__exit__ = lambda s, *a: False
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+        mod = types.ModuleType("psycopg2")
+
+        def connect(dsn, connect_timeout=None):
+            if error is not None:
+                raise error
+            self.connected = (dsn, connect_timeout)
+            return conn
+
+        mod.connect = connect
+        return mod, conn, cur
+
+    def test_it_reads_the_database_counter(self):
+        import sys
+
+        mod, conn, cur = self._fake_psycopg2(value=123_456)
+        with patch.dict(sys.modules, {"psycopg2": mod}), patch.object(main, "_postgres_dsn", return_value="dbname=x"):
+            self.assertEqual(main._drain_blks_read_sync(), 123_456)
+        sqls = [c.args[0] for c in cur.execute.call_args_list]
+        self.assertIn(main._DRAIN_BLKS_READ_SQL, sqls)
+        self.assertTrue(any("statement_timeout" in q for q in sqls), sqls)
+        conn.close.assert_called_once()
+
+    def test_no_dsn_reads_nothing(self):
+        with patch.object(main, "_postgres_dsn", return_value=None):
+            self.assertIsNone(main._drain_blks_read_sync())
+
+    def test_a_connect_error_is_none_and_its_text_is_not_logged(self):
+        import sys
+
+        secret = "postgresql://palace:hunter2@db/x"
+        mod, _, _ = self._fake_psycopg2(error=RuntimeError(f"could not connect to {secret}"))
+        with patch.dict(sys.modules, {"psycopg2": mod}), patch.object(main, "_postgres_dsn", return_value=secret), \
+                self.assertLogs(main._log, level="DEBUG") as logs:
+            self.assertIsNone(main._drain_blks_read_sync())
+        self.assertFalse(any("hunter2" in ln for ln in logs.output), logs.output)
+        # the class only: none of the error's own text reaches the log (the log redactor masks a DSN URL's
+        # password, so the line above alone would pass a logged exception text that is not a URL)
+        self.assertFalse(any("could not connect" in ln for ln in logs.output), logs.output)
+        self.assertTrue(any("RuntimeError" in ln for ln in logs.output), logs.output)
+
+    async def test_a_read_that_hangs_is_none_and_does_not_block_the_loop(self):
+        import time as t
+
+        with patch.object(main, "_DRAIN_BLKS_READ_TIMEOUT_S", 0.2), \
+                patch.object(main, "_drain_blks_read_sync", side_effect=lambda: t.sleep(1.0) or 5):
+            started = t.monotonic()
+            self.assertIsNone(await main._drain_blks_read())
+            self.assertLess(t.monotonic() - started, 0.9)
+
+
 class TestLinesNotOnDisk(unittest.TestCase):
     """Flow 1ff03802: the cancel path quarantines only what .processing does not hold."""
 
@@ -95,6 +190,12 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.events = []  # ("spawn", src) and ("sleep", seconds, sem_locked), in order
         self.clock = [1000.0]
         self.mine_seconds = 30.0
+        # pg_stat_database.blks_read as the drain reads it: None = unmeasured (the wall-time rest
+        # applies, which the tests above this class's burst tests pin); a number = the counter, which
+        # each mine raises by piece_blocks. reads records (value, _mine_sem held) per read.
+        self.blks = None
+        self.piece_blocks = 0
+        self.reads = []
         self._patches = [
             patch.dict(os.environ, {}, clear=False),
             patch.object(main, "_pending_mines_path", return_value=self.queue),
@@ -103,6 +204,8 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "_LOCK_REQUEUE_DELAY_S", 0),
             patch.object(main, "_drain_cooldown_until", 0.0),
             patch.object(main, "_drain_now", side_effect=lambda: self.clock[0]),
+            # create=True: on a main.py without the reader the burst tests fail on what the drain does, not here
+            patch.object(main, "_drain_blks_read", side_effect=self._blks_read, create=True),
         ]
         for p in self._patches:
             p.start()
@@ -123,6 +226,8 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
 
         async def communicate(*a, **k):
             self.clock[0] += self.mine_seconds  # the mine takes this long
+            if self.blks is not None:
+                self.blks += self.piece_blocks  # and its window reads this many blocks
             return (b"", b"")
 
         proc.communicate = communicate
@@ -130,6 +235,10 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         proc.returncode = 0
         proc.pid = 4242
         return proc
+
+    async def _blks_read(self):
+        self.reads.append((self.blks, main._mine_sem.locked()))
+        return self.blks
 
     async def _rest(self, seconds):
         self.events.append(("sleep", seconds, main._mine_sem.locked()))
@@ -151,6 +260,31 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         kinds = [e[0] for e in self.events]
         self.assertEqual(kinds, ["spawn", "sleep", "spawn"], self.events)
         self.assertAlmostEqual(self.events[1][1], 30.0)
+
+    async def test_a_burst_piece_is_followed_by_a_rest(self):
+        """Sen 06:33 (8846ed23): a piece whose window read +600k blocks rests, though it ran only 5 s (under the
+        wall-time rule's 10 s floor, which would give none)."""
+        self.blks, self.piece_blocks, self.mine_seconds = 5_000_000, 600_000, 5.0
+        await self._drain()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep", "spawn"], self.events)
+        self.assertAlmostEqual(self.events[1][1], 60.0)
+
+    async def test_a_big_quiet_piece_is_not_followed_by_a_rest(self):
+        """The other half: a 300 s piece whose window read 20k blocks earns no rest (the wall-time rule gave 120 s)."""
+        self.blks, self.piece_blocks, self.mine_seconds = 5_000_000, 20_000, 300.0
+        await self._drain()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "spawn"], self.events)
+
+    async def test_an_unread_counter_falls_back_to_the_wall_time_rest(self):
+        self.blks, self.mine_seconds = None, 30.0
+        await self._drain()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep", "spawn"], self.events)
+        self.assertAlmostEqual(self.events[1][1], 30.0)
+
+    async def test_the_counter_is_read_before_the_spawn_inside_the_slot_and_after_the_mine_outside_it(self):
+        self.blks, self.piece_blocks = 1_000, 0
+        await self._drain(self.srcs[:1])
+        self.assertEqual([held for _, held in self.reads], [True, False], self.reads)
 
     async def test_the_rest_is_taken_without_the_mine_semaphore(self):
         await self._drain()

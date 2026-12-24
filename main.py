@@ -1219,6 +1219,23 @@ _DRAIN_COOLDOWN_MIN_MINE_S = 10.0
 _DRAIN_COOLDOWN_MAX_S = 120.0
 _drain_cooldown_until = 0.0  # a _drain_now() deadline; 0 = nothing owed
 
+# The rest is keyed to the piece's I/O BURST, not its wall time (Sen 2026-12-24 06:33, Flow
+# 8846ed23; read-back #1 06:19-06:30: the slow lookups came with blks_read bursts, +607,831
+# blocks in one 25 s window beside a 5.47 s lookup, while inside the biggest piece, an 879 MiB
+# transcript, they stayed at 0.95-1.66 s). So the drain reads pg_stat_database.blks_read for
+# the palace database before and after each mine, and the rest is ratio x the blocks the
+# piece's window read / _DRAIN_BURST_BLOCKS_PER_S (10,000 blocks of 8 KiB = about 80 MB/s, the
+# rate the 00:31 burst read at: about as long as the disk spent on the burst), at most
+# _DRAIN_COOLDOWN_MAX_S. A window that read under _DRAIN_BURST_MIN_BLOCKS (about 800 MB) earns
+# no rest, however long the mine ran. The counter is the database's, so a window counts every
+# backend's reads, not only the mine's: that is the load the other readers wait behind. When
+# either read fails (no DSN, postgres down, a timeout) the mine's wall time decides, as before,
+# and the debug log says so.
+_DRAIN_BURST_BLOCKS_PER_S = 10_000.0
+_DRAIN_BURST_MIN_BLOCKS = 100_000
+_DRAIN_BLKS_READ_TIMEOUT_S = 10.0
+_DRAIN_BLKS_READ_SQL = "SELECT blks_read FROM pg_stat_database WHERE datname = current_database()"
+
 
 def _drain_now() -> float:
     return _time.monotonic()
@@ -1297,6 +1314,51 @@ def _drain_cooldown_s(mine_seconds: float) -> float:
     if not math.isfinite(mine_seconds) or mine_seconds < _DRAIN_COOLDOWN_MIN_MINE_S:
         return 0.0
     return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * mine_seconds)
+
+
+def _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds: float) -> float:
+    """The rest a mine earns from the blocks its window read; its wall time only when unmeasured.
+
+    ``blks_before``/``blks_after`` are pg_stat_database.blks_read around the mine (None when a read
+    failed). A counter that went backwards (a stats reset) is unmeasured too."""
+    if not isinstance(blks_before, int) or not isinstance(blks_after, int) or blks_after < blks_before:
+        return _drain_cooldown_s(mine_seconds)
+    blocks = blks_after - blks_before
+    if blocks < _DRAIN_BURST_MIN_BLOCKS:
+        return 0.0
+    return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * blocks / _DRAIN_BURST_BLOCKS_PER_S)
+
+
+def _drain_blks_read_sync():
+    """pg_stat_database.blks_read for the palace database, or None (no DSN, any error)."""
+    dsn = _postgres_dsn()
+    if not dsn:
+        return None
+    try:
+        import psycopg2
+
+        conn = psycopg2.connect(dsn, connect_timeout=3)
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("SET statement_timeout = '5s'")
+                cur.execute(_DRAIN_BLKS_READ_SQL)
+                row = cur.fetchone()
+        finally:
+            conn.close()
+        return int(row[0]) if row and row[0] is not None else None
+    except Exception as e:  # noqa: BLE001 (no error of this read may stop the drain); the class only: a DSN can ride in its text
+        _log.debug("drain-mine: blks_read unread (%s); the wall-time rest applies", type(e).__name__)
+        return None
+
+
+async def _drain_blks_read():
+    """``_drain_blks_read_sync`` off the event loop, bounded; None on a timeout."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_drain_blks_read_sync), _DRAIN_BLKS_READ_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        _log.debug("drain-mine: blks_read timed out; the wall-time rest applies")
+        return None
 
 
 def _drain_entry_priority(entry: dict) -> int:
@@ -2242,6 +2304,7 @@ async def _drain_pending_mines() -> int:
                         requeue_lines.append(json.dumps(entry))
                         _log.warning("drain-mine: pausing, %s; entry requeued", late_pause)
                         continue
+                    blks_before = await _drain_blks_read()
                     phase_file = _new_mine_phase_file()
                     try:
                         proc = await _spawn_mine(cmd, {_MINE_PHASE_ENV: phase_file})
@@ -2266,12 +2329,21 @@ async def _drain_pending_mines() -> int:
                         partial_files = _phase_partial_files(phase_file)
                     finally:
                         ended = _drain_now()
+                        # the wall-time rest stands when the mine raised or was
+                        # cancelled (no await in a finally a cancel runs through)
                         _drain_cooldown_until = ended + _drain_cooldown_s(ended - mine_started)
                         if active_mines is not None:
                             active_mines.discard(proc)
                         _drop_mine_phase_file(phase_file)
                         _instruments.invalidate_source(directory)
                         _STATUS_SNAPSHOT.invalidate()
+                # A mine that returned: the blocks its window read decide its rest.
+                # Read outside _mine_sem (a live /mine never waits on it); the read
+                # before sits inside, just before the spawn, so a wait for the slot
+                # never counts another mine's reads as this one's.
+                _drain_cooldown_until = ended + _drain_burst_cooldown_s(
+                    blks_before, await _drain_blks_read(), ended - mine_started
+                )
                 if proc.returncode == 0 and partial_files:
                     # A prefix was filed and checkpointed; the rest is owed. No
                     # witness (the source is not mined yet), and the entry goes
