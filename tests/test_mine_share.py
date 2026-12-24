@@ -919,36 +919,45 @@ class TestMineShare(unittest.TestCase):
     def test_a_backoff_that_ends_during_the_run_does_not_fail_it(self):
         """xreview r2 #3 on b8cf2af6 (Sen 00:3x): deferred is counted again at the end of the run, so a backoff
         that has ended by then no longer forces exit 1."""
-        rc, out, record, t0, clock = self._run_with_a_check_that_takes_60_s(mine_share.FAIL_BACKOFF_S - 30)
+        # the backoff ends 90 s into the run: after the check (60 s), before the mine's answer (120 s), so only a
+        # count taken after the last request passes (xreview r1 on #442: one taken right after the check did too)
+        rc, out, record, t0, clock = self._run_with_a_check_and_a_mine_of_60_s_each(mine_share.FAIL_BACKOFF_S - 90)
         self.assertTrue(mine_share._backed_off(record, t0), "the backoff must hold when the run starts")
-        self.assertFalse(mine_share._backed_off(record, clock[0]), "and be over when it ends")
+        self.assertTrue(mine_share._backed_off(record, t0 + 60), "and still after the check")
+        self.assertFalse(mine_share._backed_off(record, clock[0]), "and be over when the run ends")
         self.assertEqual(rc, 0, out)
 
-    def _run_with_a_check_that_takes_60_s(self, failed_ago: float):
-        """Flow f435a822 (xreview r3 #6 on #437): a fixed clock that only the drawer check moves, by 60 s, so the
-        run's own reads of the clock (however many) do not decide when a backoff ends. A failed check recorded
-        `failed_ago` seconds before the run, for a session that is not a candidate."""
+    def _run_with_a_check_and_a_mine_of_60_s_each(self, failed_ago: float):
+        """Flow f435a822 (xreview r3 #6 on #437): a fixed clock that only the requests move, 60 s for the drawer
+        check and 60 s for the mine, so the run's own reads of the clock (however many) do not decide when a
+        backoff ends. A failed check recorded `failed_ago` seconds before the run, for a session that is not a
+        candidate; the one candidate holds no drawers, so it is checked and then mined."""
         raven = self.home / "Projects" / "raven"
         self.put("lane-a", raven, "s0.jsonl")
         t0 = time.time()
         clock = [t0]
 
         def status(path):
-            clock[0] += 60  # the check is the only thing in this run that takes time
-            return 200, {"path": path, "drawers": 5}
+            clock[0] += 60
+            return 200, {"path": path, "exists": False, "drawers": 0}
+
+        def answer(body):
+            clock[0] += 60
+            return 200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""}
 
         self.srv.status = status
+        self.srv.answer = answer
         record = {"asked": t0 - failed_ago, "failed": True}
         self.state.parent.mkdir(parents=True, exist_ok=True)
         self.state.write_text(json.dumps({"_checks": {"gone.jsonl": record}}))
         with patch.object(mine_share, "_now", side_effect=lambda: clock[0]):
             rc, out, err = self.run_sweep()
-        self.assertEqual(len(self.srv.gets), 1)
-        self.assertEqual(clock[0], t0 + 60)
+        self.assertEqual((len(self.srv.gets), len(self.srv.seen)), (1, 1))
+        self.assertEqual(clock[0], t0 + 120)
         return rc, out + err, record, t0, clock
 
     def test_a_backoff_that_lasts_the_run_still_fails_it(self):
-        rc, out, record, t0, clock = self._run_with_a_check_that_takes_60_s(60)
+        rc, out, record, t0, clock = self._run_with_a_check_and_a_mine_of_60_s_each(60)
         self.assertTrue(mine_share._backed_off(record, t0))
         self.assertTrue(mine_share._backed_off(record, clock[0]))
         self.assertEqual(rc, 1, out)
@@ -963,11 +972,11 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.run_sweep()[0], 0)
         a.unlink()
         b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
-        on_disk = self.state.read_text()
+        on_disk = self.state.read_bytes()
         rc, out, err = self.run_sweep("--dry-run")
         self.assertEqual(rc, 0, out + err)
         self.assertIn("would mine", out)
-        self.assertEqual(self.state.read_text(), on_disk)
+        self.assertEqual(self.state.read_bytes(), on_disk)
         self.assertNotIn("_released", self.recorded())
         self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
         rc, out, err = self.run_sweep()
@@ -985,13 +994,16 @@ class TestMineShare(unittest.TestCase):
         a.unlink()
         self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
         gets, posts = len(self.srv.gets), len(self.srv.seen)
-        on_disk = self.state.read_text()
-        with patch.object(mine_share, "_save_state", side_effect=OSError(28, "No space left on device")):
+        on_disk = self.state.read_bytes()
+        with patch.object(mine_share, "_save_state", side_effect=OSError(28, "No space left on device")) as save:
             rc, out, err = self.run_sweep()
         self.assertEqual(rc, 1, out + err)
         self.assertIn("not written", err)
         self.assertEqual((len(self.srv.gets), len(self.srv.seen)), (gets, posts))
-        self.assertEqual(self.state.read_text(), on_disk)
+        self.assertEqual(self.state.read_bytes(), on_disk)
+        # the one save tried was the marker's (xreview r1 on #442)
+        self.assertEqual(save.call_count, 1)
+        self.assertEqual(save.call_args.args[1].get("_released"), {"aaaa.jsonl": str(a)})
 
     def test_drawer_checks_are_capped_per_run(self):
         raven = self.home / "Projects" / "raven"
