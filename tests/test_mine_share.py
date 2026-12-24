@@ -889,9 +889,12 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(set(self.recorded().get("_checks", {})), {"s0.jsonl"})
 
     def test_a_post_refused_after_the_preflight_stops_the_run_failed(self):
-        """the same refusal on the POST (the check went out, the post did not): exit 1, the session is not mined."""
+        """the same refusal on the POST (the check went out, the post did not): exit 1, the session is not mined.
+        Receipts are keyed by the transcript's full share path, so that is the key checked (Flow 66271cca, xreview r3
+        #5 on #437: the share dir is never a key, so an assertion on it passed whatever was written); the check that
+        did go out keeps its record."""
         raven = self.home / "Projects" / "raven"
-        self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
+        s0 = self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
         env = Path(os.environ["PALACE_DAEMON_ENV_FILE"])
 
         def status(path):
@@ -899,10 +902,19 @@ class TestMineShare(unittest.TestCase):
             return 200, {"path": path, "exists": False, "drawers": 0}
 
         self.srv.status = status
+        before = time.time()
         rc, out, err = self.run_sweep()
         self.assertEqual(rc, 1, out + err)
         self.assertEqual(self.posted(), [])
-        self.assertNotIn(str(self.share / "lane-a"), [k for k in self.recorded() if not k.startswith("_")])
+        state = self.recorded()
+        self.assertNotIn(str(s0), state)
+        self.assertEqual([k for k in state if not k.startswith("_")], [])
+        self.assertEqual(set(state.get("_checks", {})), {"s0.jsonl"})
+        # the empty check's record exactly as written before the POST (xreview r1 on #440): only its time
+        record = state["_checks"]["s0.jsonl"]
+        self.assertEqual(set(record), {"asked"}, record)
+        self.assertGreaterEqual(record["asked"], before)
+        self.assertLessEqual(record["asked"], time.time())
 
     def test_a_backoff_that_ends_during_the_run_does_not_fail_it(self):
         """xreview r2 #3 on b8cf2af6 (Sen 00:3x): deferred is counted again at the end of the run, so a backoff
