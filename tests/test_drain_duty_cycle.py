@@ -873,6 +873,82 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([q.get("pieces") for q in queued if q["payload"]["dir"] == first], [1], queued)
         self.assertEqual(len([q for q in queued if q["payload"]["dir"] == second]), 1, queued)
 
+    async def _cancel_in_slot_wait_after_posting(self, posted: list, acquire: int = 1) -> list:
+        """Two entries; the cancel lands in the ``acquire``th wait for _mine_sem, and the ``posted`` payloads
+        reach the live queue during that wait (the first mine is partial, so its next piece is owed when
+        ``acquire`` is 2). Returns the queue after recovery."""
+        real = main._mine_sem
+        queue = self.queue
+
+        class CancelAtAcquire:
+            n = 0
+
+            def locked(self):
+                return real.locked()
+
+            async def __aenter__(self):
+                CancelAtAcquire.n += 1
+                if CancelAtAcquire.n == acquire:
+                    for payload in posted:
+                        main._append_pending_mine_line(queue, json.dumps({"payload": payload}))
+                    raise asyncio.CancelledError
+                return await real.__aenter__()
+
+            async def __aexit__(self, *a):
+                return await real.__aexit__(*a)
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        partial = iter([1])
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_phase_partial_files", side_effect=lambda _p: next(partial, 0)), \
+                patch.object(main, "_drain_rest", side_effect=self._rest), \
+                patch.object(main, "_mine_sem", CancelAtAcquire()), \
+                self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        return self._queued_after_recovery()
+
+    def _newer(self, src: str, **extra) -> dict:
+        return {"dir": src, "wing": "w", "mode": "convos", "limit": 7, **extra}
+
+    def _limits(self, queued: list, src: str) -> list:
+        return [q["payload"].get("limit") for q in queued if q["payload"]["dir"] == src]
+
+    async def test_a_newer_request_posted_during_the_slot_wait_wins_on_cancel(self):
+        """CodeRabbit on #445: the cancelled entry is not put back beside a newer request for its target."""
+        queued = await self._cancel_in_slot_wait_after_posting([self._newer(self.srcs[0])])
+        self.assertEqual(self._limits(queued, self.srcs[0]), [7], queued)
+        self.assertEqual(self._limits(queued, self.srcs[1]), [None], queued)
+
+    async def test_a_newer_request_left_on_the_live_queue_wins_on_cancel(self):
+        """The pass's budget is spent, so the boundary leaves the newer request on the live queue: the cancelled
+        entry appended after it would be the line the next pass keeps."""
+        os.environ["MEMPALACE_DRAIN_BATCH"] = "1"
+        queued = await self._cancel_in_slot_wait_after_posting([self._newer(self.srcs[0])])
+        self.assertEqual(self._limits(queued, self.srcs[0]), [7], queued)
+        self.assertEqual(self._limits(queued, self.srcs[1]), [None], queued)
+
+    async def test_a_newer_request_for_another_target_leaves_the_cancelled_entry_owed(self):
+        """Control: the same dir under another mode or wing is another target."""
+        posted = [self._newer(self.srcs[0], mode="projects"), self._newer(self.srcs[0], wing="other")]
+        queued = await self._cancel_in_slot_wait_after_posting(posted)
+        self.assertEqual(
+            sorted((q["payload"]["wing"], q["payload"]["mode"]) for q in queued if q["payload"]["dir"] == self.srcs[0]),
+            [("other", "convos"), ("w", "convos"), ("w", "projects")], queued)
+
+    async def test_a_cancel_with_no_newer_request_still_requeues_the_entry(self):
+        """Control (#445): nothing newer arrived, so the cancelled entry goes back once."""
+        queued = await self._cancel_in_slot_wait_after_posting([])
+        self.assertEqual(sorted(q["payload"]["dir"] for q in queued), sorted(self.srcs), queued)
+
+    async def test_a_newer_request_wins_over_a_piece_owed_from_earlier_in_the_pass(self):
+        """The same for what an earlier entry owes: a partial mine's next piece does not displace a newer
+        request for that target that arrived while a later entry waited."""
+        queued = await self._cancel_in_slot_wait_after_posting([self._newer(self.srcs[0])], acquire=2)
+        self.assertEqual(self.events[0][1], self.srcs[0])
+        self.assertEqual(self._limits(queued, self.srcs[0]), [7], queued)
+        self.assertEqual(self._limits(queued, self.srcs[1]), [None], queued)
+
     async def test_a_cancel_in_the_slot_wait_keeps_the_entry_and_what_is_owed(self):
         """xreview r4 on #445 (and Flow ab227c3c, pre-existing): a cancel while the popped entry waits for
         _mine_sem loses neither it nor an earlier partial mine's owed piece."""
