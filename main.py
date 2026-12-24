@@ -2057,12 +2057,12 @@ async def _drain_pending_mines() -> int:
                 except asyncio.CancelledError:
                     # what earlier entries owe lives only in memory until the
                     # end of the pass: write it before the cancel goes on
-                    # (xreview r2 on #438); a write error is logged, never
-                    # allowed to turn the cancel into an exception the pass
-                    # would swallow
+                    # (xreview r2 on #438); any error from that write is logged,
+                    # never allowed to turn the cancel into an exception the
+                    # pass would swallow (Flow b35f6598: not only an OSError)
                     try:
                         _drain_write_pass_lines(path, proc_path, failed_lines, requeue_lines)
-                    except OSError:
+                    except Exception:  # noqa: BLE001
                         _log.exception("drain-mine: owed entries not written on cancel")
                     raise
             line, entry = owned.pop(0)

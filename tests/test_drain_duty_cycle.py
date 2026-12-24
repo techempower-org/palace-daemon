@@ -262,6 +262,32 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "_drain_rest", side_effect=rest), self.assertRaises(asyncio.CancelledError):
             await main._drain_pending_mines()
 
+    async def test_any_error_on_cancel_does_not_swallow_the_cancel(self):
+        """Flow b35f6598 (xreview r3 (4) on #438): not only an OSError, any error from that write is logged and the
+        cancel still goes on; the pass's outer `except Exception` would otherwise swallow it and the drainer would
+        keep running through a shutdown."""
+        import asyncio
+
+        async def rest(seconds):
+            raise asyncio.CancelledError
+
+        for k, exc in enumerate((ValueError("bad line"), TypeError("not str"),
+                                 UnicodeEncodeError("utf-8", "x", 0, 1, "bad"))):
+            with self.subTest(exc=type(exc).__name__):
+                self.events.clear()
+                for i in range(2):  # fresh sources each time: a mined one would be skipped, with no rest to cancel
+                    p = os.path.join(self.tmp.name, f"e{k}-{i}.jsonl")
+                    with open(p, "wb") as f:
+                        f.write(b'{"type":"user"}\n' * 10)
+                    await main._enqueue_pending_mine({"dir": p, "wing": "w", "mode": "convos"})
+                with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                        patch.object(main, "_drain_write_pass_lines", side_effect=exc), \
+                        patch.object(main, "_drain_rest", side_effect=rest), \
+                        self.assertRaises(asyncio.CancelledError):
+                    await main._drain_pending_mines()
+                main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+                main._drain_cooldown_until = 0.0
+
     async def test_ratio_zero_restores_back_to_back_pieces(self):
         with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0"}):
             await self._drain()
