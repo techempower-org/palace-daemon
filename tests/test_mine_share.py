@@ -518,6 +518,53 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.posted(), [str(first)])
         self.assertIn(f"this session is queued for the daemon's drain from {first}", out)
 
+    def test_a_copy_with_its_own_record_is_refreshed_when_it_changes_whatever_other_copies_were_mined(self):
+        """CodeRabbit on 2a0aa18e: a state from before this sweep knew sessions can hold a record for two copies of
+        one session; each must not veto the other, or neither is ever mined again when it changes."""
+        raven = self.home / "Projects" / "raven"
+        a = self.put("lane-a", raven, "aaaa.jsonl")
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        rec = {str(p): [p.stat().st_size, p.stat().st_mtime_ns] for p in (a, b)}
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps(rec))
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 200, data='{"type":"user"}\n{"type":"assistant"}\n')
+        rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.posted(), [str(b)])
+
+    def test_a_check_is_recorded_at_the_time_it_returned_not_when_the_run_began(self):
+        """CodeRabbit on 2a0aa18e: posts before a check can block for hours; a record stamped with the run's start
+        would end the failure backoff (or a held session's wait) that much early."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "s1.jsonl", mtime=OLD + 1)
+        clock = [time.time()]
+
+        def long_mine(body):
+            clock[0] += 2.5 * 3600  # the mine before s1's check takes 2.5 h
+            return 200, {"returncode": 0, "stdout": "", "stderr": ""}
+
+        self.srv.answer = long_mine
+        self.srv.status = lambda path: (500, {"detail": "slow"}) if "s1" in path else (200, {"drawers": 0})
+        with patch.object(mine_share, "_now", side_effect=lambda: clock[0]):
+            start = clock[0]
+            self.assertEqual(self.run_sweep()[0], 1)
+            clock[0] = start + mine_share.FAIL_BACKOFF_S + 60  # 3 h after the run began, 30 min after s1's check
+            self.run_sweep()
+        self.assertEqual([Path(p).name for _, p in self.srv.gets].count("s1.jsonl"), 1)
+
+    def test_a_retry_with_every_session_backed_off_after_a_failed_check_still_exits_1(self):
+        """CodeRabbit on 2a0aa18e: the unit retries a failed run in 10 minutes; a retry that finds every session
+        backed off must not exit 0 and clear the failed result while the drawer checks still cannot be made."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.status = lambda path: (500, {"detail": "slow"})
+        self.assertEqual(self.run_sweep()[0], 1)
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertIn("deferred", out)
+
     def test_a_drawer_count_the_daemon_cannot_give_is_not_a_mine(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         self.srv.status = lambda path: (500, {"detail": "postgres down"})
@@ -526,7 +573,7 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.posted(), [])
         self.assertIn("aaaa", err)
         self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
-        self.assertEqual(self.run_sweep()[0], 0)  # backed off: not asked, not posted
+        self.assertEqual(self.run_sweep()[0], 1)  # backed off: not asked, not posted, still failed (CodeRabbit)
         self.assertEqual(self.posted(), [])
         with patch.object(mine_share, "_now", return_value=time.time() + mine_share.FAIL_BACKOFF_S + 60):
             self.assertEqual(self.run_sweep()[0], 0)

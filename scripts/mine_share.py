@@ -4,7 +4,8 @@
     mine_share.py [--share DIR] [--local DIR] [--state FILE] [--settle-min N] [--max N] [--max-checks N] [--dry-run]
 
     exit: 0 every posted file mined, skipped by the daemon, or nothing to do
-          1 at least one mine failed, the daemon could not be asked, or the state file could not be read
+          1 at least one mine failed, the daemon could not be asked, the state file could not be read, or a session
+            is still deferred after a failed drawer check
           2 usage (including a share or local directory that is not there)
 
 Lane hosts copy their ~/.claude/projects into <share>/<host>/<encoded launch dir>/<id>.jsonl. Most of those
@@ -42,8 +43,8 @@ the Stop hook files them; any drawer there is a skip, and a count the daemon can
 the post loop: at most --max-checks per run (default 50), and an unreachable daemon stops the run at the first
 one. A held session is remembered per session id for HELD_RECHECK_S (6 h) and then asked again, through
 whichever of its copies comes first, so a session whose drawers go away is mined again; a failed check backs that
-session off for FAIL_BACKOFF_S (3 h) without using the run's checks. Every check is recorded with its time,
-whatever it found (a count, a failure, or none and then a mine, failed or not). Each run checks the candidates
+session off for FAIL_BACKOFF_S (3 h) without using the run's checks (the run still exits 1 while one is deferred). Every check is recorded with its time,
+whatever it found (a count, a failure, or none and then a mine, failed or not), at the time the check returned. Each run checks the candidates
 in one order, oldest first: the time of a session's last check, or, for one never asked, when its file settled
 (its mtime; a check time in the future counts as never asked). So failing sessions and mined ones whose files
 keep changing go behind the rest, and a session asked earlier goes before sessions whose files settled after
@@ -63,7 +64,8 @@ across paths).
 That also covers a session archived to the disks host, which happens only after its drawers there are counted. A
 session mined from one host's copy (in the state file) is not mined again from another's, nor one whose copy the
 daemon queued for its drain (the drain files those drawers under the share path, which the drawer check does not
-read), and one run takes one copy of a session: the oldest.
+read); a copy with a record of its own is still mined again when it changes. One run takes one copy of a
+session: the oldest.
 
 A file mined with rc 0 is recorded by (size, mtime_ns) in the state file (0600) and not posted again until
 it changes. The miner is idempotent anyway (file_already_mined with check_mtime), so the state only saves a
@@ -268,7 +270,7 @@ def main(argv: list[str]) -> int:
         say(f"{WHO}: the share or the local projects dir could not be read: {type(exc).__name__}: {exc.strerror}",
             err=True)
         return 1
-    mined = failed = skipped = 0
+    mined = failed = skipped = deferred = 0
     mined_from: dict[str, set[str]] = {}  # id -> share copies this sweep mined
     for recorded in state:
         if recorded.startswith("/"):
@@ -286,7 +288,10 @@ def main(argv: list[str]) -> int:
             continue  # left to the daemon's drain for now (xreview r2 on #436)
         label = _label(f, wing, st)
         other = sorted(mined_from.get(f.name, set()) - {str(f)})
-        if other:  # a queued copy counts too: the drain files its drawers under its share path (#436)
+        # a queued copy counts too: the drain files its drawers under its share path (#436). A copy with a record of
+        # its own is the one chosen before, refreshed when it changes, whatever other copies an older state holds
+        # (CodeRabbit on 2a0aa18e: two such records would veto each other for ever)
+        if other and str(f) not in state:
             how = "is queued for the daemon's drain" if isinstance(state.get(other[0]), dict) else "was mined"
             say(f"  skipped {label}: this session {how} from {other[0]}")
             continue
@@ -318,7 +323,7 @@ def main(argv: list[str]) -> int:
             say(f"  skipped {label}: the palace held {seen['held']} drawers from this session when last asked")
             continue
         if seen.get("failed") is True and _age(now, seen.get("asked")) < FAIL_BACKOFF_S:
-            skipped += 1
+            deferred += 1
             say(f"  deferred {label}: its drawer check failed in the last {FAIL_BACKOFF_S / 3600:.0f} h")
             continue
         if checks >= max(args.max_checks, 0):
@@ -326,6 +331,7 @@ def main(argv: list[str]) -> int:
             break
         checks += 1
         status, held, own = _held_drawers(f)
+        asked = _now()  # not the run's start: posts before this check may have taken hours (CodeRabbit)
         if status == 0:
             failed += 1
             break  # the daemon cannot be asked: every later check would fail the same way
@@ -333,14 +339,14 @@ def main(argv: list[str]) -> int:
         # failed mine left no time, so those sessions stayed first and took the checks every run)
         if held is None:
             failed += 1
-            checks_state[sid] = {"asked": now, "failed": True}
+            checks_state[sid] = {"asked": asked, "failed": True}
             say(f"{WHO}: {label}: the daemon could not say how many drawers {own} has; not mined", err=True)
         elif held:
             skipped += 1
-            checks_state[sid] = {"asked": now, "held": held}
+            checks_state[sid] = {"asked": asked, "held": held}
             say(f"  skipped {label}: the palace holds {held} drawers from {own}")
         else:
-            checks_state[sid] = {"asked": now}
+            checks_state[sid] = {"asked": asked}
         if not args.dry_run:
             try:
                 _save_state(state_path, state)
@@ -362,7 +368,7 @@ def main(argv: list[str]) -> int:
             # not mined: left alone for QUEUED_RECHECK_S so it does not take this run's --max budget every run
             # (xreview r2 on #436), then posted again (a dropped drain entry is retried; a finished one skips).
             skipped += 1
-            state[str(f)] = {"queued": [st.st_size, st.st_mtime_ns], "at": now}
+            state[str(f)] = {"queued": [st.st_size, st.st_mtime_ns], "at": _now()}
             try:
                 _save_state(state_path, state)
             except OSError as exc:
@@ -392,8 +398,11 @@ def main(argv: list[str]) -> int:
             failed += 1
             say(f"{WHO}: {label}: mine rc {shown(rc, head=40)}: {shown(doc.get('stderr') or '', tail=TAIL)}", err=True)
     if not args.dry_run:
-        say(f"{WHO}: mined {mined} skipped {skipped} failed {failed}")
-    return 1 if failed else 0
+        say(f"{WHO}: mined {mined} skipped {skipped} failed {failed}"
+            + (f" deferred {deferred} (a drawer check failed in the last {FAIL_BACKOFF_S / 3600:.0f} h)" if deferred else ""))
+    # a session still deferred on a failed check keeps the run failed, so the unit's retry cannot clear that
+    # signal while the checks still cannot be made (CodeRabbit on 2a0aa18e)
+    return 1 if failed or deferred else 0
 
 
 if __name__ == "__main__":
