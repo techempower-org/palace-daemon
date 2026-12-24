@@ -284,20 +284,40 @@ class TestPasswordSpellingsFollowLibpq(_RouteCase):
     """Relayed output is cleaned by exact replacement only (best-effort defense in depth). The password
     is found by libpq's own rules, and libpq itself is the oracle where it can parse the DSN."""
 
-    def _assert_no_piece(self, password, text):
-        pieces = {password[i : i + 4] for i in range(len(password) - 3)}
+    def _assert_no_piece(self, random_parts, text):
+        """Pieces come from the password's random parts only. A piece that spans its fixed 'FAKE-' or '%zz' can
+        match the log's own words: '-dae' is in 'palace-daemon', so a password whose hex began 'dae' failed 1 run
+        in 4096 (Flow 0a5a27f5; CI job 159350518146 on #440). The log has no run of four hex characters of its
+        own, so a piece of the random parts can only be there if the password leaked."""
+        pieces = {part[i : i + 4] for part in random_parts for i in range(len(part) - 3)}
         leaked = [p for p in pieces if p in text]
         self.assertFalse(leaked, f"{len(leaked)} four-character pieces of the password are in the output")
 
     async def test_a_query_string_password_is_replaced_in_the_status_warning(self):
-        password = "FAKE-" + secrets.token_hex(8) + "%zz" + secrets.token_hex(3)
+        await self._check_a_query_string_password(secrets.token_hex(8), secrets.token_hex(3))
+
+    async def test_a_password_whose_random_part_begins_like_the_logger_name_is_judged_by_that_part(self):
+        """Flow 0a5a27f5: the seeded shape that used to fail, '-dae' across the fixed prefix."""
+        await self._check_a_query_string_password("dae" + "0" * 13, "123456")
+
+    def test_the_piece_check_still_sees_a_password_that_leaked(self):
+        """the positive control: judged by its random parts, a password left in the output still fails."""
+        first, second = "dae" + "0" * 13, "123456"
+        text = f'WARNING:palace-daemon:backfill-age/status counts refresh failed: "FAKE-{first}%zz{second}"'
+        with self.assertRaises(AssertionError):
+            self._assert_no_piece([first, second], text)
+        with self.assertRaises(AssertionError):
+            self._assert_no_piece([first, second], text.replace(second, "[REDACTED]"))
+
+    async def _check_a_query_string_password(self, first, second):
+        password = "FAKE-" + first + "%zz" + second
         main._mp.MempalaceConfig.return_value.postgres_dsn = f"postgresql://u@h/db?password={password}&sslmode=x"
         driver = _broken_driver(f'invalid percent-encoded token: "{password}"')
         with self.assertLogs("palace-daemon", level="WARNING") as logs, patch.dict(sys.modules, {"psycopg2": driver}):
             await backfill_routes.backfill_age_status(None, None)
         text = "\n".join(logs.output)
         self.assertIn("[REDACTED]", text)
-        self._assert_no_piece(password, text)
+        self._assert_no_piece([first, second], text)
 
     async def test_a_config_lookup_that_quotes_a_password_logs_only_its_class(self):
         main._mp.MempalaceConfig.side_effect = RuntimeError(f"cannot read the config: password {self.password}")
