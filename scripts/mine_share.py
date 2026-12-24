@@ -41,9 +41,11 @@ of it under share paths, 27994 and 64305 duplicate drawers). Before a post the s
 /status/source for the drawers at the session's own transcript path, ~/.claude/projects/<enc>/<id>.jsonl, where
 the Stop hook files them; any drawer there is a skip, and a count the daemon cannot give is a failure, not a mine. The checks run inside
 the post loop: at most --max-checks per run (default 50), and an unreachable daemon stops the run at the first
-one. A held session is remembered per session id for HELD_RECHECK_S (6 h) and then asked again, through
+one, recording that check as failed (a request refused before sending, for an off-host daemon URL, stops the
+run before any check). A held session is remembered per session id for HELD_RECHECK_S (6 h) and then asked again, through
 whichever of its copies comes first, so a session whose drawers go away is mined again; a failed check backs that
-session off for FAIL_BACKOFF_S (3 h) without using the run's checks (the run still exits 1 while one is deferred). Every check is recorded with its time,
+session off for FAIL_BACKOFF_S (3 h) without using the run's checks (the run still exits 1 while any session's
+backoff lasts, read from the check records, whether or not its file is a candidate this run). Every check is recorded with its time,
 whatever it found (a count, a failure, or none and then a mine, failed or not), at the time the check returned. Each run checks the candidates
 in one order, oldest first: the time of a session's last check, or, for one never asked, when its file settled
 (its mtime; a check time in the future counts as never asked). So failing sessions and mined ones whose files
@@ -65,7 +67,19 @@ That also covers a session archived to the disks host, which happens only after 
 session mined from one host's copy (in the state file) is not mined again from another's, nor one whose copy the
 daemon queued for its drain (the drain files those drawers under the share path, which the drawer check does not
 read); a copy with a record of its own is still mined again when it changes. One run takes one copy of a
-session: the oldest.
+session: the oldest. A queued copy whose share file has gone (not there at all; any other stat failure keeps the
+hold) no longer holds its siblings back (xreview r1 #3 on #437, Sen 00:1x): a dropped drain entry must not keep a
+session out of the palace for ever.
+
+Limits, each with its own row (xreview r1 on #437):
+  - Releasing a gone queued copy can mine a session twice when the drain had filed drawers under that share
+    path, which the sibling's check (its home path) does not read. The real answer is the drain's own state for
+    that path (pending / active / done / dropped): Flow 26367afd.
+  - A /mine skip that means "already mined from this path" records no ownership, so a later sibling can be mined
+    under another path: Flow 28b20196.
+  - Copies of one session under differently encoded project dirs check different home paths; a daemon lookup by
+    session id over all paths would close it: Flow 104ffdd8.
+  - The arrival-order schedule above (a persisted first-seen time): its own row from the #435 split.
 
 A file mined with rc 0 is recorded by (size, mtime_ns) in the state file (0600) and not posted again until
 it changes. The miner is idempotent anyway (file_already_mined with check_mtime), so the state only saves a
@@ -92,7 +106,7 @@ sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parent / "clients"))
 
 import hook  # noqa: E402
-from mine_source import get_json, guarded, load_key, post_body, say, shown  # noqa: E402
+from mine_source import daemon_url_ok, get_json, guarded, load_key, post_body, say, shown  # noqa: E402
 
 WHO = "mine_share"
 _CONFLICT = ".sync-conflict-"  # Syncthing's conflict-copy infix
@@ -209,6 +223,18 @@ def _label(f: Path, wing: str, st: os.stat_result) -> str:
     return f"{f.parent.parent.name}/{f.parent.name}/{f.name} wing={wing} {st.st_size / 1048576:.1f} MB"
 
 
+def _share_file_gone(path: str) -> bool:
+    """True only when the file is not there (FileNotFoundError). Any other failure to stat it is no proof that the
+    drain dropped its work, so the queued record keeps holding its siblings back."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _backed_off(seen: dict, now: float) -> bool:
     """True while a session's last drawer check failed less than FAIL_BACKOFF_S ago."""
     return seen.get("failed") is True and _age(now, seen.get("asked")) < FAIL_BACKOFF_S
@@ -243,6 +269,10 @@ def main(argv: list[str]) -> int:
     # run sends nothing, so it goes on without one; a real run stops here.
     have_key = load_key(WHO) is not None
     if not have_key and not args.dry_run:
+        return 1
+    # a request refused before sending is no check: refuse here, so a status 0 in the loop means "asked, no answer"
+    # and is recorded as a failed check (xreview r1 #2 on pd#437)
+    if have_key and not daemon_url_ok(WHO):
         return 1
     share, local = Path(args.share), Path(args.local)
     for name, d in (("share", share), ("local", local)):
@@ -279,6 +309,8 @@ def main(argv: list[str]) -> int:
     mined_from: dict[str, set[str]] = {}  # id -> share copies this sweep mined
     for recorded in state:
         if recorded.startswith("/"):
+            if isinstance(state[recorded], dict) and _share_file_gone(recorded):
+                continue  # a queued copy that has gone holds no sibling back (xreview r1 #3 on pd#437; Sen 00:1x)
             mined_from.setdefault(Path(recorded).name, set()).add(recorded)
     checks_state = state.get(_CHECKS)
     if not isinstance(checks_state, dict):
@@ -313,11 +345,12 @@ def main(argv: list[str]) -> int:
         f"{' [dry run]' if args.dry_run else ''}")
 
     posts = checks = 0
-    # every session still backed off keeps the run failed, counted before the loop: the post cap or the check cap
-    # can end the loop before it reaches them (CodeRabbit on pd#437)
+    # every session still backed off keeps the run failed, counted from the check records before the loop: the post
+    # cap or the check cap can end the loop before it reaches a candidate (CodeRabbit on pd#437), and a session
+    # whose file went unsettled or away is no candidate at all (xreview r1 #4 on pd#437). It stops counting when its
+    # backoff ends.
     if have_key:
-        deferred = sum(1 for f, _, _ in todo
-                       if isinstance(checks_state.get(f.name), dict) and _backed_off(checks_state[f.name], now))
+        deferred = sum(1 for seen in checks_state.values() if isinstance(seen, dict) and _backed_off(seen, now))
     for f, wing, st in todo:
         if posts >= max(args.max, 0):
             break
@@ -342,8 +375,18 @@ def main(argv: list[str]) -> int:
         status, held, own = _held_drawers(f)
         asked = _now()  # not the run's start: posts before this check may have taken hours (CodeRabbit)
         if status == 0:
+            # sent and no answer (refused connection, timeout): recorded, so this session backs off and the next run
+            # asks another (xreview r1 #2 on pd#437); then stop, as every later check would fail the same way
             failed += 1
-            break  # the daemon cannot be asked: every later check would fail the same way
+            checks_state[sid] = {"asked": asked, "failed": True}
+            if not args.dry_run:
+                try:
+                    _save_state(state_path, state)
+                except OSError as exc:
+                    say(f"{WHO}: state {state_path} not written: {type(exc).__name__}: {exc.strerror}; stopping",
+                        err=True)
+                    return 1
+            break
         # every check is recorded with its time, whatever it found (xreview r4 on #435: an empty check followed by a
         # failed mine left no time, so those sessions stayed first and took the checks every run)
         if held is None:

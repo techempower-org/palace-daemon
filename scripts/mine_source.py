@@ -80,6 +80,15 @@ def get_json(route: str, params: dict, timeout: float = 60.0, who: str = "mine_s
     return _call(f"{route}?{urlencode(params)}", None, timeout, who)
 
 
+def daemon_url_ok(who: str = "mine_source") -> bool:
+    """False (and one line) when PALACE_DAEMON_URL is not a loopback http URL: _call would refuse before sending.
+    mine_share asks first, so a status 0 inside its loop means a request was sent and got no answer."""
+    if _daemon_base(read_var(_env_file(), "PALACE_DAEMON_URL") or "http://127.0.0.1:8085") is None:
+        say(f"{who}: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", err=True)
+        return False
+    return True
+
+
 def _call(route: str, data: bytes | None, timeout: float, who: str) -> tuple[int, dict | None]:
     env = _env_file()
     key = load_key(who)
@@ -100,8 +109,8 @@ def _call(route: str, data: bytes | None, timeout: float, who: str) -> tuple[int
             status = r.status
             try:
                 raw = r.read(1 << 20)
-            except http.client.HTTPException:  # a truncated body (IncompleteRead is not an OSError): no answer
-                raw = b""
+            except (OSError, http.client.HTTPException):  # a reset, a timeout or a truncated body after the
+                raw = b""  # status arrived: an answer with no body, not "unreachable" (xreview r1 on pd#437)
     except urllib.error.HTTPError as exc:
         status = exc.code
         try:  # a reset or a truncated error body must not escape this clause (CodeRabbit on pd#437)

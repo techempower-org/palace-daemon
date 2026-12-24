@@ -628,10 +628,15 @@ class TestMineShare(unittest.TestCase):
                     if how == "error-body-truncated":
                         raise urllib.error.HTTPError(req.full_url, 502, "boom", {},
                                                      _Body(http.client.IncompleteRead(b"{")))
+                    if how == "ok-body-reset":
+                        return _Ok(ConnectionResetError())
+                    if how == "ok-body-timeout":
+                        return _Ok(TimeoutError())
                     return _Ok(http.client.IncompleteRead(b'{"drawers"'))
             return lambda *a, **k: _Opener()
 
-        for how in ("error-body", "error-body-truncated", "ok-body-truncated"):
+        # ok-body-reset/-timeout: xreview r1 #1 on 1f3745ff (CodeRabbit too): an OSError reading a 200's body
+        for how in ("error-body", "error-body-truncated", "ok-body-truncated", "ok-body-reset", "ok-body-timeout"):
             with self.subTest(how=how):
                 if self.state.exists():
                     self.state.unlink()
@@ -642,6 +647,63 @@ class TestMineShare(unittest.TestCase):
                 self.assertIn("aaaa", err)
                 self.assertIs(self.recorded()["_checks"]["aaaa.jsonl"].get("failed"), True)
                 self.assertEqual(self.posted(), [])
+
+    def test_a_backed_off_session_that_is_no_longer_a_candidate_keeps_the_run_failed(self):
+        """xreview r1 #4 on 1f3745ff: the exit-1 count read only this run's candidates, so a session whose file went
+        unsettled (rewritten) or away after its check failed let the retry exit 0 while it was still backed off."""
+        raven = self.home / "Projects" / "raven"
+        for how in ("unsettled", "removed"):
+            with self.subTest(how=how):
+                if self.state.exists():
+                    self.state.unlink()
+                f = self.put("lane-a", raven, "aaaa.jsonl")
+                self.srv.status = lambda path: (500, {"detail": "slow"})
+                self.assertEqual(self.run_sweep()[0], 1)
+                if how == "unsettled":
+                    os.utime(f, None)  # just written: not settled, so not a candidate this run
+                else:
+                    f.unlink()
+                self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
+                rc, out, err = self.run_sweep()
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn("deferred 1", out)
+                with self.later(mine_share.FAIL_BACKOFF_S + 60):
+                    self.assertEqual(self.run_sweep()[0], 0)  # the backoff ends, and so does its failure
+
+    def test_a_queued_copy_whose_share_file_is_gone_no_longer_holds_back_its_siblings(self):
+        """xreview r1 #3 on 1f3745ff (CodeRabbit too), the liveness half (Sen 00:1x): a queued record for a share
+        file that has gone stops blocking other copies of that session; while the file is there it still blocks
+        (the test above). Reconciling with the drain's own state is row 26367afd."""
+        raven = self.home / "Projects" / "raven"
+        first = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        first.unlink()
+        second = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.posted(), [str(first), str(second)])
+
+    def test_a_queued_copy_whose_share_file_cannot_be_read_still_holds_back_its_siblings(self):
+        """Sen 00:1x / CodeRabbit: only a file that is gone releases; a stat that fails otherwise is no proof."""
+        raven = self.home / "Projects" / "raven"
+        first = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        first.unlink()  # not walked as a candidate; only the release check stats its path, and that stat fails
+        self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        real_stat = os.stat
+
+        def stat(path, *a, **k):
+            if str(path) == str(first):
+                raise PermissionError(13, "Permission denied")
+            return real_stat(path, *a, **k)
+
+        with patch.object(mine_share.os, "stat", stat):
+            _, out, _ = self.run_sweep()
+        self.assertEqual(self.posted(), [str(first)])
+        self.assertIn("is queued for the daemon's drain", out)
 
     def test_a_drawer_count_the_daemon_cannot_give_is_not_a_mine(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
@@ -685,6 +747,28 @@ class TestMineShare(unittest.TestCase):
         rc, out, err = self.run_sweep()
         self.assertEqual(rc, 1)
         self.assertEqual(err.count("daemon unreachable"), 1)
+        self.assertNotIn(KEY, out + err)
+        # xreview r1 #2 on 1f3745ff: the attempted check is recorded, so that session backs off and the next run
+        # asks another one
+        checks = self.recorded()["_checks"]
+        self.assertEqual(list(checks), ["s0.jsonl"])
+        self.assertIs(checks["s0.jsonl"].get("failed"), True)
+        self.assertEqual(err.count("daemon unreachable"), 1)
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(sorted(self.recorded()["_checks"]), ["s0.jsonl", "s1.jsonl"])
+
+    def test_a_check_refused_before_sending_is_not_recorded_as_asked(self):
+        """xreview r1 #2 on 1f3745ff: an off-host daemon URL refuses before anything is sent; that is no check, so
+        no session gets a check record or a backoff from it."""
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        env = Path(os.environ["PALACE_DAEMON_ENV_FILE"])
+        env.write_text(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://192.0.2.10:8085\n")
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertIn("loopback", err)
+        self.assertEqual(self.srv.gets, [])
+        self.assertEqual(self.recorded().get("_checks", {}), {})
         self.assertNotIn(KEY, out + err)
 
     def test_drawer_checks_are_capped_per_run(self):
