@@ -184,6 +184,11 @@ def main(argv: list[str]) -> int:
         if status == 0:
             failed += 1
             break  # the daemon cannot be asked: the rest would fail the same way
+        if status == 202 and doc is not None and doc.get("queued") is True:
+            # The daemon took an oversized transcript into its drain, which mines it in pieces; next run re-asks.
+            skipped += 1
+            say(f"  queued {label}: {shown(doc.get('reason', ''), head=200)}")
+            continue
         if status != 200 or doc is None:
             failed += 1
             say(f"{WHO}: {label}: daemon answered {status} {shown((doc or {}).get('detail', ''), head=200)}", err=True)

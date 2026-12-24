@@ -383,6 +383,18 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.run_sweep()[0], 0)
         self.assertEqual(len(self.srv.seen), 2)
 
+    def test_an_oversized_transcript_queued_by_the_daemon_is_not_a_failure(self):
+        """POST /mine answers 202 queued/oversized for a convos file over the mine chunk (the drain mines it in
+        pieces): not a failure, not recorded, asked again next run."""
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("queued", out)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.seen), 2)
+
     def test_dry_run_posts_and_records_nothing(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         rc, out, _ = self.run_sweep("--dry-run")
