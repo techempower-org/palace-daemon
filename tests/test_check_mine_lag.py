@@ -381,9 +381,10 @@ class Body(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def _run(self, rows=None, raise_exc=None, indexes=None, query_exc=None):
-        """rows: (path, naive, aware, other) per path. indexes: the valid lookup indexes the catalog reports (default
-        both). query_exc: raised by the lookup itself (after the SET and the index check)."""
+    def _run(self, rows=None, raise_exc=None, indexes=None, query_exc=None, slow=0.0):
+        """rows: (path, naive, aware, other) per path; each lookup (one path) gets its own row. indexes: the valid
+        lookup indexes the catalog reports (default both). query_exc: raised by the lookup itself (after the SET and
+        the index check): one exception for every lookup, or {path: exception} for some."""
         captured = {"sql": []}
         have = list(ml.INDEXES) if indexes is None else indexes
 
@@ -402,10 +403,14 @@ class Body(unittest.TestCase):
                     return types.SimpleNamespace(fetchall=lambda: [])
                 if sql == ml.INDEX_SQL:
                     return types.SimpleNamespace(fetchall=lambda: [(n,) for n in have])
-                if query_exc:
-                    raise query_exc
-                captured["paths"] = params["paths"]
-                return types.SimpleNamespace(fetchall=lambda: rows or [])
+                captured.setdefault("lookups", []).append(list(params["paths"]))
+                clock[0] += slow  # the lookups' clock, not a sleep
+                exc = query_exc.get(params["paths"][0]) if isinstance(query_exc, dict) else query_exc
+                if exc:
+                    raise exc
+                captured.setdefault("paths", []).extend(params["paths"])
+                asked = set(params["paths"])
+                return types.SimpleNamespace(fetchall=lambda: [r for r in rows or [] if r[0] in asked])
 
         def connect(dsn, **kw):
             if raise_exc:
@@ -414,7 +419,9 @@ class Body(unittest.TestCase):
 
         fake = types.SimpleNamespace(connect=connect)
         buf = io.StringIO()
-        with mock.patch.dict(sys.modules, {"psycopg": fake}), contextlib.redirect_stdout(buf):
+        clock = [0.0]
+        with mock.patch.dict(sys.modules, {"psycopg": fake}), contextlib.redirect_stdout(buf), \
+                mock.patch.object(ml, "_clock", lambda: clock[0]):
             self.assertEqual(ml.run(ml.NAME, ml.body), 0)
         text = buf.getvalue().strip()
         self.assertRegex(text, SHAPE)
@@ -477,9 +484,86 @@ class Body(unittest.TestCase):
         _write(self.root / "-p" / "s.jsonl")
         QueryCanceled = type("QueryCanceled", (Exception,), {})
         text, _ = self._run(query_exc=QueryCanceled("canceling statement due to statement timeout"))
-        self.assertIn(f"CHECK palace-mine-lag fail · the drawer lookup ran past {ml.QUERY_TIMEOUT_S} s (QueryCanceled)",
-                      text)
+        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
+                      f" (5.00 s): 1 of 1 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried)", text)
         self.assertNotIn("canceling", text)
+
+    def _three(self):
+        old = (dt.datetime.now() - dt.timedelta(days=16)).isoformat()
+        now = dt.datetime.now().isoformat()
+        a = _write(self.root / f"{HOME}-Projects-raven" / "135bb02c-aaaa.jsonl")
+        b = _write(self.root / f"{HOME}-Projects-dreamteam" / "88cd5146-bbbb.jsonl")
+        c = _write(self.root / f"{HOME}-Projects-money" / "a14d8196-cccc.jsonl")
+        return a, b, c, [(a, old, None, 0), (b, now, None, 0), (c, now, None, 0)]
+
+    def test_one_of_three_cancelled_is_a_warn_with_the_count_and_never_retried(self):
+        """Sen 2026-12-24 06:33 (Flow 8846ed23): a cancel is counted, not retried; the line says N of M; the cancelled
+        transcript is not judged (here it would have read 16 d lagging), the others are."""
+        a, b, c, rows = self._three()
+        QueryCanceled = type("QueryCanceled", (Exception,), {})
+        text, cap = self._run(rows=rows, query_exc={a: QueryCanceled("canceling statement due to statement timeout")})
+        # the head counts all 3 found (xreview r1 #2 on #446) and names the one not judged
+        self.assertIn("CHECK palace-mine-lag warn · 3 session transcripts written in the last 24 h: 2 mined within 2 d,"
+                      " 0 new and not mined yet, 1 not judged (lookup cancelled or not run)", text)
+        self.assertIn(f"; 1 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried); median lookup 0.00 s", text)
+        self.assertNotIn("raven/135bb02c", text)
+        self.assertEqual(sorted(map(tuple, cap["lookups"])), sorted([(a,), (b,), (c,)]))  # one lookup each, no retry
+        self.assertNotIn("canceling", text)
+
+    def test_a_lagging_transcript_still_names_itself_beside_a_cancelled_one(self):
+        a, b, c, rows = self._three()
+        QueryCanceled = type("QueryCanceled", (Exception,), {})
+        text, _ = self._run(rows=rows, query_exc={b: QueryCanceled()})
+        self.assertIn("CHECK palace-mine-lag warn · 1 lagging over 2 d: raven/135bb02c (16.0 d", text)
+        self.assertIn("3 session transcripts written in the last 24 h: 1 mined within 2 d, 0 new and not mined yet,"
+                      " 1 not judged", text)
+        self.assertIn("; 1 of 3 lookups cancelled", text)
+
+    def test_two_of_three_cancelled_fails_on_the_median(self):
+        a, b, c, rows = self._three()
+        QueryCanceled = type("QueryCanceled", (Exception,), {})
+        text, cap = self._run(rows=rows, query_exc={a: QueryCanceled(), b: QueryCanceled()})
+        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
+                      f" (5.00 s): 2 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried)", text)
+        self.assertEqual(len(cap["lookups"]), 3)
+
+    def test_slow_lookups_that_all_complete_still_fail_on_the_median(self):
+        """xreview r1 #1 on #446: the bound holds with no cancel at all; a completed lookup's wall time can pass it."""
+        a, b, c, rows = self._three()
+        text, _ = self._run(rows=rows, slow=float(ml.QUERY_TIMEOUT_S))
+        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
+                      f" (5.00 s): 0 of 3 lookups cancelled", text)
+
+    def test_lookups_just_under_the_bound_pass_it(self):
+        a, b, c, rows = self._three()
+        text, _ = self._run(rows=rows, slow=ml.QUERY_TIMEOUT_S - 0.01)
+        self.assertIn("CHECK palace-mine-lag warn · 1 lagging over 2 d", text)
+        self.assertNotIn("lookups cancelled", text)  # no cancel, nothing unjudged: no count on the line
+
+    def test_an_even_count_takes_the_mean_of_the_middle_two(self):
+        """Four lookups, two cancelled (5 s) and two fast: the median is 2.5 s, under the bound: a warn."""
+        a, b, c, rows = self._three()
+        d = _write(self.root / f"{HOME}-Projects-x" / "dddddddd-dddd.jsonl")
+        rows.append((d, dt.datetime.now().isoformat(), None, 0))
+        QueryCanceled = type("QueryCanceled", (Exception,), {})
+        text, _ = self._run(rows=rows, query_exc={a: QueryCanceled(), b: QueryCanceled()})
+        self.assertIn("CHECK palace-mine-lag warn · 4 session transcripts", text)
+        self.assertIn("; 2 of 4 lookups cancelled at 5 s (not retried); median lookup 2.50 s", text)
+
+    def test_lookups_the_budget_left_unrun_count_at_the_bound_in_the_median(self):
+        """One lookup ran (slowly, past a tiny budget) and two never did: the median of (0.06, 5, 5) is the bound."""
+        a, b, c, rows = self._three()
+        with mock.patch.object(ml, "RUN_BUDGET_S", 0.05):
+            text, cap = self._run(rows=rows, slow=0.06)
+        self.assertEqual(len(cap["lookups"]), 1)
+        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
+                      f" (5.00 s): 0 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried), 2 not run"
+                      " (the 0.05 s budget)", text)
+
+    def test_another_lookup_error_is_still_a_database_fail(self):
+        a, b, c, rows = self._three()
+        text, _ = self._run(rows=rows, query_exc={b: ConnectionError("gone")})
+        self.assertIn("CHECK palace-mine-lag fail · the palace database could not be read (ConnectionError)", text)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads anything")
     def test_an_unreadable_transcript_with_a_fresh_drawer_is_never_ok(self):
@@ -515,6 +599,83 @@ class Body(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PALACE_MINE_LAG_DAYS": "0"}):
             text, _ = self._run()
         self.assertIn("fail · invalid PALACE_MINE_LAG_* settings", text)
+
+
+class LookupEach(unittest.TestCase):
+    """The per-transcript lookups (Sen 2026-12-24 06:33, Flow 8846ed23): counted cancels, a run budget, no retry."""
+
+    class Conn:
+        def __init__(self, cancel=(), error=None, rows=None):
+            self.calls, self.cancel, self.error, self.rows = [], set(cancel), error, rows or {}
+
+        def execute(self, sql, params=None):
+            if sql == ml.INDEX_SQL:
+                return types.SimpleNamespace(fetchall=lambda: [(n,) for n in ml.INDEXES])
+            (path,) = params["paths"]
+            self.calls.append(path)
+            if path in self.cancel:
+                raise type("QueryCanceled", (Exception,), {})("canceling statement due to statement timeout")
+            if self.error and path == self.error[0]:
+                raise self.error[1]
+            return types.SimpleNamespace(fetchall=lambda: [self.rows.get(path, (path, None, None, 0))])
+
+    def test_each_path_is_its_own_lookup_and_the_results_merge(self):
+        rows = {"/a": ("/a", "2026-12-14T12:00:00", None, 1), "/b": ("/b", None, NOW, 2)}
+        conn = self.Conn(rows=rows)
+        clock = iter([0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.25]).__next__
+        with _tz("UTC"):
+            got = ml.lookup_each(conn, ["/a", "/b"], clock=clock)
+        self.assertEqual(conn.calls, ["/a", "/b"])
+        self.assertEqual(set(got.newest), {"/a", "/b"})
+        self.assertEqual(got.excluded, 3)
+        self.assertEqual(got.seconds, [0.5, 0.25])
+        self.assertEqual((got.cancelled, got.not_run), ([], []))
+
+    def test_a_cancel_is_counted_at_the_bound_and_never_retried(self):
+        conn = self.Conn(cancel={"/b"})
+        got = ml.lookup_each(conn, ["/a", "/b", "/c"], clock=lambda: 0.0)
+        self.assertEqual(conn.calls, ["/a", "/b", "/c"])
+        self.assertEqual(got.cancelled, ["/b"])
+        self.assertEqual(got.seconds[1], float(ml.QUERY_TIMEOUT_S))
+        self.assertNotIn("/b", got.newest)
+
+    def test_another_error_raises(self):
+        conn = self.Conn(error=("/b", ConnectionError("gone")))
+        with self.assertRaises(ConnectionError):
+            ml.lookup_each(conn, ["/a", "/b", "/c"], clock=lambda: 0.0)
+
+    def test_the_budget_leaves_the_rest_unrun(self):
+        t = [0.0]
+
+        def clock():
+            return t[0]
+
+        class Slow(self.Conn):
+            def execute(inner, sql, params=None):
+                if sql != ml.INDEX_SQL:
+                    t[0] += ml.RUN_BUDGET_S / 2  # each lookup takes half the budget
+                return super().execute(sql, params)
+
+        conn = Slow()
+        got = ml.lookup_each(conn, ["/a", "/b", "/c", "/d"], clock=clock)
+        self.assertEqual(conn.calls, ["/a", "/b"])
+        self.assertEqual(got.not_run, ["/c", "/d"])
+
+    def test_the_catalog_check_comes_first(self):
+        class NoIndex:
+            calls = []
+
+            def execute(self, sql, params=None):
+                self.calls.append(sql)
+                return types.SimpleNamespace(fetchall=lambda: [])
+
+        with self.assertRaises(ml.IndexesMissing):
+            ml.lookup_each(NoIndex(), ["/a"])
+        self.assertEqual(NoIndex.calls, [ml.INDEX_SQL])
+
+    def test_the_bound_and_budget(self):
+        self.assertEqual(ml.QUERY_TIMEOUT_S, 5)
+        self.assertLessEqual(ml.RUN_BUDGET_S, 120)  # well inside the unit's TimeoutStartSec=5min
 
 
 class MemoryHolds(unittest.TestCase):

@@ -32,17 +32,28 @@ Threat model, stated so nothing here overclaims: the two indexes are made and dr
 palace database has no other DDL author. Before the lookup the check asks the catalog whether both exist on the
 table, valid and ready; if not it fails ("not built") without running the lookup. That is a detector for "not built
 yet" or "a build failed", not a guarantee against someone replacing an index meanwhile. The lookup has a
-``QUERY_TIMEOUT_S`` (20 s) statement timeout. With the indexes gone or wrong, an inefficient plan may do substantial
-IO, up to repeated table scans per path within that one statement, before cancellation; a cancellation produces a
-fail line, and a lookup that completes returns its normal result. A wrong index changes the cost, not the answer.
+``QUERY_TIMEOUT_S`` (5 s) statement timeout per transcript: the check runs one lookup per transcript, and starts no
+new lookup once ``RUN_BUDGET_S`` (60 s) has passed since the first (a soft budget: the lookup started last may run its
+own 5 s, and connecting, the catalog check and the transcript walk are outside it). With the indexes gone or wrong, an inefficient plan may do substantial IO, up to
+repeated table scans for a path, before cancellation; a lookup that completes returns its normal result. A wrong
+index changes the cost, not the answer.
+
+A cancelled lookup is counted, never retried (Sen 2026-12-24 06:33, Flow 8846ed23: a retry uses the symptom to hide
+its cause). The line says "N of M lookups cancelled" and is a warn, with those transcripts left out of the lag
+verdict (the head still counts every transcript found, and says how many were not judged); lookups the budget left
+unrun are counted with them. It fails only when the median lookup itself breaks the bound: the median of all M lookup
+times, a cancelled or unrun lookup counted at ``QUERY_TIMEOUT_S``, at or over it, whether or not any was cancelled.
+Measured 2026-12-24 08:05 on familiar, 32 transcripts: per-path lookups median 0.002 s, max 0.14 s, 0.91 s in all;
+the same 32 in one statement took 13.71 s, then 0.88 s.
 The builder reports the plan of one sample lookup after building (mine_lag.plan_problem on EXPLAIN (FORMAT JSON)).
 
 A transcript LAGS when its newest drawer is over ``LAG_DAYS`` old, or it has no drawer and its first message is
 over ``LAG_DAYS`` old. A drawer or first message more than ``FUTURE_SKEW_MIN`` in the future is clock skew.
 
 - **fail**: the database or the transcript root could not be read, the lookup indexes are missing or invalid, the
-  lookup ran past its timeout, no DSN, or invalid settings.
-- **warn**: any transcript lags (project, session-id prefix, age, size: ``NAMED_MAX`` named, the rest counted);
+  median lookup reached its timeout, no DSN, or invalid settings.
+- **warn**: any transcript lags (project, session-id prefix, age, size: ``NAMED_MAX`` named, the rest counted); or
+  some lookups were cancelled or not run (counted, those transcripts not judged);
   or the inspection was incomplete: a project dir or transcript could not be read, a transcript has no drawer
   and no readable first timestamp, or a timestamp is in the future; or 0 transcripts were written in the window,
   or none has a drawer newer than ``LAG_DAYS`` (blind: no positive control).
@@ -61,9 +72,11 @@ import errno
 import json
 import os
 import stat
+import statistics
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from checklib import emit, label, line, read_var, run
@@ -81,8 +94,9 @@ TABLE = "mempalace_drawers"
 # psycopg's read_only applies to the transactions it starts, and this check connects with autocommit, where a statement
 # starts none: the session default is what makes every lookup read-only (found by review on #426)
 READ_ONLY_SQL = "SET default_transaction_read_only = on"
-QUERY_TIMEOUT_S = 20  # the check's own statement_timeout. Observed: the indexed lookup runs well under a second on
-#                       the test fixture; an inefficient lookup has a 20 s statement timeout; a cancellation gives a fail line
+QUERY_TIMEOUT_S = 5  # each transcript's lookup's statement_timeout, and the median's bound (docstring)
+RUN_BUDGET_S = 60  # no lookup starts after this (soft; docstring); the unit's TimeoutStartSec is 5 min
+_clock = time.monotonic  # the lookups' clock (tests replace it)
 
 
 def _lit(s: str) -> str:
@@ -260,12 +274,56 @@ class IndexesMissing(Exception):
     """A lookup index is not on the table, valid and ready (not built yet, or a build failed); args[0] names them."""
 
 
-def newest_drawers(conn, paths: list[str]) -> tuple[dict[str, dt.datetime], int]:
-    """({path: newest drawer instant}, drawers whose filed_at is of neither shape). Asks the catalog first and does
-    not run the lookup unless both indexes are there, valid and ready (see the threat model in the docstring)."""
+def _check_indexes(conn) -> None:
     have = {r[0] for r in conn.execute(INDEX_SQL, {"table": TABLE, "names": list(INDEXES)}).fetchall()}
     if have != set(INDEXES):
         raise IndexesMissing(", ".join(sorted(set(INDEXES) - have)))
+
+
+def newest_drawers(conn, paths: list[str]) -> tuple[dict[str, dt.datetime], int]:
+    """({path: newest drawer instant}, drawers whose filed_at is of neither shape). Asks the catalog first and does
+    not run the lookup unless both indexes are there, valid and ready (see the threat model in the docstring)."""
+    _check_indexes(conn)
+    return _lookup(conn, paths)
+
+
+class Lookups(NamedTuple):
+    newest: dict           # {path: newest drawer instant} for the lookups that completed
+    excluded: int          # drawers whose filed_at is of neither shape, over those lookups
+    seconds: list          # each completed lookup's time; a cancelled one counted at QUERY_TIMEOUT_S
+    cancelled: list        # paths whose lookup was cancelled at its statement timeout (not retried)
+    not_run: list          # paths the run budget left unrun
+
+
+def lookup_each(conn, paths: list[str], clock=None) -> Lookups:
+    """One lookup per path under the session's statement timeout, within RUN_BUDGET_S. A cancel is counted and
+    never retried; any other error raises. The catalog check comes first, as in newest_drawers."""
+    _check_indexes(conn)
+    clock = clock or _clock
+    newest: dict[str, dt.datetime] = {}
+    excluded = 0
+    seconds: list[float] = []
+    cancelled: list[str] = []
+    start = clock()
+    for i, path in enumerate(paths):
+        if clock() - start >= RUN_BUDGET_S:
+            return Lookups(newest, excluded, seconds, cancelled, list(paths[i:]))
+        t0 = clock()
+        try:
+            got, n = _lookup(conn, [path])
+        except Exception as exc:
+            if type(exc).__name__ != "QueryCanceled":
+                raise
+            cancelled.append(path)
+            seconds.append(float(QUERY_TIMEOUT_S))
+            continue
+        seconds.append(clock() - t0)
+        newest.update(got)
+        excluded += n
+    return Lookups(newest, excluded, seconds, cancelled, [])
+
+
+def _lookup(conn, paths: list[str]) -> tuple[dict[str, dt.datetime], int]:
     out: dict[str, dt.datetime] = {}
     excluded = 0
     for src, naive, aware, other in conn.execute(SQL, {"paths": paths}).fetchall():
@@ -291,8 +349,11 @@ def _name(path: str) -> str:
 
 
 def assess(recent: dict[str, int], newest: dict[str, dt.datetime], first: dict[str, dt.datetime | None],
-           now: dt.datetime, window_h: float, lag_days: float, unreadable: int = 0) -> tuple[str, str]:
-    if not recent and not unreadable:
+           now: dt.datetime, window_h: float, lag_days: float, unreadable: int = 0,
+           not_judged: int = 0) -> tuple[str, str]:
+    """``recent`` holds the transcripts to judge; ``not_judged`` more were found whose lookup was cancelled or not
+    run: the head counts them in its total and names them, and they make the line incomplete (xreview r1 on #446)."""
+    if not recent and not unreadable and not not_judged:
         return "warn", f"0 session transcripts written in the last {window_h:g} h (blind?)"
     lagging: list[tuple[float, str, int]] = []
     fresh = unknown = young = future = 0
@@ -317,8 +378,10 @@ def assess(recent: dict[str, int], newest: dict[str, dt.datetime], first: dict[s
         else:
             fresh += 1
     lagging.sort(key=lambda x: (-x[0], -x[2]))
-    head = (f"{len(recent)} session transcripts written in the last {window_h:g} h: {fresh} mined within "
+    head = (f"{len(recent) + not_judged} session transcripts written in the last {window_h:g} h: {fresh} mined within "
             f"{lag_days:g} d, {young} new and not mined yet")
+    if not_judged:
+        head += f", {not_judged} not judged (lookup cancelled or not run)"
     gaps = [f"{n} {what}" for n, what in ((unknown, "with no drawer and no timestamp"),
                                           (unreadable, "project dirs or transcripts unreadable"),
                                           (future, "with a timestamp in the future")) if n]
@@ -327,7 +390,7 @@ def assess(recent: dict[str, int], newest: dict[str, dt.datetime], first: dict[s
         named = ", ".join(t for _, t, _ in lagging[:NAMED_MAX])
         more = f", +{len(lagging) - NAMED_MAX} more" if len(lagging) > NAMED_MAX else ""
         return "warn", f"{len(lagging)} lagging over {lag_days:g} d: {named}{more}; {head}{tail}"
-    if gaps:
+    if gaps or not_judged:
         return "warn", f"{head}{tail}"
     if not fresh:
         return "warn", f"no recent transcript has a drawer newer than {lag_days:g} d (blind?); {head}"
@@ -356,7 +419,7 @@ def body() -> None:
         with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
             conn.execute(READ_ONLY_SQL)
             conn.execute(f"SET statement_timeout = '{QUERY_TIMEOUT_S}s'")
-            newest, excluded = newest_drawers(conn, list(recent)) if recent else ({}, 0)
+            looked = lookup_each(conn, list(recent)) if recent else Lookups({}, 0, [], [], [])
     except IndexesMissing as exc:
         emit(NAME, line(NAME, "fail", f"the drawer lookup indexes are not built or not valid ({exc.args[0]}); not run."
                                       " Build them off-peak with scripts/checks/mine_lag_build_indexes.py", NEXT))
@@ -366,13 +429,34 @@ def body() -> None:
                else "the palace database could not be read")
         emit(NAME, line(NAME, "fail", f"{why} ({type(exc).__name__})", NEXT))
         return
+    unread = set(looked.cancelled) | set(looked.not_run)
+    times = looked.seconds + [float(QUERY_TIMEOUT_S)] * len(looked.not_run)
+    median = statistics.median(times) if times else 0.0
+    counted = _lookups_counted(looked, len(recent))
+    # the bound holds whether or not any lookup was cancelled: a completed lookup's wall time can pass the statement
+    # timeout too (xreview r1 on #446)
+    if times and median >= QUERY_TIMEOUT_S:
+        emit(NAME, line(NAME, "fail", f"the median drawer lookup reached its {QUERY_TIMEOUT_S} s bound"
+                                      f" ({median:.2f} s): {counted}", NEXT))
+        return
     first = {p: t for p, (_, t) in found.items()}
     now = dt.datetime.now(dt.timezone.utc)
-    state, fact = assess(recent, newest, first, now, window_h, lag_days, unreadable)
-    if excluded:
-        fact += f"; {excluded} drawers with a filed_at of neither shape not counted"
+    judged = {p: size for p, size in recent.items() if p not in unread}
+    state, fact = assess(judged, looked.newest, first, now, window_h, lag_days, unreadable, len(unread))
+    if unread:
+        fact += f"; {counted}; median lookup {median:.2f} s"
+    if looked.excluded:
+        fact += f"; {looked.excluded} drawers with a filed_at of neither shape not counted"
     state, fact = with_memory_holds(state, fact, memory_holds(_memory_hold_journal(window_h)), window_h)
     emit(NAME, line(NAME, state, fact, NEXT))
+
+
+def _lookups_counted(looked: Lookups, total: int) -> str:
+    """'N of M lookups cancelled at the bound (not retried)', plus the ones the budget left unrun."""
+    text = f"{len(looked.cancelled)} of {total} lookups cancelled at {QUERY_TIMEOUT_S} s (not retried)"
+    if looked.not_run:
+        text += f", {len(looked.not_run)} not run (the {RUN_BUDGET_S} s budget)"
+    return text
 
 
 MEMORY_HOLD = "mining memory floor"   # the daemon's drain-mine pause line for the memory floor (main.py)
