@@ -17,6 +17,7 @@ import hashlib
 import logging
 import os
 import pathlib
+import re
 import secrets
 import shlex
 import shutil
@@ -287,11 +288,14 @@ class TestPasswordSpellingsFollowLibpq(_RouteCase):
     def _assert_no_piece(self, random_parts, text):
         """Pieces come from the password's random parts only. A piece that spans its fixed 'FAKE-' or '%zz' can
         match the log's own words: '-dae' is in 'palace-daemon', so a password whose hex began 'dae' failed 1 run
-        in 4096 (Flow 0a5a27f5; CI job 159350518146 on #440). The log has no run of four hex characters of its
-        own, so a piece of the random parts can only be there if the password leaked."""
+        in 4096 (Flow 0a5a27f5; CI job 159350518146 on #440). That is sound only while the output has no run of
+        four hex characters of its own, so that is asserted too: an id or a hash added to the line fails every run
+        by name, not one run in thousands (xreview r1 on #443)."""
         pieces = {part[i : i + 4] for part in random_parts for i in range(len(part) - 3)}
         leaked = [p for p in pieces if p in text]
         self.assertFalse(leaked, f"{len(leaked)} four-character pieces of the password are in the output")
+        own_hex = re.findall(r"[0-9a-f]{4,}", text)
+        self.assertFalse(own_hex, "the output carries hex of its own: a piece check against it can flake")
 
     async def test_a_query_string_password_is_replaced_in_the_status_warning(self):
         await self._check_a_query_string_password(secrets.token_hex(8), secrets.token_hex(3))
@@ -308,6 +312,10 @@ class TestPasswordSpellingsFollowLibpq(_RouteCase):
             self._assert_no_piece([first, second], text)
         with self.assertRaises(AssertionError):
             self._assert_no_piece([first, second], text.replace(second, "[REDACTED]"))
+        with self.assertRaises(AssertionError):  # four characters of one part are enough
+            self._assert_no_piece([first, second], f'refresh failed: "{first[5:9]}"')
+        with self.assertRaises(AssertionError):  # nothing leaked, but hex of its own makes the check unsound
+            self._assert_no_piece([first, second], 'refresh failed (request 9f3e1b): "[REDACTED]"')
 
     async def _check_a_query_string_password(self, first, second):
         password = "FAKE-" + first + "%zz" + second
