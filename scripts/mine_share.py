@@ -69,11 +69,13 @@ daemon queued for its drain (the drain files those drawers under the share path,
 read); a copy with a record of its own is still mined again when it changes. One run takes one copy of a
 session: the oldest. A queued copy whose share file has gone (not there at all; any other stat failure keeps the
 hold) no longer holds its siblings back (xreview r1 #3 on #437, Sen 00:1x): a dropped drain entry must not keep a
-session out of the palace for ever.
+session out of the palace for ever. That happens once per session, ever: the release is written to the state
+(_released), and a second gone queued copy of the same session keeps holding (xreview r2 #2, Sen 00:3x).
 
 Limits, each with its own row (xreview r1 on #437):
-  - Releasing a gone queued copy can mine a session twice when the drain had filed drawers under that share
-    path, which the sibling's check (its home path) does not read. The real answer is the drain's own state for
+  - Releasing a gone queued copy can mine a session twice (once, by the one-release bound) when the drain had
+    filed drawers under that share path, which the sibling's check (its home path) does not read; and a session
+    whose second queued copy has gone stays held. The real answer is the drain's own state for
     that path (pending / active / done / dropped): Flow 26367afd.
   - A /mine skip that means "already mined from this path" records no ownership, so a later sibling can be mined
     under another path: Flow 28b20196.
@@ -106,7 +108,7 @@ sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parent / "clients"))
 
 import hook  # noqa: E402
-from mine_source import daemon_url_ok, get_json, guarded, load_key, post_body, say, shown  # noqa: E402
+from mine_source import REFUSED, daemon_url_ok, get_json, guarded, load_key, post_body, say, shown  # noqa: E402
 
 WHO = "mine_share"
 _CONFLICT = ".sync-conflict-"  # Syncthing's conflict-copy infix
@@ -114,6 +116,7 @@ CHECK_TIMEOUT_S = 30.0  # urllib socket timeout for one /status/source read (per
 HELD_RECHECK_S = 6 * 3600.0  # a session found held is asked again after this, through any of its copies
 FAIL_BACKOFF_S = 3 * 3600.0  # a session whose check failed waits this long, so later sessions get the checks
 QUEUED_RECHECK_S = 6 * 3600.0  # a file the daemon queued for its drain is posted again after this (or on a change)
+_RELEASED = "_released"  # state key: {session id: the one gone queued share path that released its siblings}
 _CHECKS = "_checks"  # state key: {session id: {"asked": t[, "held": n | "failed": true]}}; mined entries are paths
 TIMEOUT_S = 3600.0  # urllib socket timeout: per blocking read, not a whole-request deadline (the unit has that)
 TAIL = 300
@@ -307,11 +310,31 @@ def main(argv: list[str]) -> int:
         return 1
     mined = failed = skipped = deferred = 0
     mined_from: dict[str, set[str]] = {}  # id -> share copies this sweep mined
-    for recorded in state:
+    released = state.get(_RELEASED)
+    if not isinstance(released, dict):
+        released = {}
+    new_release = False
+    for recorded in list(state):
         if recorded.startswith("/"):
-            if isinstance(state[recorded], dict) and _share_file_gone(recorded):
-                continue  # a queued copy that has gone holds no sibling back (xreview r1 #3 on pd#437; Sen 00:1x)
-            mined_from.setdefault(Path(recorded).name, set()).add(recorded)
+            sid = Path(recorded).name
+            # A queued copy that has gone holds no sibling back (xreview r1 #3 on pd#437; Sen 00:1x), but only ONE
+            # such copy per session, ever: the release is written to the state file, so a second gone queued copy
+            # keeps holding, across runs and restarts, until the drain's own state can say (row 26367afd; xreview
+            # r2 #2, Sen 00:3x: A queued and gone releases B, B queued and gone would release C, three filings).
+            if isinstance(state[recorded], dict) and released.get(sid, recorded) == recorded \
+                    and _share_file_gone(recorded):
+                if sid not in released:
+                    released[sid] = recorded
+                    state[_RELEASED] = released
+                    new_release = True
+                continue
+            mined_from.setdefault(sid, set()).add(recorded)
+    if new_release and not args.dry_run:
+        try:
+            _save_state(state_path, state)
+        except OSError as exc:
+            say(f"{WHO}: state {state_path} not written: {type(exc).__name__}: {exc.strerror}; stopping", err=True)
+            return 1
     checks_state = state.get(_CHECKS)
     if not isinstance(checks_state, dict):
         checks_state = state[_CHECKS] = {}
@@ -374,6 +397,10 @@ def main(argv: list[str]) -> int:
         checks += 1
         status, held, own = _held_drawers(f)
         asked = _now()  # not the run's start: posts before this check may have taken hours (CodeRabbit)
+        if status == REFUSED:
+            # refused before sending (the env changed after the preflight): no check, nothing recorded, and every
+            # later request would be refused the same way (xreview r2 #1 on pd#437)
+            return 1
         if status == 0:
             # sent and no answer (refused connection, timeout): recorded, so this session backs off and the next run
             # asks another (xreview r1 #2 on pd#437); then stop, as every later check would fail the same way
@@ -412,6 +439,8 @@ def main(argv: list[str]) -> int:
             say(f"  would mine {label}")
             continue
         status, doc = post_body({"dir": str(f), "mode": "convos", "wing": wing}, timeout=TIMEOUT_S, who=WHO)
+        if status == REFUSED:
+            return 1  # not sent: as on the check
         if status == 0:
             failed += 1
             break  # the daemon cannot be asked: the rest would fail the same way
@@ -449,6 +478,10 @@ def main(argv: list[str]) -> int:
         else:
             failed += 1
             say(f"{WHO}: {label}: mine rc {shown(rc, head=40)}: {shown(doc.get('stderr') or '', tail=TAIL)}", err=True)
+    # counted again now: a backoff that ended during the run no longer keeps it failed (xreview r2 #3 on pd#437)
+    if have_key:
+        end = _now()
+        deferred = sum(1 for seen in checks_state.values() if isinstance(seen, dict) and _backed_off(seen, end))
     if not args.dry_run:
         say(f"{WHO}: mined {mined} skipped {skipped} failed {failed}"
             + (f" deferred {deferred} (a drawer check failed in the last {FAIL_BACKOFF_S / 3600:.0f} h)" if deferred else ""))

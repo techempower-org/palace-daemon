@@ -685,6 +685,59 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.posted(), [str(first), str(second)])
 
+    def test_only_one_gone_queued_copy_per_session_is_released(self):
+        """xreview r2 #2 on b8cf2af6 (Sen 00:3x option b): queued -> gone -> queued -> gone. The first gone copy
+        releases its siblings once; the second keeps holding (until the drain-state endpoint, row 26367afd). The
+        marker is in the state file, so it holds across runs and restarts."""
+        raven = self.home / "Projects" / "raven"
+        a = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        a.unlink()
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        self.assertEqual(self.run_sweep()[0], 0)  # released once: b is checked and queued in turn
+        self.assertEqual(self.posted(), [str(a), str(b)])
+        b.unlink()
+        self.put("lane-c", raven, "aaaa.jsonl", mtime=OLD + 200)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        _, out, _ = self.run_sweep()
+        self.assertEqual(self.posted(), [str(a), str(b)], "a second gone queued copy released its siblings")
+        self.assertIn("is queued for the daemon's drain", out)
+        _, out, _ = self.run_sweep()  # and again on a later run: the marker is durable
+        self.assertEqual(self.posted(), [str(a), str(b)])
+
+    def test_the_one_release_is_kept_by_its_marker_not_by_the_order_of_the_state(self):
+        """the state is saved with sorted keys: here the second queued copy sorts before the first, so without the
+        written marker the second would take the release and the third copy would be mined."""
+        raven = self.home / "Projects" / "raven"
+        z = self.put("lane-z", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        z.unlink()
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        self.assertEqual(self.run_sweep()[0], 0)
+        b.unlink()
+        self.put("lane-c", raven, "aaaa.jsonl", mtime=OLD + 200)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        self.run_sweep()
+        self.assertEqual(self.posted(), [str(z), str(b)])
+        self.assertEqual(self.recorded().get("_released"), {"aaaa.jsonl": str(z)})
+
+    def test_the_one_release_survives_a_later_run_for_the_same_gone_copy(self):
+        """the released copy stays released: a later run does not take the release back and re-block the sibling
+        that was mined from it."""
+        raven = self.home / "Projects" / "raven"
+        a = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        a.unlink()
+        self.assertEqual(self.run_sweep()[0], 0)  # nothing to release to yet; the release is spent on a
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.posted(), [str(a), str(b)])
+
     def test_a_queued_copy_whose_share_file_cannot_be_read_still_holds_back_its_siblings(self):
         """Sen 00:1x / CodeRabbit: only a file that is gone releases; a stat that fails otherwise is no proof."""
         raven = self.home / "Projects" / "raven"
@@ -770,6 +823,83 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.srv.gets, [])
         self.assertEqual(self.recorded().get("_checks", {}), {})
         self.assertNotIn(KEY, out + err)
+
+    def _flip_env_after_first_post(self, text: str):
+        env = Path(os.environ["PALACE_DAEMON_ENV_FILE"])
+
+        def answer(body):
+            env.write_text(text)  # the env changes mid-run, after the preflight passed
+            return 200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""}
+
+        self.srv.answer = answer
+
+    def test_a_check_refused_after_the_preflight_is_not_recorded_as_asked(self):
+        """xreview r2 #1 on b8cf2af6 (Sen 00:3x): the preflight passes, then the daemon URL turns off-host mid-run.
+        The next check is refused before sending: the run exits 1 and records nothing for that session."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "s1.jsonl", mtime=OLD + 10)
+        self._flip_env_after_first_post(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://192.0.2.10:8085\n")
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(set(self.recorded().get("_checks", {})), {"s0.jsonl"})
+        self.assertIn("loopback", err)
+        self.assertNotIn(KEY, out + err)
+
+    def test_a_check_refused_when_the_key_goes_after_the_preflight_is_not_recorded_as_asked(self):
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "s1.jsonl", mtime=OLD + 10)
+        self._flip_env_after_first_post(f"PALACE_DAEMON_URL=http://127.0.0.1:{self.srv.server_port}\n")
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(set(self.recorded().get("_checks", {})), {"s0.jsonl"})
+
+    def test_a_post_refused_after_the_preflight_stops_the_run_failed(self):
+        """the same refusal on the POST (the check went out, the post did not): exit 1, the session is not mined."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
+        env = Path(os.environ["PALACE_DAEMON_ENV_FILE"])
+
+        def status(path):
+            env.write_text(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://192.0.2.10:8085\n")
+            return 200, {"path": path, "exists": False, "drawers": 0}
+
+        self.srv.status = status
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(self.posted(), [])
+        self.assertNotIn(str(self.share / "lane-a"), [k for k in self.recorded() if not k.startswith("_")])
+
+    def test_a_backoff_that_ends_during_the_run_does_not_fail_it(self):
+        """xreview r2 #3 on b8cf2af6 (Sen 00:3x): deferred is counted again at the end of the run, so a backoff
+        that has ended by then no longer forces exit 1."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl")
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 5})
+        t0 = time.time()
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"_checks": {
+            "gone.jsonl": {"asked": t0 - mine_share.FAIL_BACKOFF_S + 30, "failed": True}}}))
+        clock = iter(t0 + 20 * i for i in range(1000))  # each read of the clock is 20 s later
+        with patch.object(mine_share, "_now", side_effect=lambda: next(clock)):
+            rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+
+    def test_a_backoff_that_lasts_the_run_still_fails_it(self):
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl")
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 5})
+        t0 = time.time()
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"_checks": {"gone.jsonl": {"asked": t0 - 60, "failed": True}}}))
+        clock = iter(t0 + 20 * i for i in range(1000))
+        with patch.object(mine_share, "_now", side_effect=lambda: next(clock)):
+            rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("deferred 1", out)
 
     def test_drawer_checks_are_capped_per_run(self):
         raven = self.home / "Projects" / "raven"

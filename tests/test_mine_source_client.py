@@ -118,6 +118,19 @@ class TestMineSourceClient(unittest.TestCase):
         self.assertEqual(self._run()[0], 1)
         self.assertEqual(self.srv.seen, [])
 
+    def test_a_request_refused_before_sending_is_told_apart_from_no_answer(self):
+        """xreview r2 #1 on pd#437: REFUSED (nothing sent: no key, or no loopback URL) is not 0 (sent, no answer)."""
+        for env in (("", self.url), (KEY, "http://192.0.2.10:8085")):
+            with self.subTest(env=env[1]):
+                self._write_env(*env)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(mine_source.post_body({"dir": "/x"}), (mine_source.REFUSED, None))
+                self.assertEqual(self.srv.seen, [])
+        self._write_env(KEY, "http://127.0.0.1:9")  # nothing listens: sent, no answer
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mine_source.post_body({"dir": "/x"}, timeout=5), (0, None))
+        self.assertNotEqual(mine_source.REFUSED, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

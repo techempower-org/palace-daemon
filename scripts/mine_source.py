@@ -40,7 +40,7 @@ def _env_file() -> Path:
 
 
 def post_mine(directory: str, adapter: str) -> tuple[int, dict | None]:
-    """(HTTP status, JSON body or None); status 0 = not asked (refused before sending, or unreachable)."""
+    """(HTTP status, JSON body or None); REFUSED = not sent (no key, or no loopback URL); 0 = sent, no answer."""
     return post_body({"dir": directory, "source": adapter})
 
 
@@ -66,7 +66,7 @@ def load_key(who: str = "mine_source") -> str | None:
 def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") -> tuple[int, dict | None]:
     """POST ``body`` to this host's daemon /mine: the key read quietly, loopback only, no proxy, no redirect.
 
-    (HTTP status, JSON body or None); status 0 = not asked (refused before sending, or unreachable).
+    (HTTP status, JSON body or None); REFUSED = not sent (no key, or no loopback URL); 0 = sent, no answer.
     Shared with mine_share.py, which posts {dir, mode, wing} for one transcript.
     """
     return _call("/mine", json.dumps(body).encode(), timeout, who)
@@ -89,15 +89,22 @@ def daemon_url_ok(who: str = "mine_source") -> bool:
     return True
 
 
+# The status _call returns when it refused before sending anything (no usable key, or a daemon URL that is not a
+# loopback http URL), as distinct from 0, a request sent that got no answer. mine_share records a check that went
+# out and got no answer, and stops without recording anything on a refusal (xreview r2 #1 on pd#437: the env can
+# change between its preflight and a later call).
+REFUSED = -1
+
+
 def _call(route: str, data: bytes | None, timeout: float, who: str) -> tuple[int, dict | None]:
     env = _env_file()
     key = load_key(who)
     if key is None:
-        return 0, None
+        return REFUSED, None
     base = _daemon_base(read_var(env, "PALACE_DAEMON_URL") or "http://127.0.0.1:8085")
     if base is None:
         say(f"{who}: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", err=True)
-        return 0, None
+        return REFUSED, None
     headers = {"X-API-Key": key}
     if data is not None:
         headers["Content-Type"] = "application/json"
@@ -190,7 +197,7 @@ def main(argv: list[str]) -> int:
         return 2
     directory = os.path.abspath(os.path.expanduser(argv[1]))
     status, doc = post_mine(directory, argv[2])
-    if status == 0:
+    if status in (0, REFUSED):
         return 1
     if status != 200 or doc is None:
         say(f"mine_source: daemon answered {status} {shown((doc or {}).get('detail', ''), head=200)}".rstrip(), err=True)
