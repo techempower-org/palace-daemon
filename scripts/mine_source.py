@@ -15,6 +15,7 @@ argv or output) and goes to this host's daemon on a loopback address only: no pr
 """
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import os
@@ -39,7 +40,7 @@ def _env_file() -> Path:
 
 
 def post_mine(directory: str, adapter: str) -> tuple[int, dict | None]:
-    """(HTTP status, JSON body or None); status 0 = not asked (refused before sending, or unreachable)."""
+    """(HTTP status, JSON body or None); REFUSED = not sent (no key, or no loopback URL); 0 = sent, no answer."""
     return post_body({"dir": directory, "source": adapter})
 
 
@@ -65,28 +66,64 @@ def load_key(who: str = "mine_source") -> str | None:
 def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") -> tuple[int, dict | None]:
     """POST ``body`` to this host's daemon /mine: the key read quietly, loopback only, no proxy, no redirect.
 
-    (HTTP status, JSON body or None); status 0 = not asked (refused before sending, or unreachable).
+    (HTTP status, JSON body or None); REFUSED = not sent (no key, or no loopback URL); 0 = sent, no answer.
     Shared with mine_share.py, which posts {dir, mode, wing} for one transcript.
     """
+    return _call("/mine", json.dumps(body).encode(), timeout, who)
+
+
+def get_json(route: str, params: dict, timeout: float = 60.0, who: str = "mine_source") -> tuple[int, dict | None]:
+    """GET ``route?params`` from this host's daemon, under post_body's rules (key read quietly, loopback only, no
+    proxy, no redirect). mine_share.py asks /status/source how many drawers a transcript path already has."""
+    from urllib.parse import urlencode
+
+    return _call(f"{route}?{urlencode(params)}", None, timeout, who)
+
+
+def daemon_url_ok(who: str = "mine_source") -> bool:
+    """False (and one line) when PALACE_DAEMON_URL is not a loopback http URL: _call would refuse before sending.
+    mine_share asks first, so a status 0 inside its loop means a request was sent and got no answer."""
+    if _daemon_base(read_var(_env_file(), "PALACE_DAEMON_URL") or "http://127.0.0.1:8085") is None:
+        say(f"{who}: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", err=True)
+        return False
+    return True
+
+
+# The status _call returns when it refused before sending anything (no usable key, or a daemon URL that is not a
+# loopback http URL), as distinct from 0, a request sent that got no answer. mine_share records a check that went
+# out and got no answer, and stops without recording anything on a refusal (xreview r2 #1 on pd#437: the env can
+# change between its preflight and a later call).
+REFUSED = -1
+
+
+def _call(route: str, data: bytes | None, timeout: float, who: str) -> tuple[int, dict | None]:
     env = _env_file()
     key = load_key(who)
     if key is None:
-        return 0, None
+        return REFUSED, None
     base = _daemon_base(read_var(env, "PALACE_DAEMON_URL") or "http://127.0.0.1:8085")
     if base is None:
         say(f"{who}: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", err=True)
-        return 0, None
-    data = json.dumps(body).encode()
-    req = urllib.request.Request(
-        base + "/mine", data=data, method="POST",
-        headers={"X-API-Key": key, "Content-Type": "application/json"},
-    )
+        return REFUSED, None
+    headers = {"X-API-Key": key}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base + route, data=data, method="POST" if data is not None else "GET",
+                                 headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as r:
-            status, raw = r.status, r.read(1 << 20)
+            status = r.status
+            try:
+                raw = r.read(1 << 20)
+            except (OSError, http.client.HTTPException):  # a reset, a timeout or a truncated body after the
+                raw = b""  # status arrived: an answer with no body, not "unreachable" (xreview r1 on pd#437)
     except urllib.error.HTTPError as exc:
-        status, raw = exc.code, exc.read(1 << 16)
+        status = exc.code
+        try:  # a reset or a truncated error body must not escape this clause (CodeRabbit on pd#437)
+            raw = exc.read(1 << 16)
+        except (OSError, http.client.HTTPException):
+            raw = b""
     except (urllib.error.URLError, OSError) as exc:
         say(f"{who}: daemon unreachable ({type(exc).__name__})", err=True)
         return 0, None
@@ -160,7 +197,7 @@ def main(argv: list[str]) -> int:
         return 2
     directory = os.path.abspath(os.path.expanduser(argv[1]))
     status, doc = post_mine(directory, argv[2])
-    if status == 0:
+    if status in (0, REFUSED):
         return 1
     if status != 200 or doc is None:
         say(f"mine_source: daemon answered {status} {shown((doc or {}).get('detail', ''), head=200)}".rstrip(), err=True)

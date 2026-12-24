@@ -48,6 +48,22 @@ class _Stub(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def do_GET(self):  # noqa: N802
+        from urllib.parse import parse_qs, urlsplit
+
+        u = urlsplit(self.path)
+        path = parse_qs(u.query).get("path", [""])[0]
+        self.server.gets.append((u.path, path))
+        status, doc = self.server.status(path)
+        raw = json.dumps(doc).encode()
+        self.send_response(status)
+        if status in (301, 302, 307):
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def log_message(self, *a):
         pass
 
@@ -56,6 +72,8 @@ class TestMineShare(unittest.TestCase):
     def setUp(self):
         self.srv = HTTPServer(("127.0.0.1", 0), _Stub)
         self.srv.seen = []
+        self.srv.gets = []
+        self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
         self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
@@ -101,6 +119,10 @@ class TestMineShare(unittest.TestCase):
     def posted(self) -> list[str]:
         return [b["dir"] for b in self.srv.seen]
 
+    def recorded(self) -> dict:
+        """The state's entries (each check is recorded too, under _checks; a mine is its path)."""
+        return json.loads(self.state.read_text()) if self.state.exists() else {}
+
     # claims
     def test_posts_only_share_only_settled_top_level_transcripts(self):
         raven = self.home / "Projects" / "raven"
@@ -142,12 +164,12 @@ class TestMineShare(unittest.TestCase):
 
     def test_malformed_returncode_is_a_failure_and_not_recorded(self):
         """JSON false and 0.0 compare equal to 0 in Python (xreview r1 on #382)."""
-        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        p = self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         for bad in (False, 0.0, None, "0"):
             with self.subTest(returncode=bad):
                 self.srv.answer = lambda body, bad=bad: (200, {"returncode": bad, "stdout": "", "stderr": ""})
                 self.assertEqual(self.run_sweep()[0], 1)
-                self.assertFalse(self.state.exists())
+                self.assertNotIn(str(p), self.recorded())
 
     def test_a_key_echoed_by_the_daemon_is_not_printed(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
@@ -259,17 +281,21 @@ class TestMineShare(unittest.TestCase):
              str(self.local), "--state", str(state)], capture_output=True, text=True, env=env, timeout=60)
 
     def test_a_state_path_that_cannot_be_written_is_one_line_with_no_key(self):
-        """xreview r7 on #382: --state an existing DIRECTORY whose name holds the key. The load warns, the POST
-        succeeds, the save fails: one redacted line and exit 1, no traceback."""
+        """xreview r7 on #382: a state file that cannot be written, in a directory whose name holds the key (here
+        read-only, so the load finds nothing and the first save fails). One redacted line and exit 1, no traceback;
+        since #435 the first save is the drawer check's, so nothing is posted."""
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
-        state = self.root / KEY
-        state.mkdir()
-        p = self.run_fresh(state)
+        d = self.root / KEY
+        d.mkdir()
+        d.chmod(0o500)
+        self.addCleanup(d.chmod, 0o700)
+        p = self.run_fresh(d / "mined.json")
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertNotIn(KEY, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
         self.assertIn("not written", p.stderr)
-        self.assertEqual(len(self.srv.seen), 1)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(len(self.srv.seen), 0)
 
     def test_guarded_prints_an_uncaught_exception_by_type_only(self):
         """The last resort: the exception's text never reaches the output, registered key or not."""
@@ -290,7 +316,8 @@ class TestMineShare(unittest.TestCase):
 
     def test_a_key_printed_before_the_first_post_is_redacted_in_a_fresh_process(self):
         """xreview r6 on #382: the key is registered before any variable line. A fresh process (no keys left over
-        from earlier sweeps in this test process) whose unreadable state file's path contains the key."""
+        from earlier sweeps in this test process) whose unreadable state file's path contains the key. Since #435 an
+        unreadable state stops the run, after that line."""
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         state = self.root / KEY / "mined.json"
         state.parent.mkdir()
@@ -299,7 +326,8 @@ class TestMineShare(unittest.TestCase):
         self.assertNotIn(KEY, p.stdout + p.stderr)
         self.assertIn("unreadable", p.stderr)
         self.assertIn("[PALACE_API_KEY]", p.stderr)
-        self.assertEqual(len(self.srv.seen), 1, p.stderr)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(len(self.srv.seen), 0, p.stderr)
 
     def test_an_io_error_on_the_first_directory_check_is_exit_1(self):
         """xreview r6 on #382: EIO at the initial is_dir() is a retry (1), not a traceback or a usage error (2)."""
@@ -355,6 +383,7 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.run_sweep()[0], 0)
         self.assertEqual(len(self.srv.seen), 1)
         self.assertEqual(oct(self.state.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(list(self.recorded()["_checks"]["aaaa.jsonl"]), ["asked"])  # a mined session keeps its time
         # size alone (same mtime), then mtime alone (same size): either is a change (xreview r1 on #382)
         p.write_text('{"type":"user"}\n{"type":"assistant"}\n')
         os.utime(p, (OLD, OLD))
@@ -438,6 +467,668 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.posted(), [str(older)])
         self.assertEqual(self.run_sweep("--max", "1")[0], 0)
         self.assertEqual(self.posted(), [str(older), str(newer)])
+
+    # The palace already holds the session (2026-12-23, Flow 26ac2563): a transcript moved off this host after its
+    # drawers were confirmed left its id with no local file, and the sweep re-mined lane hosts' stale copies of it
+    # under share paths (27994 duplicate drawers from one, 64305 from another; three more copies of a third queued).
+
+    def test_a_session_with_drawers_at_its_own_transcript_path_is_not_posted(self):
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.jsonl")
+        own = str(self.local / self.enc(raven) / "aaaa.jsonl")
+        self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 91930 if path == own else 0})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.posted(), [])
+        self.assertIn(("/status/source", own), self.srv.gets)
+        self.assertIn("aaaa", out)
+        self.assertIn("91930", out)
+        self.assertNotIn(KEY, out + err)
+
+    def test_one_copy_of_a_session_per_run(self):
+        raven = self.home / "Projects" / "raven"
+        older = self.put("lane-a", raven, "aaaa.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        self.put("lane-c", raven, "aaaa.jsonl", mtime=OLD + 200)
+        rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.posted(), [str(older)])
+
+    def test_a_session_mined_from_another_hosts_copy_is_not_posted_again(self):
+        raven = self.home / "Projects" / "raven"
+        first = self.put("lane-a", raven, "aaaa.jsonl")
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.posted(), [str(first)])
+        self.assertIn(str(first), out)
+
+    def test_a_copy_queued_for_the_drain_keeps_other_copies_of_its_session_from_being_posted(self):
+        """#435 rebased on #436: the drain files a queued copy's drawers under its share path, which the drawer
+        check (the session's own transcript path) does not see; the queued record is what keeps another host's copy
+        from being mined as well."""
+        raven = self.home / "Projects" / "raven"
+        first = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.posted(), [str(first)])
+        self.assertIn(f"this session is queued for the daemon's drain from {first}", out)
+
+    def test_a_copy_with_its_own_record_is_refreshed_when_it_changes_whatever_other_copies_were_mined(self):
+        """CodeRabbit on 2a0aa18e: a state from before this sweep knew sessions can hold a record for two copies of
+        one session; each must not veto the other, or neither is ever mined again when it changes."""
+        raven = self.home / "Projects" / "raven"
+        a = self.put("lane-a", raven, "aaaa.jsonl")
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        rec = {str(p): [p.stat().st_size, p.stat().st_mtime_ns] for p in (a, b)}
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps(rec))
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 200, data='{"type":"user"}\n{"type":"assistant"}\n')
+        rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.posted(), [str(b)])
+
+    def test_a_check_is_recorded_at_the_time_it_returned_not_when_the_run_began(self):
+        """CodeRabbit on 2a0aa18e: posts before a check can block for hours; a record stamped with the run's start
+        would end the failure backoff (or a held session's wait) that much early."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "s1.jsonl", mtime=OLD + 1)
+        clock = [time.time()]
+
+        def long_mine(body):
+            clock[0] += 2.5 * 3600  # the mine before s1's check takes 2.5 h
+            return 200, {"returncode": 0, "stdout": "", "stderr": ""}
+
+        self.srv.answer = long_mine
+        self.srv.status = lambda path: (500, {"detail": "slow"}) if "s1" in path else (200, {"drawers": 0})
+        with patch.object(mine_share, "_now", side_effect=lambda: clock[0]):
+            start = clock[0]
+            self.assertEqual(self.run_sweep()[0], 1)
+            clock[0] = start + mine_share.FAIL_BACKOFF_S + 60  # 3 h after the run began, 30 min after s1's check
+            self.run_sweep()
+        self.assertEqual([Path(p).name for _, p in self.srv.gets].count("s1.jsonl"), 1)
+
+    def test_a_retry_with_every_session_backed_off_after_a_failed_check_still_exits_1(self):
+        """CodeRabbit on 2a0aa18e: the unit retries a failed run in 10 minutes; a retry that finds every session
+        backed off must not exit 0 and clear the failed result while the drawer checks still cannot be made."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.status = lambda path: (500, {"detail": "slow"})
+        self.assertEqual(self.run_sweep()[0], 1)
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertIn("deferred", out)
+
+    def test_a_session_backed_off_after_a_failed_check_keeps_the_run_failed_when_the_post_cap_ends_the_loop(self):
+        """CodeRabbit on 24eca6da: with --max 1, a session mined before the backed-off one reaches the post cap,
+        and the loop ended before the backed-off session was counted, so the retry exited 0 and cleared the fail."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "bbbb.jsonl", mtime=OLD + 1)
+        self.srv.status = lambda path: ((500, {"detail": "slow"}) if "aaaa" in path
+                                        else (200, {"path": path, "exists": False, "drawers": 0}))
+        self.assertEqual(self.run_sweep("--max", "1", "--max-checks", "1")[0], 1)  # aaaa fails, bbbb waits (cap)
+        rc, out, err = self.run_sweep("--max", "1", "--max-checks", "1")  # bbbb first now, mined: the post cap
+        self.assertEqual(len(self.posted()), 1)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("deferred 1", out)
+
+    def test_a_session_backed_off_after_a_failed_check_keeps_the_run_failed_when_the_check_cap_ends_the_loop(self):
+        """CodeRabbit on 24eca6da: the drawer-check cap could end the loop before a backed-off session too."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "bbbb.jsonl", mtime=OLD + 1)
+        self.put("lane-c", raven, "cccc.jsonl", mtime=OLD + 2)
+        self.srv.status = lambda path: ((500, {"detail": "slow"}) if "aaaa" in path
+                                        else (200, {"path": path, "exists": True, "drawers": 4}))
+        self.assertEqual(self.run_sweep("--max-checks", "1")[0], 1)  # aaaa fails; the cap stops at bbbb
+        rc, out, err = self.run_sweep("--max-checks", "1")  # bbbb held (skipped), the cap stops at cccc
+        self.assertIn("drawer-check cap", out)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("deferred 1", out)
+
+    def test_a_drawer_check_whose_answer_cannot_be_read_is_recorded_as_failed(self):
+        """CodeRabbit on 24eca6da: an error answer whose body read fails (a reset, a timeout) raised out of
+        mine_source._call, and a truncated body raises IncompleteRead, which is not an OSError: the check must be a
+        recorded failure, not an exception that ends the run with nothing recorded."""
+        import http.client
+        import urllib.error
+        import urllib.request
+
+        class _Body:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def read(self, *a):
+                raise self.exc
+
+            def close(self):
+                pass
+
+        class _Ok(_Body):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener_raising(how):
+            class _Opener:
+                def open(self, req, timeout=None):
+                    if how == "error-body":
+                        raise urllib.error.HTTPError(req.full_url, 500, "boom", {}, _Body(ConnectionResetError()))
+                    if how == "error-body-truncated":
+                        raise urllib.error.HTTPError(req.full_url, 502, "boom", {},
+                                                     _Body(http.client.IncompleteRead(b"{")))
+                    if how == "ok-body-reset":
+                        return _Ok(ConnectionResetError())
+                    if how == "ok-body-timeout":
+                        return _Ok(TimeoutError())
+                    return _Ok(http.client.IncompleteRead(b'{"drawers"'))
+            return lambda *a, **k: _Opener()
+
+        # ok-body-reset/-timeout: xreview r1 #1 on 1f3745ff (CodeRabbit too): an OSError reading a 200's body
+        for how in ("error-body", "error-body-truncated", "ok-body-truncated", "ok-body-reset", "ok-body-timeout"):
+            with self.subTest(how=how):
+                if self.state.exists():
+                    self.state.unlink()
+                self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+                with patch.object(urllib.request, "build_opener", opener_raising(how)):
+                    rc, _, err = self.run_sweep()
+                self.assertEqual(rc, 1)
+                self.assertIn("aaaa", err)
+                self.assertIs(self.recorded()["_checks"]["aaaa.jsonl"].get("failed"), True)
+                self.assertEqual(self.posted(), [])
+
+    def test_a_backed_off_session_that_is_no_longer_a_candidate_keeps_the_run_failed(self):
+        """xreview r1 #4 on 1f3745ff: the exit-1 count read only this run's candidates, so a session whose file went
+        unsettled (rewritten) or away after its check failed let the retry exit 0 while it was still backed off."""
+        raven = self.home / "Projects" / "raven"
+        for how in ("unsettled", "removed"):
+            with self.subTest(how=how):
+                if self.state.exists():
+                    self.state.unlink()
+                f = self.put("lane-a", raven, "aaaa.jsonl")
+                self.srv.status = lambda path: (500, {"detail": "slow"})
+                self.assertEqual(self.run_sweep()[0], 1)
+                if how == "unsettled":
+                    os.utime(f, None)  # just written: not settled, so not a candidate this run
+                else:
+                    f.unlink()
+                self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
+                rc, out, err = self.run_sweep()
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn("deferred 1", out)
+                with self.later(mine_share.FAIL_BACKOFF_S + 60):
+                    self.assertEqual(self.run_sweep()[0], 0)  # the backoff ends, and so does its failure
+
+    def test_a_queued_copy_whose_share_file_is_gone_no_longer_holds_back_its_siblings(self):
+        """xreview r1 #3 on 1f3745ff (CodeRabbit too), the liveness half (Sen 00:1x): a queued record for a share
+        file that has gone stops blocking other copies of that session; while the file is there it still blocks
+        (the test above). Reconciling with the drain's own state is row 26367afd."""
+        raven = self.home / "Projects" / "raven"
+        first = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        first.unlink()
+        second = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.posted(), [str(first), str(second)])
+
+    def test_only_one_gone_queued_copy_per_session_is_released(self):
+        """xreview r2 #2 on b8cf2af6 (Sen 00:3x option b): queued -> gone -> queued -> gone. The first gone copy
+        releases its siblings once; the second keeps holding (until the drain-state endpoint, row 26367afd). The
+        marker is in the state file, so it holds across runs and restarts."""
+        raven = self.home / "Projects" / "raven"
+        a = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        a.unlink()
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        self.assertEqual(self.run_sweep()[0], 0)  # released once: b is checked and queued in turn
+        self.assertEqual(self.posted(), [str(a), str(b)])
+        b.unlink()
+        self.put("lane-c", raven, "aaaa.jsonl", mtime=OLD + 200)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        _, out, _ = self.run_sweep()
+        self.assertEqual(self.posted(), [str(a), str(b)], "a second gone queued copy released its siblings")
+        self.assertIn("is queued for the daemon's drain", out)
+        _, out, _ = self.run_sweep()  # and again on a later run: the marker is durable
+        self.assertEqual(self.posted(), [str(a), str(b)])
+
+    def test_the_one_release_is_kept_by_its_marker_not_by_the_order_of_the_state(self):
+        """the state is saved with sorted keys: here the second queued copy sorts before the first, so without the
+        written marker the second would take the release and the third copy would be mined."""
+        raven = self.home / "Projects" / "raven"
+        z = self.put("lane-z", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        z.unlink()
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        self.assertEqual(self.run_sweep()[0], 0)
+        b.unlink()
+        self.put("lane-c", raven, "aaaa.jsonl", mtime=OLD + 200)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        self.run_sweep()
+        self.assertEqual(self.posted(), [str(z), str(b)])
+        self.assertEqual(self.recorded().get("_released"), {"aaaa.jsonl": str(z)})
+
+    def test_the_one_release_survives_a_later_run_for_the_same_gone_copy(self):
+        """the released copy stays released: a later run does not take the release back and re-block the sibling
+        that was mined from it."""
+        raven = self.home / "Projects" / "raven"
+        a = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        a.unlink()
+        self.assertEqual(self.run_sweep()[0], 0)  # nothing to release to yet; the release is spent on a
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.posted(), [str(a), str(b)])
+
+    def test_a_queued_copy_whose_share_file_cannot_be_read_still_holds_back_its_siblings(self):
+        """Sen 00:1x / CodeRabbit: only a file that is gone releases; a stat that fails otherwise is no proof."""
+        raven = self.home / "Projects" / "raven"
+        first = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        first.unlink()  # not walked as a candidate; only the release check stats its path, and that stat fails
+        self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        real_stat = os.stat
+
+        def stat(path, *a, **k):
+            if str(path) == str(first):
+                raise PermissionError(13, "Permission denied")
+            return real_stat(path, *a, **k)
+
+        with patch.object(mine_share.os, "stat", stat):
+            _, out, _ = self.run_sweep()
+        self.assertEqual(self.posted(), [str(first)])
+        self.assertIn("is queued for the daemon's drain", out)
+
+    def test_a_drawer_count_the_daemon_cannot_give_is_not_a_mine(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.srv.status = lambda path: (500, {"detail": "postgres down"})
+        rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.posted(), [])
+        self.assertIn("aaaa", err)
+        self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
+        self.assertEqual(self.run_sweep()[0], 1)  # backed off: not asked, not posted, still failed (CodeRabbit)
+        self.assertEqual(self.posted(), [])
+        with patch.object(mine_share, "_now", return_value=time.time() + mine_share.FAIL_BACKOFF_S + 60):
+            self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.posted()), 1)
+
+    def test_a_count_that_is_not_a_count_is_a_failure_not_a_mine(self):
+        for doc in ({"drawers": True}, {"drawers": -1}, {"drawers": 3.0}, {"drawers": "3"}, {"exists": True}, None,
+                    ["drawers", 3]):
+            with self.subTest(doc=doc):
+                self.srv.seen.clear()
+                if self.state.exists():
+                    self.state.unlink()
+                self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+                self.srv.status = lambda path, d=doc: (200, d)
+                rc, _, err = self.run_sweep()
+                self.assertEqual(rc, 1)
+                self.assertEqual(self.posted(), [])
+                self.assertIn("aaaa", err)
+
+    def test_an_unreachable_daemon_stops_the_run_at_the_first_check(self):
+        raven = self.home / "Projects" / "raven"
+        for i in range(5):
+            self.put(f"lane-{i}", raven, f"s{i}.jsonl", mtime=OLD + i)
+        import socket
+
+        with socket.socket() as sk:  # a loopback port nothing listens on
+            sk.bind(("127.0.0.1", 0))
+            dead = sk.getsockname()[1]
+        env = Path(os.environ["PALACE_DAEMON_ENV_FILE"])
+        env.write_text(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://127.0.0.1:{dead}\n")
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.count("daemon unreachable"), 1)
+        self.assertNotIn(KEY, out + err)
+        # xreview r1 #2 on 1f3745ff: the attempted check is recorded, so that session backs off and the next run
+        # asks another one
+        checks = self.recorded()["_checks"]
+        self.assertEqual(list(checks), ["s0.jsonl"])
+        self.assertIs(checks["s0.jsonl"].get("failed"), True)
+        self.assertEqual(err.count("daemon unreachable"), 1)
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(sorted(self.recorded()["_checks"]), ["s0.jsonl", "s1.jsonl"])
+
+    def test_a_daemon_without_its_postgres_backend_stops_the_run_and_backs_off_no_session(self):
+        """CodeRabbit on b8cf2af6: a 503 from /status/source says the daemon has no postgres backend, which holds for
+        every session; one answer stops the run failed and gives no session a check record or a backoff, so all of
+        them are asked once the backend is back."""
+        raven = self.home / "Projects" / "raven"
+        for i in range(5):
+            self.put(f"lane-{i}", raven, f"s{i}.jsonl", mtime=OLD + i)
+        self.srv.status = lambda path: (503, {"detail": "postgres backend not configured"})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(self.posted(), [])
+        self.assertEqual(self.recorded().get("_checks", {}), {})
+        self.assertIn("postgres", err)
+        self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.posted()), 5)
+
+    def test_a_per_session_refusal_of_a_check_does_not_stop_the_run(self):
+        """The guard for the 503 stop: a 422 is about one path, so the run asks the next session."""
+        raven = self.home / "Projects" / "raven"
+        for i in range(3):
+            self.put(f"lane-{i}", raven, f"s{i}.jsonl", mtime=OLD + i)
+        self.srv.status = lambda path: (422, {"detail": "path"}) if path.endswith("s0.jsonl") else \
+            (200, {"path": path, "exists": False, "drawers": 0})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.srv.gets), 3)
+        self.assertEqual(sorted(Path(p).name for p in self.posted()), ["s1.jsonl", "s2.jsonl"])
+
+    def test_a_check_refused_before_sending_is_not_recorded_as_asked(self):
+        """xreview r1 #2 on 1f3745ff: an off-host daemon URL refuses before anything is sent; that is no check, so
+        no session gets a check record or a backoff from it."""
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        env = Path(os.environ["PALACE_DAEMON_ENV_FILE"])
+        env.write_text(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://192.0.2.10:8085\n")
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertIn("loopback", err)
+        self.assertEqual(self.srv.gets, [])
+        self.assertEqual(self.recorded().get("_checks", {}), {})
+        self.assertNotIn(KEY, out + err)
+
+    def _flip_env_after_first_post(self, text: str):
+        env = Path(os.environ["PALACE_DAEMON_ENV_FILE"])
+
+        def answer(body):
+            env.write_text(text)  # the env changes mid-run, after the preflight passed
+            return 200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""}
+
+        self.srv.answer = answer
+
+    def test_a_check_refused_after_the_preflight_is_not_recorded_as_asked(self):
+        """xreview r2 #1 on b8cf2af6 (Sen 00:3x): the preflight passes, then the daemon URL turns off-host mid-run.
+        The next check is refused before sending: the run exits 1 and records nothing for that session."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "s1.jsonl", mtime=OLD + 10)
+        self._flip_env_after_first_post(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://192.0.2.10:8085\n")
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(set(self.recorded().get("_checks", {})), {"s0.jsonl"})
+        self.assertIn("loopback", err)
+        self.assertNotIn(KEY, out + err)
+
+    def test_a_check_refused_when_the_key_goes_after_the_preflight_is_not_recorded_as_asked(self):
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "s1.jsonl", mtime=OLD + 10)
+        self._flip_env_after_first_post(f"PALACE_DAEMON_URL=http://127.0.0.1:{self.srv.server_port}\n")
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(set(self.recorded().get("_checks", {})), {"s0.jsonl"})
+
+    def test_a_post_refused_after_the_preflight_stops_the_run_failed(self):
+        """the same refusal on the POST (the check went out, the post did not): exit 1, the session is not mined."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl", mtime=OLD)
+        env = Path(os.environ["PALACE_DAEMON_ENV_FILE"])
+
+        def status(path):
+            env.write_text(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://192.0.2.10:8085\n")
+            return 200, {"path": path, "exists": False, "drawers": 0}
+
+        self.srv.status = status
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(self.posted(), [])
+        self.assertNotIn(str(self.share / "lane-a"), [k for k in self.recorded() if not k.startswith("_")])
+
+    def test_a_backoff_that_ends_during_the_run_does_not_fail_it(self):
+        """xreview r2 #3 on b8cf2af6 (Sen 00:3x): deferred is counted again at the end of the run, so a backoff
+        that has ended by then no longer forces exit 1."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl")
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 5})
+        t0 = time.time()
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"_checks": {
+            "gone.jsonl": {"asked": t0 - mine_share.FAIL_BACKOFF_S + 30, "failed": True}}}))
+        clock = iter(t0 + 20 * i for i in range(1000))  # each read of the clock is 20 s later
+        with patch.object(mine_share, "_now", side_effect=lambda: next(clock)):
+            rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+
+    def test_a_backoff_that_lasts_the_run_still_fails_it(self):
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "s0.jsonl")
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 5})
+        t0 = time.time()
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"_checks": {"gone.jsonl": {"asked": t0 - 60, "failed": True}}}))
+        clock = iter(t0 + 20 * i for i in range(1000))
+        with patch.object(mine_share, "_now", side_effect=lambda: next(clock)):
+            rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("deferred 1", out)
+
+    def test_drawer_checks_are_capped_per_run(self):
+        raven = self.home / "Projects" / "raven"
+        for i in range(4):
+            self.put(f"lane-{i}", raven, f"s{i}.jsonl", mtime=OLD + i)
+        self.srv.status = lambda path: (500, {"detail": "slow"})
+        rc, out, _ = self.run_sweep("--max-checks", "2")
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.srv.gets), 2)
+        self.assertIn("drawer-check cap", out)
+        self.assertEqual(self.posted(), [])
+
+    def later(self, seconds: float):
+        return patch.object(mine_share, "_now", return_value=time.time() + seconds)
+
+    def test_a_held_session_is_not_asked_about_again_for_a_while_through_any_copy(self):
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 5})
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.gets), 1)
+        # another host's copy of the same session is not asked about either, changed or not
+        self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 50)
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.gets), 1)
+        with self.later(mine_share.HELD_RECHECK_S + 60):
+            self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.gets), 2)
+        self.assertEqual(self.posted(), [])
+
+    def test_a_session_whose_drawers_went_away_is_mined_again(self):
+        """held -> not held (xreview r2 on #435): the held record expires; the next check finds no drawers and the
+        session is mined, from whichever copy is oldest now, even if the one first checked is gone."""
+        raven = self.home / "Projects" / "raven"
+        first = self.put("lane-a", raven, "aaaa.jsonl", mtime=OLD)
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 5})
+        self.assertEqual(self.run_sweep()[0], 0)
+        first.unlink()
+        second = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 50)
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 0})
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.posted(), [])  # still within the recheck window
+        with self.later(mine_share.HELD_RECHECK_S + 60):
+            self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.posted(), [str(second)])
+
+    def test_failing_checks_do_not_starve_later_sessions(self):
+        """More failing sessions than the cap (xreview r2 on #435): a failed one backs off, so the next run's
+        checks reach the sessions after it."""
+        raven = self.home / "Projects" / "raven"
+        for i in range(4):
+            self.put(f"lane-{i}", raven, f"s{i}.jsonl", mtime=OLD + i)
+        self.srv.status = lambda path: (500, {"detail": "slow"})
+        self.assertEqual(self.run_sweep("--max-checks", "2")[0], 1)
+        self.assertEqual(self.run_sweep("--max-checks", "2")[0], 1)
+        asked = [Path(p).name for _, p in self.srv.gets]
+        self.assertEqual(asked, ["s0.jsonl", "s1.jsonl", "s2.jsonl", "s3.jsonl"])
+
+    def test_checks_rotate_through_every_session_across_expiries(self):
+        """Eight sessions that always fail and one healthy one after them, cap 2, hourly runs past each backoff
+        (xreview r3 on #435): the healthy one is reached and mined."""
+        raven = self.home / "Projects" / "raven"
+        for i in range(8):
+            self.put(f"lane-{i}", raven, f"bad{i}.jsonl", mtime=OLD + i)
+        good = self.put("lane-z", raven, "good.jsonl", mtime=OLD + 100)
+        self.srv.status = lambda path: ((200, {"path": path, "drawers": 0}) if path.endswith("good.jsonl")
+                                        else (500, {"detail": "slow"}))
+        for hour in range(8):
+            with self.later(hour * 3600 + 1):
+                self.run_sweep("--max-checks", "2")
+            if self.posted():
+                break
+        self.assertEqual(self.posted(), [str(good)])
+
+    def test_a_check_recorded_in_the_future_does_not_last_for_ever(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"_checks": {"aaaa.jsonl": {"held": 5, "asked": time.time() + 10 ** 9}}}))
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(len(self.posted()), 1)
+
+    def test_sessions_whose_mines_fail_after_an_empty_check_do_not_starve_later_ones(self):
+        """xreview r4 on #435: a check that finds no drawers is a check too. When the mine after it fails, the
+        session goes behind the ones not yet asked, so a later healthy session is reached."""
+        raven = self.home / "Projects" / "raven"
+        for i in range(2):
+            self.put(f"lane-{i}", raven, f"bad{i}.jsonl", mtime=OLD + i)
+        good = self.put("lane-z", raven, "good.jsonl", mtime=OLD + 100)
+        self.srv.answer = lambda body: ((200, {"returncode": 0, "stdout": "", "stderr": ""})
+                                        if body["dir"].endswith("good.jsonl")
+                                        else (200, {"returncode": 3, "stdout": "", "stderr": "palace lock held"}))
+        for hour in range(3):
+            with self.later(hour * 3600 + 1):
+                self.run_sweep("--max-checks", "2")
+            if str(good) in self.posted():
+                break
+        self.assertIn(str(good), self.posted())
+
+    def test_a_future_check_time_does_not_put_a_session_behind_the_others_for_ever(self):
+        """xreview r4 on #435: a time in the future counts as never asked for the order too, not only for the
+        windows, so two sessions failing every run cannot keep a healthy one with such a time last."""
+        raven = self.home / "Projects" / "raven"
+        for i in range(2):
+            self.put(f"lane-{i}", raven, f"bad{i}.jsonl", mtime=OLD + i)
+        good = self.put("lane-z", raven, "good.jsonl", mtime=OLD + 100)
+        future = time.time() + 10 ** 9
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"_checks": {"good.jsonl": {"held": 5, "at": future, "asked": future}}}))
+        self.srv.status = lambda path: ((200, {"path": path, "drawers": 0}) if path.endswith("good.jsonl")
+                                        else (500, {"detail": "slow"}))
+        for run in range(4):
+            with self.later(run * (mine_share.FAIL_BACKOFF_S + 60) + 1):
+                self.run_sweep("--max-checks", "2")
+            if self.posted():
+                break
+        self.assertEqual(self.posted(), [str(good)])
+
+    def test_a_state_file_that_cannot_be_read_stops_a_real_run(self):
+        """xreview r4 on #435: starting empty would forget which sessions were mined from which copy and post
+        their other copies again. A real run stops (exit 1, nothing asked or posted, the file left as it is); a
+        dry run goes on and says so."""
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        for bad in ("{not json", "[1, 2]"):
+            with self.subTest(state=bad):
+                self.state.write_text(bad)
+                rc, _, err = self.run_sweep()
+                self.assertEqual(rc, 1)
+                self.assertIn("state", err)
+                self.assertEqual(self.srv.gets, [])
+                self.assertEqual(self.posted(), [])
+                self.assertEqual(self.state.read_text(), bad)
+        rc, out, err = self.run_sweep("--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("would mine", out)
+        self.assertEqual(self.posted(), [])
+
+    def test_a_mined_session_that_keeps_changing_does_not_starve_one_never_asked(self):
+        """xreview r5 on #435: a mined session keeps its check time, so when its file changes again it goes behind
+        the sessions not yet asked instead of winning the oldest-file tie every run."""
+        raven = self.home / "Projects" / "raven"
+        a = self.put("lane-a", raven, "aaaa.jsonl", mtime=OLD)
+        b = self.put("lane-b", raven, "bbbb.jsonl", mtime=OLD + 100)
+        for run in range(3):
+            with self.later(run * 3600 + 1):
+                self.run_sweep("--max", "1")
+            if str(b) in self.posted():
+                break
+            a.write_text(a.read_text() + '{"type":"assistant"}\n')  # a changes, its mtime still the older one
+            os.utime(a, (OLD, OLD))
+        self.assertIn(str(b), self.posted())
+
+    def test_new_sessions_arriving_every_run_do_not_starve_one_asked_before(self):
+        """A session never asked is ordered by when its file settled (its mtime), not ahead of everything: one
+        asked earlier is checked again before sessions that arrived after that check, so a stream of new
+        sessions cannot hold it back for ever."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.jsonl", mtime=OLD)
+        self.srv.status = lambda path: ((500, {"detail": "slow"}) if path.endswith("aaaa.jsonl")
+                                        else (200, {"path": path, "drawers": 5}))
+        base = time.time()
+        step = mine_share.FAIL_BACKOFF_S + 60
+        for run in range(3):
+            if run:
+                self.put(f"lane-n{run}", raven, f"new{run}.jsonl", mtime=base + run * step - 2 * 3600)
+            with self.later(run * step + 1):
+                self.run_sweep("--max-checks", "1")
+        asked_a = [p for _, p in self.srv.gets if p.endswith("aaaa.jsonl")]
+        self.assertGreaterEqual(len(asked_a), 2, self.srv.gets)
+
+    def test_the_drawer_check_keeps_the_key_on_this_host(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        env = Path(os.environ["PALACE_DAEMON_ENV_FILE"])
+        with self.subTest("off-host url: nothing sent"):
+            env.write_text(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://192.0.2.10:8085\n")
+            rc, out, err = self.run_sweep()
+            self.assertEqual(rc, 1)
+            self.assertEqual(self.srv.gets, [])
+            self.assertIn("loopback", err)
+            self.assertNotIn(KEY, out + err)
+        env.write_text(f"PALACE_API_KEY={KEY}\nPALACE_DAEMON_URL=http://127.0.0.1:{self.srv.server_port}\n")
+        with self.subTest("a redirect is not followed"):
+            if self.state.exists():
+                self.state.unlink()
+            self.srv.status = lambda path: (307, {})
+            rc, _, _ = self.run_sweep()
+            self.assertEqual(rc, 1)
+            self.assertEqual([g[0] for g in self.srv.gets], ["/status/source"])
+        with self.subTest("a key echoed in the answer is not printed"):
+            if self.state.exists():
+                self.state.unlink()
+            self.srv.status = lambda path: (500, {"detail": f"bad key {KEY}", "drawers": KEY})
+            rc, out, err = self.run_sweep()
+            self.assertEqual(rc, 1)
+            self.assertNotIn(KEY, out + err)
+        self.assertEqual(self.posted(), [])
 
     def test_missing_share_is_a_usage_error_not_a_silent_zero(self):
         rc, _, err = self.run_sweep("--share", str(self.root / "nope"))
