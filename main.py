@@ -1245,13 +1245,29 @@ def _drain_lines_not_on_disk(proc_path: str, lines: list) -> list:
     return [ln for ln in lines if ln.rstrip("\n") not in held]
 
 
+def _quarantine_path(proc_path: str) -> str:
+    """A quarantine file name beside ``proc_path`` that no earlier quarantine holds.
+
+    Names were to the second, so a second quarantine in the same second replaced the first file and its lines
+    were lost (Flow 87320cb0). The first in a second keeps that name, so whatever globs or sorts ``.failed-*``
+    sees no change; later ones add ``-001``, ``-002`` …, which sort after it in the order written. Each drain
+    is one coroutine of this one process and quarantines its own ``proc_path``, so no other writer can take
+    the name between this check and the rename."""
+    base = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")
+    qpath, n = base, 0
+    while os.path.lexists(qpath):
+        n += 1
+        qpath = f"{base}-{n:03d}"
+    return qpath
+
+
 def _drain_write_pass_lines(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> bool:
     """Write what a drain pass holds only in memory: failed lines to a quarantine file beside ``proc_path``, entries
     owed again (a lock-held retry, the next piece) appended to the live queue (appends coexist with new /mine posts).
     Clears both lists; True when anything was requeued. The end of a pass calls it, and so does a cancel during the
     rest (xreview r2 on #438), which would otherwise lose them: ``.processing`` holds neither."""
     if failed_lines:
-        qpath = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")
+        qpath = _quarantine_path(proc_path)
         _atomic_write_lines(qpath, failed_lines)
         _log.warning("drain-mine: %d entries quarantined at %s", len(failed_lines), qpath)
         failed_lines.clear()
@@ -2423,7 +2439,7 @@ async def _drain_pending_writes() -> int:
                 _log.exception("drain: entry replay raised")
                 failed_lines.append(line)
         if failed_lines:
-            qpath = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")
+            qpath = _quarantine_path(proc_path)
             _atomic_write_lines(qpath, failed_lines)
             _log.warning("drain: %d entries quarantined at %s", len(failed_lines), qpath)
         os.remove(proc_path)
