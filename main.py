@@ -1398,7 +1398,7 @@ def _owed_line_key(line: str):
     its key cannot go in a set (a list or object as a payload value)."""
     try:
         entry = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):  # too deep to parse is unreadable too (xreview r1 on #447)
         return None
     if not isinstance(entry, dict) or not isinstance(entry.get("payload") or {}, dict):
         return None
@@ -1416,6 +1416,9 @@ def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, r
     allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError)."""
     try:
         requeue_lines[:] = _drain_lines_not_superseded((path, proc_path), requeue_lines)
+    except Exception:  # noqa: BLE001 -- the filter only drops doubles: on any error write them all
+        _log.exception("drain-mine: superseded filter failed on cancel; every owed line is written")
+    try:
         _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
     except Exception:  # noqa: BLE001
         _log.exception("drain-mine: owed entries not written on cancel")

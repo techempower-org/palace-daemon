@@ -1121,3 +1121,17 @@ class TestOwedLinesTooDeepToParse(unittest.TestCase):
             ]
             kept = main._drain_lines_not_superseded((live, os.path.join(d, "missing")), owed)
         self.assertEqual(kept, owed[1:])
+
+
+class TestOwedWriteWhenTheFilterFails(unittest.TestCase):
+    """The superseded filter only drops doubles; if it raises for any reason, the cancel writes every owed line."""
+
+    def test_a_filter_error_writes_every_owed_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            live, proc = os.path.join(d, "q.jsonl"), os.path.join(d, "q.jsonl.processing")
+            open(live, "w").close()
+            owed = [json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos"}})]
+            with patch.object(main, "_drain_lines_not_superseded", side_effect=RuntimeError("boom")):
+                main._drain_write_owed_on_cancel(live, proc, [], list(owed))
+            with open(live, encoding="utf-8") as f:
+                self.assertEqual([ln.rstrip("\n") for ln in f if ln.strip()], owed)
