@@ -811,6 +811,37 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(sorted(self.recorded()["_checks"]), ["s0.jsonl", "s1.jsonl"])
 
+    def test_a_daemon_without_its_postgres_backend_stops_the_run_and_backs_off_no_session(self):
+        """CodeRabbit on b8cf2af6: a 503 from /status/source says the daemon has no postgres backend, which holds for
+        every session; one answer stops the run failed and gives no session a check record or a backoff, so all of
+        them are asked once the backend is back."""
+        raven = self.home / "Projects" / "raven"
+        for i in range(5):
+            self.put(f"lane-{i}", raven, f"s{i}.jsonl", mtime=OLD + i)
+        self.srv.status = lambda path: (503, {"detail": "postgres backend not configured"})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(self.posted(), [])
+        self.assertEqual(self.recorded().get("_checks", {}), {})
+        self.assertIn("postgres", err)
+        self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.posted()), 5)
+
+    def test_a_per_session_refusal_of_a_check_does_not_stop_the_run(self):
+        """The guard for the 503 stop: a 422 is about one path, so the run asks the next session."""
+        raven = self.home / "Projects" / "raven"
+        for i in range(3):
+            self.put(f"lane-{i}", raven, f"s{i}.jsonl", mtime=OLD + i)
+        self.srv.status = lambda path: (422, {"detail": "path"}) if path.endswith("s0.jsonl") else \
+            (200, {"path": path, "exists": False, "drawers": 0})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.srv.gets), 3)
+        self.assertEqual(sorted(Path(p).name for p in self.posted()), ["s1.jsonl", "s2.jsonl"])
+
     def test_a_check_refused_before_sending_is_not_recorded_as_asked(self):
         """xreview r1 #2 on 1f3745ff: an off-host daemon URL refuses before anything is sent; that is no check, so
         no session gets a check record or a backoff from it."""

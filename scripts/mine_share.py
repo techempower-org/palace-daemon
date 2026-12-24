@@ -401,6 +401,11 @@ def main(argv: list[str]) -> int:
             # refused before sending (the env changed after the preflight): no check, nothing recorded, and every
             # later request would be refused the same way (xreview r2 #1 on pd#437)
             return 1
+        if status == 503:
+            # the daemon has no postgres backend: true of every session, so no session is recorded or backed off and
+            # the run stops failed (CodeRabbit on b8cf2af6); a per-session answer such as 422 goes on below
+            say(f"{WHO}: the daemon has no postgres backend (503 from /status/source); nothing checked", err=True)
+            return 1
         if status == 0:
             # sent and no answer (refused connection, timeout): recorded, so this session backs off and the next run
             # asks another (xreview r1 #2 on pd#437); then stop, as every later check would fail the same way
