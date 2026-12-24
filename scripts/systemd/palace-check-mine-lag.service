@@ -13,5 +13,5 @@ NoNewPrivileges=yes
 UMask=0077
 LimitCORE=0
 # Lists ~/.claude/projects/<project>/*.jsonl one level deep (no symlinks followed), reads the DSN from the daemon
-# env file with checklib.read_var (never handed to systemd), and runs one read-only query. Writes only its line
+# env file with checklib.read_var (never handed to systemd), and runs one read-only lookup per transcript. Writes only its line
 # under ~/.local/state/checks. Settings, if ever needed: PALACE_MINE_LAG_WINDOW_H / _DAYS / _ROOT.
