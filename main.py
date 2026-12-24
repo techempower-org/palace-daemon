@@ -1235,11 +1235,12 @@ def _drain_lines_not_on_disk(proc_path: str, lines: list) -> list:
     lines would leave two copies (Flow 1ff03802): the malformed lines a pass parsed stay in the file it
     read until the deferral write or a boundary rewrites it, and either rewrite can fail and leave the
     old file (``_write_processing`` logs an OSError and goes on; xreview r1 on #441). So the file is the
-    judge, not the attempt. A file that cannot be read keeps every line: a double, never a loss."""
+    judge, not the attempt. A file that cannot be read or decoded keeps every line: a double, never a
+    loss (xreview r2 on #441: a decode error raised here would make the handler skip both writes)."""
     try:
         with open(proc_path, encoding="utf-8") as f:
             held = {ln.rstrip("\n") for ln in f}
-    except OSError:
+    except (OSError, UnicodeError):
         return list(lines)
     return [ln for ln in lines if ln.rstrip("\n") not in held]
 

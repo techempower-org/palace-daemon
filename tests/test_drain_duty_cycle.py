@@ -74,6 +74,13 @@ class TestLinesNotOnDisk(unittest.TestCase):
     def test_a_file_that_cannot_be_read_keeps_every_line(self):
         self.assertEqual(main._drain_lines_not_on_disk(self.proc, ["bad one\n"]), ["bad one\n"])
 
+    def test_a_file_that_cannot_be_decoded_keeps_every_line(self):
+        """xreview r2 on #441: a decode error is a file that cannot be read too; raised, the cancel handler would
+        log it and skip both writes, losing what only memory holds."""
+        with open(self.proc, "wb") as f:
+            f.write(b"bad one\n\xff\xfe not utf-8\n")
+        self.assertEqual(main._drain_lines_not_on_disk(self.proc, ["bad one\n"]), ["bad one\n"])
+
 
 class TestDrainRests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
