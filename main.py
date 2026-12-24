@@ -2043,6 +2043,11 @@ async def _drain_pending_mines() -> int:
         owned = list(unique_entries)
         _cap = _drain_batch_size()
         consumed = 0
+        # True while .processing is still the file this pass read, which holds
+        # the lines the parse above put in failed_lines: the deferral write and
+        # every boundary rewrite it without them. A cancel before then leaves
+        # them to recovery instead of quarantining them too (Flow 1ff03802).
+        parse_failures_on_disk = not deferred_entries
         floor_logged = _time.monotonic() - _floor_warned_at[0] < 300  # one line per 5 min
         while owned:
             # The duty cycle: the rest an earlier long mine earned, taken before
@@ -2061,7 +2066,11 @@ async def _drain_pending_mines() -> int:
                     # never allowed to turn the cancel into an exception the
                     # pass would swallow (Flow b35f6598: not only an OSError)
                     try:
-                        _drain_write_pass_lines(path, proc_path, failed_lines, requeue_lines)
+                        _drain_write_pass_lines(
+                            path, proc_path,
+                            [] if parse_failures_on_disk else failed_lines,
+                            requeue_lines,
+                        )
                     except Exception:  # noqa: BLE001
                         _log.exception("drain-mine: owed entries not written on cancel")
                     raise
@@ -2310,6 +2319,7 @@ async def _drain_pending_mines() -> int:
                     owned, _cap - consumed, path, proc_path, pass_deferred
                 )
                 pass_deferred.extend(_displaced)
+                parse_failures_on_disk = False  # .processing rewritten without them
                 if _absorbed:
                     _log.info(
                         "drain-mine: boundary absorbed %d higher-priority arrival(s); "
