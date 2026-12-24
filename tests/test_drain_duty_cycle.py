@@ -1068,11 +1068,13 @@ class TestOwedLinesNotSuperseded(unittest.TestCase):
             live = os.path.join(d, "q.jsonl")
             with open(live, "w", encoding="utf-8") as f:
                 f.write(json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos", "limit": 7}}) + "\n")
+                f.write(json.dumps({"payload": {"dir": {"x": 1}, "wing": "w"}}) + "\n")  # unhashable, queued
             owed = [
                 json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos"}}),  # superseded
                 json.dumps({"payload": "not a dict"}),
                 json.dumps(["not", "an", "entry"]),
                 "{not json",
+                json.dumps({"payload": {"dir": ["/a"], "wing": "w", "mode": "convos"}}),  # unhashable key
                 json.dumps({"payload": {"dir": "/b", "wing": "w", "mode": "convos"}}),
             ]
             kept = main._drain_lines_not_superseded((live, os.path.join(d, "missing")), owed)

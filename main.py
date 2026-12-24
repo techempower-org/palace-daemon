@@ -1374,7 +1374,7 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
     ``_dedup_key`` is a newer request for it (or, after a failed rewrite, the entry's own line, which recovery
     puts back). The next pass's dedup keeps the line later in the file, so appending the older one would let
     it win. A file or line that cannot be read supersedes nothing: a double, never a loss."""
-    queued = []
+    queued = set()
     for name in files:
         try:
             with open(name, encoding="utf-8") as f:
@@ -1384,7 +1384,7 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
         for ln in held:
             key = _owed_line_key(ln)
             if key is not None:
-                queued.append(key)
+                queued.add(key)
     kept = []
     for ln in lines:
         key = _owed_line_key(ln)
@@ -1394,14 +1394,20 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
 
 
 def _owed_line_key(line: str):
-    """``_dedup_key`` of a queue line, or None when the line is not JSON or not an entry with a payload dict."""
+    """``_dedup_key`` of a queue line, or None when the line is not JSON, not an entry with a payload dict, or
+    its key cannot go in a set (a list or object as a payload value)."""
     try:
         entry = json.loads(line)
     except ValueError:
         return None
     if not isinstance(entry, dict) or not isinstance(entry.get("payload") or {}, dict):
         return None
-    return _dedup_key(entry)
+    key = _dedup_key(entry)
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key
 
 
 def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> None:
