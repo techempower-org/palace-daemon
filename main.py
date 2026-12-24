@@ -1228,6 +1228,25 @@ async def _drain_rest(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
+def _drain_write_pass_lines(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> bool:
+    """Write what a drain pass holds only in memory: failed lines to a quarantine file beside ``proc_path``, entries
+    owed again (a lock-held retry, the next piece) appended to the live queue (appends coexist with new /mine posts).
+    Clears both lists; True when anything was requeued. The end of a pass calls it, and so does a cancel during the
+    rest (xreview r2 on #438), which would otherwise lose them: ``.processing`` holds neither."""
+    if failed_lines:
+        qpath = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")
+        _atomic_write_lines(qpath, failed_lines)
+        _log.warning("drain-mine: %d entries quarantined at %s", len(failed_lines), qpath)
+        failed_lines.clear()
+    requeued = bool(requeue_lines)
+    if requeued:
+        with open(path, "a", encoding="utf-8") as f:
+            for ln in requeue_lines:
+                f.write(ln + "\n")
+        requeue_lines.clear()
+    return requeued
+
+
 def _drain_cooldown_ratio() -> float:
     raw = os.environ.get("MEMPALACE_DRAIN_COOLDOWN_RATIO", "")
     try:
@@ -2033,7 +2052,19 @@ async def _drain_pending_mines() -> int:
             # disk floor). Outside _mine_sem: a live /mine never waits on it.
             owed = _drain_cooldown_until - _drain_now()
             if owed > 0:
-                await _drain_rest(min(owed, _DRAIN_COOLDOWN_MAX_S))
+                try:
+                    await _drain_rest(min(owed, _DRAIN_COOLDOWN_MAX_S))
+                except asyncio.CancelledError:
+                    # what earlier entries owe lives only in memory until the
+                    # end of the pass: write it before the cancel goes on
+                    # (xreview r2 on #438); a write error is logged, never
+                    # allowed to turn the cancel into an exception the pass
+                    # would swallow
+                    try:
+                        _drain_write_pass_lines(path, proc_path, failed_lines, requeue_lines)
+                    except OSError:
+                        _log.exception("drain-mine: owed entries not written on cancel")
+                    raise
             line, entry = owned.pop(0)
             consumed += 1
             try:
@@ -2291,15 +2322,7 @@ async def _drain_pending_mines() -> int:
             _log.info(
                 "drain-mine: %d entr(ies) deferred to the next pass", len(pass_deferred)
             )
-        if failed_lines:
-            qpath = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")
-            _atomic_write_lines(qpath, failed_lines)
-            _log.warning("drain-mine: %d entries quarantined at %s", len(failed_lines), qpath)
-        if requeue_lines:
-            # Back onto the live queue (appends coexist with new /mine posts).
-            with open(path, "a", encoding="utf-8") as f:
-                for ln in requeue_lines:
-                    f.write(ln + "\n")
+        if _drain_write_pass_lines(path, proc_path, failed_lines, requeue_lines):
             await asyncio.sleep(_LOCK_REQUEUE_DELAY_S)
         os.remove(proc_path)
     except Exception:

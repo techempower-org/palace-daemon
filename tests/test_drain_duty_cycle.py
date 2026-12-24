@@ -192,6 +192,76 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
             queued = [json.loads(ln)["payload"]["dir"] for ln in f if ln.strip()]
         self.assertIn(missing, queued)
 
+    async def test_a_cancel_during_the_rest_keeps_the_last_piece_owed(self):
+        """xreview r2 on #438: a partial first mine owes its next piece, held in memory until the end of the pass; a
+        cancel in the rest that follows writes it to the queue before it goes, so recovery holds both the piece owed
+        and the entry not yet run."""
+        import asyncio
+
+        async def rest(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        partial = iter([1])
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_phase_partial_files", side_effect=lambda _p: next(partial, 0)), \
+                patch.object(main, "_drain_rest", side_effect=rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        mined = self._spawned()[0]
+        main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+        with open(self.queue) as f:
+            queued = [json.loads(ln) for ln in f if ln.strip()]
+        owed = [q for q in queued if q["payload"]["dir"] == mined]
+        self.assertEqual(len(owed), 1, queued)
+        self.assertEqual(owed[0].get("pieces"), 1, queued)
+        self.assertIn(self._spawned_dirs_missing(), [q["payload"]["dir"] for q in queued])
+
+    async def test_a_cancel_during_the_rest_quarantines_a_failed_entry(self):
+        """The same window for a failed mine: its line, held in memory for the quarantine file, is written there
+        before the cancel goes on."""
+        import asyncio
+
+        async def rest(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            raise asyncio.CancelledError
+
+        orig = self._spawn
+
+        async def failing(*args, **kwargs):
+            proc = await orig(*args, **kwargs)
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            return proc
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=failing), \
+                patch.object(main, "_drain_rest", side_effect=rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        failed = [n for n in os.listdir(self.tmp.name) if ".failed-" in n]
+        self.assertEqual(len(failed), 1, os.listdir(self.tmp.name))
+        with open(os.path.join(self.tmp.name, failed[0])) as f:
+            self.assertIn(self._spawned()[0], f.read())
+
+    async def test_a_write_error_on_cancel_does_not_swallow_the_cancel(self):
+        """The pass catches Exception around its loop; an OSError from that write must not turn the cancel into an
+        error the pass logs and returns from."""
+        import asyncio
+
+        async def rest(seconds):
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_write_pass_lines", side_effect=OSError("disk full")), \
+                patch.object(main, "_drain_rest", side_effect=rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+
     async def test_ratio_zero_restores_back_to_back_pieces(self):
         with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0"}):
             await self._drain()
