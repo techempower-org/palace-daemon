@@ -60,20 +60,40 @@ def B(n, reset="2026-12-01 00:00:00+00"):
 
 
 class TestBurstCooldownSeconds(unittest.TestCase):
-    """The rest keyed to the blocks a piece's window read (Sen 2026-12-24 06:33, Flow 8846ed23)."""
+    """The rest keyed to the blocks a piece's window read above the quiet rate (Sen 2026-12-24 06:33 and
+    08:17, Flow 8846ed23)."""
 
-    def test_a_600k_block_window_earns_a_minute_however_short_the_mine(self):
+    def test_a_600k_block_burst_in_5_s_earns_its_excess_over_the_quiet_rate(self):
+        """Sen 08:17's red pair, first half: 600k blocks in 5 s, 25k of them allowed: (600k - 25k) / 10k = 57.5 s."""
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(main._drain_burst_cooldown_s(B(1_000), B(601_000), 5.0), 60.0)
+            self.assertEqual(main._drain_burst_cooldown_s(B(1_000), B(601_000), 5.0), 57.5)
+
+    def test_510k_blocks_spread_over_300_s_earn_no_rest(self):
+        """Sen 08:17's red pair, second half: the 879 MiB piece of read-back #1 read about 510k blocks over a long
+        window at a quiet rate (1.7k/s) and no lookup slowed; a rule on the total would rest it 51 s."""
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(510_000), 300.0), 0.0)
+
+    def test_only_the_blocks_above_the_quiet_rate_count(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(1_000_000), 100.0), 50.0)  # 500k allowed
+            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(1_000_000), 200.0), 0.0)  # all of it allowed
+
+    def test_the_window_counts_the_wait_before_the_read_after(self):
+        """The counter spans the mine and the wait until the read after: that wait earns its allowance too."""
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(600_000), 5.0, 25.0), 47.5)
 
     def test_a_quiet_window_earns_no_rest_however_long_the_mine(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(main._drain_burst_cooldown_s(B(0), B(50_000), 3600.0), 0.0)
 
     def test_the_floor(self):
+        """An excess under _DRAIN_BURST_MIN_BLOCKS earns nothing; at it, its 10 s."""
+        allowed = int(main._DRAIN_BURST_QUIET_BLOCKS_PER_S)  # one second's worth
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(main._DRAIN_BURST_MIN_BLOCKS - 1), 60.0), 0.0)
-            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(main._DRAIN_BURST_MIN_BLOCKS), 60.0), 10.0)
+            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(main._DRAIN_BURST_MIN_BLOCKS + allowed - 1), 1.0), 0.0)
+            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(main._DRAIN_BURST_MIN_BLOCKS + allowed), 1.0), 10.0)
 
     def test_the_rest_is_capped(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -81,7 +101,7 @@ class TestBurstCooldownSeconds(unittest.TestCase):
 
     def test_the_ratio_scales_it_and_zero_turns_it_off(self):
         with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0.5"}):
-            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(600_000), 5.0), 30.0)
+            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(600_000), 5.0), 28.75)
         with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0"}):
             self.assertEqual(main._drain_burst_cooldown_s(B(0), B(600_000), 5.0), 0.0)
 
@@ -101,6 +121,17 @@ class TestBurstCooldownSeconds(unittest.TestCase):
             for why, (before, after) in cases.items():
                 with self.subTest(why):
                     self.assertEqual(main._drain_burst_cooldown_s(before, after, 30.0), 30.0)
+
+    def test_a_window_that_cannot_be_the_counters_falls_back_to_the_wall_time_rule(self):
+        cases = {"NaN": float("nan"), "infinite": float("inf"), "shorter than the mine": 29.0,
+                 "negative": -1.0, "a bool": True, "a string": "40"}
+        with patch.dict(os.environ, {}, clear=True):
+            for why, window in cases.items():
+                with self.subTest(why):
+                    self.assertEqual(main._drain_burst_cooldown_s(B(0), B(600_000), 30.0, window), 30.0)
+            # a bool is not a number of seconds even where True (1) would pass as long enough: the wall-time
+            # rule's answer for a 0.5 s mine (none), not 59.5 s
+            self.assertEqual(main._drain_burst_cooldown_s(B(0), B(600_000), 0.5, True), 0.0)
 
 
 class TestBlksRead(unittest.IsolatedAsyncioTestCase):
@@ -348,11 +379,12 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.blks, self.piece_blocks, self.mine_seconds = 5_000_000, 600_000, 5.0
         await self._drain()
         self.assertEqual([e[0] for e in self.events], ["spawn", "sleep", "spawn"], self.events)
-        self.assertAlmostEqual(self.events[1][1], 60.0)
+        self.assertAlmostEqual(self.events[1][1], 57.5)  # (600k - 5 s x 5k) / 10k
 
     async def test_a_big_quiet_piece_is_not_followed_by_a_rest(self):
-        """The other half: a 300 s piece whose window read 20k blocks earns no rest (the wall-time rule gave 120 s)."""
-        self.blks, self.piece_blocks, self.mine_seconds = 5_000_000, 20_000, 300.0
+        """The other half (Sen 08:17): a 300 s piece whose window read 510k blocks evenly earns no rest (the
+        wall-time rule gave 120 s, a rule on the total 51 s)."""
+        self.blks, self.piece_blocks, self.mine_seconds = 5_000_000, 510_000, 300.0
         await self._drain()
         self.assertEqual([e[0] for e in self.events], ["spawn", "spawn"], self.events)
 
@@ -422,7 +454,7 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_pass_end_settles_the_last_mines_rest(self):
         """One burst piece, nothing after it: the pass reads the counter once everything is on disk, and the next
-        pass owes the burst rest (60 s), not the wall-time one."""
+        pass owes the burst rest (57.5 s), not the wall-time one."""
         self.blks, self.piece_blocks, self.mine_seconds = 1_000, 600_000, 5.0
         await self._drain(self.srcs[:1])
         self.assertEqual(self.order, ["read in slot", "spawn", "mined", "read"], self.order)
@@ -430,7 +462,17 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.clock[0] += 5.0
         await self._drain(self.srcs[1:])
         self.assertEqual([e[0] for e in self.events], ["spawn", "sleep", "spawn"], self.events)
-        self.assertAlmostEqual(self.events[1][1], 55.0)
+        self.assertAlmostEqual(self.events[1][1], 52.5)
+
+    async def test_the_settle_counts_the_wait_since_the_mine_ended_in_the_window(self):
+        """A mine that ended 20 s before its settle: the 600k blocks span 25 s, 125k of them allowed."""
+        self.blks = 600_000
+        ended = self.clock[0] - 20.0
+        main._drain_burst_pending = (B(0), ended, 5.0)
+        main._drain_cooldown_until = 0.0
+        await main._drain_settle_burst()
+        self.assertEqual(self.order, ["read"])
+        self.assertAlmostEqual(main._drain_cooldown_until, ended + 47.5)
 
     async def test_a_stale_measurement_is_dropped_for_the_wall_time_rest(self):
         """A measurement left over from a pass that ended by an error is too old to settle: no read, and the

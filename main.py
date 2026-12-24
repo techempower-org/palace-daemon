@@ -1223,11 +1223,16 @@ _drain_cooldown_until = 0.0  # a _drain_now() deadline; 0 = nothing owed
 # 8846ed23; read-back #1 06:19-06:30: the slow lookups came with blks_read bursts, +607,831
 # blocks in one 25 s window beside a 5.47 s lookup, while inside the biggest piece, an 879 MiB
 # transcript, they stayed at 0.95-1.66 s). So the drain reads pg_stat_database.blks_read for
-# the palace database before and after each mine, and the rest is ratio x the blocks the
-# piece's window read / _DRAIN_BURST_BLOCKS_PER_S (10,000 blocks of 8 KiB = about 80 MB/s, the
-# rate the 00:31 burst read at: about as long as the disk spent on the burst), at most
-# _DRAIN_COOLDOWN_MAX_S. A window that read under _DRAIN_BURST_MIN_BLOCKS (about 800 MB) earns
-# no rest, however long the mine ran. The counter is the database's, so a window counts every
+# the palace database before and after each mine. The rest is keyed to the RATE of the window's
+# reads, not their total (Sen 08:17: a 300 s piece that reads 510k blocks evenly must not rest
+# 51 s): the window earns an allowance of _DRAIN_BURST_QUIET_BLOCKS_PER_S (5,000 blocks of 8 KiB =
+# about 40 MB/s, under the 607,831 blocks in 25 s, about 24k/s, that came with the slow lookup,
+# and over the 510k in 300 s, about 1.7k/s, that did not) for every second it spans, and only the
+# blocks above it count: rest = ratio x (blocks - allowance) / _DRAIN_BURST_BLOCKS_PER_S (10,000
+# blocks = about 80 MB/s, the rate the 00:31 burst read at: about as long as the disk spent on the
+# excess), at most _DRAIN_COOLDOWN_MAX_S. An excess under _DRAIN_BURST_MIN_BLOCKS (about 800 MB)
+# earns no rest. The window spans the mine and the wait from its end to the read after, so blocks
+# read in that wait get their allowance too. The counter is the database's, so a window counts every
 # backend's reads, not only the mine's: that is the load the other readers wait behind. It is
 # an approximate load heuristic, not measured disk time: blks_read counts postgres buffer misses
 # (the OS cache may serve them), and backends publish their counts periodically, so a busy
@@ -1244,6 +1249,7 @@ _drain_cooldown_until = 0.0  # a _drain_now() deadline; 0 = nothing owed
 # everything is on disk. A measurement older than _DRAIN_BURST_SETTLE_MAX_S is dropped (the
 # wall-time rest stands): a window that long measures more than the mine.
 _DRAIN_BURST_BLOCKS_PER_S = 10_000.0
+_DRAIN_BURST_QUIET_BLOCKS_PER_S = 5_000.0
 _DRAIN_BURST_MIN_BLOCKS = 100_000
 _DRAIN_BURST_SETTLE_MAX_S = 30.0
 # One read: connect_timeout and statement_timeout bound the usual stalls, the await is bounded by
@@ -1337,22 +1343,28 @@ def _drain_cooldown_s(mine_seconds: float) -> float:
     return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * mine_seconds)
 
 
-def _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds: float) -> float:
-    """The rest a mine earns from the blocks its window read; its wall time only when unmeasured.
+def _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds: float, window_seconds=None) -> float:
+    """The rest a mine earns from the blocks its window read above the quiet rate; its wall time only
+    when unmeasured.
 
     ``blks_before``/``blks_after`` are (blks_read, stats_reset) around the mine, or None when a read
     failed. A different stats_reset (xreview r1 on #445: a reset followed by enough reads would
-    look like a plain delta) or a counter that went backwards is unmeasured too."""
+    look like a plain delta) or a counter that went backwards is unmeasured too. ``window_seconds``
+    is the time between the two reads (the mine's own time when None); one that is not a finite
+    number at least the mine's time is unmeasured as well."""
     def _read(v):
         return v if (isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], int)
                      and not isinstance(v[0], bool)) else None
     before, after = _read(blks_before), _read(blks_after)
-    if before is None or after is None or before[1] != after[1] or after[0] < before[0]:
+    window = mine_seconds if window_seconds is None else window_seconds
+    if (before is None or after is None or before[1] != after[1] or after[0] < before[0]
+            or not isinstance(window, (int, float)) or isinstance(window, bool) or not math.isfinite(window)
+            or not math.isfinite(mine_seconds) or window < max(mine_seconds, 0.0)):
         return _drain_cooldown_s(mine_seconds)
-    blocks = after[0] - before[0]
-    if blocks < _DRAIN_BURST_MIN_BLOCKS:
+    excess = (after[0] - before[0]) - _DRAIN_BURST_QUIET_BLOCKS_PER_S * window
+    if excess < _DRAIN_BURST_MIN_BLOCKS:
         return 0.0
-    return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * blocks / _DRAIN_BURST_BLOCKS_PER_S)
+    return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * excess / _DRAIN_BURST_BLOCKS_PER_S)
 
 
 def _drain_blks_read_sync():
@@ -1428,7 +1440,8 @@ async def _drain_settle_burst() -> None:
     if _drain_now() - ended > _DRAIN_BURST_SETTLE_MAX_S:
         return
     blks_after = await _drain_blks_read()
-    _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds)
+    window = mine_seconds + (_drain_now() - ended)  # the before read sat just before the spawn
+    _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 
 
 def _drain_entry_priority(entry: dict) -> int:
