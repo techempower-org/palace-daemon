@@ -1382,11 +1382,26 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
         except (OSError, UnicodeError):
             continue
         for ln in held:
-            try:
-                queued.append(_dedup_key(json.loads(ln)))
-            except (ValueError, AttributeError):
-                continue
-    return [ln for ln in lines if _dedup_key(json.loads(ln)) not in queued]
+            key = _owed_line_key(ln)
+            if key is not None:
+                queued.append(key)
+    kept = []
+    for ln in lines:
+        key = _owed_line_key(ln)
+        if key is None or key not in queued:  # a line it cannot key is kept: a raise would skip the write
+            kept.append(ln)
+    return kept
+
+
+def _owed_line_key(line: str):
+    """``_dedup_key`` of a queue line, or None when the line is not JSON or not an entry with a payload dict."""
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(entry, dict) or not isinstance(entry.get("payload") or {}, dict):
+        return None
+    return _dedup_key(entry)
 
 
 def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> None:
