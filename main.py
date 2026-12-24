@@ -1367,6 +1367,16 @@ def _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds: float, window
     return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * excess / _DRAIN_BURST_BLOCKS_PER_S)
 
 
+def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> None:
+    """A drain pass is being cancelled: what earlier entries owe lives only in memory until the end of the pass,
+    so write it before the cancel goes on (xreview r2 on #438). Any error from that write is logged, never
+    allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError)."""
+    try:
+        _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
+    except Exception:  # noqa: BLE001
+        _log.exception("drain-mine: owed entries not written on cancel")
+
+
 def _drain_blks_read_sync():
     """(blks_read, stats_reset) of pg_stat_database for the palace database, or None (no DSN, any error)."""
     try:
@@ -1418,8 +1428,12 @@ async def _drain_blks_read():
         except RuntimeError:  # the loop closed meanwhile: nobody waits
             pass
 
-    _drain_blks_running = ended
-    threading.Thread(target=_work, name="drain-blks-read", daemon=True).start()
+    try:
+        threading.Thread(target=_work, name="drain-blks-read", daemon=True).start()
+    except Exception as exc:  # noqa: BLE001 (no thread to be had: unmeasured, and no marker that never fires)
+        _log.warning("drain-mine: blks_read thread did not start (%s); the wall-time rest applies", type(exc).__name__)
+        return None
+    _drain_blks_running = ended  # only once it runs (a thread already done leaves it set, which reads as idle)
     try:
         return await asyncio.wait_for(fut, _DRAIN_BLKS_READ_TIMEOUT_S)
     except asyncio.TimeoutError:
@@ -2236,19 +2250,7 @@ async def _drain_pending_mines() -> int:
                 if owed > 0:
                     await _drain_rest(min(owed, _DRAIN_COOLDOWN_MAX_S))
             except asyncio.CancelledError:
-                # what earlier entries owe lives only in memory until the
-                # end of the pass: write it before the cancel goes on
-                # (xreview r2 on #438); any error from that write is logged,
-                # never allowed to turn the cancel into an exception the
-                # pass would swallow (Flow b35f6598: not only an OSError)
-                try:
-                    _drain_write_pass_lines(
-                        path, proc_path,
-                        _drain_lines_not_on_disk(proc_path, failed_lines),
-                        requeue_lines,
-                    )
-                except Exception:  # noqa: BLE001
-                    _log.exception("drain-mine: owed entries not written on cancel")
+                _drain_write_owed_on_cancel(path, proc_path, failed_lines, requeue_lines)
                 raise
             line, entry = owned.pop(0)
             consumed += 1
@@ -2389,7 +2391,24 @@ async def _drain_pending_mines() -> int:
                         requeue_lines.append(json.dumps(entry))
                         _log.warning("drain-mine: pausing, %s; entry requeued", late_pause)
                         continue
-                    blks_before = await _drain_blks_read()
+                    try:
+                        # The needle wait first (up to NEEDLE_WAIT_S after a start): reads
+                        # other backends make during it are not this mine's. Then the read
+                        # before. The entry is popped already, so a cancel in either puts
+                        # it back with what earlier entries owe (CodeRabbit on #445).
+                        await _await_needles()
+                        blks_before = await _drain_blks_read()
+                    except asyncio.CancelledError:
+                        requeue_lines.append(json.dumps(entry))
+                        _drain_write_owed_on_cancel(path, proc_path, failed_lines, requeue_lines)
+                        raise
+                    # And once more after those waits, at the spawn itself: a lock set
+                    # while the read waited holds this mine (CodeRabbit on #445).
+                    late_pause = _mine_pause_problem() or _mine_memory_floor_problem()
+                    if late_pause:
+                        requeue_lines.append(json.dumps(entry))
+                        _log.warning("drain-mine: pausing, %s; entry requeued", late_pause)
+                        continue
                     phase_file = _new_mine_phase_file()
                     try:
                         proc = await _spawn_mine(cmd, {_MINE_PHASE_ENV: phase_file})

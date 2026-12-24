@@ -256,6 +256,18 @@ class TestBlksRead(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, [True])
 
 
+    async def test_a_thread_that_cannot_start_is_an_unmeasured_read(self):
+        """CodeRabbit 5048199950 on #445: Thread.start() raising (no threads left) is a None read, not an
+        exception out of the drain, and leaves no marker that never fires (the next read runs)."""
+        import threading
+
+        with patch.object(main, "_drain_blks_read_sync", return_value=B(3)), \
+                patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            self.assertIsNone(await main._drain_blks_read())
+        with patch.object(main, "_drain_blks_read_sync", return_value=B(4)):
+            self.assertEqual(await main._drain_blks_read(), B(4))
+
+
 class TestLinesNotOnDisk(unittest.TestCase):
     """Flow 1ff03802: the cancel path quarantines only what .processing does not hold."""
 
@@ -764,6 +776,75 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0"}):
             await self._drain()
         self.assertEqual([e[0] for e in self.events], ["spawn", "spawn"], self.events)
+
+
+    async def test_a_cancel_during_the_read_before_keeps_the_popped_entry_and_the_owed_piece(self):
+        """CodeRabbit 5048199964 on #445: the read before a mine comes after the entry is popped, so a cancel there
+        (a shutdown) must put that entry back and write what earlier entries owe (here a partial first mine's next
+        piece, which only memory holds), as the cancel handler at the rest does."""
+        self.blks, self.piece_blocks = 1_000, 0
+        reads = iter([B(1_000), B(1_000)])  # the first mine's read before, then its read after
+
+        async def cancel_at_third_read():
+            self.order.append("read in slot" if main._mine_sem.locked() else "read")
+            try:
+                return next(reads)
+            except StopIteration:
+                raise asyncio.CancelledError from None
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        partial = iter([1])
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_phase_partial_files", side_effect=lambda _p: next(partial, 0)), \
+                patch.object(main, "_drain_blks_read", side_effect=cancel_at_third_read), \
+                patch.object(main, "_drain_rest", side_effect=self._rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual(self.order, ["read in slot", "spawn", "mined", "read", "read in slot"], self.order)
+        mined = self._spawned()[0]
+        main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+        with open(self.queue) as f:
+            queued = [json.loads(ln) for ln in f if ln.strip()]
+        owed = [q for q in queued if q["payload"]["dir"] == mined]
+        self.assertEqual([q.get("pieces") for q in owed], [1], queued)
+        popped = [q for q in queued if q["payload"]["dir"] == self._spawned_dirs_missing()]
+        self.assertEqual(len(popped), 1, queued)
+
+    async def test_a_pause_set_during_the_read_before_starts_no_mine(self):
+        """CodeRabbit on #445 (5ccc42e0): the read before a mine can wait seconds; a bench lock set meanwhile must
+        hold the mine, so the pause and memory floor are checked after the read, right before the spawn."""
+        self.blks = 1_000
+        paused = []
+
+        async def read_while_the_lock_is_set():
+            self.order.append("read in slot" if main._mine_sem.locked() else "read")
+            paused.append(True)  # the operator sets the bench lock while this read waits
+            return B(self.blks)
+
+        def pause_problem():
+            return "bench-active.lock present (test)" if paused else None
+
+        with patch.object(main, "_drain_blks_read", side_effect=read_while_the_lock_is_set), \
+                patch.object(main, "_mine_pause_problem", side_effect=pause_problem):
+            await self._drain(self.srcs[:1])
+        self.assertEqual(self._spawned(), [], self.events)
+        with open(self.queue) as f:
+            queued = [json.loads(ln)["payload"]["dir"] for ln in f if ln.strip()]
+        self.assertEqual(queued, self.srcs[:1])
+
+    async def test_the_needle_wait_comes_before_the_read_before(self):
+        """CodeRabbit on #445 (5ccc42e0): the first mine after a restart waits up to NEEDLE_WAIT_S for the redact
+        needles; taken after the read before, every other backend's reads in that wait would count toward the
+        mine's rest. The wait comes first."""
+        self.blks = 1_000
+
+        async def needles():
+            self.order.append("needles")
+
+        with patch.object(main, "_await_needles", side_effect=needles):
+            await self._drain(self.srcs[:1])
+        self.assertIn("read in slot", self.order, self.order)
+        self.assertLess(self.order.index("needles"), self.order.index("read in slot"), self.order)
 
 
 if __name__ == "__main__":
