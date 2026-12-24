@@ -1367,11 +1367,34 @@ def _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds: float, window
     return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * excess / _DRAIN_BURST_BLOCKS_PER_S)
 
 
+def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
+    """The owed ``lines`` whose target no line in ``files`` names, for a cancel to requeue.
+
+    Called after the pass popped those entries, so a line on the live queue or in ``.processing`` for the same
+    ``_dedup_key`` is a newer request for it (or, after a failed rewrite, the entry's own line, which recovery
+    puts back). The next pass's dedup keeps the line later in the file, so appending the older one would let
+    it win. A file or line that cannot be read supersedes nothing: a double, never a loss."""
+    queued = []
+    for name in files:
+        try:
+            with open(name, encoding="utf-8") as f:
+                held = f.readlines()
+        except (OSError, UnicodeError):
+            continue
+        for ln in held:
+            try:
+                queued.append(_dedup_key(json.loads(ln)))
+            except (ValueError, AttributeError):
+                continue
+    return [ln for ln in lines if _dedup_key(json.loads(ln)) not in queued]
+
+
 def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> None:
     """A drain pass is being cancelled: what earlier entries owe lives only in memory until the end of the pass,
     so write it before the cancel goes on (xreview r2 on #438). Any error from that write is logged, never
     allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError)."""
     try:
+        requeue_lines[:] = _drain_lines_not_superseded((path, proc_path), requeue_lines)
         _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
     except Exception:  # noqa: BLE001
         _log.exception("drain-mine: owed entries not written on cancel")
