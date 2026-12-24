@@ -1202,6 +1202,49 @@ _DRAIN_SMALL_WINGS = frozenset({"palace_probe"})
 _DRAIN_PRIORITY_ESCAPE_DEFERRALS = 5
 
 
+# The drain's duty cycle (2026-12-24 00:26: the palace-mine-lag drawer lookup, 1.0 s between
+# pieces, ran past its 20 s statement timeout while the drain mined big transcripts in pieces
+# back to back, about 30 an hour after a restart against 10-13 the day before). The mine
+# children already run at idle I/O priority (_low_priority), but most of a piece's reads are
+# postgres's, which that priority does not govern. So after a mine of at least
+# _DRAIN_COOLDOWN_MIN_MINE_S the drain rests ratio x that mine's time (at most
+# _DRAIN_COOLDOWN_MAX_S) before it spawns its next mine, and at the default ratio 1 it is
+# busy at most about half the time. The rest is owed as a deadline, so it carries into the
+# next pass and never trails the last mine, and it is taken before the mine semaphore: a
+# live /mine never waits on it. MEMPALACE_DRAIN_COOLDOWN_RATIO (0 to 4; 0 turns it off).
+_DRAIN_COOLDOWN_RATIO_DEFAULT = 1.0
+_DRAIN_COOLDOWN_RATIO_MAX = 4.0
+_DRAIN_COOLDOWN_MIN_MINE_S = 10.0
+_DRAIN_COOLDOWN_MAX_S = 120.0
+_drain_cooldown_until = 0.0  # a _drain_now() deadline; 0 = nothing owed
+
+
+def _drain_now() -> float:
+    return _time.monotonic()
+
+
+async def _drain_rest(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _drain_cooldown_ratio() -> float:
+    raw = os.environ.get("MEMPALACE_DRAIN_COOLDOWN_RATIO", "")
+    try:
+        ratio = float(raw)
+    except ValueError:
+        return _DRAIN_COOLDOWN_RATIO_DEFAULT
+    if not math.isfinite(ratio) or ratio < 0 or ratio > _DRAIN_COOLDOWN_RATIO_MAX:
+        return _DRAIN_COOLDOWN_RATIO_DEFAULT
+    return ratio
+
+
+def _drain_cooldown_s(mine_seconds: float) -> float:
+    """The rest a mine of ``mine_seconds`` earns: none for a short (or unmeasurable) mine."""
+    if not math.isfinite(mine_seconds) or mine_seconds < _DRAIN_COOLDOWN_MIN_MINE_S:
+        return 0.0
+    return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * mine_seconds)
+
+
 def _drain_entry_priority(entry: dict) -> int:
     """Sort key for one queue entry; lower runs first."""
     if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
@@ -1899,6 +1942,7 @@ async def _drain_pending_mines() -> int:
     /mine endpoint would, gated by _mine_sem. Failed entries are
     quarantined to a timestamped .failed-* file.
     """
+    global _drain_cooldown_until
     path = _pending_mines_path()
     proc_path = path + ".processing"
     _recover_orphaned_processing(path, proc_path)
@@ -2110,6 +2154,11 @@ async def _drain_pending_mines() -> int:
                         "drain-mine: %s — skipping the derived-graph rebuild "
                         "(tunnels=%r)", directory, payload.get("tunnels"),
                     )
+                # The duty cycle: the rest an earlier long mine earned, taken
+                # here, before the semaphore, so a live /mine never waits on it.
+                owed = _drain_cooldown_until - _drain_now()
+                if owed > 0:
+                    await _drain_rest(min(owed, _DRAIN_COOLDOWN_MAX_S))
                 async with _mine_sem:
                     # Again, now the slot is ours: a lock or switch set while this
                     # entry waited for the semaphore holds it too (xreview #334 r1).
@@ -2136,12 +2185,15 @@ async def _drain_pending_mines() -> int:
                     if active_mines is not None:
                         active_mines.add(proc)
                     partial_files = 0
+                    mine_started = _drain_now()
                     try:
                         stdout, stderr = await _communicate_with_heartbeat(
                             proc, directory, phase_file
                         )
                         partial_files = _phase_partial_files(phase_file)
                     finally:
+                        ended = _drain_now()
+                        _drain_cooldown_until = ended + _drain_cooldown_s(ended - mine_started)
                         if active_mines is not None:
                             active_mines.discard(proc)
                         _drop_mine_phase_file(phase_file)
