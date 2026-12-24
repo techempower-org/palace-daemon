@@ -68,6 +68,18 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
     (HTTP status, JSON body or None); status 0 = not asked (refused before sending, or unreachable).
     Shared with mine_share.py, which posts {dir, mode, wing} for one transcript.
     """
+    return _call("/mine", json.dumps(body).encode(), timeout, who)
+
+
+def get_json(route: str, params: dict, timeout: float = 60.0, who: str = "mine_source") -> tuple[int, dict | None]:
+    """GET ``route?params`` from this host's daemon, under post_body's rules (key read quietly, loopback only, no
+    proxy, no redirect). mine_share.py asks /status/source how many drawers a transcript path already has."""
+    from urllib.parse import urlencode
+
+    return _call(f"{route}?{urlencode(params)}", None, timeout, who)
+
+
+def _call(route: str, data: bytes | None, timeout: float, who: str) -> tuple[int, dict | None]:
     env = _env_file()
     key = load_key(who)
     if key is None:
@@ -76,11 +88,11 @@ def post_body(body: dict, timeout: float = TIMEOUT_S, who: str = "mine_source") 
     if base is None:
         say(f"{who}: PALACE_DAEMON_URL is not a loopback http URL; the key stays here", err=True)
         return 0, None
-    data = json.dumps(body).encode()
-    req = urllib.request.Request(
-        base + "/mine", data=data, method="POST",
-        headers={"X-API-Key": key, "Content-Type": "application/json"},
-    )
+    headers = {"X-API-Key": key}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base + route, data=data, method="POST" if data is not None else "GET",
+                                 headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as r:

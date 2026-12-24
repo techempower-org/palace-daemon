@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Mine the fleet share's Claude Code transcripts that reach this host no other way (row ebd7f627).
 
-    mine_share.py [--share DIR] [--local DIR] [--state FILE] [--settle-min N] [--max N] [--dry-run]
+    mine_share.py [--share DIR] [--local DIR] [--state FILE] [--settle-min N] [--max N] [--max-checks N] [--dry-run]
 
     exit: 0 every posted file mined, skipped by the daemon, or nothing to do
-          1 at least one mine failed, or the daemon could not be asked
+          1 at least one mine failed, the daemon could not be asked, or the state file could not be read
           2 usage (including a share or local directory that is not there)
 
 Lane hosts copy their ~/.claude/projects into <share>/<host>/<encoded launch dir>/<id>.jsonl. Most of those
@@ -34,6 +34,37 @@ with that access could still swap an entry in between. That writer could also ed
 A share that cannot be read (a soft NFS mount whose server is away answers with an I/O error) is one line and exit
 1, so the unit's bounded retry runs; nothing is recorded.
 
+A session the palace already holds is not posted (2026-12-23, Flow 26ac2563: a transcript moved off this host
+after its drawers were confirmed left its id with no local file, and this sweep re-filed lane hosts' stale copies
+of it under share paths, 27994 and 64305 duplicate drawers). Before a post the sweep asks the daemon's
+/status/source for the drawers at the session's own transcript path, ~/.claude/projects/<enc>/<id>.jsonl, where
+the Stop hook files them; any drawer there is a skip, and a count the daemon cannot give is a failure, not a mine. The checks run inside
+the post loop: at most --max-checks per run (default 50), and an unreachable daemon stops the run at the first
+one. A held session is remembered per session id for HELD_RECHECK_S (6 h) and then asked again, through
+whichever of its copies comes first, so a session whose drawers go away is mined again; a failed check backs that
+session off for FAIL_BACKOFF_S (3 h) without using the run's checks. Every check is recorded with its time,
+whatever it found (a count, a failure, or none and then a mine, failed or not). Each run checks the candidates
+in one order, oldest first: the time of a session's last check, or, for one never asked, when its file settled
+(its mtime; a check time in the future counts as never asked). So failing sessions and mined ones whose files
+keep changing go behind the rest, and a session asked earlier goes before sessions whose files settled after
+that check. Not a guarantee against every schedule: a copy that keeps its old mtime counts from that mtime, so
+new copies with older mtimes, arriving faster than --max-checks per run, would go first for as long as they
+kept coming (xreview r6; a persisted first-seen time would close it, follow-up).
+
+A state file that is there but cannot be read or parsed stops a real run (exit 1, nothing asked or posted, the
+file left for a person): starting empty would forget which sessions were mined from which copy and post their
+other copies again. A dry run goes on from empty and says so.
+
+Limit: the mined record is written after the daemon answers. A mine that succeeds while the state write fails (or
+the run is killed between the two), or one the daemon took whose answer never came back (the connection dropped),
+leaves no record; if that copy then disappears, another host's copy could be mined again under its own path. A
+write failure stops the run and says so; the sweep cannot close the gap alone (the daemon has no session identity
+across paths).
+That also covers a session archived to the disks host, which happens only after its drawers there are counted. A
+session mined from one host's copy (in the state file) is not mined again from another's, nor one whose copy the
+daemon queued for its drain (the drain files those drawers under the share path, which the drawer check does not
+read), and one run takes one copy of a session: the oldest.
+
 A file mined with rc 0 is recorded by (size, mtime_ns) in the state file (0600) and not posted again until
 it changes. The miner is idempotent anyway (file_already_mined with check_mtime), so the state only saves a
 subprocess and the mine lock per settled file per run.
@@ -59,11 +90,15 @@ sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parent / "clients"))
 
 import hook  # noqa: E402
-from mine_source import guarded, load_key, post_body, say, shown  # noqa: E402
+from mine_source import get_json, guarded, load_key, post_body, say, shown  # noqa: E402
 
 WHO = "mine_share"
 _CONFLICT = ".sync-conflict-"  # Syncthing's conflict-copy infix
+CHECK_TIMEOUT_S = 30.0  # urllib socket timeout for one /status/source read (per blocking read, not a deadline)
+HELD_RECHECK_S = 6 * 3600.0  # a session found held is asked again after this, through any of its copies
+FAIL_BACKOFF_S = 3 * 3600.0  # a session whose check failed waits this long, so later sessions get the checks
 QUEUED_RECHECK_S = 6 * 3600.0  # a file the daemon queued for its drain is posted again after this (or on a change)
+_CHECKS = "_checks"  # state key: {session id: {"asked": t[, "held": n | "failed": true]}}; mined entries are paths
 TIMEOUT_S = 3600.0  # urllib socket timeout: per blocking read, not a whole-request deadline (the unit has that)
 TAIL = 300
 
@@ -71,10 +106,6 @@ TAIL = 300
 def _default_state() -> Path:
     base = os.environ.get("STATE_DIRECTORY") or str(Path.home() / ".local" / "state" / "palace-share-mine")
     return Path(base) / "mined.json"
-
-
-def _now() -> float:
-    return time.time()
 
 
 def _queued_recently(entry, st: os.stat_result, now: float) -> bool:
@@ -86,15 +117,19 @@ def _queued_recently(entry, st: os.stat_result, now: float) -> bool:
     return type(at) in (int, float) and 0 <= now - at < QUEUED_RECHECK_S
 
 
-def _load_state(path: Path) -> dict:
+def _load_state(path: Path) -> dict | None:
+    """The state, {} when there is none yet, or None when a file is there and cannot be read or is not a state."""
     try:
         doc = json.loads(path.read_text())
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        say(f"{WHO}: state {path} unreadable ({type(exc).__name__}); starting empty", err=True)
-        return {}
-    return doc if isinstance(doc, dict) else {}
+        say(f"{WHO}: state {path} unreadable ({type(exc).__name__})", err=True)
+        return None
+    if not isinstance(doc, dict):
+        say(f"{WHO}: state {path} is not a state (a JSON {type(doc).__name__})", err=True)
+        return None
+    return doc
 
 
 def _save_state(path: Path, state: dict) -> None:
@@ -145,6 +180,45 @@ def candidates(share: Path, local: Path, settle_s: float, now: float) -> list[tu
     return out
 
 
+def _now() -> float:
+    return time.time()
+
+
+def _age(now: float, at) -> float:
+    """Seconds since ``at`` (a recorded time), or infinity when there is no usable one (absent, not a number, or
+    in the future: a clock that went back must not make an entry last for ever)."""
+    if type(at) not in (int, float) or at > now:
+        return float("inf")
+    return now - at
+
+
+def _last_asked(checks_state: dict, sid: str, now: float, arrived: float = float("-inf")) -> float:
+    """The session's place in the check order: when its drawers were last asked about, or, never asked (or no
+    usable time), ``arrived``: when its file settled (its mtime). A time in the future is not usable, as in _age,
+    or it would put the session behind every other for as long as the clock is behind. Ordering by one clock makes
+    it first come, first served: a session asked earlier goes before sessions that arrived after that check, so
+    neither failing sessions nor a stream of new ones can hold any session back for ever."""
+    seen = checks_state.get(sid)
+    at = seen.get("asked") if isinstance(seen, dict) else None
+    return float(at) if type(at) in (int, float) and at <= now else arrived
+
+
+def _label(f: Path, wing: str, st: os.stat_result) -> str:
+    return f"{f.parent.parent.name}/{f.parent.name}/{f.name} wing={wing} {st.st_size / 1048576:.1f} MB"
+
+
+def _held_drawers(f: Path) -> tuple[int, int | None, str]:
+    """(HTTP status, drawers the palace holds from this session's own transcript path, that path). The count is
+    None when the daemon could not say (status 0 = not asked at all). The path is the one the Stop hook mines here,
+    built from the home dir like the wing (never from --local)."""
+    own = str(Path.home() / ".claude" / "projects" / f.parent.name / f.name)
+    status, doc = get_json("/status/source", {"path": own}, timeout=CHECK_TIMEOUT_S, who=WHO)
+    n = (doc or {}).get("drawers")
+    if status != 200 or type(n) is not int or n < 0:  # JSON true is an int subclass: not a count
+        return status, None, own
+    return status, n, own
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="mine_share.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--share", default="/srv/fleet/transcripts")
@@ -152,6 +226,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--state", default=None)
     ap.add_argument("--settle-min", type=float, default=60.0)
     ap.add_argument("--max", type=int, default=10, help="posts per run (default 10)")
+    ap.add_argument("--max-checks", type=int, default=50, help="drawer checks per run (default 50)")
     ap.add_argument("--dry-run", action="store_true")
     try:
         args = ap.parse_args(argv[1:])
@@ -159,7 +234,8 @@ def main(argv: list[str]) -> int:
         return 2 if exc.code else 0
     # The key is read and registered for redaction before any line with variable text (xreview r6 on #382). A dry
     # run sends nothing, so it goes on without one; a real run stops here.
-    if load_key(WHO) is None and not args.dry_run:
+    have_key = load_key(WHO) is not None
+    if not have_key and not args.dry_run:
         return 1
     share, local = Path(args.share), Path(args.local)
     for name, d in (("share", share), ("local", local)):
@@ -179,6 +255,12 @@ def main(argv: list[str]) -> int:
         return 2
     state_path = Path(args.state) if args.state else _default_state()
     state = _load_state(state_path)
+    if state is None:
+        if not args.dry_run:
+            say(f"{WHO}: stopping; nothing asked or posted (move the file aside to start empty)", err=True)
+            return 1
+        say(f"{WHO}: dry run: going on from an empty state", err=True)
+        state = {}
 
     try:
         found = candidates(share, local, args.settle_min * 60, _now())
@@ -186,19 +268,88 @@ def main(argv: list[str]) -> int:
         say(f"{WHO}: the share or the local projects dir could not be read: {type(exc).__name__}: {exc.strerror}",
             err=True)
         return 1
+    mined = failed = skipped = 0
+    mined_from: dict[str, set[str]] = {}  # id -> share copies this sweep mined
+    for recorded in state:
+        if recorded.startswith("/"):
+            mined_from.setdefault(Path(recorded).name, set()).add(recorded)
+    checks_state = state.get(_CHECKS)
+    if not isinstance(checks_state, dict):
+        checks_state = state[_CHECKS] = {}
     now = _now()
+    taken: set[str] = set()
     todo = []
     for mtime, f, wing, st in found:
         if state.get(str(f)) == [st.st_size, st.st_mtime_ns]:
             continue
         if _queued_recently(state.get(str(f)), st, now):
             continue  # left to the daemon's drain for now (xreview r2 on #436)
+        label = _label(f, wing, st)
+        other = sorted(mined_from.get(f.name, set()) - {str(f)})
+        if other:  # a queued copy counts too: the drain files its drawers under its share path (#436)
+            how = "is queued for the daemon's drain" if isinstance(state.get(other[0]), dict) else "was mined"
+            say(f"  skipped {label}: this session {how} from {other[0]}")
+            continue
+        if f.name in taken:
+            say(f"  skipped {label}: an older copy of this session is taken this run")
+            continue
+        taken.add(f.name)
         todo.append((f, wing, st))
-    say(f"{WHO}: {len(todo)} to mine (cap {args.max}){' [dry run]' if args.dry_run else ''}")
+    # Fairness (xreview r3-r5 on #435): one clock for every candidate, the last check or else the file's arrival,
+    # oldest first, so a run's checks rotate through all of them however many keep failing, stay held, keep
+    # changing or keep arriving.
+    todo.sort(key=lambda t: _last_asked(checks_state, t[0].name, now, t[2].st_mtime))
+    say(f"{WHO}: {len(todo)} to check (cap {args.max} posts, {args.max_checks} drawer checks)"
+        f"{' [dry run]' if args.dry_run else ''}")
 
-    mined = failed = skipped = 0
-    for f, wing, st in todo[: max(args.max, 0)]:
-        label = f"{f.parent.parent.name}/{f.parent.name}/{f.name} wing={wing} {st.st_size / 1048576:.1f} MB"
+    posts = checks = 0
+    for f, wing, st in todo:
+        if posts >= max(args.max, 0):
+            break
+        label = _label(f, wing, st)
+        if not have_key:  # a dry run with no key cannot ask; it says so instead of guessing
+            posts += 1
+            say(f"  would mine {label} (drawers not checked: no key)")
+            continue
+        sid = f.name
+        seen = checks_state.get(sid) if isinstance(checks_state.get(sid), dict) else {}
+        if type(seen.get("held")) is int and _age(now, seen.get("asked")) < HELD_RECHECK_S:
+            skipped += 1
+            say(f"  skipped {label}: the palace held {seen['held']} drawers from this session when last asked")
+            continue
+        if seen.get("failed") is True and _age(now, seen.get("asked")) < FAIL_BACKOFF_S:
+            skipped += 1
+            say(f"  deferred {label}: its drawer check failed in the last {FAIL_BACKOFF_S / 3600:.0f} h")
+            continue
+        if checks >= max(args.max_checks, 0):
+            say(f"{WHO}: drawer-check cap ({args.max_checks}) reached; the rest wait for the next run")
+            break
+        checks += 1
+        status, held, own = _held_drawers(f)
+        if status == 0:
+            failed += 1
+            break  # the daemon cannot be asked: every later check would fail the same way
+        # every check is recorded with its time, whatever it found (xreview r4 on #435: an empty check followed by a
+        # failed mine left no time, so those sessions stayed first and took the checks every run)
+        if held is None:
+            failed += 1
+            checks_state[sid] = {"asked": now, "failed": True}
+            say(f"{WHO}: {label}: the daemon could not say how many drawers {own} has; not mined", err=True)
+        elif held:
+            skipped += 1
+            checks_state[sid] = {"asked": now, "held": held}
+            say(f"  skipped {label}: the palace holds {held} drawers from {own}")
+        else:
+            checks_state[sid] = {"asked": now}
+        if not args.dry_run:
+            try:
+                _save_state(state_path, state)
+            except OSError as exc:
+                say(f"{WHO}: state {state_path} not written: {type(exc).__name__}: {exc.strerror}; stopping", err=True)
+                return 1
+        if held is None or held:
+            continue
+        posts += 1
         if args.dry_run:
             say(f"  would mine {label}")
             continue
@@ -230,7 +381,7 @@ def main(argv: list[str]) -> int:
         rc = doc.get("returncode")
         if type(rc) is int and rc == 0:  # JSON false and 0.0 also == 0: neither is a mine's exit code (xreview r1)
             mined += 1
-            state[str(f)] = [st.st_size, st.st_mtime_ns]
+            state[str(f)] = [st.st_size, st.st_mtime_ns]  # its check record ({"asked": t}) stays: xreview r5
             try:
                 _save_state(state_path, state)
             except OSError as exc:  # xreview r7: a state path that cannot be written (a directory, a full disk)

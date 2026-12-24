@@ -309,6 +309,20 @@ class TestStatusSourceRoute(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json(), {"path": path, "drawers": 3})
 
+    def test_a_confined_path_that_does_not_exist_here_answers_its_drawers(self):
+        """mine_share asks about a session's own path after its transcript left this host: the route must count
+        its drawers, not refuse the path (palace-daemon#435)."""
+        instruments._SOURCE_CACHE.clear()
+        path = os.path.join(instruments.SOURCE_ROOT, "-home-jp-Projects-nowhere", "gone-435.jsonl")
+        self.assertFalse(os.path.exists(path))
+        rows = [("2026-12-23T07:00:00",)] * 4
+        with patch.object(self.main, "_postgres_dsn", lambda: "dsn"), \
+                patch("psycopg2.connect", lambda *a, **k: _Conn(rows)):
+            r = self.client.get("/status/source", params={"path": path}, headers={"X-API-Key": "k"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["drawers"], 4)
+        self.assertIs(r.json()["exists"], False)
+
 
 class TestSourceCache(unittest.TestCase):
     def setUp(self):
