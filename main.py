@@ -1208,10 +1208,11 @@ _DRAIN_PRIORITY_ESCAPE_DEFERRALS = 5
 # children already run at idle I/O priority (_low_priority), but most of a piece's reads are
 # postgres's, which that priority does not govern. So after a mine of at least
 # _DRAIN_COOLDOWN_MIN_MINE_S the drain rests ratio x that mine's time (at most
-# _DRAIN_COOLDOWN_MAX_S) before it spawns its next mine, and at the default ratio 1 it is
-# busy at most about half the time. The rest is owed as a deadline, so it carries into the
-# next pass and never trails the last mine, and it is taken before the mine semaphore: a
-# live /mine never waits on it. MEMPALACE_DRAIN_COOLDOWN_RATIO (0 to 4; 0 turns it off).
+# _DRAIN_COOLDOWN_MAX_S) before it takes its next entry: at the default ratio 1 a mine of up
+# to 120 s is followed by a rest as long, and a longer one by 120 s (capped relief, not a
+# general duty-cycle bound). The rest is owed as a deadline, so it carries into the next pass
+# and never trails the last mine, and it is taken outside the mine semaphore: a live /mine
+# never waits on it. MEMPALACE_DRAIN_COOLDOWN_RATIO (0 to 4; 0 turns it off).
 _DRAIN_COOLDOWN_RATIO_DEFAULT = 1.0
 _DRAIN_COOLDOWN_RATIO_MAX = 4.0
 _DRAIN_COOLDOWN_MIN_MINE_S = 10.0
@@ -2025,6 +2026,14 @@ async def _drain_pending_mines() -> int:
         consumed = 0
         floor_logged = _time.monotonic() - _floor_warned_at[0] < 300  # one line per 5 min
         while owned:
+            # The duty cycle: the rest an earlier long mine earned, taken before
+            # this entry is popped (a cancel here leaves it in .processing, which
+            # the last boundary wrote) and before every floor, pause and lock
+            # check below (xreview r1 on #438: a 120 s rest must not outrun the
+            # disk floor). Outside _mine_sem: a live /mine never waits on it.
+            owed = _drain_cooldown_until - _drain_now()
+            if owed > 0:
+                await _drain_rest(min(owed, _DRAIN_COOLDOWN_MAX_S))
             line, entry = owned.pop(0)
             consumed += 1
             try:
@@ -2154,11 +2163,6 @@ async def _drain_pending_mines() -> int:
                         "drain-mine: %s — skipping the derived-graph rebuild "
                         "(tunnels=%r)", directory, payload.get("tunnels"),
                     )
-                # The duty cycle: the rest an earlier long mine earned, taken
-                # here, before the semaphore, so a live /mine never waits on it.
-                owed = _drain_cooldown_until - _drain_now()
-                if owed > 0:
-                    await _drain_rest(min(owed, _DRAIN_COOLDOWN_MAX_S))
                 async with _mine_sem:
                     # Again, now the slot is ours: a lock or switch set while this
                     # entry waited for the semaphore holds it too (xreview #334 r1).

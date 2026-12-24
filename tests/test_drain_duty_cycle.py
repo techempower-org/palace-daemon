@@ -6,9 +6,9 @@ back (about 30 pieces an hour after a restart, against 10-13 the day before). Th
 children already run at idle I/O priority, but the blocks are read by postgres, which
 that priority does not govern. So the drain now rests after a mine of at least
 _DRAIN_COOLDOWN_MIN_MINE_S seconds, for ratio x the mine's own time (at most
-_DRAIN_COOLDOWN_MAX_S), before it spawns the next one: at the default ratio of 1 the
-drain is busy at most half the time. The rest is taken without the mine semaphore, so
-a live /mine never waits on it. Fixtures are fake files and a fake miner.
+_DRAIN_COOLDOWN_MAX_S), before it takes its next entry. The rest is taken without the
+mine semaphore, so a live /mine never waits on it, and before the entry is popped and
+its floors are checked. Fixtures are fake files and a fake miner.
 """
 
 import json
@@ -75,9 +75,9 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "_drain_cooldown_until", 0.0),
             patch.object(main, "_drain_now", side_effect=lambda: self.clock[0]),
         ]
-        os.environ.pop("MEMPALACE_DRAIN_COOLDOWN_RATIO", None)
         for p in self._patches:
             p.start()
+        os.environ.pop("MEMPALACE_DRAIN_COOLDOWN_RATIO", None)  # after patch.dict started: it is restored
 
     async def asyncTearDown(self):
         for p in self._patches:
@@ -141,6 +141,56 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         await self._drain(self.srcs[1:])
         self.assertEqual([e[0] for e in self.events], ["spawn", "sleep", "spawn"], self.events)
         self.assertAlmostEqual(self.events[1][1], 25.0)
+
+    async def test_a_disk_floor_reached_during_the_rest_stops_the_next_spawn(self):
+        """xreview r1 on #438: the floors are checked after the rest, so a floor reached while the drain rested
+        requeues the entry instead of spawning it."""
+        low = {"now": False}
+
+        async def rest(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            self.clock[0] += seconds
+            low["now"] = True  # the disk fills while the drain rests
+
+        with patch.object(main, "_mine_disk_floor_problem",
+                          side_effect=lambda *a, **k: "disk below the floor" if low["now"] else None):
+            for s in self.srcs:
+                await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+            with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                    patch.object(main, "_drain_rest", side_effect=rest):
+                await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        with open(self.queue) as f:
+            requeued = [json.loads(ln)["payload"]["dir"] for ln in f if ln.strip()]
+        self.assertIn(self._spawned_dirs_missing(), requeued)
+
+    def _spawned_dirs_missing(self):
+        spawned = set(self._spawned())
+        (missing,) = [s for s in self.srcs if s not in spawned]
+        return missing
+
+    async def test_a_cancel_during_the_rest_leaves_the_next_entry_recoverable(self):
+        """xreview r1 on #438: a drainer cancelled while it rests (a shutdown) has not popped the next entry, so the
+        .processing file the last boundary wrote still holds it, and recovery puts it back on the queue."""
+        import asyncio
+
+        async def rest(seconds):
+            self.events.append(("sleep", seconds, main._mine_sem.locked()))
+            raise asyncio.CancelledError
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_rest", side_effect=rest), self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        self.assertEqual([e[0] for e in self.events], ["spawn", "sleep"], self.events)
+        missing = self._spawned_dirs_missing()
+        proc = self.queue + ".processing"
+        self.assertTrue(os.path.exists(proc))
+        main._recover_orphaned_processing(self.queue, proc)
+        with open(self.queue) as f:
+            queued = [json.loads(ln)["payload"]["dir"] for ln in f if ln.strip()]
+        self.assertIn(missing, queued)
 
     async def test_ratio_zero_restores_back_to_back_pieces(self):
         with patch.dict(os.environ, {"MEMPALACE_DRAIN_COOLDOWN_RATIO": "0"}):
