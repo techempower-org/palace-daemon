@@ -64,7 +64,7 @@ class TestMineOversizedViaDrain(unittest.IsolatedAsyncioTestCase):
         main._repair_state.update(self._orig_repair)
         self.tmp.cleanup()
 
-    async def _post(self, *, bounded=True, dry_run=False, **overrides):
+    async def _post(self, *, bounded=True, dry_run=False, backend="postgres", **overrides):
         from search_models import MineBody
 
         body = {"dir": self.big, "wing": "money", "mode": "convos"}
@@ -76,7 +76,7 @@ class TestMineOversizedViaDrain(unittest.IsolatedAsyncioTestCase):
         async def fake_enqueue(payload):
             self.queued.append(payload)
 
-        fake_cfg = MagicMock(backend="postgres", palace_path="/tmp/palace")
+        fake_cfg = MagicMock(backend=backend, palace_path="/tmp/palace")
         with patch.object(main._mp, "_config", fake_cfg), patch(
             "asyncio.create_subprocess_exec", side_effect=_fake_spawn()
         ) as spawn, patch.object(main, "_enqueue_pending_mine", side_effect=fake_enqueue), patch.object(
@@ -123,6 +123,57 @@ class TestMineOversizedViaDrain(unittest.IsolatedAsyncioTestCase):
                 _, spawn, _ = await self._post(**overrides)
                 spawn.assert_called_once()
                 self.assertEqual(self.queued, [])
+
+    async def test_the_queued_entry_carries_every_field_the_caller_asked(self):
+        result, _, _ = await self._post(extract="exchange", limit=7, tunnels=True)
+        self.assertEqual(getattr(result, "status_code", None), 202)
+        self.assertEqual(
+            self.queued,
+            [{"dir": self.big, "wing": "money", "mode": "convos", "extract": "exchange", "limit": 7, "tunnels": True}],
+        )
+
+    async def test_chroma_stays_blocking(self):
+        """The blocking path closes and reopens the chroma client around its mine; the drain does not."""
+        with patch.object(main, "_exclusive_palace") as excl:
+            excl.return_value.__aenter__ = AsyncMock(return_value=None)
+            excl.return_value.__aexit__ = AsyncMock(return_value=False)
+            with patch.object(main._mp, "_get_client", create=True), patch.object(
+                main._mp, "_reset_client", create=True
+            ):
+                try:
+                    await self._post(backend="chroma")
+                except Exception:
+                    pass  # the chroma choreography is not under test; only that nothing was queued
+        self.assertEqual(self.queued, [])
+
+    async def test_a_chunk_of_0_or_a_file_of_exactly_the_chunk_runs_blocking(self):
+        with patch.dict(os.environ, {"PALACE_MINE_CHUNK_BYTES": "0"}):
+            _, spawn, _ = await self._post()
+            spawn.assert_called_once()
+        size = os.path.getsize(self.big)
+        with patch.dict(os.environ, {"PALACE_MINE_CHUNK_BYTES": str(size)}):
+            _, spawn, _ = await self._post()
+            spawn.assert_called_once()
+        self.assertEqual(self.queued, [])
+
+    async def test_a_low_disk_still_queues_like_a_background_mine(self):
+        """The drain holds queued mines until space is freed, as it does for background mines."""
+        with patch.object(main, "_mine_disk_floor_problem", return_value="disk 98% full"):
+            result, spawn, _ = await self._post()
+        spawn.assert_not_called()
+        self.assertEqual(getattr(result, "status_code", None), 202)
+        self.assertEqual(len(self.queued), 1)
+
+    async def test_a_pause_and_a_rebuild_answer_before_the_route(self):
+        with patch.object(main, "_bench_lock_active", return_value=(True, "bench running")):
+            result, spawn, _ = await self._post()
+        spawn.assert_not_called()
+        self.assertIs(result.get("skipped"), True)
+        self.assertEqual(self.queued, [])
+        main._repair_state.update({"in_progress": True, "mode": "rebuild"})
+        result, spawn, _ = await self._post()
+        spawn.assert_not_called()
+        self.assertEqual(result.get("reason"), "repair-in-progress")
 
 
 if __name__ == "__main__":

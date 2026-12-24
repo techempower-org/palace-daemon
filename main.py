@@ -1404,13 +1404,16 @@ def _miner_takes_max_new_bytes() -> bool:
     return callable(getattr(_jc, "read_bounded", None))
 
 
-def _oversized_for_drain(directory: str, mode: str) -> bool:
-    """Whether a /mine of ``directory`` is one the drain would cut into pieces: a convos mine of one FILE over
-    ``PALACE_MINE_CHUNK_BYTES``, with a miner that has the bounded read. The drain's own test, in one place."""
+def _oversized_for_drain(directory: str, mode: str, witness: "dict | None" = None) -> bool:
+    """Whether a mine of ``directory`` is one the drain cuts into pieces: a convos mine of one FILE over
+    ``PALACE_MINE_CHUNK_BYTES``, with a miner that has the bounded read. The drain's own test, in one place.
+    ``witness``: the drain passes the stat it took before spawning, so its decision describes what the mine
+    reads; /mine passes none and the file is stat'ed here."""
     chunk = _mine_chunk_bytes()
     if mode != "convos" or chunk <= 0:
         return False
-    witness = _source_witness(directory)
+    if witness is None:
+        witness = _source_witness(directory)
     return witness is not None and witness.get("size", 0) > chunk and _miner_takes_max_new_bytes()
 
 
@@ -2093,7 +2096,7 @@ async def _drain_pending_mines() -> int:
                 if limit:
                     cmd += ["--limit", str(limit)]
                 chunk = _mine_chunk_bytes()
-                if _oversized_for_drain(directory, mode):
+                if _oversized_for_drain(directory, mode, pre_mine_witness):
                     # Mined in pieces: this mine parses about `chunk` new bytes
                     # and checkpoints there; a partial result is requeued below.
                     cmd += ["--max-new-bytes", str(chunk)]
@@ -5271,9 +5274,17 @@ async def mine(
     # pieces of PALACE_MINE_CHUNK_BYTES (--max-new-bytes, requeued for the
     # rest; #430). Run here it would be one unbounded mine: an 838 MB
     # transcript took 31 min and 680 MB RSS on 2026-12-23 (Flow 2ccb1c5e).
-    # Not for a preview (it writes nothing and is blocking by contract), and
-    # not when the miner lacks the bounded read (the drain would run it whole).
-    if source is None and not dry_run and _oversized_for_drain(directory, mode):
+    # Not for a preview (it writes nothing and is blocking by contract), not
+    # when the miner lacks the bounded read (the drain would run it whole), and
+    # not on chroma: the blocking path below closes and reopens the chroma
+    # client under the exclusive hold around its mine, and the drain does not
+    # (xreview r1 on #436), so a chroma mine stays blocking.
+    if (
+        source is None
+        and not dry_run
+        and getattr(_mp._config, "backend", "chroma") != "chroma"
+        and _oversized_for_drain(directory, mode)
+    ):
         await _enqueue_pending_mine({
             "dir": raw_dir,
             "wing": wing,
