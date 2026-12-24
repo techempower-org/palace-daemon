@@ -1219,6 +1219,50 @@ _DRAIN_COOLDOWN_MIN_MINE_S = 10.0
 _DRAIN_COOLDOWN_MAX_S = 120.0
 _drain_cooldown_until = 0.0  # a _drain_now() deadline; 0 = nothing owed
 
+# The rest is keyed to the piece's I/O BURST, not its wall time (Sen 2026-12-24 06:33, Flow
+# 8846ed23; read-back #1 06:19-06:30: the slow lookups came with blks_read bursts, +607,831
+# blocks in one 25 s window beside a 5.47 s lookup, while inside the biggest piece, an 879 MiB
+# transcript, they stayed at 0.95-1.66 s). So the drain reads pg_stat_database.blks_read for
+# the palace database before and after each mine. The rest is keyed to the RATE of the window's
+# reads, not their total (Sen 08:17: a 300 s piece that reads 510k blocks evenly must not rest
+# 51 s): the window earns an allowance of _DRAIN_BURST_QUIET_BLOCKS_PER_S (5,000 blocks of 8 KiB =
+# about 40 MB/s, under the 607,831 blocks in 25 s, about 24k/s, that came with the slow lookup,
+# and over the 510k in 300 s, about 1.7k/s, that did not) for every second it spans, and only the
+# blocks above it count: rest = ratio x (blocks - allowance) / _DRAIN_BURST_BLOCKS_PER_S (10,000
+# blocks = about 80 MB/s, the rate the 00:31 burst read at: about as long as the disk spent on the
+# excess), at most _DRAIN_COOLDOWN_MAX_S. An excess under _DRAIN_BURST_MIN_BLOCKS (about 800 MB)
+# earns no rest. The window spans the mine and the wait from its end to the read after, so blocks
+# read in that wait get their allowance too. The counter is the database's, so a window counts every
+# backend's reads, not only the mine's: that is the load the other readers wait behind. It is
+# an approximate load heuristic, not measured disk time: blks_read counts postgres buffer misses
+# (the OS cache may serve them), and backends publish their counts periodically, so a busy
+# backend's reads can land in the next window (xreview r1 on #445). When either read fails (no
+# DSN, postgres down, a timeout, an earlier read still running, a stats reset between them) the
+# mine's wall time decides, as before, and the debug log says so.
+#
+# Where the reads happen (xreview r1 on #445): the read before sits inside _mine_sem just before
+# the spawn, so a wait for the slot never counts another mine's reads. The read after is NOT
+# taken where the mine returns, which would add a cancellation point between a finished mine and
+# the handling of its result (a cancel there would drop a piece owed that only memory holds). The
+# mine leaves its measurement pending, and the next turn of the loop settles it inside the same
+# try whose cancel handler writes what memory holds, or the end of the pass settles it once
+# everything is on disk. A measurement older than _DRAIN_BURST_SETTLE_MAX_S is dropped (the
+# wall-time rest stands): a window that long measures more than the mine.
+_DRAIN_BURST_BLOCKS_PER_S = 10_000.0
+_DRAIN_BURST_QUIET_BLOCKS_PER_S = 5_000.0
+_DRAIN_BURST_MIN_BLOCKS = 100_000
+_DRAIN_BURST_SETTLE_MAX_S = 30.0
+# One read: connect_timeout and statement_timeout bound the usual stalls, the await is bounded by
+# _DRAIN_BLKS_READ_TIMEOUT_S, and the thread it runs on is a daemon thread of which at most one
+# exists: a read still running (a stall no timeout reached) makes the next read unmeasured
+# instead of starting another thread, and never holds up the process's exit.
+_DRAIN_BLKS_READ_TIMEOUT_S = 4.0
+_DRAIN_BLKS_READ_SQL = (
+    "SELECT blks_read, stats_reset::text FROM pg_stat_database WHERE datname = current_database()"
+)
+_drain_burst_pending = None  # (counter read before, mine ended, mine seconds) until settled
+_drain_blks_running = None  # a threading.Event of the read thread in flight; set when it ends
+
 
 def _drain_now() -> float:
     return _time.monotonic()
@@ -1297,6 +1341,121 @@ def _drain_cooldown_s(mine_seconds: float) -> float:
     if not math.isfinite(mine_seconds) or mine_seconds < _DRAIN_COOLDOWN_MIN_MINE_S:
         return 0.0
     return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * mine_seconds)
+
+
+def _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds: float, window_seconds=None) -> float:
+    """The rest a mine earns from the blocks its window read above the quiet rate; its wall time only
+    when unmeasured.
+
+    ``blks_before``/``blks_after`` are (blks_read, stats_reset) around the mine, or None when a read
+    failed. A different stats_reset (xreview r1 on #445: a reset followed by enough reads would
+    look like a plain delta) or a counter that went backwards is unmeasured too. ``window_seconds``
+    is the time between the two reads (the mine's own time when None); one that is not a finite
+    number at least the mine's time is unmeasured as well."""
+    def _read(v):
+        return v if (isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], int)
+                     and not isinstance(v[0], bool)) else None
+    before, after = _read(blks_before), _read(blks_after)
+    window = mine_seconds if window_seconds is None else window_seconds
+    if (before is None or after is None or before[1] != after[1] or after[0] < before[0]
+            or not isinstance(window, (int, float)) or isinstance(window, bool) or not math.isfinite(window)
+            or not math.isfinite(mine_seconds) or window < max(mine_seconds, 0.0)):
+        return _drain_cooldown_s(mine_seconds)
+    excess = (after[0] - before[0]) - _DRAIN_BURST_QUIET_BLOCKS_PER_S * window
+    if excess < _DRAIN_BURST_MIN_BLOCKS:
+        return 0.0
+    return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * excess / _DRAIN_BURST_BLOCKS_PER_S)
+
+
+def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> None:
+    """A drain pass is being cancelled: what earlier entries owe lives only in memory until the end of the pass,
+    so write it before the cancel goes on (xreview r2 on #438). Any error from that write is logged, never
+    allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError)."""
+    try:
+        _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
+    except Exception:  # noqa: BLE001
+        _log.exception("drain-mine: owed entries not written on cancel")
+
+
+def _drain_blks_read_sync():
+    """(blks_read, stats_reset) of pg_stat_database for the palace database, or None (no DSN, any error)."""
+    try:
+        dsn = _postgres_dsn()  # inside: an error from the DSN lookup is logged by class only too
+        if not dsn:
+            return None
+        import psycopg2
+
+        conn = psycopg2.connect(dsn, connect_timeout=2)
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("SET statement_timeout = '2s'")
+                cur.execute(_DRAIN_BLKS_READ_SQL)
+                row = cur.fetchone()
+        finally:
+            conn.close()
+        if not row or row[0] is None:
+            return None
+        return (int(row[0]), row[1])
+    except Exception as e:  # noqa: BLE001 (no error of this read may stop the drain); the class only: a DSN can ride in its text
+        _log.debug("drain-mine: blks_read unread (%s); the wall-time rest applies", type(e).__name__)
+        return None
+
+
+async def _drain_blks_read():
+    """``_drain_blks_read_sync`` on a daemon thread, at most one at a time; None on a timeout or while one runs."""
+    global _drain_blks_running
+    if _drain_blks_running is not None and not _drain_blks_running.is_set():
+        _log.debug("drain-mine: an earlier blks_read still runs; the wall-time rest applies")
+        return None
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    ended = threading.Event()
+
+    def _deliver(value):
+        if not fut.done():
+            fut.set_result(value)
+
+    def _work():
+        try:
+            value = _drain_blks_read_sync()
+        except BaseException:  # noqa: BLE001 (the sync read catches its own; this is the thread's last guard)
+            value = None
+        finally:
+            ended.set()
+        try:
+            loop.call_soon_threadsafe(_deliver, value)
+        except RuntimeError:  # the loop closed meanwhile: nobody waits
+            pass
+
+    try:
+        threading.Thread(target=_work, name="drain-blks-read", daemon=True).start()
+    except Exception as exc:  # noqa: BLE001 (no thread to be had: unmeasured, and no marker that never fires)
+        _log.warning("drain-mine: blks_read thread did not start (%s); the wall-time rest applies", type(exc).__name__)
+        return None
+    _drain_blks_running = ended  # only once it runs (a thread already done leaves it set, which reads as idle)
+    try:
+        return await asyncio.wait_for(fut, _DRAIN_BLKS_READ_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        _log.debug("drain-mine: blks_read timed out; the wall-time rest applies")
+        return None
+
+
+async def _drain_settle_burst() -> None:
+    """Turn the last mine's pending measurement into its rest: read the counter again and key the
+    rest to the blocks between. Cleared first, so a cancel during the read leaves the wall-time
+    rest that the mine's end already set; a measurement older than _DRAIN_BURST_SETTLE_MAX_S is
+    dropped the same way."""
+    global _drain_burst_pending, _drain_cooldown_until
+    pending, _drain_burst_pending = _drain_burst_pending, None
+    if pending is None:
+        return
+    blks_before, ended, mine_seconds = pending
+    if _drain_now() - ended > _DRAIN_BURST_SETTLE_MAX_S:
+        return
+    blks_after = await _drain_blks_read()
+    window = mine_seconds + (_drain_now() - ended)  # the before read sat just before the spawn
+    _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 
 
 def _drain_entry_priority(entry: dict) -> int:
@@ -1996,7 +2155,7 @@ async def _drain_pending_mines() -> int:
     /mine endpoint would, gated by _mine_sem. Failed entries are
     quarantined to a timestamped .failed-* file.
     """
-    global _drain_cooldown_until
+    global _drain_cooldown_until, _drain_burst_pending
     path = _pending_mines_path()
     proc_path = path + ".processing"
     _recover_orphaned_processing(path, proc_path)
@@ -2084,27 +2243,18 @@ async def _drain_pending_mines() -> int:
             # the last boundary wrote) and before every floor, pause and lock
             # check below (xreview r1 on #438: a 120 s rest must not outrun the
             # disk floor). Outside _mine_sem: a live /mine never waits on it.
-            owed = _drain_cooldown_until - _drain_now()
-            if owed > 0:
-                try:
+            try:
+                # the last mine's read after, where a cancel is handled (below)
+                await _drain_settle_burst()
+                owed = _drain_cooldown_until - _drain_now()
+                if owed > 0:
                     await _drain_rest(min(owed, _DRAIN_COOLDOWN_MAX_S))
-                except asyncio.CancelledError:
-                    # what earlier entries owe lives only in memory until the
-                    # end of the pass: write it before the cancel goes on
-                    # (xreview r2 on #438); any error from that write is logged,
-                    # never allowed to turn the cancel into an exception the
-                    # pass would swallow (Flow b35f6598: not only an OSError)
-                    try:
-                        _drain_write_pass_lines(
-                            path, proc_path,
-                            _drain_lines_not_on_disk(proc_path, failed_lines),
-                            requeue_lines,
-                        )
-                    except Exception:  # noqa: BLE001
-                        _log.exception("drain-mine: owed entries not written on cancel")
-                    raise
+            except asyncio.CancelledError:
+                _drain_write_owed_on_cancel(path, proc_path, failed_lines, requeue_lines)
+                raise
             line, entry = owned.pop(0)
             consumed += 1
+            cancelling = False
             try:
                 # Low disk, the bench lock, or PALACE_DISABLE_AUTOMINE: put the
                 # entry back for a later pass instead of spawning. Not
@@ -2242,6 +2392,19 @@ async def _drain_pending_mines() -> int:
                         requeue_lines.append(json.dumps(entry))
                         _log.warning("drain-mine: pausing, %s; entry requeued", late_pause)
                         continue
+                    # The needle wait first (up to NEEDLE_WAIT_S after a start): reads other
+                    # backends make during it are not this mine's. Then the read before.
+                    await _await_needles()
+                    blks_before = await _drain_blks_read()
+                    # And once more after those waits, just before the spawn: a lock set
+                    # while the read waited holds this mine (CodeRabbit on #445). A narrower
+                    # window, not a handshake: a lock set after this check still lets
+                    # this one spawn run.
+                    late_pause = _mine_pause_problem() or _mine_memory_floor_problem()
+                    if late_pause:
+                        requeue_lines.append(json.dumps(entry))
+                        _log.warning("drain-mine: pausing, %s; entry requeued", late_pause)
+                        continue
                     phase_file = _new_mine_phase_file()
                     try:
                         proc = await _spawn_mine(cmd, {_MINE_PHASE_ENV: phase_file})
@@ -2266,12 +2429,18 @@ async def _drain_pending_mines() -> int:
                         partial_files = _phase_partial_files(phase_file)
                     finally:
                         ended = _drain_now()
+                        # the wall-time rest stands when the mine raised or was
+                        # cancelled (no await in a finally a cancel runs through)
                         _drain_cooldown_until = ended + _drain_cooldown_s(ended - mine_started)
                         if active_mines is not None:
                             active_mines.discard(proc)
                         _drop_mine_phase_file(phase_file)
                         _instruments.invalidate_source(directory)
                         _STATUS_SNAPSHOT.invalidate()
+                # A mine that returned: the blocks its window read decide its rest,
+                # settled by the next turn of the loop or the end of the pass (no
+                # await here: see _DRAIN_BURST_SETTLE_MAX_S's comment).
+                _drain_burst_pending = (blks_before, ended, ended - mine_started)
                 if proc.returncode == 0 and partial_files:
                     # A prefix was filed and checkpointed; the rest is owed. No
                     # witness (the source is not mined yet), and the entry goes
@@ -2337,24 +2506,48 @@ async def _drain_pending_mines() -> int:
                         _stderr_excerpt(stderr),
                     )
                     failed_lines.append(line)
+            except asyncio.CancelledError:
+                # A cancel between the pop and the mine's result (the slot wait, the
+                # needle wait, the read before, the spawn, the mine itself: every await
+                # in this block comes before its outcome is recorded) leaves the entry
+                # owed. It goes back on the queue; the boundary below then rewrites
+                # .processing without it (Flow ab227c3c; xreview r4 on #445).
+                requeue_lines.append(json.dumps(entry))
+                cancelling = True
+                raise
             except Exception:
                 _log.exception("drain-mine: entry replay raised")
                 failed_lines.append(line)
             finally:
-                # Budget is entries CONSUMED, matching #261's "deduped targets
-                # per drain pass" — a boundary may swap what is left, never add
-                # to it, so a pass still runs at most `_cap` entries.
-                owned, _absorbed, _displaced = _rebalance_claim(
-                    owned, _cap - consumed, path, proc_path, pass_deferred
-                )
-                pass_deferred.extend(_displaced)
-                if _absorbed:
-                    _log.info(
-                        "drain-mine: boundary absorbed %d higher-priority arrival(s); "
-                        "%d entr(ies) still owed this pass",
-                        _absorbed,
-                        len(owned),
+                try:
+                    # Budget is entries CONSUMED, matching #261's "deduped targets
+                    # per drain pass" — a boundary may swap what is left, never add
+                    # to it, so a pass still runs at most `_cap` entries.
+                    owned, _absorbed, _displaced = _rebalance_claim(
+                        owned, _cap - consumed, path, proc_path, pass_deferred
                     )
+                    pass_deferred.extend(_displaced)
+                    if _absorbed:
+                        _log.info(
+                            "drain-mine: boundary absorbed %d higher-priority arrival(s); "
+                            "%d entr(ies) still owed this pass",
+                            _absorbed,
+                            len(owned),
+                        )
+                except Exception:
+                    if not cancelling:
+                        raise
+                    # never in place of the cancel (xreview r5 on #445): an error
+                    # here would replace it, and the pass's except Exception would
+                    # swallow it, so the drainer ran on through a shutdown
+                    _log.exception("drain-mine: boundary failed during a cancel; the cancel goes on")
+                finally:
+                    if cancelling:
+                        # After the boundary rewrite, so what .processing holds is
+                        # what it will hold: a line it no longer holds is written here
+                        # (xreview r4 on #445: decided before, a malformed line
+                        # dropped by the rewrite was in neither place).
+                        _drain_write_owed_on_cancel(path, proc_path, failed_lines, requeue_lines)
         if pass_deferred:
             _defer_entries(pass_deferred, path)
             _log.info(
@@ -2363,6 +2556,8 @@ async def _drain_pending_mines() -> int:
         if _drain_write_pass_lines(path, proc_path, failed_lines, requeue_lines):
             await asyncio.sleep(_LOCK_REQUEUE_DELAY_S)
         os.remove(proc_path)
+        # the pass's last mine: everything is on disk now, so a cancel here loses nothing
+        await _drain_settle_burst()
     except Exception:
         _log.exception("drain-mine: read failed; leaving %s in place", proc_path)
     finally:
