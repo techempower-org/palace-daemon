@@ -1228,6 +1228,22 @@ async def _drain_rest(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
+def _drain_lines_not_on_disk(proc_path: str, lines: list) -> list:
+    """The lines of ``lines`` that ``proc_path`` does not hold, for a cancel to quarantine.
+
+    Recovery puts back whatever ``.processing`` still holds, so a cancel that also quarantined those
+    lines would leave two copies (Flow 1ff03802): the malformed lines a pass parsed stay in the file it
+    read until the deferral write or a boundary rewrites it, and either rewrite can fail and leave the
+    old file (``_write_processing`` logs an OSError and goes on; xreview r1 on #441). So the file is the
+    judge, not the attempt. A file that cannot be read keeps every line: a double, never a loss."""
+    try:
+        with open(proc_path, encoding="utf-8") as f:
+            held = {ln.rstrip("\n") for ln in f}
+    except OSError:
+        return list(lines)
+    return [ln for ln in lines if ln.rstrip("\n") not in held]
+
+
 def _drain_write_pass_lines(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> bool:
     """Write what a drain pass holds only in memory: failed lines to a quarantine file beside ``proc_path``, entries
     owed again (a lock-held retry, the next piece) appended to the live queue (appends coexist with new /mine posts).
@@ -2043,11 +2059,6 @@ async def _drain_pending_mines() -> int:
         owned = list(unique_entries)
         _cap = _drain_batch_size()
         consumed = 0
-        # True while .processing is still the file this pass read, which holds
-        # the lines the parse above put in failed_lines: the deferral write and
-        # every boundary rewrite it without them. A cancel before then leaves
-        # them to recovery instead of quarantining them too (Flow 1ff03802).
-        parse_failures_on_disk = not deferred_entries
         floor_logged = _time.monotonic() - _floor_warned_at[0] < 300  # one line per 5 min
         while owned:
             # The duty cycle: the rest an earlier long mine earned, taken before
@@ -2068,7 +2079,7 @@ async def _drain_pending_mines() -> int:
                     try:
                         _drain_write_pass_lines(
                             path, proc_path,
-                            [] if parse_failures_on_disk else failed_lines,
+                            _drain_lines_not_on_disk(proc_path, failed_lines),
                             requeue_lines,
                         )
                     except Exception:  # noqa: BLE001
@@ -2319,7 +2330,6 @@ async def _drain_pending_mines() -> int:
                     owned, _cap - consumed, path, proc_path, pass_deferred
                 )
                 pass_deferred.extend(_displaced)
-                parse_failures_on_disk = False  # .processing rewritten without them
                 if _absorbed:
                     _log.info(
                         "drain-mine: boundary absorbed %d higher-priority arrival(s); "
