@@ -565,6 +565,84 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(len(self.srv.gets), 1)
         self.assertIn("deferred", out)
 
+    def test_a_session_backed_off_after_a_failed_check_keeps_the_run_failed_when_the_post_cap_ends_the_loop(self):
+        """CodeRabbit on 24eca6da: with --max 1, a session mined before the backed-off one reaches the post cap,
+        and the loop ended before the backed-off session was counted, so the retry exited 0 and cleared the fail."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "bbbb.jsonl", mtime=OLD + 1)
+        self.srv.status = lambda path: ((500, {"detail": "slow"}) if "aaaa" in path
+                                        else (200, {"path": path, "exists": False, "drawers": 0}))
+        self.assertEqual(self.run_sweep("--max", "1", "--max-checks", "1")[0], 1)  # aaaa fails, bbbb waits (cap)
+        rc, out, err = self.run_sweep("--max", "1", "--max-checks", "1")  # bbbb first now, mined: the post cap
+        self.assertEqual(len(self.posted()), 1)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("deferred 1", out)
+
+    def test_a_session_backed_off_after_a_failed_check_keeps_the_run_failed_when_the_check_cap_ends_the_loop(self):
+        """CodeRabbit on 24eca6da: the drawer-check cap could end the loop before a backed-off session too."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-a", raven, "aaaa.jsonl", mtime=OLD)
+        self.put("lane-b", raven, "bbbb.jsonl", mtime=OLD + 1)
+        self.put("lane-c", raven, "cccc.jsonl", mtime=OLD + 2)
+        self.srv.status = lambda path: ((500, {"detail": "slow"}) if "aaaa" in path
+                                        else (200, {"path": path, "exists": True, "drawers": 4}))
+        self.assertEqual(self.run_sweep("--max-checks", "1")[0], 1)  # aaaa fails; the cap stops at bbbb
+        rc, out, err = self.run_sweep("--max-checks", "1")  # bbbb held (skipped), the cap stops at cccc
+        self.assertIn("drawer-check cap", out)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("deferred 1", out)
+
+    def test_a_drawer_check_whose_answer_cannot_be_read_is_recorded_as_failed(self):
+        """CodeRabbit on 24eca6da: an error answer whose body read fails (a reset, a timeout) raised out of
+        mine_source._call, and a truncated body raises IncompleteRead, which is not an OSError: the check must be a
+        recorded failure, not an exception that ends the run with nothing recorded."""
+        import http.client
+        import urllib.error
+        import urllib.request
+
+        class _Body:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def read(self, *a):
+                raise self.exc
+
+            def close(self):
+                pass
+
+        class _Ok(_Body):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener_raising(how):
+            class _Opener:
+                def open(self, req, timeout=None):
+                    if how == "error-body":
+                        raise urllib.error.HTTPError(req.full_url, 500, "boom", {}, _Body(ConnectionResetError()))
+                    if how == "error-body-truncated":
+                        raise urllib.error.HTTPError(req.full_url, 502, "boom", {},
+                                                     _Body(http.client.IncompleteRead(b"{")))
+                    return _Ok(http.client.IncompleteRead(b'{"drawers"'))
+            return lambda *a, **k: _Opener()
+
+        for how in ("error-body", "error-body-truncated", "ok-body-truncated"):
+            with self.subTest(how=how):
+                if self.state.exists():
+                    self.state.unlink()
+                self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+                with patch.object(urllib.request, "build_opener", opener_raising(how)):
+                    rc, _, err = self.run_sweep()
+                self.assertEqual(rc, 1)
+                self.assertIn("aaaa", err)
+                self.assertIs(self.recorded()["_checks"]["aaaa.jsonl"].get("failed"), True)
+                self.assertEqual(self.posted(), [])
+
     def test_a_drawer_count_the_daemon_cannot_give_is_not_a_mine(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         self.srv.status = lambda path: (500, {"detail": "postgres down"})

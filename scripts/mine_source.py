@@ -15,6 +15,7 @@ argv or output) and goes to this host's daemon on a loopback address only: no pr
 """
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import os
@@ -96,9 +97,17 @@ def _call(route: str, data: bytes | None, timeout: float, who: str) -> tuple[int
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as r:
-            status, raw = r.status, r.read(1 << 20)
+            status = r.status
+            try:
+                raw = r.read(1 << 20)
+            except http.client.HTTPException:  # a truncated body (IncompleteRead is not an OSError): no answer
+                raw = b""
     except urllib.error.HTTPError as exc:
-        status, raw = exc.code, exc.read(1 << 16)
+        status = exc.code
+        try:  # a reset or a truncated error body must not escape this clause (CodeRabbit on pd#437)
+            raw = exc.read(1 << 16)
+        except (OSError, http.client.HTTPException):
+            raw = b""
     except (urllib.error.URLError, OSError) as exc:
         say(f"{who}: daemon unreachable ({type(exc).__name__})", err=True)
         return 0, None

@@ -209,6 +209,11 @@ def _label(f: Path, wing: str, st: os.stat_result) -> str:
     return f"{f.parent.parent.name}/{f.parent.name}/{f.name} wing={wing} {st.st_size / 1048576:.1f} MB"
 
 
+def _backed_off(seen: dict, now: float) -> bool:
+    """True while a session's last drawer check failed less than FAIL_BACKOFF_S ago."""
+    return seen.get("failed") is True and _age(now, seen.get("asked")) < FAIL_BACKOFF_S
+
+
 def _held_drawers(f: Path) -> tuple[int, int | None, str]:
     """(HTTP status, drawers the palace holds from this session's own transcript path, that path). The count is
     None when the daemon could not say (status 0 = not asked at all). The path is the one the Stop hook mines here,
@@ -308,6 +313,11 @@ def main(argv: list[str]) -> int:
         f"{' [dry run]' if args.dry_run else ''}")
 
     posts = checks = 0
+    # every session still backed off keeps the run failed, counted before the loop: the post cap or the check cap
+    # can end the loop before it reaches them (CodeRabbit on pd#437)
+    if have_key:
+        deferred = sum(1 for f, _, _ in todo
+                       if isinstance(checks_state.get(f.name), dict) and _backed_off(checks_state[f.name], now))
     for f, wing, st in todo:
         if posts >= max(args.max, 0):
             break
@@ -322,8 +332,7 @@ def main(argv: list[str]) -> int:
             skipped += 1
             say(f"  skipped {label}: the palace held {seen['held']} drawers from this session when last asked")
             continue
-        if seen.get("failed") is True and _age(now, seen.get("asked")) < FAIL_BACKOFF_S:
-            deferred += 1
+        if _backed_off(seen, now):  # counted in deferred before the loop
             say(f"  deferred {label}: its drawer check failed in the last {FAIL_BACKOFF_S / 3600:.0f} h")
             continue
         if checks >= max(args.max_checks, 0):
