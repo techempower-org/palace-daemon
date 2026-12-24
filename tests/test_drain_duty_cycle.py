@@ -848,10 +848,19 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(self.order.index("needles"), self.order.index("read in slot"), self.order)
 
 
-    def _queued_after_recovery(self):
+    def _queued_after_recovery(self, skip_unreadable: bool = False):
         main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+        out = []
         with open(self.queue) as f:
-            return [json.loads(ln) for ln in f if ln.strip()]
+            for ln in f:
+                if not ln.strip():
+                    continue
+                try:
+                    out.append(json.loads(ln))
+                except (ValueError, RecursionError):
+                    if not skip_unreadable:
+                        raise
+        return out
 
     async def _partial_first_then_cancel(self, **patches):
         """Two entries; the first mine is partial (its next piece is owed, in memory only); the patches cancel
@@ -873,7 +882,7 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([q.get("pieces") for q in queued if q["payload"]["dir"] == first], [1], queued)
         self.assertEqual(len([q for q in queued if q["payload"]["dir"] == second]), 1, queued)
 
-    async def _cancel_in_slot_wait_after_posting(self, posted: list, acquire: int = 1) -> list:
+    async def _cancel_in_slot_wait_after_posting(self, posted: list, acquire: int = 1, raw: tuple = ()) -> list:
         """Two entries; the cancel lands in the ``acquire``th wait for _mine_sem, and the ``posted`` payloads
         reach the live queue during that wait (the first mine is partial, so its next piece is owed when
         ``acquire`` is 2). Returns the queue after recovery."""
@@ -891,6 +900,8 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
                 if CancelAtAcquire.n == acquire:
                     for payload in posted:
                         main._append_pending_mine_line(queue, json.dumps({"payload": payload}))
+                    for line in raw:
+                        main._append_pending_mine_line(queue, line)
                     raise asyncio.CancelledError
                 return await real.__aenter__()
 
@@ -906,7 +917,7 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "_mine_sem", CancelAtAcquire()), \
                 self.assertRaises(asyncio.CancelledError):
             await main._drain_pending_mines()
-        return self._queued_after_recovery()
+        return self._queued_after_recovery(skip_unreadable=bool(raw))
 
     def _newer(self, src: str, **extra) -> dict:
         return {"dir": src, "wing": "w", "mode": "convos", "limit": 7, **extra}
@@ -948,6 +959,17 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events[0][1], self.srcs[0])
         self.assertEqual(self._limits(queued, self.srcs[0]), [7], queued)
         self.assertEqual(self._limits(queued, self.srcs[1]), [None], queued)
+
+    async def test_a_line_too_deep_to_parse_on_the_live_queue_loses_nothing_on_cancel(self):
+        """xreview r1 on #447: json.loads raises RecursionError, not ValueError, on a deeply nested line. A cancel
+        with one on the live queue still keeps the earlier entry's owed piece and the cancelled entry (a guard: the
+        boundary meets the line first; TestOwedLinesTooDeepToParse pins the filter itself)."""
+        deep = "[" * 200_000 + "]" * 200_000
+        queued = await self._cancel_in_slot_wait_after_posting([], acquire=2, raw=(deep,))
+        first = self.events[0][1]
+        (second,) = [s for s in self.srcs if s != first]
+        self.assertEqual([q.get("pieces") for q in queued if q["payload"]["dir"] == first], [1], queued)
+        self.assertEqual(len([q for q in queued if q["payload"]["dir"] == second]), 1, queued)
 
     async def test_a_cancel_in_the_slot_wait_keeps_the_entry_and_what_is_owed(self):
         """xreview r4 on #445 (and Flow ab227c3c, pre-existing): a cancel while the popped entry waits for
@@ -1075,6 +1097,26 @@ class TestOwedLinesNotSuperseded(unittest.TestCase):
                 json.dumps(["not", "an", "entry"]),
                 "{not json",
                 json.dumps({"payload": {"dir": ["/a"], "wing": "w", "mode": "convos"}}),  # unhashable key
+                json.dumps({"payload": {"dir": "/b", "wing": "w", "mode": "convos"}}),
+            ]
+            kept = main._drain_lines_not_superseded((live, os.path.join(d, "missing")), owed)
+        self.assertEqual(kept, owed[1:])
+
+
+class TestOwedLinesTooDeepToParse(unittest.TestCase):
+    """xreview r1 on #447: json.loads raises RecursionError, not ValueError, on a deeply nested line. The filter
+    must key such a line (live or owed) as nothing, never raise: a raise would skip the cancel's whole write."""
+
+    def test_a_line_too_deep_to_parse_supersedes_nothing_and_is_kept_when_owed(self):
+        deep = "[" * 200_000 + "]" * 200_000
+        with tempfile.TemporaryDirectory() as d:
+            live = os.path.join(d, "q.jsonl")
+            with open(live, "w", encoding="utf-8") as f:
+                f.write(deep + "\n")
+                f.write(json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos", "limit": 7}}) + "\n")
+            owed = [
+                json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos"}}),  # superseded
+                deep,
                 json.dumps({"payload": {"dir": "/b", "wing": "w", "mode": "convos"}}),
             ]
             kept = main._drain_lines_not_superseded((live, os.path.join(d, "missing")), owed)
