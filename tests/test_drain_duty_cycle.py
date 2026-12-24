@@ -1057,3 +1057,23 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOwedLinesNotSuperseded(unittest.TestCase):
+    """An owed line the filter cannot key is kept, never allowed to raise: a raise inside the cancel's write
+    would skip the whole write and lose every owed line with it."""
+
+    def test_an_owed_line_that_cannot_be_keyed_is_kept_and_the_rest_are_still_filtered(self):
+        with tempfile.TemporaryDirectory() as d:
+            live = os.path.join(d, "q.jsonl")
+            with open(live, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos", "limit": 7}}) + "\n")
+            owed = [
+                json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos"}}),  # superseded
+                json.dumps({"payload": "not a dict"}),
+                json.dumps(["not", "an", "entry"]),
+                "{not json",
+                json.dumps({"payload": {"dir": "/b", "wing": "w", "mode": "convos"}}),
+            ]
+            kept = main._drain_lines_not_superseded((live, os.path.join(d, "missing")), owed)
+        self.assertEqual(kept, owed[1:])
