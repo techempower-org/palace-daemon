@@ -404,7 +404,7 @@ class Body(unittest.TestCase):
                 if sql == ml.INDEX_SQL:
                     return types.SimpleNamespace(fetchall=lambda: [(n,) for n in have])
                 captured.setdefault("lookups", []).append(list(params["paths"]))
-                time.sleep(slow)
+                clock[0] += slow  # the lookups' clock, not a sleep
                 exc = query_exc.get(params["paths"][0]) if isinstance(query_exc, dict) else query_exc
                 if exc:
                     raise exc
@@ -419,7 +419,9 @@ class Body(unittest.TestCase):
 
         fake = types.SimpleNamespace(connect=connect)
         buf = io.StringIO()
-        with mock.patch.dict(sys.modules, {"psycopg": fake}), contextlib.redirect_stdout(buf):
+        clock = [0.0]
+        with mock.patch.dict(sys.modules, {"psycopg": fake}), contextlib.redirect_stdout(buf), \
+                mock.patch.object(ml, "_clock", lambda: clock[0]):
             self.assertEqual(ml.run(ml.NAME, ml.body), 0)
         text = buf.getvalue().strip()
         self.assertRegex(text, SHAPE)
@@ -482,8 +484,8 @@ class Body(unittest.TestCase):
         _write(self.root / "-p" / "s.jsonl")
         QueryCanceled = type("QueryCanceled", (Exception,), {})
         text, _ = self._run(query_exc=QueryCanceled("canceling statement due to statement timeout"))
-        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound:"
-                      f" 1 of 1 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried)", text)
+        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
+                      f" (5.00 s): 1 of 1 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried)", text)
         self.assertNotIn("canceling", text)
 
     def _three(self):
@@ -500,9 +502,10 @@ class Body(unittest.TestCase):
         a, b, c, rows = self._three()
         QueryCanceled = type("QueryCanceled", (Exception,), {})
         text, cap = self._run(rows=rows, query_exc={a: QueryCanceled("canceling statement due to statement timeout")})
-        self.assertIn("CHECK palace-mine-lag warn · 2 session transcripts", text)
-        self.assertIn(f"; 1 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried), not judged (median lookup",
-                      text)
+        # the head counts all 3 found (xreview r1 #2 on #446) and names the one not judged
+        self.assertIn("CHECK palace-mine-lag warn · 3 session transcripts written in the last 24 h: 2 mined within 2 d,"
+                      " 0 new and not mined yet, 1 not judged (lookup cancelled or not run)", text)
+        self.assertIn(f"; 1 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried); median lookup 0.00 s", text)
         self.assertNotIn("raven/135bb02c", text)
         self.assertEqual(sorted(map(tuple, cap["lookups"])), sorted([(a,), (b,), (c,)]))  # one lookup each, no retry
         self.assertNotIn("canceling", text)
@@ -512,15 +515,40 @@ class Body(unittest.TestCase):
         QueryCanceled = type("QueryCanceled", (Exception,), {})
         text, _ = self._run(rows=rows, query_exc={b: QueryCanceled()})
         self.assertIn("CHECK palace-mine-lag warn · 1 lagging over 2 d: raven/135bb02c (16.0 d", text)
+        self.assertIn("3 session transcripts written in the last 24 h: 1 mined within 2 d, 0 new and not mined yet,"
+                      " 1 not judged", text)
         self.assertIn("; 1 of 3 lookups cancelled", text)
 
     def test_two_of_three_cancelled_fails_on_the_median(self):
         a, b, c, rows = self._three()
         QueryCanceled = type("QueryCanceled", (Exception,), {})
         text, cap = self._run(rows=rows, query_exc={a: QueryCanceled(), b: QueryCanceled()})
-        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound:"
-                      f" 2 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried)", text)
+        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
+                      f" (5.00 s): 2 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried)", text)
         self.assertEqual(len(cap["lookups"]), 3)
+
+    def test_slow_lookups_that_all_complete_still_fail_on_the_median(self):
+        """xreview r1 #1 on #446: the bound holds with no cancel at all; a completed lookup's wall time can pass it."""
+        a, b, c, rows = self._three()
+        text, _ = self._run(rows=rows, slow=float(ml.QUERY_TIMEOUT_S))
+        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
+                      f" (5.00 s): 0 of 3 lookups cancelled", text)
+
+    def test_lookups_just_under_the_bound_pass_it(self):
+        a, b, c, rows = self._three()
+        text, _ = self._run(rows=rows, slow=ml.QUERY_TIMEOUT_S - 0.01)
+        self.assertIn("CHECK palace-mine-lag warn · 1 lagging over 2 d", text)
+        self.assertNotIn("lookups cancelled", text)  # no cancel, nothing unjudged: no count on the line
+
+    def test_an_even_count_takes_the_mean_of_the_middle_two(self):
+        """Four lookups, two cancelled (5 s) and two fast: the median is 2.5 s, under the bound: a warn."""
+        a, b, c, rows = self._three()
+        d = _write(self.root / f"{HOME}-Projects-x" / "dddddddd-dddd.jsonl")
+        rows.append((d, dt.datetime.now().isoformat(), None, 0))
+        QueryCanceled = type("QueryCanceled", (Exception,), {})
+        text, _ = self._run(rows=rows, query_exc={a: QueryCanceled(), b: QueryCanceled()})
+        self.assertIn("CHECK palace-mine-lag warn · 4 session transcripts", text)
+        self.assertIn("; 2 of 4 lookups cancelled at 5 s (not retried); median lookup 2.50 s", text)
 
     def test_lookups_the_budget_left_unrun_count_at_the_bound_in_the_median(self):
         """One lookup ran (slowly, past a tiny budget) and two never did: the median of (0.06, 5, 5) is the bound."""
@@ -528,9 +556,9 @@ class Body(unittest.TestCase):
         with mock.patch.object(ml, "RUN_BUDGET_S", 0.05):
             text, cap = self._run(rows=rows, slow=0.06)
         self.assertEqual(len(cap["lookups"]), 1)
-        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound:"
-                      f" 0 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried), 2 not run (the 0.05 s budget)",
-                      text)
+        self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
+                      f" (5.00 s): 0 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried), 2 not run"
+                      " (the 0.05 s budget)", text)
 
     def test_another_lookup_error_is_still_a_database_fail(self):
         a, b, c, rows = self._three()
