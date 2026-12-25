@@ -589,7 +589,7 @@ class Body(unittest.TestCase):
     def test_a_cancel_that_is_not_the_statement_timeout_is_not_said_to_be_at_5_s(self):
         a, b, c, rows = self._three()
         text, _ = self._run(rows=rows, query_exc={b: QC(USER_MSG)})
-        self.assertIn("1 of 3 lookups cancelled (0 at the 5 s statement timeout, not retried)", text)
+        self.assertIn("1 of 3 lookups cancelled (1 other than the statement timeout, not retried)", text)
         self.assertNotIn("cancelled at 5 s", text)
 
     def test_a_timeout_cancel_among_other_cancels_is_counted_apart(self):
@@ -598,7 +598,7 @@ class Body(unittest.TestCase):
         e = _write(self.root / f"{HOME}-Projects-y" / "eeeeeeee-eeee.jsonl")
         rows += [(d, dt.datetime.now().isoformat(), None, 0), (e, dt.datetime.now().isoformat(), None, 0)]
         text, _ = self._run(rows=rows, query_exc={b: QC(TIMEOUT_MSG), c: QC(USER_MSG)})
-        self.assertIn("2 of 5 lookups cancelled (1 at the 5 s statement timeout, not retried)", text)
+        self.assertIn("2 of 5 lookups cancelled (1 at the 5 s statement timeout, 1 other than the statement timeout, not retried)", text)
 
     def test_a_connection_level_cancel_names_its_cause(self):
         _write(self.root / "-p" / "s.jsonl")
@@ -768,15 +768,24 @@ class LookupEach(unittest.TestCase):
             got = ml.lookup_each(Cut(), ["/a", "/b"], clock=lambda: t[0])
         self.assertEqual((got.cancelled, got.timed_out, list(got.cut)), (["/b"], 1, [2.0]))
         self.assertEqual(ml._lookups_counted(got, 2),
-                         "1 of 2 lookups cancelled at 5 s, 1 cut by the run budget to as little as 2 s (not retried)")
+                         "1 of 2 lookups cancelled (1 cut by the run budget to as little as 2 s, not retried)")
+        self.assertNotIn("5 s", ml._lookups_counted(got, 2))
+
+    def test_the_counts_name_full_cut_and_other_cancels_apart(self):
+        """xreview r2 on #452: three kinds of cancel, each counted once and under its own name."""
+        got = ml.Lookups({}, 0, [], ["/a", "/b", "/c", "/d"], [], 3, (2.0,))
+        self.assertEqual(ml._lookups_counted(got, 6),
+                         "4 of 6 lookups cancelled (2 at the 5 s statement timeout, 1 cut by the run budget to as little"
+                         " as 2 s, 1 other than the statement timeout, not retried)")
 
     def test_the_servers_message_decides_not_the_exceptions_text(self):
         """When the diagnostic and the exception's own text disagree, the diagnostic (what the server said) wins."""
         exc = QC(TIMEOUT_MSG)
         exc.diag = types.SimpleNamespace(message_primary=USER_MSG)
         self.assertFalse(ml.cancel_is_timeout(exc))
-        exc.diag = types.SimpleNamespace(message_primary=TIMEOUT_MSG)
-        self.assertTrue(ml.cancel_is_timeout(QC(USER_MSG)) is False and ml.cancel_is_timeout(exc))
+        other = QC(USER_MSG)
+        other.diag = types.SimpleNamespace(message_primary=TIMEOUT_MSG)
+        self.assertTrue(ml.cancel_is_timeout(other))  # the diagnostic says timeout; the exception's own text does not
 
     def test_another_error_raises(self):
         conn = self.Conn(error=("/b", ConnectionError("gone")))
