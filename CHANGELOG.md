@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Tests — *`POST /mine?dry_run=true`: a write trace, a live HTTP cancel, the checkpoint-variable contract, an audit* (pd#418 WARNs; Flow 2890e52f, dfff6240, b2dc41c2, 370a9f55)
+
+- **Write trace.** The real-miner preview tests compared HOME and the work tree before and after, which sees the final state only. The same previews now also run under a CPython audit hook (`tests/_write_audit/sitecustomize.py`, through `PYTHONPATH`) and, where `strace` works, `strace -f`; both must record no write, so a file made and removed or a write outside both trees is caught. A positive control (a child that writes and removes a file) proves both instruments see what the snapshots miss. Bytecode writes are switched off for these runs. A run counts only if the hook logged that it was installed in the miner (an empty log is not a pass); the strace filter covers the path-based calls and the descriptor-based metadata calls (`fchmod`, `fchown`, `ftruncate`, …), not writes through descriptors inherited at exec; a host without `strace` (or whose `strace` rejects the filter) says so per test; only the exact audit-log and `/dev/null` opens are exempt from the strace check (xreview r2 on #453); the killed-preview test's wait for the preview header is bounded (120 s) with a silent-child control, the missing-directory test requires the miner to name the source and finish a dry run of nothing, and the audit's claims are scoped to eligible readable files and to a kill after the header (xreview r3 on #453); the barrier is the convos preview's own header (a file's `[DRY RUN]` line no longer passes for it), the transcript line is looked for in all captured output, and a drain that never reached EOF fails the test instead of passing as an empty rest (xreview r4 on #453).
+- **Live cancel over HTTP.** `tests/test_mine_preview_http_cancel.py` serves the app with uvicorn, posts a real preview whose child is a real process, cancels it the way a stopping daemon does, and proves the child is reaped (no `/proc` entry) and the throwaway store is removed.
+- **Checkpoint variable.** `TestMinerHonoursTheCheckpointDirVariable` pins that the installed miner's store path is `MEMPALACE_MINE_CHECKPOINT_DIR`. `docs/MINE-PREVIEW-AUDIT.md` records that no inspected PyPI wheel from the `requirements.txt` floor (3.3.2) to 3.12.1 has the literal or a `jsonl_checkpoint` module (versions and sha256 are in `docs/mine-preview-wheel-matrix.md`, the search script is `scripts/mine-preview-wheel-matrix.py`): only the fork does. Open for the lane lead: raise the floor or refuse a preview on such a miner.
+- **Output audit.** `docs/MINE-PREVIEW-AUDIT.md`: in the intentional stdout lines inspected in the miner's source (not a captured comparison; warnings, tracebacks and error text not audited), a preview adds the full basename and the room or memory types of files a real mine would skip as already filed; no code change (xreview r4 on #453).
+
 ### Security — *the rerank model is kept in a daemon-owned directory, not `/tmp`*
 
 `rerank.py` built `flashrank.Ranker` without a `cache_dir`, so FlashRank used its default, `/tmp`, which every user on the host can write to. Anyone there could replace the model files the daemon loads.
@@ -179,8 +186,9 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
 - `POST /mine?dry_run=true` passes `--dry-run` to `mempalace mine` and runs blocking; it answers `dry_run:
   true`.
   - Enforced, not only tested: the miner's checkpoint store for a preview is a fresh private directory
-    (`MEMPALACE_MINE_CHECKPOINT_DIR`), removed afterwards, so even an installed miner without the upstream
-    checkpoint fix cannot lock or prune the real store; and a preview never drops or reopens the daemon's chroma
+    (`MEMPALACE_MINE_CHECKPOINT_DIR`), removed afterwards, so a miner that honours the variable (the fork the
+    daemon installs) cannot lock or prune the real store; a miner that ignores it is not confined by it (no
+    inspected PyPI release honours it: `docs/MINE-PREVIEW-AUDIT.md` §3, open); and a preview never drops or reopens the daemon's chroma
     client (that reopen creates the collection when it is missing).
   - The preview owns its child: any exit from the wait, a cancelled request included, kills the child and waits
     for it before the store is removed. A store that cannot be removed is logged by error class and answered
@@ -203,7 +211,9 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
     no file may appear. In CI (`CI` set) a missing miner CLI fails the class instead of skipping it. It found
     a real write: a convos preview created the checkpoint store and pruned it (fixed in mempalace's
     jsonl_checkpoint; a preview's throwaway store now contains it either way). Also: a convos preview over a
-    file it cannot read (the miner fails part way), and a preview killed mid-run, both changing nothing. Not
+    directory holding a file it cannot read (the miner leaves that file out when it lists the directory and
+    previews the readable one), and a preview killed after its header, both changing nothing (xreview r5 on
+    #453). Not
     covered: writes made and removed within a run, and writes outside HOME and the work tree.
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*

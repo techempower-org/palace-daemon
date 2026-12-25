@@ -16,6 +16,8 @@ Run with::
 import asyncio
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import stat
@@ -23,6 +25,7 @@ import sys
 import tempfile
 import types
 import threading
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -322,12 +325,16 @@ class TestRepairDryRun(_Base):
     def test_rebuild_dry_run_on_a_cold_daemon_never_opens_the_collection(self):
         """Review round 3: opening may initialize storage; a preview on a cold daemon answers without a count."""
 
+        opened = []
+
         def _must_not_open(*a, **k):
+            opened.append(1)  # recorded first: a caller that swallows the raise is still caught (xreview r5 on #453)
             raise AssertionError("a preview opened the collection")
 
         with patch.object(main, "_open_collection_or_none", lambda: None), \
                 patch.object(main._mp, "_get_collection", _must_not_open):
             r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "rebuild"})
+        self.assertEqual(opened, [], "a preview tried to open the collection")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual((r.json()["would_rebuild_drawers"], r.json()["collection_open"]), (None, False))
         self.assertEqual(self.mutations, [])
@@ -572,8 +579,15 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(started.wait(), 10)
             await asyncio.sleep(0)
             task.cancel()
+            # bounded: a preview whose cleanup waits on a child it never killed must fail here, not hang the suite
+            # (xreview r5 on #453)
+            done, _ = await asyncio.wait({task}, timeout=10)
+            if task not in done:
+                child.finish()  # release the cleanup so the task ends before the test reports
+                await asyncio.wait({task}, timeout=10)
+                self.fail("the cancelled request did not finish in 10 s: its child was waited for, never killed")
             with self.assertRaises(asyncio.CancelledError):
-                await task
+                task.result()
         return child
 
     async def test_a_cancelled_preview_kills_and_reaps_its_child_before_the_store_goes(self):
@@ -723,6 +737,98 @@ class TestSharedAncestor(unittest.TestCase):
             self.assertEqual(_shared_ancestor(inner), shared)
 
 
+_AUDIT_DIR = os.path.join(_HERE, "_write_audit")
+# the write-class syscalls the strace check watches (opens are judged by their flags)
+_STRACE_CALLS = ("open,openat,openat2,creat,unlink,unlinkat,rename,renameat,renameat2,mkdir,mkdirat,rmdir,truncate,"
+                 "ftruncate,chmod,fchmod,fchmodat,fchmodat2,chown,lchown,fchown,fchownat,symlink,symlinkat,link,linkat,"
+                 "mknod,mknodat,utimensat,utimes,futimesat,setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,"
+                 "fremovexattr,fallocate,copy_file_range")
+
+
+def _strace_usable():
+    if not shutil.which("strace"):
+        return False
+    try:
+        # the whole invocation the tests use, filter included: an older strace rejects a syscall name it does not
+        # know (xreview r2 on #453), and then the tests must take the audit-only path, not fail
+        return subprocess.run(["strace", "-f", "-qq", "-o", os.devnull, "-e", f"trace={_STRACE_CALLS}", "true"],
+                              capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+_HAVE_STRACE = _strace_usable()
+_WRITE_OPEN = re.compile(r"O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND")
+
+
+def _audit_events(log_path):
+    """The write-class events the sitecustomize hook logged: [(event, detail)]."""
+    if not os.path.exists(log_path):
+        return []  # callers that need proof the hook ran use _require_hook_ran
+    with open(log_path, encoding="utf-8", errors="replace") as fh:
+        return [(parts[0], " ".join(parts[1:])) for parts in (ln.rstrip("\n").split("\t") for ln in fh) if parts[0]]
+
+
+def _strace_events(log_path):
+    """The write-class calls an ``strace -f`` log shows: [(call, detail line)], opens only when for write."""
+    out = []
+    with open(log_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = re.match(r"^(?:\d+\s+)?(\w+)\(", line)
+            if not m:
+                continue
+            call = m.group(1)
+            if call in ("open", "openat", "openat2") and not _WRITE_OPEN.search(line):
+                continue
+            out.append((call, line.strip()))
+    return out
+
+
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def _strace_exempt(call, detail, audit_log):
+    """True only for the instrument's own opens: an open-family call whose path argument is exactly the audit log or
+    exactly /dev/null. A substring test would also hide a write to a path that merely contains either (xreview r2)."""
+    if call not in ("open", "openat", "openat2"):
+        return False
+    quoted = _QUOTED.findall(detail)
+    return bool(quoted) and quoted[0] in (audit_log, os.devnull)
+
+
+def _read_until(proc, marker, seconds, seen):
+    """Read ``proc.stdout`` lines into ``seen`` until one holds ``marker``, with a deadline: a child that stalls before
+    printing it is not waited for forever (xreview r3 on #453). True if the marker line arrived."""
+    box = {}
+
+    def _reader():
+        for line in proc.stdout:
+            seen.append(line)
+            if marker in line:
+                box["hit"] = True
+                return
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    t.join(seconds)
+    return bool(box.get("hit"))
+
+
+def _drain(proc, seconds):
+    """The rest of ``proc.stdout`` after a kill, bounded; None when it did not reach EOF in time, so a held pipe is
+    never read as an empty rest (xreview r4 on #453)."""
+    box = {}
+    t = threading.Thread(target=lambda: box.update(rest=proc.stdout.read()), daemon=True)
+    t.start()
+    t.join(seconds)
+    return box.get("rest")
+
+
+# The convos preview's own header (mempalace convo_miner): printed before any file. "DRY RUN" alone also matches a
+# file's "[DRY RUN] name" line, so a barrier on it could stop after a finished transcript (xreview r4 on #453).
+_PREVIEW_HEADER = "DRY RUN -- nothing will be filed"
+
+
 @unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
 class TestRealDryRunMineWritesNothing(unittest.TestCase):
     """The command /mine builds for a preview, run for real (review round 1: a flag is not a proof).
@@ -751,8 +857,33 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
     def setUp(self):
         self.assertTrue(os.access(_MP_BIN, os.X_OK), f"CI must have the mempalace CLI at {_MP_BIN}")
 
+    def _instrument(self, env, logs):
+        """Pin the run's environment for the write trace (Flow 2890e52f): no bytecode written beside the code, and
+        the audit hook (tests/_write_audit/sitecustomize.py) loaded and logging outside HOME and the work tree."""
+        env.update(PYTHONPATH=_AUDIT_DIR, PYTHONDONTWRITEBYTECODE="1",
+                   MINE_WRITE_AUDIT_LOG=os.path.join(logs, "audit.log"))
+        return os.path.join(logs, "audit.log")
+
+    def _assert_no_writes(self, mode, audit_log, strace_log=None):
+        """The before/after snapshots see the final state only: a file made and removed, or a write outside HOME
+        and the work tree, leaves no trace in them. The trace sees each write as it happens: no Python-level write
+        event, and (where strace works) no write-class syscall of any process of the preview."""
+        events = _audit_events(audit_log)
+        # a log with no "installed" line means the hook never ran in the miner (an isolated interpreter, -S, a
+        # different startup): an empty log would then prove nothing (xreview r1 on #453)
+        self.assertTrue([e for e in events if e[0] == "installed"], f"{mode}: the audit hook never ran in the miner")
+        writes = [e for e in events if e[0] not in ("spawn", "installed")]
+        self.assertEqual(writes, [], f"{mode}: the preview wrote (python audit): {writes[:5]}")
+        if strace_log is None:
+            sys.stderr.write(f"[{mode}: strace unusable here, so this preview was watched by the audit hook only]\n")
+        if strace_log is not None:
+            # not the instrument's own log, and not /dev/null (a child's discarded output)
+            calls = [c for c in _strace_events(strace_log) if not _strace_exempt(c[0], c[1], audit_log)]
+            self.assertEqual(calls, [], f"{mode}: the preview made a write-class syscall: {calls[:5]}")
+
     def _run(self, mode, make, mined, *, no_tunnels=True, seed=None, src_name="src", expect_ok=True):
-        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work, \
+                tempfile.TemporaryDirectory() as logs:
             src = os.path.join(work, src_name)
             if make is not None:
                 os.makedirs(src)
@@ -766,7 +897,8 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                 "MEMPALACE_MINE_CHECKPOINT_DIR": os.path.join(home, ".mempalace", "mine_checkpoints"),
             }
             if seed is not None:
-                seed(src, home, env)
+                seed(src, home, env)  # the seed is a real, saving read: not part of the traced preview
+            audit_log = self._instrument(env, logs)
             before = (self._tree(home), self._tree(work))
             # the command /mine builds for a preview, from the route's own builder (review round 3)
             cmd = main._mine_command(
@@ -774,11 +906,18 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                 no_tunnels=no_tunnels, dry_run=True,
             )
             self.assertEqual(cmd[-1], "--dry-run")
-            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300, cwd=work)
+            strace_log = os.path.join(logs, "strace.log") if _HAVE_STRACE else None
+            traced = ["strace", "-f", "-qq", "-o", strace_log, "-e", f"trace={_STRACE_CALLS}"] + cmd if strace_log else cmd
+            r = subprocess.run(traced, capture_output=True, text=True, env=env, timeout=600, cwd=work)
             after = (self._tree(home), self._tree(work))
+            self._assert_no_writes(mode, audit_log, strace_log)
             if not expect_ok:
-                # the miner reports nothing for a missing directory (it exits 0 today); whatever its exit,
-                # nothing may change
+                # the witness that the miner reached the missing-directory handling (xreview r3 on #453): it
+                # named the nonexistent source on stderr and finished a dry run that processed no file. An import
+                # error, a rejected argument or a startup crash shows neither.
+                self.assertIn(src, r.stderr, f"{mode}: the miner never mentioned the missing source: {r.stderr[-300:]}")
+                self.assertIn("DRY RUN", r.stdout, f"{mode}: no dry-run banner: {r.stdout[-300:]}")
+                self.assertIn("Files processed: 0", r.stdout, f"{mode}: it did not finish a dry run of nothing")
                 self.assertEqual(after, before, f"{mode}: a preview of a missing directory changed a file")
                 return
             after = (self._tree(home), self._tree(work))
@@ -888,11 +1027,13 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
         self.assertNotIn("locked.jsonl", out)
 
     def test_a_preview_killed_mid_run_changes_nothing(self):
-        """Review round 4: a preview's process is killed while it reads a large transcript (as shutdown or a
-        cancelled request does); nothing under HOME or the work tree changes. Round 5: the kill lands after the
-        miner has listed the transcript and printed its preview header (an unbuffered stdout barrier), it is the
-        kill that ends the process, and the transcript's own line was never printed."""
-        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
+        """Review round 4: a preview's process is killed mid-run (as shutdown or a cancelled request does);
+        nothing under HOME or the work tree changes. Round 5: the kill lands after the miner has listed the
+        transcript and printed its preview header (an unbuffered stdout barrier: it proves the run was past listing
+        and before completion, not that the transcript read had begun), it is the kill that ends the process, and the
+        transcript's own line was never printed. The header wait is bounded (120 s)."""
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work, \
+                tempfile.TemporaryDirectory() as logs:
             src = os.path.join(work, "src")
             os.makedirs(src)
             self._big_convo(src)
@@ -903,6 +1044,7 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                 "MEMPALACE_MINE_CHECKPOINT_DIR": os.path.join(home, ".mempalace", "mine_checkpoints"),
                 "PYTHONUNBUFFERED": "1",
             }
+            audit_log = self._instrument(env, logs)
             before = (self._tree(home), self._tree(work))
             cmd = main._mine_command(
                 _MP_BIN, src, source=None, mode="convos", wing="w", extract=None, limit=None,
@@ -912,25 +1054,166 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                                     text=True)
             seen = []
             try:
-                for line in proc.stdout:  # the barrier: the header comes after the listing, before any file
-                    seen.append(line)
-                    if "DRY RUN" in line:
-                        break
+                got = _read_until(proc, _PREVIEW_HEADER, 120, seen)  # the barrier: after the listing and header
                 proc.kill()
-                rest = proc.stdout.read()
+                rest = _drain(proc, 60) if got else None
                 proc.wait(timeout=60)
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=60)
-            self.assertTrue(seen and "DRY RUN" in seen[-1], f"the miner never printed its preview header: {seen[-3:]}")
+            self.assertTrue(seen and _PREVIEW_HEADER in seen[-1], f"the miner never printed its preview header: {seen[-3:]}")
+            self.assertTrue(got)
             self.assertEqual(proc.returncode, -signal.SIGKILL, "the miner had already ended: the kill proved nothing")
-            self.assertNotIn("[DRY RUN] session.jsonl", rest, "the transcript was finished before the kill")
+            self.assertIsNotNone(rest, "the output after the kill never reached EOF: its absence proves nothing")
+            self.assertNotIn("[DRY RUN] session.jsonl", "".join(seen) + rest, "the transcript was finished before the kill")
             self.assertEqual((self._tree(home), self._tree(work)), before, "a killed preview changed a file")
+            self._assert_no_writes("convos (killed)", audit_log)
 
     def test_a_preview_of_a_missing_directory_changes_nothing(self):
         """A preview of a directory that is not there: nothing under HOME or the work tree changes."""
         self._run("projects", None, None, src_name="not-there", expect_ok=False)
+
+
+@unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
+class TestMinerHonoursTheCheckpointDirVariable(unittest.TestCase):
+    """The preview's store confinement is an environment variable, and an environment variable is not filesystem
+    confinement (palace-daemon#418 WARN, Flow b2dc41c2): it holds only for a miner that reads it. This pins the
+    contract against the installed miner, in a child with a throwaway HOME and the variable set: the miner's store
+    path is the variable's, never one under HOME. docs/MINE-PREVIEW-AUDIT.md has the release matrix: no PyPI
+    release from the requirements.txt floor up reads the variable, so a daemon on one has no confinement here."""
+
+    def test_the_store_path_is_the_variable_not_a_default_under_home(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as store:
+            code = "from mempalace import jsonl_checkpoint as jc; print(jc.checkpoint_dir())"
+            env = {"HOME": home, "PATH": "/usr/bin:/bin", "MEMPALACE_MINE_CHECKPOINT_DIR": store}
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr[-400:])
+            self.assertEqual(r.stdout.strip(), store)
+            env.pop("MEMPALACE_MINE_CHECKPOINT_DIR")  # control: unset, it is the default under HOME
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(r.stdout.strip(), os.path.join(home, ".mempalace", "mine_checkpoints"))
+
+
+_WRITE_THEN_REMOVE = (
+    "import os, sys\n"
+    "inside, outside = sys.argv[1], sys.argv[2]\n"
+    "for p in (inside, outside):\n"
+    "    with open(p, 'w') as f:\n"
+    "        f.write('x')\n"
+    "    os.remove(p)\n"
+    "fd = os.open(os.path.dirname(inside), os.O_RDONLY)\n"  # a read-only open, then a metadata write through it
+    "os.fchmod(fd, 0o700)\n"
+    "os.close(fd)\n"
+)
+
+
+class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
+    """The positive control for the write trace (Flow 2890e52f; a zero from an instrument that cannot see is not
+    evidence): a process that writes a file and removes it, inside HOME and outside HOME and the work tree, leaves
+    the before/after snapshots identical, and the trace records both writes and both removals."""
+
+    def _run_control(self, traced):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as outside, \
+                tempfile.TemporaryDirectory() as logs:
+            env = {"HOME": home, "PATH": "/usr/bin:/bin"}
+            audit_log = TestRealDryRunMineWritesNothing._instrument(None, env, logs)
+            snap = TestRealDryRunMineWritesNothing._tree
+            before = (snap(None, home), snap(None, outside))
+            inside_file, outside_file = os.path.join(home, "made.txt"), os.path.join(outside, "made.txt")
+            cmd = [sys.executable, "-c", _WRITE_THEN_REMOVE, inside_file, outside_file]
+            strace_log = None
+            if traced:
+                strace_log = os.path.join(logs, "strace.log")
+                cmd = ["strace", "-f", "-qq", "-o", strace_log, "-e", f"trace={_STRACE_CALLS}"] + cmd
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            self.assertEqual((snap(None, home), snap(None, outside)), before, "the control left a file behind")
+            return (inside_file, outside_file, _audit_events(audit_log),
+                    _strace_events(strace_log) if strace_log else None)
+
+    def test_a_child_that_never_prints_the_marker_does_not_hang_the_reader(self):
+        """xreview r3 on #453: the bounded reader gives up on a silent child, and the caller then kills it."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE,
+                                text=True)
+        try:
+            t0 = time.monotonic()
+            self.assertFalse(_read_until(proc, _PREVIEW_HEADER, 1, []))
+            self.assertLess(time.monotonic() - t0, 10)
+        finally:
+            proc.kill()
+            proc.wait(timeout=30)
+
+    def test_a_drain_that_never_reaches_eof_is_no_evidence(self):
+        """xreview r4 on #453: a pipe still held open gives None, never an empty rest an absence check would pass on."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE,
+                                text=True)
+        try:
+            self.assertIsNone(_drain(proc, 1))
+        finally:
+            proc.kill()
+            proc.wait(timeout=30)
+
+    def test_the_barrier_is_the_preview_header_not_a_file_line(self):
+        """xreview r4 on #453: a finished file's own preview line must not pass for the header."""
+        self.assertNotIn(_PREVIEW_HEADER, "    [DRY RUN] session.jsonl -> room:general (3 drawers)")
+        self.assertNotIn(_PREVIEW_HEADER, "    [DRY RUN] session.jsonl -> 3 memories (decision)")
+        self.assertIn(_PREVIEW_HEADER, "  DRY RUN -- nothing will be filed\n")
+
+    def test_only_the_exact_instrument_paths_are_exempt_from_the_strace_check(self):
+        """xreview r2 on #453: a write to a path that merely contains the audit-log path or /dev/null is a write."""
+        log = "/work/logs/audit.log"
+        ok = 'openat(AT_FDCWD, "%s", O_WRONLY|O_CREAT|O_APPEND, 0666) = 3'
+        self.assertTrue(_strace_exempt("openat", ok % log, log))
+        self.assertTrue(_strace_exempt("openat", ok % "/dev/null", log))
+        for path in ("/tmp/work/dev/null-canary", "/dev/null/../etc/x", "/x" + log, log + ".bak", "/dev/nullx"):
+            self.assertFalse(_strace_exempt("openat", ok % path, log), path)
+        # only opens are exempt: an unlink of the very same path is not
+        self.assertFalse(_strace_exempt("unlinkat", 'unlinkat(AT_FDCWD, "/dev/null", 0) = 0', log))
+        # a path that is not first (a rename onto the log) is not an open of it
+        self.assertFalse(_strace_exempt("rename", 'rename("/a", "%s") = 0' % log, log))
+
+    @unittest.skipUnless(_HAVE_STRACE, "strace is not usable here")
+    def test_a_native_write_to_a_lookalike_path_is_seen(self):
+        """The control with a non-Python child: touch a file whose name contains /dev/null, and see it in the trace."""
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "dev"))
+            target = os.path.join(d, "dev", "null-canary")
+            strace_log = os.path.join(d, "strace.log")
+            r = subprocess.run(["strace", "-f", "-qq", "-o", strace_log, "-e", f"trace={_STRACE_CALLS}",
+                                "touch", target], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            seen = [c for c in _strace_events(strace_log) if not _strace_exempt(c[0], c[1], os.path.join(d, "audit.log"))]
+            self.assertTrue(any(target in detail for _, detail in seen), f"the lookalike write was hidden: {seen[:3]}")
+
+    def test_a_run_whose_hook_never_loaded_is_not_a_pass(self):
+        """xreview r1 on #453: a missing or marker-less log is no evidence of no writes. An isolated interpreter
+        (-I ignores PYTHONPATH) never loads the hook; the same assertion the real previews use must refuse it."""
+        with tempfile.TemporaryDirectory() as logs:
+            env = {"HOME": logs, "PATH": "/usr/bin:/bin"}
+            audit_log = TestRealDryRunMineWritesNothing._instrument(None, env, logs)
+            r = subprocess.run([sys.executable, "-I", "-c", "pass"], capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            with self.assertRaises(AssertionError) as cm:
+                TestRealDryRunMineWritesNothing._assert_no_writes(self, "isolated", audit_log)
+            self.assertIn("never ran", str(cm.exception))
+
+    def test_the_python_audit_sees_a_write_then_remove_the_snapshots_miss(self):
+        inside, outside, events, _ = self._run_control(traced=False)
+        for path in (inside, outside):
+            self.assertIn(("open-write", f"{path} w {os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC:#o}"),
+                          [(e, d) for e, d in events if d.startswith(path)])
+            self.assertIn(("os.remove", path), events)
+        self.assertTrue(any(e == "os.chmod" for e, _ in events), "the audit hook did not see the fchmod")
+
+    @unittest.skipUnless(_HAVE_STRACE, "strace is not usable here")
+    def test_strace_sees_a_write_then_remove_the_snapshots_miss(self):
+        inside, outside, _, calls = self._run_control(traced=True)
+        for path in (inside, outside):
+            self.assertTrue(any(c in ("open", "openat") and path in d for c, d in calls), f"no write open of {path}")
+            self.assertTrue(any(c in ("unlink", "unlinkat") and path in d for c, d in calls), f"no unlink of {path}")
+        # a metadata write through a descriptor opened read-only: no write open to give it away
+        self.assertTrue(any(c == "fchmod" for c, _ in calls), "no fchmod: the descriptor-based calls are not traced")
 
 
 if __name__ == "__main__":
