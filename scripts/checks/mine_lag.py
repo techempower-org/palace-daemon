@@ -33,8 +33,9 @@ palace database has no other DDL author. Before the lookup the check asks the ca
 table, valid and ready; if not it fails ("not built") without running the lookup. That is a detector for "not built
 yet" or "a build failed", not a guarantee against someone replacing an index meanwhile. The lookup has a
 statement timeout per transcript of the lesser of ``QUERY_TIMEOUT_S`` (5 s) and the ``RUN_BUDGET_S`` (60 s) left: the
-check runs one lookup per transcript, starts none once the budget has passed since the first, and no lookup runs past
-it (connecting, the catalog check and the transcript walk are outside the budget). With the indexes gone or wrong, an inefficient plan may do substantial IO, up to
+check runs one lookup per transcript and starts none once the budget has passed since the first (the time left is read
+again after the SET). The budget is soft: the SET round trip, a stalled connection and result processing are outside
+the server's statement timeout; connecting, the catalog check and the transcript walk are outside the budget. With the indexes gone or wrong, an inefficient plan may do substantial IO, up to
 repeated table scans for a path, before cancellation; a lookup that completes returns its normal result. A wrong
 index changes the cost, not the answer.
 
@@ -315,12 +316,15 @@ class Lookups(NamedTuple):
     cancelled: list        # paths whose lookup was cancelled (not retried)
     not_run: list          # paths the run budget left unrun
     timed_out: int = 0     # how many of the cancelled were the statement timeout's (the rest: another cancel)
+    cut: tuple = ()        # the budget-cut limits (s, under QUERY_TIMEOUT_S) of the lookups cancelled by the timeout
 
 
 def lookup_each(conn, paths: list[str], clock=None) -> Lookups:
     """One lookup per path, within RUN_BUDGET_S, each under its own statement timeout: the lesser of
-    QUERY_TIMEOUT_S and the budget left, so no lookup runs past the budget. A cancel is counted and never retried;
-    any other error raises. The catalog check comes first, as in newest_drawers."""
+    QUERY_TIMEOUT_S and the budget left, and none is started on a budget already spent (the time left is read again
+    after the SET round trip). The budget stays soft: the SET round trip, a stalled connection and the result
+    processing are outside the server's statement timeout. A cancel is counted and never retried; any other error
+    raises. The catalog check comes first, as in newest_drawers."""
     _check_indexes(conn)
     clock = clock or _clock
     newest: dict[str, dt.datetime] = {}
@@ -328,26 +332,33 @@ def lookup_each(conn, paths: list[str], clock=None) -> Lookups:
     seconds: list[float] = []
     cancelled: list[str] = []
     timed_out = 0
+    cut: list[float] = []
     start = clock()
     for i, path in enumerate(paths):
         left = RUN_BUDGET_S - (clock() - start)
         if left <= 0:
-            return Lookups(newest, excluded, seconds, cancelled, list(paths[i:]), timed_out)
-        conn.execute(f"SET statement_timeout = '{max(1, int(min(QUERY_TIMEOUT_S, left) * 1000))}ms'")
+            return Lookups(newest, excluded, seconds, cancelled, list(paths[i:]), timed_out, tuple(cut))
+        limit = min(QUERY_TIMEOUT_S, left)
+        conn.execute(f"SET statement_timeout = '{max(1, int(limit * 1000))}ms'")
+        if RUN_BUDGET_S - (clock() - start) <= 0:  # the SET itself used up the budget
+            return Lookups(newest, excluded, seconds, cancelled, list(paths[i:]), timed_out, tuple(cut))
         t0 = clock()
         try:
             got, n = _lookup(conn, [path])
         except Exception as exc:
             if not is_cancel(exc):
                 raise
-            timed_out += cancel_is_timeout(exc)
+            if cancel_is_timeout(exc):
+                timed_out += 1
+                if limit < QUERY_TIMEOUT_S:
+                    cut.append(round(limit, 3))
             cancelled.append(path)
             seconds.append(float(QUERY_TIMEOUT_S))
             continue
         seconds.append(clock() - t0)
         newest.update(got)
         excluded += n
-    return Lookups(newest, excluded, seconds, cancelled, [], timed_out)
+    return Lookups(newest, excluded, seconds, cancelled, [], timed_out, tuple(cut))
 
 
 def _lookup(conn, paths: list[str]) -> tuple[dict[str, dt.datetime], int]:
@@ -485,11 +496,13 @@ def body() -> None:
 def _lookups_counted(looked: Lookups, total: int) -> str:
     """'N of M lookups cancelled at the bound (not retried)', plus the ones the budget left unrun. A cancel that was
     not the statement timeout is not said to be at the bound: the count then says how many were."""
+    # a lookup the run budget cut short was cancelled at its shorter limit, not at the bound: say so
+    cut = f", {len(looked.cut)} cut by the run budget to as little as {min(looked.cut):g} s" if looked.cut else ""
     if looked.timed_out == len(looked.cancelled):
-        text = f"{len(looked.cancelled)} of {total} lookups cancelled at {QUERY_TIMEOUT_S} s (not retried)"
+        text = f"{len(looked.cancelled)} of {total} lookups cancelled at {QUERY_TIMEOUT_S} s{cut} (not retried)"
     else:
         text = (f"{len(looked.cancelled)} of {total} lookups cancelled "
-                f"({looked.timed_out} at the {QUERY_TIMEOUT_S} s statement timeout, not retried)")
+                f"({looked.timed_out} at the {QUERY_TIMEOUT_S} s statement timeout{cut}, not retried)")
     if looked.not_run:
         text += f", {len(looked.not_run)} not run (the {RUN_BUDGET_S} s budget)"
     return text

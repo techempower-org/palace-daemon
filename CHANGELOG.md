@@ -19,7 +19,7 @@ On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mini
 ### Fixed — *CHECK palace-mine-lag: a cancel is the driver's class, the budget is hard, the line says what cancelled* (pd#446 follow-ups; Flow 386683a3, f352d13a, f4619207, d088772d)
 
 - A cancelled lookup is recognised by `isinstance(exc, psycopg.errors.QueryCanceled)`, not by a class named `QueryCanceled`: a look-alike from anywhere else is a database failure. A cancel that is not the statement timeout (SQLSTATE 57014 also covers a user cancel) is not said to be "at 5 s": the line reads "N of M lookups cancelled (T at the 5 s statement timeout, not retried)".
-- Each lookup runs under `statement_timeout = min(5 s, run budget left)`, so no lookup passes the 60 s budget (it was soft: the last lookup could run its own 5 s past it).
+- Each lookup runs under `statement_timeout = min(5 s, run budget left)`, so the last lookup cannot run its own 5 s past the 60 s budget, and none is started on a budget the SET used up. The budget stays soft (the SET round trip and result processing are outside the server's timeout), a cancel the budget cut short is said so on the line (xreview r1 on #452).
 - Tests: a minority of unrun lookups with a fast median (the head counts every transcript, the budget suffix is on the line), `assess({}, ..., not_judged=N)`, and a real-driver test in `test_check_mine_lag_live.py` (`MINE_LAG_TEST_DSN`): a `pg_sleep` past a 100 ms timeout is cancelled and the next lookup on the same autocommit connection succeeds.
 
 ### Fixed — *CHECK palace-secret-drawers judges by the rules palace-daemon loaded* (row fee2d43c)
