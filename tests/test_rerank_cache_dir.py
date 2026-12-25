@@ -9,6 +9,7 @@ A stand-in ``flashrank`` module records what ``Ranker`` was given: no network an
 FlashRank's own loader instead, with the download answered from memory.
 """
 import contextlib
+import fcntl
 import io
 import json
 import logging
@@ -441,7 +442,7 @@ class TestOneLoadAtATime(_Base):
         self.assertIn("held", rerank._ranker_load_error or "")
         self.assertEqual(self.flashrank.calls, [])
 
-    def _lock_on_a_clock(self, wait: str, free_at: float, overshoot: float = 0.0):
+    def _lock_on_a_clock(self, wait: str, free_at: float, overshoot: float = 0.0, acquire_takes: float = 0.0):
         """``_cache_lock`` on a fake clock: the holder lets go at ``free_at``; returns the sleeps taken and the
         error (None if the lock was taken)."""
         cache = self.base / "flashrank"
@@ -454,8 +455,11 @@ class TestOneLoadAtATime(_Base):
             clock[0] += s + overshoot  # a real sleep can wake late
 
         def flock(fd, op):
+            if op & fcntl.LOCK_UN:
+                return
             if clock[0] < free_at:
                 raise BlockingIOError
+            clock[0] += acquire_takes  # descheduled inside a successful try
 
         fake = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
         with patch.dict(os.environ, {"PALACE_RERANK_LOCK_WAIT_S": wait}), \
@@ -479,6 +483,18 @@ class TestOneLoadAtATime(_Base):
     def test_no_try_is_made_after_a_sleep_that_woke_past_the_deadline(self):
         sleeps, err = self._lock_on_a_clock("0.01", free_at=0.0105, overshoot=0.001)
         self.assertIsNotNone(err, "a try was made after the deadline")
+
+    def test_a_lock_acquired_past_the_deadline_is_let_go(self):
+        """xreview r5 on #412 (finding 1): a try that passed the deadline check and was descheduled until after the
+        deadline took the lock. A lock acquired after the deadline, on any try but the first, is let go and the load
+        fails closed."""
+        sleeps, err = self._lock_on_a_clock("0.01", free_at=0.005, acquire_takes=0.02)
+        self.assertIsNotNone(err, "a lock acquired after the deadline was kept")
+        self.assertIn("held", str(err))
+
+    def test_a_first_try_that_takes_long_still_holds(self):
+        sleeps, err = self._lock_on_a_clock("0", free_at=0.0, acquire_takes=0.02)
+        self.assertIsNone(err)
 
     def test_a_zero_wait_still_tries_once(self):
         sleeps, err = self._lock_on_a_clock("0", free_at=0.0)
@@ -555,6 +571,65 @@ class TestTheDeterminismProbe(_Base):
             probe._rerank_once()
         self.assertEqual(len(fake.calls), 1)
         self.assertFresh(fake.calls[0].get("cache_dir"), cache)
+
+
+class TestTheFingerprintIsBounded(_Base):
+    """xreview r5 on #412: the walk and the reads stop at their bounds instead of reaching them afterwards."""
+
+    def model(self, files: int, size: int = 0) -> Path:
+        where = self.base / "model"
+        where.mkdir(mode=0o700)
+        for i in range(files):
+            (where / f"f{i:04d}").write_bytes(b"x" * size)
+        return where
+
+    # finding 2: every name in a directory was listed before the entry bound was counted, so a directory given many
+    # entries through a kept descriptor was read whole, under the lock
+    def test_the_walk_stops_at_the_entry_bound_without_listing_the_rest(self):
+        where = self.model(200)
+        recorded = {f"f{i:04d}": {"size": 0} for i in range(200)}
+        pulled = []
+        real = os.scandir
+
+        class Counting:
+            def __init__(self, it):
+                self.it = it
+
+            def __enter__(self):
+                self.it.__enter__()
+                return self
+
+            def __exit__(self, *a):
+                return self.it.__exit__(*a)
+
+            def __iter__(self):
+                for e in self.it:
+                    pulled.append(e.name)
+                    yield e
+
+        with patch.object(rerank, "_TREE_MAX", 50), \
+                patch.object(rerank.os, "scandir", lambda p: Counting(real(p))):
+            with self.assertRaises(rerank._Changed) as cm:
+                rerank._fingerprint(where, recorded)
+        self.assertIn("more than 50 entries", str(cm.exception))
+        self.assertLessEqual(len(pulled), 51, "names past the bound were listed")
+
+    # finding 6: a 1 MiB read was made before the size was compared, so up to 1 MiB past the recorded size was read
+    def test_no_more_than_one_byte_past_the_recorded_size_is_read(self):
+        where = self.model(1, size=3 << 20)
+        recorded = {"f0000": {"size": 4}}
+        got = []
+        real = os.read
+
+        def counting(fd, n):
+            data = real(fd, n)
+            got.append(len(data))
+            return data
+
+        with patch.object(rerank.os, "read", counting):
+            with self.assertRaises(rerank._Changed):
+                rerank._fingerprint(where, recorded)
+        self.assertLessEqual(sum(got), 5, got)
 
 
 class TestNothingInsideLeadsOut(_Base):
