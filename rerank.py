@@ -154,7 +154,7 @@ def _check_inside(path: Path, euid: int) -> None:
                     pending.append(where)
 
 
-def _walk(path: Path, create: bool) -> None:
+def _walk(path: Path, create: bool, inside: bool = True) -> None:
     """Check ``path`` along the chain the kernel actually traverses to reach it, from ``/`` down.
 
     Threat model: the path is the operator's (``PALACE_RERANK_CACHE_DIR`` or the default under the daemon
@@ -173,7 +173,11 @@ def _walk(path: Path, create: bool) -> None:
     With ``create``, a missing directory is made (0700) only after the one above it has passed, so nothing
     is created under a directory that fails. Once the chain passes, no other user can reach the cache by its
     path, for as long as it keeps passing. That does not revoke a descriptor opened before a tree was moved
-    into the cache, so a model is loaded only as this daemon downloaded it (:func:`_check_model`)."""
+    into the cache, so a model is loaded only as this daemon downloaded it (:func:`_check_model`).
+
+    Without ``inside``, only the chain is checked, not what the cache holds: the loader does that to place its
+    lock (:func:`_cache_lock`), and reads the contents only under it, where no other daemon's download is
+    half done (CodeRabbit on #412)."""
     if not path.is_absolute() or ".." in path.parts:
         raise _refuse(path, "PALACE_RERANK_CACHE_DIR must be an absolute path without '..'")
     euid = os.geteuid()
@@ -196,7 +200,8 @@ def _walk(path: Path, create: bool) -> None:
             _check_above(path, current, st, euid)
         else:
             _check_cache(path, st, euid)
-    _check_inside(path, euid)
+    if inside:
+        _check_inside(path, euid)
 
 
 def _manifest_path(cache: Path, model: str) -> Path:
@@ -352,7 +357,8 @@ def _get_ranker():
         try:
             from flashrank import Ranker  # type: ignore[import-not-found]
             cache = cache_dir_path()
-            _walk(cache, create=True)  # the lock lives in the checked cache
+            _walk(cache, create=True, inside=False)  # the lock lives in the cache: its chain is checked first,
+            # and what it holds is read only under the lock, where no other daemon's download is half done
             t0 = _time.monotonic()
             with _cache_lock(cache):
                 cache_dir, present = _ensure_cache_dir()  # checked again under the lock
