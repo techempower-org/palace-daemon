@@ -2605,7 +2605,9 @@ def _kick_mine_drain() -> None:
 async def _drain_pending_mines_alone() -> int:
     """One drain pass that no other pass overlaps (Flow cc518ac8): wait out the background drainer (it checks for a
     rebuild only between passes, so a pass begun before one runs on), then run the pass AS the drainer task, so a
-    /mine kick meanwhile sees it running and starts nothing. Two passes at once would share ``.processing``."""
+    /mine kick meanwhile sees it running and starts nothing. Two passes at once would share ``.processing``. A kick
+    that returned meanwhile left its entry queued, so when the pass ends with the queue still there it starts the
+    background drainer, one pass at a time as before (CodeRabbit on #449)."""
     global _mine_drain_task
     while _mine_drain_task is not None and not _mine_drain_task.done():
         try:
@@ -2614,7 +2616,11 @@ async def _drain_pending_mines_alone() -> int:
             pass
     task = asyncio.get_running_loop().create_task(_drain_pending_mines())
     _mine_drain_task = task
-    return await task
+    try:
+        return await task
+    finally:
+        if os.path.isfile(_pending_mines_path()):
+            _kick_mine_drain()
 
 
 async def _drain_pending_writes() -> int:

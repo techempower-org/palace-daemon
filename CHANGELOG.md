@@ -9,6 +9,8 @@
   `.processing`. A `/mine` kick during that post-repair pass also started a second drainer, because the direct
   call was not the drainer task. The post-repair pass now waits out the running drainer and then runs as the
   drainer task (`_drain_pending_mines_alone`) (Flow cc518ac8, from palace-daemon#447's review).
+- A `/mine` kick during that pass finds it running and returns, so when the pass ends with entries still queued it
+  starts the background drainer itself; they no longer wait for the next kick (CodeRabbit on palace-daemon#449).
 - Tests: `tests/test_post_repair_drain_serialized.py`.
 
 ### Fixed — *a mining hold never ages out*
