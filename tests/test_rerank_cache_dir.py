@@ -68,6 +68,13 @@ class _Base(unittest.TestCase):
         rerank._ranker = None
         rerank._ranker_load_error = None
 
+    def assertFresh(self, got, cache):
+        """xreview r3 on #412: FlashRank is given a fresh directory the load made inside the cache (new inodes no
+        descriptor kept from before can reach), never the cache itself."""
+        self.assertIsNotNone(got)
+        self.assertEqual(Path(got).parent, Path(cache), got)
+        self.assertTrue(Path(got).name.startswith(".load-"), got)
+
     def _load(self, env):
         with patch.dict(os.environ, env):
             if "PALACE_RERANK_CACHE_DIR" not in env:
@@ -85,7 +92,7 @@ class TestTheRerankCacheDir(_Base):
             os.umask(old)
         self.assertIsNotNone(got, rerank._ranker_load_error)
         self.assertEqual(len(self.flashrank.calls), 1)
-        self.assertEqual(self.flashrank.calls[0].get("cache_dir"), str(want))
+        self.assertFresh(self.flashrank.calls[0].get("cache_dir"), want)
         self.assertTrue(want.is_dir())
         self.assertEqual(_mode(want), 0o700)
 
@@ -100,7 +107,7 @@ class TestTheRerankCacheDir(_Base):
             os.umask(old)
         want = home / ".cache" / "palace-daemon" / "flashrank"
         self.assertIsNotNone(got, rerank._ranker_load_error)
-        self.assertEqual(self.flashrank.calls[0].get("cache_dir"), str(want))
+        self.assertFresh(self.flashrank.calls[0].get("cache_dir"), want)
         self.assertEqual(_mode(want), 0o700)
         self.assertEqual(_mode(want.parent), 0o700)
         self.assertNotEqual(self.flashrank.calls[0].get("cache_dir"), "/tmp")
@@ -227,7 +234,7 @@ class TestTheRerankCacheDir(_Base):
         want = parent / "flashrank"
         got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
         self.assertIsNotNone(got, rerank._ranker_load_error)
-        self.assertEqual(self.flashrank.calls[0].get("cache_dir"), str(want))
+        self.assertFresh(self.flashrank.calls[0].get("cache_dir"), want)
 
     def test_the_live_test_probe_looks_where_the_ranker_loads_from(self):
         sys.path.insert(0, os.path.join(_ROOT, "tests"))
@@ -408,6 +415,43 @@ class TestOneLoadAtATime(_Base):
 
         self._a_held_lock_is_refused_without_waiting(make_lock)
 
+    def test_a_lock_held_past_the_deadline_fails_closed(self):
+        """xreview r3 on #412 (finding 2): a descriptor kept from a time the lock was readable holds an exclusive
+        flock on a 0600 lock that passes every check (Linux allows it on a read-only descriptor), and the load
+        waited forever. The wait is bounded (PALACE_RERANK_LOCK_WAIT_S) and the load fails closed."""
+        import fcntl
+        import threading
+
+        cache = self.base / "flashrank"
+        cache.mkdir()
+        os.chmod(cache, 0o700)
+        lock = cache / ".load.lock"
+        os.close(os.open(lock, os.O_RDWR | os.O_CREAT, 0o600))
+        fd = os.open(lock, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.addCleanup(os.close, fd)
+        result = []
+        env = {"PALACE_RERANK_CACHE_DIR": str(cache), "PALACE_RERANK_LOCK_WAIT_S": "0.3"}
+        loader = threading.Thread(target=lambda: result.append(self._load(env)), daemon=True)
+        loader.start()
+        loader.join(5)
+        self.assertFalse(loader.is_alive(), "the load waited past its deadline")
+        self.assertEqual(result, [None])
+        self.assertIn("held", rerank._ranker_load_error or "")
+        self.assertEqual(self.flashrank.calls, [])
+
+    def test_the_probe_checks_an_existing_lock_as_the_loader_does(self):
+        """xreview r3 on #412 (finding 5): the read-only probe validates a lock that is there (and makes none)."""
+        cache = self.base / "flashrank"
+        cache.mkdir()
+        os.chmod(cache, 0o700)
+        rerank.check_cache_dir(cache)  # the control: no lock, nothing refused
+        self.assertFalse((cache / ".load.lock").exists(), "the probe made a lock")
+        os.close(os.open(cache / ".load.lock", os.O_RDWR | os.O_CREAT, 0o600))
+        os.chmod(cache / ".load.lock", 0o640)  # group bits pass the content check; only the lock's own check refuses
+        with self.assertRaises(rerank.CacheDirError):
+            rerank.check_cache_dir(cache)
+
     def test_nothing_in_the_cache_is_read_before_the_lock(self):
         """CodeRabbit on #412 (round 4): only the chain to the cache is checked before the lock (the lock lives
         in it); what the cache holds is read only under the lock, where no other load is changing it."""
@@ -459,7 +503,8 @@ class TestTheDeterminismProbe(_Base):
         spec.loader.exec_module(probe)
         with patch.dict(os.environ, {"PALACE_RERANK_CACHE_DIR": str(cache)}):
             probe._rerank_once()
-        self.assertEqual([c.get("cache_dir") for c in fake.calls], [str(cache)])
+        self.assertEqual(len(fake.calls), 1)
+        self.assertFresh(fake.calls[0].get("cache_dir"), cache)
 
 
 class TestNothingInsideLeadsOut(_Base):
@@ -655,19 +700,19 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         self.addCleanup(_Base._reset)
         _Base._reset()
 
-    def load(self, ok=True):
+    def load(self, ok=True, session=None):
         def get(url, stream=False):
             self.urls.append(url)
             return _Download(self.zip)
 
-        def session(path, *a, **k):
+        def record(path, *a, **k):
             self.sessions.append(path)
-            return object()
+            return session(path) if session else object()
 
         _EVENTS.clear()
         with patch.dict(os.environ, {"PALACE_RERANK_CACHE_DIR": str(self.cache)}), \
                 patch.object(self.loader.requests, "get", get), \
-                patch.object(self.loader.ort, "InferenceSession", session), \
+                patch.object(self.loader.ort, "InferenceSession", record), \
                 contextlib.redirect_stderr(io.StringIO()):  # the download's progress bar
             _LISTENING[0] = True
             try:
@@ -701,9 +746,12 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
     def test_it_writes_and_reads_the_model_only_in_the_cache_and_opens_no_socket(self):
         ranker, events = self.load()
         self.assertEqual(self.urls, [self.loader.model_url.format(self.model)])
-        model_file = self.cache / self.model / self.loader.model_file_map[self.model]
-        self.assertEqual(self.sessions, [str(model_file)])
+        self.assertEqual(len(self.sessions), 1)
+        self.assertTrue(self.inside(self.sessions[0]))
+        self.assertEqual(Path(self.sessions[0]).name, self.loader.model_file_map[self.model])
         self.assertTrue(self.inside(ranker.model_dir))
+        self.assertEqual([p.name for p in self.cache.iterdir() if p.name.startswith(".load-")], [],
+                         "a fresh load directory was left behind")
         self.assertEqual([e for e in events if e[0].startswith("socket.")], [])
         paths = [(event, args) for event, args in events
                  if not event.startswith("socket.") and not isinstance(args[0], int)]
@@ -759,6 +807,40 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         self.load()
         self.model_file("vocab.txt").write_text("[PAD]\n")
         self.reload_refused("changed since this daemon downloaded it")
+
+    # xreview r3 on #412 (finding 4): a writer that kept a descriptor on a recorded model file can change it after
+    # every check. The ranker loads a fresh copy whose bytes were hashed as they were written, so the change never
+    # reaches the load
+    def test_a_write_after_the_check_never_reaches_the_load(self):
+        self.load()
+        name = self.loader.model_file_map[self.model]
+        original = (self.cache / self.model / name).read_bytes()
+        fd = os.open(self.cache / self.model / name, os.O_WRONLY)
+        self.addCleanup(os.close, fd)
+        seen = []
+
+        def session(path):
+            os.pwrite(fd, b"planted", 0)  # after every check, before the session reads the model
+            seen.append(Path(path).read_bytes())
+            return object()
+
+        _Base._reset()
+        self.load(session=session)
+        self.assertEqual(seen, [original], "bytes written after the check reached the load")
+
+    # xreview r3 on #412 (finding 3): a staged zip already in the cache (a failed download, or one moved in with a
+    # writer still holding it) is never what FlashRank downloads into: a fresh download goes to a new directory
+    def test_a_staged_zip_already_in_the_cache_is_never_opened(self):
+        self.cache.mkdir(mode=0o700)
+        staged = self.cache / f"{self.model}.zip"
+        staged.write_bytes(b"not the download")
+        os.chmod(staged, 0o664)
+        _, events = self.load()
+        opened = [os.path.realpath(os.fsdecode(args[0])) for event, args in events
+                  if event == "open" and not isinstance(args[0], int)]
+        self.assertTrue(opened, "the audit hook saw no open")
+        self.assertNotIn(os.path.realpath(staged), opened)
+        self.assertEqual(len(self.urls), 1)
 
     def test_a_model_downloaded_under_umask_002_loads_again(self):
         # Group bits on files the daemon made inside its 0700 chain are harmless: no one else ever reached them
