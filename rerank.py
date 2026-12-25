@@ -305,8 +305,20 @@ def _tighten(model_dir: Path) -> None:
 def _cache_lock(path: Path):
     """One load at a time per cache: daemons of one account share the default cache, and the daemon lock is per
     port, so without it one could check the cache while another's download is not yet recorded and refuse it."""
-    fd = os.open(path / ".load.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock = path / ".load.lock"
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
+        # checked before the wait: one another user made (and holds) in a cache that was exposed would otherwise
+        # stall the load before any content check could refuse it (CodeRabbit on #412)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise _refuse(path, f"{lock} is not a regular file; delete it")
+        if st.st_uid != os.geteuid():
+            raise _refuse(path, f"{lock} is owned by uid {st.st_uid}, not this daemon's; delete it")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise _refuse(path, f"{lock} has mode {stat.S_IMODE(st.st_mode):04o}: others may hold it; delete it")
+        if st.st_nlink != 1:
+            raise _refuse(path, f"{lock} has {st.st_nlink} hard links; delete it")
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
