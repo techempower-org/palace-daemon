@@ -27,6 +27,14 @@ another user swap it, and only if nothing in it leads outside it (see
 not retried until a restart). A model already in it is loaded only if this
 daemon downloaded it and it has not changed since (:func:`_check_model`).
 
+FlashRank is never given the cache itself: each load makes a fresh directory
+in it (new inodes, which no descriptor kept from before can reach) and gives
+FlashRank that. A recorded model is copied in, its bytes hashed as they are
+written and matched against the manifest, so a write to the cached files after
+the check never reaches the load; a fresh download lands there, is recorded
+from the files the daemon alone has held, and only then moves into the cache
+(:func:`_get_ranker`).
+
 FlashRank 0.2.10 (the pinned version) touches nothing outside the directory
 it is given: it creates it if missing, downloads the model's zip into it only
 when the model's directory is absent, extracts it there and deletes the zip,
@@ -41,7 +49,9 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import stat
+import tempfile
 import threading
 import time as _time
 from pathlib import Path
@@ -83,9 +93,20 @@ _TREE_MAX = 1000
 
 def check_cache_dir(path: Path, model: str | None = None) -> None:
     """Raise :class:`CacheDirError` (or ``OSError`` if a directory cannot be read) unless ``path`` is safe to
-    load ``model`` (default ``PALACE_RERANK_MODEL``) from. Reads only; see :func:`_walk` and
-    :func:`_check_model` for the rules."""
+    load ``model`` (default ``PALACE_RERANK_MODEL``) from. Reads only and takes no lock: a lock already there is
+    checked as the loader checks it (:func:`_check_lock`), none is made, and a load in progress elsewhere can
+    still make the answer stale. See :func:`_walk` and :func:`_check_model` for the rules."""
     _walk(path, create=False)
+    lock = path / _LOCK_NAME
+    try:
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            _check_lock(path, lock, fd)
+        finally:
+            os.close(fd)
     _check_model(path, model or _RERANK_MODEL)
 
 
@@ -260,11 +281,14 @@ def _check_model(path: Path, model: str) -> bool:
     return True
 
 
-def _write_manifest(path: Path, model: str) -> None:
-    """Record the model FlashRank just downloaded into the checked cache, 0600, replaced atomically."""
+def _write_manifest(path: Path, model: str, files: dict | None = None) -> None:
+    """Record the model FlashRank just downloaded, 0600, replaced atomically. ``files`` is the fingerprint taken
+    in the fresh directory before the move into the cache (the default reads the cache's copy)."""
     manifest = _manifest_path(path, model)
     staged = manifest.with_name(manifest.name + ".tmp")
-    body = json.dumps({"model": model, "files": _fingerprint(path / model)}, sort_keys=True).encode()
+    if files is None:
+        files = _fingerprint(path / model)
+    body = json.dumps({"model": model, "files": files}, sort_keys=True).encode()
     try:
         os.unlink(staged)  # a crash's leftover; the cache is the daemon's alone
     except FileNotFoundError:
@@ -301,28 +325,132 @@ def _tighten(model_dir: Path) -> None:
                 pending.extend(Path(e.path) for e in entries)
 
 
+_LOCK_NAME = ".load.lock"
+# How long a load waits for another one's lock before it fails closed (rerank off until a restart). A download
+# of the nano model takes seconds; a lock held longer is a stuck or hostile holder, not a load
+_LOCK_WAIT_DEFAULT_S = 300.0
+_LOCK_POLL_S = 0.05
+
+
+def _lock_wait_s() -> float:
+    try:
+        wait = float(os.getenv("PALACE_RERANK_LOCK_WAIT_S", ""))
+    except ValueError:
+        return _LOCK_WAIT_DEFAULT_S
+    return wait if 0 <= wait < float("inf") else _LOCK_WAIT_DEFAULT_S
+
+
+def _check_lock(path: Path, lock: Path, fd: int) -> None:
+    """The lock as opened: a regular file, the daemon's, 0600, one link. Checked before any wait: one another user
+    made in a cache that was exposed would otherwise stall the load before any content check (CodeRabbit on
+    #412)."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise _refuse(path, f"{lock} is not a regular file; delete it")
+    if st.st_uid != os.geteuid():
+        raise _refuse(path, f"{lock} is owned by uid {st.st_uid}, not this daemon's; delete it")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise _refuse(path, f"{lock} has mode {stat.S_IMODE(st.st_mode):04o}: others may hold it; delete it")
+    if st.st_nlink != 1:
+        raise _refuse(path, f"{lock} has {st.st_nlink} hard links; delete it")
+
+
 @contextlib.contextmanager
 def _cache_lock(path: Path):
     """One load at a time per cache: daemons of one account share the default cache, and the daemon lock is per
-    port, so without it one could check the cache while another's download is not yet recorded and refuse it."""
-    lock = path / ".load.lock"
+    port, so without it one could check the cache while another's download is not yet recorded and refuse it.
+
+    The wait is bounded (``PALACE_RERANK_LOCK_WAIT_S``, default 300 s): a descriptor kept from a time the lock
+    was readable can hold an exclusive flock on a lock that passes every check (Linux allows it on a read-only
+    descriptor, and modes do not revoke it), so an unbounded wait could stall the load for ever. Past the
+    deadline the load fails closed (xreview r3 on #412)."""
+    lock = path / _LOCK_NAME
     fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
-        # checked before the wait: one another user made (and holds) in a cache that was exposed would otherwise
-        # stall the load before any content check could refuse it (CodeRabbit on #412)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise _refuse(path, f"{lock} is not a regular file; delete it")
-        if st.st_uid != os.geteuid():
-            raise _refuse(path, f"{lock} is owned by uid {st.st_uid}, not this daemon's; delete it")
-        if stat.S_IMODE(st.st_mode) & 0o077:
-            raise _refuse(path, f"{lock} has mode {stat.S_IMODE(st.st_mode):04o}: others may hold it; delete it")
-        if st.st_nlink != 1:
-            raise _refuse(path, f"{lock} has {st.st_nlink} hard links; delete it")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _check_lock(path, lock, fd)
+        wait = _lock_wait_s()
+        deadline = _time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if _time.monotonic() >= deadline:
+                    raise _refuse(path, f"{lock} was held for more than {wait:g} s; if no other daemon is loading "
+                                        f"the model, delete it") from None
+                _time.sleep(_LOCK_POLL_S)
         yield
     finally:
         os.close(fd)
+
+
+# A load's fresh directory in the cache; one a crash left is removed by the next load, under the lock
+_FRESH_PREFIX = ".load-"
+
+
+def _clear_fresh(path: Path) -> None:
+    """Remove fresh load directories a crashed load left in the cache. Only entries this module names; rmtree
+    never follows a symlink inside (and refuses one at the top, which leaves rerank off, as any refusal does)."""
+    with os.scandir(path) as entries:
+        stale = [Path(e.path) for e in entries if e.name.startswith(_FRESH_PREFIX)]
+    for where in stale:
+        shutil.rmtree(where)
+
+
+def _copy_recorded(path: Path, model: str, fresh: Path) -> None:
+    """Copy the recorded model into ``fresh`` (a new directory only this load has held), hashing the bytes as
+    they are written, and refuse unless the copy is exactly the manifest: the same files, sizes and sha256.
+    FlashRank then loads the copy, so a write through a descriptor kept on the cached
+    files after this check never reaches the load: the bytes loaded are the bytes hashed (xreview r3 on #412)."""
+    model_dir = path / model
+    redo = f"delete {model_dir} and {_manifest_path(path, model).name} so the daemon downloads the model itself"
+    with open(_manifest_path(path, model), "rb") as f:
+        recorded = json.load(f)["files"]
+    present = set(_fingerprint_names(model_dir))
+    if present != set(recorded):
+        raise _refuse(path, f"{model_dir} changed since this daemon downloaded it; {redo}")
+    for rel, want in recorded.items():
+        # the bytes bind the load, not the inode (the manifest check before this compared inodes); O_NONBLOCK so
+        # a FIFO put in a file's place reads empty and fails the size check instead of blocking
+        src = os.open(model_dir / rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            dst = fresh / model / rel
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            out = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            digest, size = hashlib.sha256(), 0
+            try:
+                while True:
+                    chunk = os.read(src, 1 << 20)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    size += len(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        n = os.write(out, view)
+                        if n <= 0:
+                            raise OSError(f"no progress writing {dst.name}")
+                        view = view[n:]
+            finally:
+                os.close(out)
+        finally:
+            os.close(src)
+        if size != want["size"] or digest.hexdigest() != want["sha256"]:
+            raise _refuse(path, f"{model_dir} changed since this daemon downloaded it; {redo}")
+
+
+def _fingerprint_names(model_dir: Path) -> list:
+    """The relative paths of the regular files under ``model_dir`` (already checked by :func:`_check_inside`)."""
+    names, pending = [], [model_dir]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                where = Path(entry.path)
+                if stat.S_ISDIR(os.lstat(where).st_mode):
+                    pending.append(where)
+                else:
+                    names.append(where.relative_to(model_dir).as_posix())
+    return names
 
 
 def _ensure_cache_dir() -> tuple[str, bool]:
@@ -373,17 +501,30 @@ def _get_ranker():
             # and what it holds is read only under the lock, where no other daemon's download is half done
             t0 = _time.monotonic()
             with _cache_lock(cache):
+                _clear_fresh(cache)
                 cache_dir, present = _ensure_cache_dir()  # checked again under the lock
-                ranker = Ranker(
-                    model_name=_RERANK_MODEL,
-                    cache_dir=cache_dir,
-                    max_length=_RERANK_MAX_LENGTH,
-                )
-                if not present and (Path(cache_dir) / _RERANK_MODEL).is_dir():
-                    # FlashRank just downloaded it: recorded only as the next start will check it
-                    _tighten(Path(cache_dir) / _RERANK_MODEL)
-                    _check_inside(Path(cache_dir), os.geteuid())
-                    _write_manifest(Path(cache_dir), _RERANK_MODEL)
+                # FlashRank gets a fresh directory, never the cache: new inodes no kept descriptor can reach
+                # (xreview r3 on #412). A recorded model is copied in and hash-checked as it is written; a missing
+                # one is downloaded there, so a staged zip already in the cache is never written or read
+                fresh = Path(tempfile.mkdtemp(prefix=_FRESH_PREFIX, dir=cache_dir))
+                try:
+                    if present:
+                        _copy_recorded(Path(cache_dir), _RERANK_MODEL, fresh)
+                    ranker = Ranker(
+                        model_name=_RERANK_MODEL,
+                        cache_dir=str(fresh),
+                        max_length=_RERANK_MAX_LENGTH,
+                    )
+                    if not present and (fresh / _RERANK_MODEL).is_dir():
+                        # FlashRank just downloaded it: recorded from the files only this load has held, as the
+                        # next start will check them, then moved into the cache (a rename keeps the inodes)
+                        _tighten(fresh / _RERANK_MODEL)
+                        _check_inside(fresh, os.geteuid())
+                        files = _fingerprint(fresh / _RERANK_MODEL)
+                        os.rename(fresh / _RERANK_MODEL, Path(cache_dir) / _RERANK_MODEL)
+                        _write_manifest(Path(cache_dir), _RERANK_MODEL, files)
+                finally:
+                    shutil.rmtree(fresh, ignore_errors=True)
             _ranker = ranker
             _log.info(
                 "FlashRank loaded model=%s max_length=%d from %s in %.0fms",

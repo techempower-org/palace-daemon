@@ -657,8 +657,8 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
     """FlashRank's own ``Ranker`` (the pinned version), not a stand-in. The download is answered from memory with a
     zip of the model's files and the ONNX session is stubbed (the bytes are not a real model), so what ONNX Runtime
     itself would read is not observed; nor are reads a native library makes, which Python's audit hooks do not see.
-    What is observed: every path Python opens, creates, renames, links or removes is inside the cache or the
-    interpreter's own installation; no socket is created; the model is downloaded only when it is missing; and a
+    What is observed: every path Python opens, creates, renames, links or removes is inside the cache or under
+    the allowlisted roots (the interpreter's prefixes and site-packages, and the repository); no socket is created; the model is downloaded only when it is missing; and a
     model is loaded again only as the daemon downloaded it."""
 
     def setUp(self):
@@ -827,6 +827,33 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         _Base._reset()
         self.load(session=session)
         self.assertEqual(seen, [original], "bytes written after the check reached the load")
+
+    # the copy binds the load to the manifest by itself: a write that lands between the manifest check and the
+    # copy is refused by the copy's own hash, so nothing the check did not see is loaded
+    def test_a_write_between_the_check_and_the_copy_is_refused(self):
+        self.load()
+        fd = os.open(self.model_file(), os.O_WRONLY)
+        self.addCleanup(os.close, fd)
+        real = rerank._check_model
+
+        def check_then_write(path, model):
+            present = real(path, model)
+            os.pwrite(fd, b"planted", 0)
+            return present
+
+        with patch.object(rerank, "_check_model", check_then_write):
+            self.reload_refused("changed since this daemon downloaded it")
+
+    # a fresh load directory a crashed load left (here a download under umask 000, never tightened) is removed by
+    # the next load under the lock, not refused as cache content
+    def test_a_fresh_directory_a_crash_left_is_removed(self):
+        self.cache.mkdir(mode=0o700)
+        left = self.cache / ".load-crashed" / self.model
+        left.mkdir(parents=True)
+        (left / "config.json").write_text("{}")
+        os.chmod(left / "config.json", 0o666)
+        self.load()
+        self.assertFalse((self.cache / ".load-crashed").exists())
 
     # xreview r3 on #412 (finding 3): a staged zip already in the cache (a failed download, or one moved in with a
     # writer still holding it) is never what FlashRank downloads into: a fresh download goes to a new directory
