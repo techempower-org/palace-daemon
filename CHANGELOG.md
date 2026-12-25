@@ -8,7 +8,7 @@
 
 - A module's name and `__file__` are claims a run-time module can make true: it can be named `ftplib`, point at the real `ftplib.py`, and be put in `sys.modules` before ftplib is first imported. A first fix that asked the import system (`sys.meta_path`) to resolve the name to the same file did not stop that (xreview r1 on #454), and called arbitrary finders under the table's lock, so it was dropped.
 - Admission is now a phase. `close_admission()` runs from the lifespan once startup is done: it scans what is loaded one last time and shuts the table. A module that appears later is never tabled, and its classes answer their nearest tabled base (`Exception` for a late stdlib error). `close_admission()` imports the drivers itself (xreview r2 on #454: nothing in startup is promised to have), scans and closes in one critical section; the daemon's own exception-defining modules are all imported at the top of `main`. A test in a fresh interpreter pins the driver classes' names after a close that nothing else prepared.
-- Not closed: code that runs in the daemon's process before the close (at import, or in startup) is past this table's threat model. Cost: a lazily imported module's own exceptions show their base's name.
+- Not closed: code that runs in the daemon's process before the close (at import, or in startup) is past this table's threat model. Cost: a lazily imported module's own exceptions show their base's name, and so do those of a module that is still importing at the close (the final scan skips it and does not retry). A scan already under way when the close runs holds the table's lock, which the close waits for (xreview r3 on #454).
 
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 

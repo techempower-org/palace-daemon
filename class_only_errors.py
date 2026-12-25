@@ -37,8 +37,9 @@ The model (after six review rounds of edge cases on reading names from the class
   it from the real one (xreview r1 on #454). So admission is a phase: ``close_admission`` (the lifespan, once startup
   is done) scans what is loaded and shuts the table; a module that appears later is never tabled, and its classes
   answer their nearest tabled base. Not closed: code that runs in the daemon's process before that point (at import,
-  or in startup) is past this table's threat model; and a lazily imported module's own exceptions show their base's
-  name (psycopg, psycopg2 and the daemon's modules are all loaded by then).
+  or in startup) is past this table's threat model; and a lazily imported module's own exceptions, or those of a
+  module still importing at the close (the final scan skips it and does not retry), show their base's name (the
+  drivers are imported by the close itself; the daemon's exception-defining modules are imported at the top of main).
   A class not in the table answers its nearest base that is, else ``Exception``. Entries are matched by
   identity (``id`` plus ``is``), so no hook of the class runs.
 - **A frame shows its file's base name and line only**, for a real file under the daemon's or the
@@ -153,7 +154,7 @@ _NAMES: dict = {}
 _SCANNED: set = set()
 _SCANNED_COUNT = -1
 _PENDING = False  # a module was still importing at the last scan: look again on the next call
-_NAMES_LOCK = threading.Lock()
+_NAMES_LOCK = threading.RLock()  # re-entrant: _scan_modules takes it itself, and the locked callers hold it
 _CLOSED = False  # set by close_admission(): the table never takes another entry
 _SCANNING = threading.local()  # .on while this thread scans: a re-entrant call never waits on the lock it holds
 _ModuleSpec = importlib.machinery.ModuleSpec  # read only as this exact type
@@ -204,14 +205,12 @@ def _still_importing(items: list) -> bool:
     return type(state) is dict and dict.get(state, "_initializing", False) is True
 
 
-def _scan_modules() -> None:
+def _scan_loaded() -> None:
     """Add the exception classes of every loaded module not scanned before: each one its module holds at module
     level under its own name (an alias, held under another name, is skipped). A module still importing is left
     for a later scan; once scanned, a module is never scanned again. Only exact modules, read through
     ``ModuleType``'s own ``__dict__`` descriptor (a module subclass's hooks never run)."""
     global _SCANNED_COUNT, _PENDING
-    if _CLOSED:  # the table takes no entry once closed, whoever calls this
-        return
     modules = list(dict.items(sys.modules))
     pending = False
     for modname, mod in modules:
@@ -238,6 +237,15 @@ def _scan_modules() -> None:
                 _NAMES[id(value)] = (value, key)
     _SCANNED_COUNT = len(modules)
     _PENDING = pending
+
+
+def _scan_modules() -> None:
+    """``_scan_loaded`` under the table's lock, refused once the table is closed: the one entry to a scan, so a
+    scan that is under way when ``close_admission`` runs holds the lock the close waits for, and nothing enters
+    the table after the close has returned (xreview r3 on #454)."""
+    with _NAMES_LOCK:
+        if not _CLOSED:
+            _scan_loaded()
 
 
 def _stale() -> bool:
