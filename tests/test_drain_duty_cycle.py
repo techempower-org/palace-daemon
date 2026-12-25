@@ -14,6 +14,7 @@ its floors are checked. Fixtures are fake files and a fake miner.
 import asyncio
 import contextlib
 import json
+import math
 import os
 import tempfile
 import time
@@ -133,6 +134,17 @@ class TestBurstCooldownSeconds(unittest.TestCase):
             # a bool is not a number of seconds even where True (1) would pass as long enough: the wall-time
             # rule's answer for a 0.5 s mine (none), not 59.5 s
             self.assertEqual(main._drain_burst_cooldown_s(B(0), B(600_000), 0.5, True), 0.0)
+
+    def test_a_non_finite_mine_time_is_the_wall_time_rule_with_or_without_a_window(self):
+        """Flow 04810b9a (xreview r3 #3 on #445): NaN, +inf and -inf mine times earn the wall-time rule's answer
+        (no rest: nothing measurable), a finite one, whatever the window and counters say."""
+        with patch.dict(os.environ, {}, clear=True):
+            for why, mine in {"NaN": float("nan"), "+inf": float("inf"), "-inf": float("-inf")}.items():
+                for window in (None, 50.0, float("inf")):
+                    with self.subTest(mine=why, window=window):
+                        got = main._drain_burst_cooldown_s(B(0), B(600_000), mine, window)
+                        self.assertEqual(got, 0.0)
+                        self.assertTrue(math.isfinite(got))
 
 
 class TestBlksRead(unittest.IsolatedAsyncioTestCase):
@@ -268,6 +280,71 @@ class TestBlksRead(unittest.IsolatedAsyncioTestCase):
         with patch.object(main, "_drain_blks_read_sync", return_value=B(4)):
             self.assertEqual(await main._drain_blks_read(), B(4))
 
+    async def test_a_cancelled_waiter_leaves_the_thread_running_and_the_next_read_unmeasured(self):
+        """Flow 8b43a74e (xreview r2 #4 on #445): cancelling the await (a shutdown) ends the wait, not the thread,
+        so a read asked for meanwhile is unmeasured and starts no second thread; reads work once it ends."""
+        import threading
+
+        release, started, calls = threading.Event(), threading.Event(), []
+
+        def slow():
+            calls.append(1)
+            started.set()
+            release.wait(5)
+            return B(5)
+
+        with patch.object(main, "_drain_blks_read_sync", side_effect=slow):
+            task = asyncio.ensure_future(main._drain_blks_read())
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(started.is_set())
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(main._drain_blks_running.is_set())
+            self.assertIsNone(await main._drain_blks_read())
+            self.assertEqual(len(calls), 1)
+            release.set()
+            for _ in range(200):
+                if main._drain_blks_running.is_set():
+                    break
+                await asyncio.sleep(0.01)
+        with patch.object(main, "_drain_blks_read_sync", return_value=B(9)):
+            self.assertEqual(await main._drain_blks_read(), B(9))
+
+    async def test_a_thread_that_ends_after_the_loop_closed_ends_quietly(self):
+        """Flow 8b43a74e: the hand-off to a loop that closed meanwhile (call_soon_threadsafe raising RuntimeError)
+        is swallowed: the thread ends, its marker is set, and no thread exception is reported."""
+        import threading
+
+        real_loop = asyncio.get_running_loop()
+
+        class ClosedLoop:
+            def create_future(self):
+                return real_loop.create_future()
+
+            def call_soon_threadsafe(self, *a, **k):
+                raise RuntimeError("Event loop is closed")
+
+        errors = []
+        old_hook = threading.excepthook
+        threading.excepthook = lambda args: errors.append(args.exc_value)
+        try:
+            with patch.object(main, "_drain_blks_read_sync", return_value=B(3)), \
+                    patch.object(asyncio, "get_running_loop", return_value=ClosedLoop()), \
+                    patch.object(main, "_DRAIN_BLKS_READ_TIMEOUT_S", 0.2):
+                self.assertIsNone(await main._drain_blks_read())
+            for _ in range(200):
+                if main._drain_blks_running.is_set():
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            threading.excepthook = old_hook
+        self.assertTrue(main._drain_blks_running.is_set())
+        self.assertEqual(errors, [])
+
 
 class TestLinesNotOnDisk(unittest.TestCase):
     """Flow 1ff03802: the cancel path quarantines only what .processing does not hold."""
@@ -317,6 +394,7 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         # spawns and mine ends.
         self.blks = None
         self.piece_blocks = 0
+        self.read_latency = 0.0  # each counter read takes this long (the clock moves during it)
         self.order = []
         self._patches = [
             patch.dict(os.environ, {}, clear=False),
@@ -363,6 +441,7 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
 
     async def _blks_read(self):
         self.order.append("read in slot" if main._mine_sem.locked() else "read")
+        self.clock[0] += self.read_latency
         return None if self.blks is None else B(self.blks)
 
     async def _rest(self, seconds):
@@ -497,6 +576,111 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.order, [])
         self.assertEqual(main._drain_cooldown_until, 0.0)
         self.assertIsNone(main._drain_burst_pending)
+
+    async def test_a_read_that_takes_the_age_past_the_bound_keeps_the_wall_time_rest(self):
+        """Flow 12411088 (xreview r2 #5 on #445): the bound is checked before the read's await, which can last
+        _DRAIN_BLKS_READ_TIMEOUT_S more; a measurement that is 29 s old when asked and 32 s old when answered is
+        dropped like a stale one (a window that long measures more than the mine)."""
+        self.blks = 1_000
+        self.read_latency = 3.0
+        ended = self.clock[0] - 29.0
+        main._drain_burst_pending = (B(0), ended, 5.0)
+        main._drain_cooldown_until = ended + 5.0  # the wall-time rest the mine's end set
+        await main._drain_settle_burst()
+        self.assertEqual(self.order, ["read"])
+        self.assertEqual(main._drain_cooldown_until, ended + 5.0)
+        self.assertIsNone(main._drain_burst_pending)
+
+    async def test_a_read_that_stays_inside_the_bound_still_settles(self):
+        """The re-check is not a tighter bound: 29 s old when answered, the burst decides the rest."""
+        self.blks = 600_000
+        self.read_latency = 3.0
+        ended = self.clock[0] - 26.0
+        main._drain_burst_pending = (B(0), ended, 5.0)
+        main._drain_cooldown_until = 0.0
+        await main._drain_settle_burst()
+        # window = 5 + 29 s = 34 s: 600k - 170k allowed = 430k blocks, at 10k/s
+        self.assertAlmostEqual(main._drain_cooldown_until, ended + 43.0)
+
+    async def test_the_latency_of_the_read_is_in_the_window(self):
+        """Flow 1558da25 (xreview r3 #4 on #445): a read that itself takes 5 s widens the window by 5 s, so a
+        burst is judged against the quiet rate over that longer window."""
+        self.blks = 600_000
+        self.read_latency = 5.0
+        ended = self.clock[0]
+        main._drain_burst_pending = (B(0), ended, 5.0)
+        main._drain_cooldown_until = 0.0
+        await main._drain_settle_burst()
+        # window = 5 + 5 s = 10 s: 600k - 50k allowed = 550k blocks, at 10k/s
+        self.assertAlmostEqual(main._drain_cooldown_until, ended + 55.0)
+
+    async def test_a_burst_then_quiet_in_one_window_averages_out(self):
+        """Flow 1558da25: the heuristic is a window average. 600k blocks in the mine's first 5 s followed by 25 s of
+        quiet is judged as 600k over 30 s (150k allowed), not as the 5 s burst it was (which would earn the cap)."""
+        self.blks = 600_000
+        ended = self.clock[0] - 25.0
+        main._drain_burst_pending = (B(0), ended, 5.0)
+        main._drain_cooldown_until = 0.0
+        await main._drain_settle_burst()
+        self.assertAlmostEqual(main._drain_cooldown_until, ended + 45.0)
+
+    async def test_a_pass_that_ends_by_an_exception_leaves_its_measurement_and_the_next_pass_drops_it(self):
+        """Flow 8b43a74e (xreview r2 #4 on #445): a pass whose end raises never reaches its last settle; the pending
+        measurement waits, and once it is older than the bound the next pass's first turn drops it unread."""
+        self.blks, self.piece_blocks = 1_000, 0
+        await main._enqueue_pending_mine({"dir": self.srcs[0], "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_drain_rest", side_effect=self._rest), \
+                patch.object(main, "_drain_write_pass_lines", side_effect=OSError("disk gone")):
+            await main._drain_pending_mines()
+        self.assertIsNotNone(main._drain_burst_pending)
+        self.clock[0] += main._DRAIN_BURST_SETTLE_MAX_S + 1
+        self.order.clear()
+        await self._drain(self.srcs[1:])
+        self.assertEqual(self.order[:2], ["read in slot", "spawn"], self.order)  # no settle read before it
+
+    async def test_a_late_pause_requeues_and_leaves_no_measurement(self):
+        """Flow 8b43a74e: a pause set while the read before waited puts the entry back and spawns nothing; with no
+        mine there is nothing to measure, and the next turn reads nothing."""
+        self.blks = 1_000
+        calls = []
+
+        def pause():
+            calls.append(1)
+            return None if len(calls) < 3 else "bench lock"  # the pass's check, the slot's, then the one after the read
+
+        await main._enqueue_pending_mine({"dir": self.srcs[0], "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_mine_pause_problem", side_effect=pause), \
+                patch.object(main, "_drain_rest", side_effect=self._rest):
+            await main._drain_pending_mines()
+        self.assertEqual(self._spawned(), [])
+        self.assertIsNone(main._drain_burst_pending)
+        self.assertEqual(self.order, ["read in slot"], self.order)
+        self.assertEqual([q["payload"]["dir"] for q in self._queued_after_recovery()], self.srcs[:1])
+
+    async def test_a_mine_that_raises_keeps_the_wall_time_rest_and_measures_nothing(self):
+        """Flow 8b43a74e: communicate raising leaves the rest the finally set from the mine's wall time, and no
+        pending measurement to settle."""
+        self.blks = 1_000
+
+        async def spawn(*a, **k):
+            proc = await self._spawn(*a, **k)
+
+            async def boom(*_a, **_k):
+                self.clock[0] += 30.0
+                raise RuntimeError("mine broke")
+
+            proc.communicate = boom
+            return proc
+
+        await main._enqueue_pending_mine({"dir": self.srcs[0], "wing": "w", "mode": "convos"})
+        with patch("asyncio.create_subprocess_exec", side_effect=spawn), \
+                patch.object(main, "_drain_rest", side_effect=self._rest):
+            await main._drain_pending_mines()
+        self.assertIsNone(main._drain_burst_pending)
+        self.assertEqual(self.order, ["read in slot", "spawn"], self.order)
+        self.assertAlmostEqual(main._drain_cooldown_until, 1000.0 + 30.0 + main._drain_cooldown_s(30.0))
 
     async def test_the_rest_is_taken_without_the_mine_semaphore(self):
         await self._drain()
