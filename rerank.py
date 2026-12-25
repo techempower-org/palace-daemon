@@ -423,8 +423,12 @@ def _copy_recorded(path: Path, model: str, fresh: Path) -> None:
                     chunk = os.read(src, 1 << 20)
                     if not chunk:
                         break
-                    digest.update(chunk)
                     size += len(chunk)
+                    if size > want["size"]:
+                        # grown since the check (a descriptor kept on it): refuse before writing the excess, so a
+                        # sparse growth never becomes storage under the daemon's uid (CodeRabbit 5053836634)
+                        raise _refuse(path, f"{model_dir} changed since this daemon downloaded it; {redo}")
+                    digest.update(chunk)
                     view = memoryview(chunk)
                     while view:
                         n = os.write(out, view)
