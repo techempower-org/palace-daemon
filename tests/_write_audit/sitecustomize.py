@@ -25,6 +25,9 @@ if _LOG:
         except OSError:
             pass
 
+    # the proof that the hook ran in this interpreter: a run whose log has no such line was not watched
+    _put("installed", f"{os.getpid()} {sys.executable}")
+
     def _name(p):
         try:
             return _fspath(p)

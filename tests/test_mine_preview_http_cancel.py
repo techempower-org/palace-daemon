@@ -6,13 +6,14 @@ is a real process (a Python that records its pid in the preview's throwaway chec
 request is then cancelled the way a stopping daemon cancels it: the server is told to exit, and uvicorn cancels the
 tasks still in flight after its graceful-shutdown timeout. Proven: the child was running and its store existed when
 the cancel landed (the positive control: the instrument could see both), and afterwards the child is gone (reaped:
-no ``/proc/<pid>`` entry, not a zombie) and the throwaway store is removed.
+no ``/proc/<pid>`` entry, not a zombie) and the throwaway store is removed. Linux only (``/proc``).
 
 Run with::
 
     python -m unittest tests.test_mine_preview_http_cancel -v
 """
 import os
+import signal
 import sys
 import tempfile
 import threading
@@ -31,12 +32,15 @@ if _ROOT not in sys.path:
 
 import main  # noqa: E402
 
-# the preview's "miner": records its pid where the daemon put its checkpoint store, then runs until killed
+# the preview's "miner": publishes its pid atomically (write, then rename) where the daemon put its checkpoint
+# store, then runs until killed
 _CHILD = (
-    "import os, sys, time\n"
+    "import os, time\n"
     "store = os.environ['MEMPALACE_MINE_CHECKPOINT_DIR']\n"
-    "with open(os.path.join(store, 'pid'), 'w') as f:\n"
+    "tmp = os.path.join(store, 'pid.tmp')\n"
+    "with open(tmp, 'w') as f:\n"
     "    f.write(str(os.getpid()))\n"
+    "os.rename(tmp, os.path.join(store, 'pid'))\n"
     "time.sleep(600)\n"
 )
 
@@ -51,13 +55,21 @@ def _wait_for(pred, seconds, what):
     raise AssertionError(f"timed out after {seconds} s waiting for {what}")
 
 
+def _alive(pid):
+    return os.path.exists(f"/proc/{pid}")
+
+
+@unittest.skipUnless(os.path.isdir("/proc/self"), "needs Linux /proc to see the child")
 class TestMinePreviewCancelledOverHttp(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.dir = self.tmp.name
         with open(os.path.join(self.dir, "notes.md"), "w", encoding="utf-8") as fh:
             fh.write("# sample built for the test\n")
         self.stores = []
+        self.pid = None
+        self.outcome = {}
         real_mkdtemp = tempfile.mkdtemp
 
         def _record_store(*a, **k):
@@ -66,7 +78,7 @@ class TestMinePreviewCancelledOverHttp(unittest.TestCase):
                 self.stores.append(path)
             return path
 
-        self._patches = [
+        for p in (
             patch.object(main, "_translate_client_path", side_effect=lambda p: p),
             patch.object(main, "_check_auth", side_effect=lambda *_a, **_k: None),
             patch.object(main, "_automine_disabled", return_value=(False, "")),
@@ -76,28 +88,37 @@ class TestMinePreviewCancelledOverHttp(unittest.TestCase):
             patch.object(main, "_mine_command", side_effect=lambda *a, **k: [sys.executable, "-c", _CHILD]),
             patch.object(main._mp, "_config", types.SimpleNamespace(backend="postgres", palace_path=self.dir)),
             patch.object(main.tempfile, "mkdtemp", side_effect=_record_store),
-        ]
-        for p in self._patches:
+        ):
             p.start()
-        self._orig_repair = dict(main._repair_state)
+            self.addCleanup(p.stop)
+        orig_repair = dict(main._repair_state)
         main._repair_state["in_progress"] = False
+
+        def _restore_repair():
+            main._repair_state.clear()
+            main._repair_state.update(orig_repair)
+
+        self.addCleanup(_restore_repair)
         config = uvicorn.Config(main.app, host="127.0.0.1", port=0, lifespan="off", log_level="warning",
                                 timeout_graceful_shutdown=1)
         self.server = uvicorn.Server(config)
         self.thread = threading.Thread(target=self.server.run, daemon=True)
+        # registered before anything can fail: stop the server, require it to stop, kill the child if a failed
+        # assertion left it running, and only then restore the shared state (cleanups run last-in-first-out)
+        self.addCleanup(self._stop_everything)
         self.thread.start()
         _wait_for(lambda: self.server.started, 30, "the server to start")
         self.port = self.server.servers[0].sockets[0].getsockname()[1]
-        self.outcome = {}
 
-    def tearDown(self):
+    def _stop_everything(self):
         self.server.should_exit = True
         self.thread.join(30)
-        for p in self._patches:
-            p.stop()
-        main._repair_state.clear()
-        main._repair_state.update(self._orig_repair)
-        self.tmp.cleanup()
+        if self.pid is not None and _alive(self.pid):  # only after a failure above: never leave the sleeper behind
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.assertFalse(self.thread.is_alive(), "the server thread did not stop")
 
     def _post(self):
         try:
@@ -107,17 +128,22 @@ class TestMinePreviewCancelledOverHttp(unittest.TestCase):
         except httpx.HTTPError as exc:  # the server went away under the request
             self.outcome["error"] = type(exc).__name__
 
+    def _published_pid(self):
+        if not self.stores:
+            return None
+        path = os.path.join(self.stores[0], "pid")  # renamed into place: whole or absent
+        if not os.path.exists(path):
+            return None
+        with open(path, encoding="utf-8") as fh:
+            return int(fh.read())
+
     def test_a_cancelled_live_preview_reaps_its_child_and_removes_its_store(self):
         client = threading.Thread(target=self._post, daemon=True)
         client.start()
-        pidfile = _wait_for(lambda: self.stores and os.path.join(self.stores[0], "pid")
-                            if self.stores and os.path.exists(os.path.join(self.stores[0], "pid")) else None,
-                            30, "the preview's child to record its pid")
-        store = self.stores[0]
-        with open(pidfile, encoding="utf-8") as fh:
-            pid = int(fh.read())
+        self.pid = _wait_for(self._published_pid, 30, "the preview's child to publish its pid")
+        pid, store = self.pid, self.stores[0]
         # the positive control: before the cancel the instrument sees a running child and a store
-        self.assertTrue(os.path.exists(f"/proc/{pid}"), "the preview's child was not running when cancelled")
+        self.assertTrue(_alive(pid), "the preview's child was not running when cancelled")
         self.assertTrue(os.path.isdir(store), "the throwaway store was missing while the child ran")
         self.assertEqual(self.outcome, {}, "the request ended before it was cancelled")
 
@@ -125,10 +151,12 @@ class TestMinePreviewCancelledOverHttp(unittest.TestCase):
         client.join(30)
         self.thread.join(30)
 
+        self.assertFalse(client.is_alive(), "the client never got an answer or an error")
         self.assertFalse(self.thread.is_alive(), "the server did not stop")
+        self.assertTrue(self.outcome, "the client recorded neither a status nor an error")
         self.assertNotEqual(self.outcome.get("status"), 200, "the cancelled preview answered as if it had finished")
-        _wait_for(lambda: not os.path.exists(f"/proc/{pid}"), 15, "the child to be gone")
-        self.assertFalse(os.path.exists(f"/proc/{pid}"), "the child outlived its cancelled request (or is a zombie)")
+        _wait_for(lambda: not _alive(pid), 15, "the child to be gone")
+        self.assertFalse(_alive(pid), "the child outlived its cancelled request (or is a zombie)")
         self.assertFalse(os.path.exists(store), "the throwaway store was left behind")
 
 

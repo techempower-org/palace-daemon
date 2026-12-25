@@ -40,10 +40,16 @@ removed, or a write outside both trees, leaves no difference there. The same tes
   `os.mkdir`, `os.remove`, `os.rename`, `os.chmod`, `os.link`, `sqlite3.connect`, `shutil.*` of the preview and of any
   Python child, logged as it happens, to a file outside both trees; bytecode writes are switched off
   (`PYTHONDONTWRITEBYTECODE=1`) so none is hidden among them;
-- `strace -f` on the whole process tree, where `strace` works: every write-class syscall (opens judged by their
-  flags, `unlink*`, `rename*`, `mkdir*`, `chmod`, `link*`, `truncate`, `utimensat`, …). A host without a usable
-  `strace` skips that half and says so in the test output.
+- `strace -f` on the whole process tree, where `strace` works: the path-based write calls (opens judged by their
+  flags, `unlink*`, `rename*`, `mkdir*`, `link*`, `symlink*`, `mknod*`, `utimensat`, `setxattr` and `removexattr`
+  families, `truncate`) and the descriptor-based metadata calls (`fchmod`, `fchown`, `ftruncate`, `fallocate`,
+  `copy_file_range`, `fsetxattr`, `fremovexattr`), as listed in `_STRACE_CALLS` in `tests/test_dry_run_routes.py`.
+  A write through a descriptor inherited at exec is outside this list. A host without a usable `strace` skips that
+  half; each real-preview test then writes a line to stderr saying it was watched by the audit hook only. CI is not
+  required to have `strace` (wiring that is a workflow change, left to the lane lead).
 
+A run counts only if the audit hook says it was installed in the miner (an `installed` line in its log; an
+isolated interpreter, `-S` or another startup that skips it fails the test instead of passing on an empty log).
 Both must be empty for `projects`, `convos`, `session`, tunnels on, an old checkpoint store, an unreadable
 transcript, a killed preview (audit only) and a missing directory. The positive control
 (`TestWriteTraceSeesWhatSnapshotsMiss`): a child that writes a file and removes it, in HOME and outside both trees,
@@ -66,11 +72,17 @@ environment variable confines nothing for a miner that does not read it. `requir
 | 3.3.2 – 3.12.1 (17 releases) | **no** | **no** | yes (text present in `cli`/`miner`/`convo_miner` or the `cli` package) |
 | `techempower-org/mempalace` main (version string 3.11.0, ahead of PyPI) | **yes**, in `mempalace/jsonl_checkpoint.py` `checkpoint_dir()` | yes (used by `convo_miner`, `normalize`, `vault_scrub`) | yes |
 
+Observed: no literal `MEMPALACE_MINE_CHECKPOINT_DIR` and no `jsonl_checkpoint` module or reference in any inspected
+wheel (the file names, versions and sha256 of the wheels, and the script that did the search, are
+`docs/mine-preview-wheel-matrix.txt` and `docs/mine-preview-wheel-matrix.py`; rerun the script to reproduce). A
+search of `.py` text shows the absence of that literal and that module, not that no release builds the variable name
+dynamically, delegates elsewhere or has another checkpoint mechanism.
+
 So:
 
-- on an **upstream PyPI release** the variable is ignored, but there is also no jsonl checkpoint store for it to
-  confine (no module, no reference), so the preview has no store to leak into. The writes of such a miner were **not**
-  traced by this audit: only the fork's miner is run by the tests;
+- on an **upstream PyPI release** the variable is not read by any text the search can see, and no `jsonl_checkpoint`
+  module is there for it to confine; whether such a miner has some other store a preview could write to is **not**
+  established. The writes of such a miner were not traced by this audit: only the fork's miner is run by the tests;
 - the daemon's own tests and CI install the **fork** (`tests.yml` says so), which is what honours the variable, and
   `TestMinerHonoursTheCheckpointDirVariable` pins that against the installed miner (the variable is the store path;
   unset, it is the default under HOME);
@@ -84,6 +96,7 @@ So:
 `POST /mine?dry_run=true`, and runs a real child (a Python that records its pid in the throwaway store and sleeps).
 The cancel is the one a stopping daemon makes: `should_exit`, then uvicorn cancels the request task after its
 graceful-shutdown timeout. Before the cancel the test sees the child running (`/proc/<pid>`) and the store present;
-afterwards the child has no `/proc` entry (reaped, not a zombie) and the store is gone. The client got a 500, not a
-200. A client that merely closes its socket does **not** cancel the handler under uvicorn (nothing in `/mine` polls
+afterwards the child has no `/proc` entry (reaped, not a zombie) and the store is gone. The test requires that the
+client recorded an answer or an error and that it was not a 200 (it was a 500 in the runs made; the test does not pin
+500). Linux only: it needs `/proc`. A client that merely closes its socket does **not** cancel the handler under uvicorn (nothing in `/mine` polls
 `is_disconnected`), so that case is not a cancellation of the preview and is not covered.

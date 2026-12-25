@@ -728,7 +728,9 @@ class TestSharedAncestor(unittest.TestCase):
 _AUDIT_DIR = os.path.join(_HERE, "_write_audit")
 # the write-class syscalls the strace check watches (opens are judged by their flags)
 _STRACE_CALLS = ("open,openat,openat2,creat,unlink,unlinkat,rename,renameat,renameat2,mkdir,mkdirat,rmdir,truncate,"
-                 "chmod,fchmodat,chown,fchownat,symlink,symlinkat,link,linkat,utimensat,setxattr")
+                 "ftruncate,chmod,fchmod,fchmodat,fchmodat2,chown,lchown,fchown,fchownat,symlink,symlinkat,link,linkat,"
+                 "mknod,mknodat,utimensat,utimes,futimesat,setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,"
+                 "fremovexattr,fallocate,copy_file_range")
 
 
 def _strace_usable():
@@ -747,7 +749,7 @@ _WRITE_OPEN = re.compile(r"O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND")
 def _audit_events(log_path):
     """The write-class events the sitecustomize hook logged: [(event, detail)]."""
     if not os.path.exists(log_path):
-        return []
+        return []  # callers that need proof the hook ran use _require_hook_ran
     with open(log_path, encoding="utf-8", errors="replace") as fh:
         return [(parts[0], " ".join(parts[1:])) for parts in (ln.rstrip("\n").split("\t") for ln in fh) if parts[0]]
 
@@ -806,8 +808,14 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
         """The before/after snapshots see the final state only: a file made and removed, or a write outside HOME
         and the work tree, leaves no trace in them. The trace sees each write as it happens: no Python-level write
         event, and (where strace works) no write-class syscall of any process of the preview."""
-        writes = [e for e in _audit_events(audit_log) if e[0] != "spawn"]
+        events = _audit_events(audit_log)
+        # a log with no "installed" line means the hook never ran in the miner (an isolated interpreter, -S, a
+        # different startup): an empty log would then prove nothing (xreview r1 on #453)
+        self.assertTrue([e for e in events if e[0] == "installed"], f"{mode}: the audit hook never ran in the miner")
+        writes = [e for e in events if e[0] not in ("spawn", "installed")]
         self.assertEqual(writes, [], f"{mode}: the preview wrote (python audit): {writes[:5]}")
+        if strace_log is None:
+            sys.stderr.write(f"[{mode}: strace unusable here, so this preview was watched by the audit hook only]\n")
         if strace_log is not None:
             # not the instrument's own log, and not /dev/null (a child's discarded output)
             calls = [c for c in _strace_events(strace_log) if audit_log not in c[1] and "/dev/null" not in c[1]]
@@ -1030,6 +1038,9 @@ _WRITE_THEN_REMOVE = (
     "    with open(p, 'w') as f:\n"
     "        f.write('x')\n"
     "    os.remove(p)\n"
+    "fd = os.open(os.path.dirname(inside), os.O_RDONLY)\n"  # a read-only open, then a metadata write through it
+    "os.fchmod(fd, 0o700)\n"
+    "os.close(fd)\n"
 )
 
 
@@ -1057,12 +1068,25 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
             return (inside_file, outside_file, _audit_events(audit_log),
                     _strace_events(strace_log) if strace_log else None)
 
+    def test_a_run_whose_hook_never_loaded_is_not_a_pass(self):
+        """xreview r1 on #453: a missing or marker-less log is no evidence of no writes. An isolated interpreter
+        (-I ignores PYTHONPATH) never loads the hook; the same assertion the real previews use must refuse it."""
+        with tempfile.TemporaryDirectory() as logs:
+            env = {"HOME": logs, "PATH": "/usr/bin:/bin"}
+            audit_log = TestRealDryRunMineWritesNothing._instrument(None, env, logs)
+            r = subprocess.run([sys.executable, "-I", "-c", "pass"], capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            with self.assertRaises(AssertionError) as cm:
+                TestRealDryRunMineWritesNothing._assert_no_writes(self, "isolated", audit_log)
+            self.assertIn("never ran", str(cm.exception))
+
     def test_the_python_audit_sees_a_write_then_remove_the_snapshots_miss(self):
         inside, outside, events, _ = self._run_control(traced=False)
         for path in (inside, outside):
             self.assertIn(("open-write", f"{path} w {os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC:#o}"),
                           [(e, d) for e, d in events if d.startswith(path)])
             self.assertIn(("os.remove", path), events)
+        self.assertTrue(any(e == "os.chmod" for e, _ in events), "the audit hook did not see the fchmod")
 
     @unittest.skipUnless(_HAVE_STRACE, "strace is not usable here")
     def test_strace_sees_a_write_then_remove_the_snapshots_miss(self):
@@ -1070,6 +1094,8 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
         for path in (inside, outside):
             self.assertTrue(any(c in ("open", "openat") and path in d for c, d in calls), f"no write open of {path}")
             self.assertTrue(any(c in ("unlink", "unlinkat") and path in d for c, d in calls), f"no unlink of {path}")
+        # a metadata write through a descriptor opened read-only: no write open to give it away
+        self.assertTrue(any(c == "fchmod" for c, _ in calls), "no fchmod: the descriptor-based calls are not traced")
 
 
 if __name__ == "__main__":
