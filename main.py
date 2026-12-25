@@ -2602,6 +2602,21 @@ def _kick_mine_drain() -> None:
     _mine_drain_task = asyncio.get_running_loop().create_task(_loop())
 
 
+async def _drain_pending_mines_alone() -> int:
+    """One drain pass that no other pass overlaps (Flow cc518ac8): wait out the background drainer (it checks for a
+    rebuild only between passes, so a pass begun before one runs on), then run the pass AS the drainer task, so a
+    /mine kick meanwhile sees it running and starts nothing. Two passes at once would share ``.processing``."""
+    global _mine_drain_task
+    while _mine_drain_task is not None and not _mine_drain_task.done():
+        try:
+            await asyncio.shield(_mine_drain_task)
+        except Exception:  # noqa: BLE001 (the drainer logs its own failure; this pass still runs)
+            pass
+    task = asyncio.get_running_loop().create_task(_drain_pending_mines())
+    _mine_drain_task = task
+    return await task
+
+
 async def _drain_pending_writes() -> int:
     """Replay queued silent-saves after a rebuild completes.
 
@@ -6154,7 +6169,7 @@ async def repair(
         # Also replay any /mine requests queued during the rebuild. Mirrors
         # _drain_pending_writes — same rename-then-read, dedup-by-target,
         # subprocess re-execution.
-        drained_mines = await _drain_pending_mines()
+        drained_mines = await _drain_pending_mines_alone()
 
     duration = (datetime.now() - start).total_seconds()
     _log.info(messages.repair_complete(mode, drained, duration))
