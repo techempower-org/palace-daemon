@@ -844,6 +844,31 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         with patch.object(rerank, "_check_model", check_then_write):
             self.reload_refused("changed since this daemon downloaded it")
 
+    # CodeRabbit 5053836634: a writer that kept a descriptor can grow a recorded file (sparse) after the check. The
+    # copy refuses at the first byte past the recorded size, never writing the growth under the daemon's uid
+    def test_a_file_grown_after_the_check_is_refused_before_its_growth_is_copied(self):
+        self.load()
+        f = self.model_file()
+        fd = os.open(f, os.O_WRONLY)
+        self.addCleanup(os.close, fd)
+        grow = 8 << 20
+        real, real_write = rerank._check_model, os.write
+        written = []
+
+        def check_then_grow(path, model):
+            present = real(path, model)
+            os.ftruncate(fd, os.fstat(fd).st_size + grow)  # a hole: no bytes on disk until something copies it
+            return present
+
+        def counting_write(fd_, data):
+            n = real_write(fd_, data)
+            written.append(n)
+            return n
+
+        with patch.object(rerank, "_check_model", check_then_grow), patch.object(rerank.os, "write", counting_write):
+            self.reload_refused("changed since this daemon downloaded it")
+        self.assertLess(sum(written), grow, "the growth was copied before the size check")
+
     # a fresh load directory a crashed load left (here a download under umask 000, never tightened) is removed by
     # the next load under the lock, not refused as cache content
     def test_a_fresh_directory_a_crash_left_is_removed(self):
