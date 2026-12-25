@@ -18,6 +18,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 import zipfile
@@ -977,12 +978,15 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
     # copy refuses at the first byte past the recorded size, never writing the growth under the daemon's uid
     def test_a_file_grown_after_the_check_is_refused_before_its_growth_is_copied(self):
         self.load()
-        f = self.model_file()
+        # the file the copy reaches last, so the files before it are written and the counter is seen to work
+        names = list(json.loads((self.cache / f"{self.model}.manifest.json").read_bytes())["files"])
+        f = self.model_file(names[-1])
         fd = os.open(f, os.O_WRONLY)
         self.addCleanup(os.close, fd)
         grow = 8 << 20
+        recorded = os.stat(f).st_size
         real, real_write = rerank._check_model, os.write
-        written = []
+        written, to_file = [], []
 
         def check_then_grow(path, model):
             present = real(path, model)
@@ -992,11 +996,15 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         def counting_write(fd_, data):
             n = real_write(fd_, data)
             written.append(n)
+            if os.readlink(f"/proc/self/fd/{fd_}").endswith(f"/{self.model}/{f.name}"):
+                to_file.append(n)
             return n
 
         with patch.object(rerank, "_check_model", check_then_grow), patch.object(rerank.os, "write", counting_write):
             self.reload_refused("changed since this daemon downloaded it")
-        self.assertLess(sum(written), grow, "the growth was copied before the size check")
+        self.assertTrue(written, "no write was seen: the counter cannot see the copy")
+        # CodeRabbit 5054170569: the bound is the recorded size, not the growth (one chunk past it is a breach)
+        self.assertLessEqual(sum(to_file), recorded, "bytes past the recorded size were written")
 
     # a fresh load directory a crashed load left (here a download under umask 000, never tightened) is removed by
     # the next load under the lock, not refused as cache content
@@ -1041,6 +1049,23 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         os.chmod(self.cache / f"{self.model}.manifest.json", 0o660)
         self.reload_refused("manifest")
 
+    # CodeRabbit 5054170562: a negative recorded size passed the manifest's type check and reached os.read as a
+    # count out of range (OverflowError), which the probe does not catch. It is refused as a bad manifest
+    def test_a_negative_recorded_size_is_refused(self):
+        self.load()
+        m = self.cache / f"{self.model}.manifest.json"
+        body = json.loads(m.read_bytes())
+        for rel in body["files"]:
+            body["files"][rel]["size"] = -(1 << 100)
+        fd = os.open(m, os.O_WRONLY | os.O_TRUNC)  # the same inode, mode and link count
+        try:
+            os.write(fd, json.dumps(body).encode())
+        finally:
+            os.close(fd)
+        with self.assertRaises(rerank.CacheDirError):
+            rerank.check_cache_dir(self.cache, self.model)
+        self.reload_refused("manifest")
+
     # CodeRabbit on #412 (5051991545): os.write may write part of the body; the manifest is written whole
     def test_a_short_write_still_records_the_whole_manifest(self):
         real = os.write
@@ -1080,9 +1105,18 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
                 after_inside(path)
 
         done = []
+        deadline = time.monotonic() + limit
+        real_read = os.read
+
+        def bounded_read(fd, n):
+            # CodeRabbit 5054170574: a read that outlives the limit ends the worker, so its patches are restored
+            # and the test fails with the reason; ``unblock`` stays for the FIFO case, where the open blocks
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"a read past the {limit:g} s limit")
+            return real_read(fd, n)
 
         def run():
-            with patch.object(rerank, "_check_inside", check_then):
+            with patch.object(rerank, "_check_inside", check_then), patch.object(rerank.os, "read", bounded_read):
                 self.load(ok=False)
             done.append(True)
 
