@@ -16,6 +16,8 @@ Run with::
 import asyncio
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import stat
@@ -723,6 +725,48 @@ class TestSharedAncestor(unittest.TestCase):
             self.assertEqual(_shared_ancestor(inner), shared)
 
 
+_AUDIT_DIR = os.path.join(_HERE, "_write_audit")
+# the write-class syscalls the strace check watches (opens are judged by their flags)
+_STRACE_CALLS = ("open,openat,openat2,creat,unlink,unlinkat,rename,renameat,renameat2,mkdir,mkdirat,rmdir,truncate,"
+                 "chmod,fchmodat,chown,fchownat,symlink,symlinkat,link,linkat,utimensat,setxattr")
+
+
+def _strace_usable():
+    if not shutil.which("strace"):
+        return False
+    try:
+        return subprocess.run(["strace", "-o", os.devnull, "true"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+_HAVE_STRACE = _strace_usable()
+_WRITE_OPEN = re.compile(r"O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND")
+
+
+def _audit_events(log_path):
+    """The write-class events the sitecustomize hook logged: [(event, detail)]."""
+    if not os.path.exists(log_path):
+        return []
+    with open(log_path, encoding="utf-8", errors="replace") as fh:
+        return [(parts[0], " ".join(parts[1:])) for parts in (ln.rstrip("\n").split("\t") for ln in fh) if parts[0]]
+
+
+def _strace_events(log_path):
+    """The write-class calls an ``strace -f`` log shows: [(call, detail line)], opens only when for write."""
+    out = []
+    with open(log_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = re.match(r"^(?:\d+\s+)?(\w+)\(", line)
+            if not m:
+                continue
+            call = m.group(1)
+            if call in ("open", "openat", "openat2") and not _WRITE_OPEN.search(line):
+                continue
+            out.append((call, line.strip()))
+    return out
+
+
 @unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
 class TestRealDryRunMineWritesNothing(unittest.TestCase):
     """The command /mine builds for a preview, run for real (review round 1: a flag is not a proof).
@@ -751,8 +795,27 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
     def setUp(self):
         self.assertTrue(os.access(_MP_BIN, os.X_OK), f"CI must have the mempalace CLI at {_MP_BIN}")
 
+    def _instrument(self, env, logs):
+        """Pin the run's environment for the write trace (Flow 2890e52f): no bytecode written beside the code, and
+        the audit hook (tests/_write_audit/sitecustomize.py) loaded and logging outside HOME and the work tree."""
+        env.update(PYTHONPATH=_AUDIT_DIR, PYTHONDONTWRITEBYTECODE="1",
+                   MINE_WRITE_AUDIT_LOG=os.path.join(logs, "audit.log"))
+        return os.path.join(logs, "audit.log")
+
+    def _assert_no_writes(self, mode, audit_log, strace_log=None):
+        """The before/after snapshots see the final state only: a file made and removed, or a write outside HOME
+        and the work tree, leaves no trace in them. The trace sees each write as it happens: no Python-level write
+        event, and (where strace works) no write-class syscall of any process of the preview."""
+        writes = [e for e in _audit_events(audit_log) if e[0] != "spawn"]
+        self.assertEqual(writes, [], f"{mode}: the preview wrote (python audit): {writes[:5]}")
+        if strace_log is not None:
+            # not the instrument's own log, and not /dev/null (a child's discarded output)
+            calls = [c for c in _strace_events(strace_log) if audit_log not in c[1] and "/dev/null" not in c[1]]
+            self.assertEqual(calls, [], f"{mode}: the preview made a write-class syscall: {calls[:5]}")
+
     def _run(self, mode, make, mined, *, no_tunnels=True, seed=None, src_name="src", expect_ok=True):
-        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work, \
+                tempfile.TemporaryDirectory() as logs:
             src = os.path.join(work, src_name)
             if make is not None:
                 os.makedirs(src)
@@ -766,7 +829,8 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                 "MEMPALACE_MINE_CHECKPOINT_DIR": os.path.join(home, ".mempalace", "mine_checkpoints"),
             }
             if seed is not None:
-                seed(src, home, env)
+                seed(src, home, env)  # the seed is a real, saving read: not part of the traced preview
+            audit_log = self._instrument(env, logs)
             before = (self._tree(home), self._tree(work))
             # the command /mine builds for a preview, from the route's own builder (review round 3)
             cmd = main._mine_command(
@@ -774,8 +838,11 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                 no_tunnels=no_tunnels, dry_run=True,
             )
             self.assertEqual(cmd[-1], "--dry-run")
-            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300, cwd=work)
+            strace_log = os.path.join(logs, "strace.log") if _HAVE_STRACE else None
+            traced = ["strace", "-f", "-qq", "-o", strace_log, "-e", f"trace={_STRACE_CALLS}"] + cmd if strace_log else cmd
+            r = subprocess.run(traced, capture_output=True, text=True, env=env, timeout=600, cwd=work)
             after = (self._tree(home), self._tree(work))
+            self._assert_no_writes(mode, audit_log, strace_log)
             if not expect_ok:
                 # the miner reports nothing for a missing directory (it exits 0 today); whatever its exit,
                 # nothing may change
@@ -892,7 +959,8 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
         cancelled request does); nothing under HOME or the work tree changes. Round 5: the kill lands after the
         miner has listed the transcript and printed its preview header (an unbuffered stdout barrier), it is the
         kill that ends the process, and the transcript's own line was never printed."""
-        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work, \
+                tempfile.TemporaryDirectory() as logs:
             src = os.path.join(work, "src")
             os.makedirs(src)
             self._big_convo(src)
@@ -903,6 +971,7 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                 "MEMPALACE_MINE_CHECKPOINT_DIR": os.path.join(home, ".mempalace", "mine_checkpoints"),
                 "PYTHONUNBUFFERED": "1",
             }
+            audit_log = self._instrument(env, logs)
             before = (self._tree(home), self._tree(work))
             cmd = main._mine_command(
                 _MP_BIN, src, source=None, mode="convos", wing="w", extract=None, limit=None,
@@ -927,10 +996,80 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
             self.assertEqual(proc.returncode, -signal.SIGKILL, "the miner had already ended: the kill proved nothing")
             self.assertNotIn("[DRY RUN] session.jsonl", rest, "the transcript was finished before the kill")
             self.assertEqual((self._tree(home), self._tree(work)), before, "a killed preview changed a file")
+            self._assert_no_writes("convos (killed)", audit_log)
 
     def test_a_preview_of_a_missing_directory_changes_nothing(self):
         """A preview of a directory that is not there: nothing under HOME or the work tree changes."""
         self._run("projects", None, None, src_name="not-there", expect_ok=False)
+
+
+@unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
+class TestMinerHonoursTheCheckpointDirVariable(unittest.TestCase):
+    """The preview's store confinement is an environment variable, and an environment variable is not filesystem
+    confinement (palace-daemon#418 WARN, Flow b2dc41c2): it holds only for a miner that reads it. This pins the
+    contract against the installed miner, in a child with a throwaway HOME and the variable set: the miner's store
+    path is the variable's, never one under HOME. docs/MINE-PREVIEW-AUDIT.md has the release matrix: no PyPI
+    release from the requirements.txt floor up reads the variable, so a daemon on one has no confinement here."""
+
+    def test_the_store_path_is_the_variable_not_a_default_under_home(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as store:
+            code = "from mempalace import jsonl_checkpoint as jc; print(jc.checkpoint_dir())"
+            env = {"HOME": home, "PATH": "/usr/bin:/bin", "MEMPALACE_MINE_CHECKPOINT_DIR": store}
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr[-400:])
+            self.assertEqual(r.stdout.strip(), store)
+            env.pop("MEMPALACE_MINE_CHECKPOINT_DIR")  # control: unset, it is the default under HOME
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(r.stdout.strip(), os.path.join(home, ".mempalace", "mine_checkpoints"))
+
+
+_WRITE_THEN_REMOVE = (
+    "import os, sys\n"
+    "inside, outside = sys.argv[1], sys.argv[2]\n"
+    "for p in (inside, outside):\n"
+    "    with open(p, 'w') as f:\n"
+    "        f.write('x')\n"
+    "    os.remove(p)\n"
+)
+
+
+class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
+    """The positive control for the write trace (Flow 2890e52f; a zero from an instrument that cannot see is not
+    evidence): a process that writes a file and removes it, inside HOME and outside HOME and the work tree, leaves
+    the before/after snapshots identical, and the trace records both writes and both removals."""
+
+    def _run_control(self, traced):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as outside, \
+                tempfile.TemporaryDirectory() as logs:
+            env = {"HOME": home, "PATH": "/usr/bin:/bin"}
+            audit_log = TestRealDryRunMineWritesNothing._instrument(None, env, logs)
+            snap = TestRealDryRunMineWritesNothing._tree
+            before = (snap(None, home), snap(None, outside))
+            inside_file, outside_file = os.path.join(home, "made.txt"), os.path.join(outside, "made.txt")
+            cmd = [sys.executable, "-c", _WRITE_THEN_REMOVE, inside_file, outside_file]
+            strace_log = None
+            if traced:
+                strace_log = os.path.join(logs, "strace.log")
+                cmd = ["strace", "-f", "-qq", "-o", strace_log, "-e", f"trace={_STRACE_CALLS}"] + cmd
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            self.assertEqual((snap(None, home), snap(None, outside)), before, "the control left a file behind")
+            return (inside_file, outside_file, _audit_events(audit_log),
+                    _strace_events(strace_log) if strace_log else None)
+
+    def test_the_python_audit_sees_a_write_then_remove_the_snapshots_miss(self):
+        inside, outside, events, _ = self._run_control(traced=False)
+        for path in (inside, outside):
+            self.assertIn(("open-write", f"{path} w {os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC:#o}"),
+                          [(e, d) for e, d in events if d.startswith(path)])
+            self.assertIn(("os.remove", path), events)
+
+    @unittest.skipUnless(_HAVE_STRACE, "strace is not usable here")
+    def test_strace_sees_a_write_then_remove_the_snapshots_miss(self):
+        inside, outside, _, calls = self._run_control(traced=True)
+        for path in (inside, outside):
+            self.assertTrue(any(c in ("open", "openat") and path in d for c, d in calls), f"no write open of {path}")
+            self.assertTrue(any(c in ("unlink", "unlinkat") and path in d for c, d in calls), f"no unlink of {path}")
 
 
 if __name__ == "__main__":

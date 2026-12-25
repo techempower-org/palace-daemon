@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Tests — *`POST /mine?dry_run=true`: a write trace, a live HTTP cancel, the checkpoint-variable contract, an audit* (pd#418 WARNs; Flow 2890e52f, dfff6240, b2dc41c2, 370a9f55)
+
+- **Write trace.** The real-miner preview tests compared HOME and the work tree before and after, which sees the final state only. The same previews now also run under a CPython audit hook (`tests/_write_audit/sitecustomize.py`, through `PYTHONPATH`) and, where `strace` works, `strace -f`; both must record no write, so a file made and removed or a write outside both trees is caught. A positive control (a child that writes and removes a file) proves both instruments see what the snapshots miss. Bytecode writes are switched off for these runs.
+- **Live cancel over HTTP.** `tests/test_mine_preview_http_cancel.py` serves the app with uvicorn, posts a real preview whose child is a real process, cancels it the way a stopping daemon does, and proves the child is reaped (no `/proc` entry) and the throwaway store is removed.
+- **Checkpoint variable.** `TestMinerHonoursTheCheckpointDirVariable` pins that the installed miner's store path is `MEMPALACE_MINE_CHECKPOINT_DIR`. `docs/MINE-PREVIEW-AUDIT.md` records that no PyPI release from the `requirements.txt` floor (3.3.2) to 3.12.1 reads it or has the store: only the fork does. Open for the lane lead: raise the floor or refuse a preview on such a miner.
+- **Output audit.** `docs/MINE-PREVIEW-AUDIT.md`: a preview adds the full basename and the room of files a real mine would skip as already filed, nothing more; no code change.
+
 ### Security — *the rerank model is kept in a daemon-owned directory, not `/tmp`*
 
 `rerank.py` built `flashrank.Ranker` without a `cache_dir`, so FlashRank used its default, `/tmp`, which every user on the host can write to. Anyone there could replace the model files the daemon loads.
