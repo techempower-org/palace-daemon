@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed — *a deeply nested queue line is junk like any unreadable one*
+
+- A queue line nested past the JSON parser's depth limit raises `RecursionError`, which the drain's handlers did not
+  catch (they caught `ValueError`/`JSONDecodeError`). At a pass's start the pass ended with `.processing` in place and
+  recovery re-queued the same line. At a boundary the merge file was removed with every arrival in it.
+  `/mine/status` answered 500. Each place now treats it as bad JSON: quarantined at pass start, skipped at a
+  boundary and in the status readers (Flow 8588c7cd, from palace-daemon#447's review).
+- Tests: `tests/test_drain_rolling_claim.py` (`TestADeeplyNestedLineIsJunkToo`), `tests/test_mine_queue.py`.
+
 ### Added — *the drain mines a large transcript in pieces*
 
 A first mine of a large transcript parsed and embedded all of it in one child: about 1 GB peak and 40+ minutes for a 50 MB file, while the palace write lock was held.

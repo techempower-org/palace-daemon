@@ -2009,7 +2009,9 @@ def _rebalance_claim(
                         continue
                     try:
                         e = json.loads(ln)
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
+                        # RecursionError: a line nested past the parser's depth (Flow 8588c7cd). Uncaught it left
+                        # this loop after the rename, and the finally below removed every arrival with it.
                         continue
                     if not isinstance(e, dict):
                         # `"str"`, `[]`, `42`, `null` parse but are not entries;
@@ -2200,7 +2202,8 @@ async def _drain_pending_mines() -> int:
                     continue
                 seen[key] = entry
                 unique_entries.append((line, entry))
-            except (json.JSONDecodeError, AttributeError):
+            except (json.JSONDecodeError, AttributeError, RecursionError):
+                # RecursionError: a line nested past the parser's depth (Flow 8588c7cd).
                 # AttributeError: valid JSON that is not an object (`42`,
                 # `null`, `[]`). Uncaught it ended the pass with `.processing`
                 # left in place — and recovery re-queued the same line, so the
@@ -4352,7 +4355,7 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
                         continue
                     try:
                         payload = json.loads(ln).get("payload", {})
-                    except (ValueError, AttributeError):
+                    except (ValueError, AttributeError, RecursionError):
                         continue
                     out.append({k: payload.get(k) for k in ("dir", "wing", "mode")})
                     if len(out) >= limit:
@@ -4412,7 +4415,7 @@ def _queue_by_priority(paths) -> tuple[dict, dict, int]:
                         continue
                     try:
                         entry = json.loads(ln)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(entry, dict):
                         continue
