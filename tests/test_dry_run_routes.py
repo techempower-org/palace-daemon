@@ -753,7 +753,12 @@ _STRACE_CALLS = ("open,openat,openat2,creat,unlink,unlinkat,rename,renameat,rena
 
 # strace as the probe finds it on this process's PATH, run by that absolute path: the previews run with
 # PATH=/usr/bin:/bin, where an strace in /usr/local/bin or a user directory is not found (CodeRabbit on #453)
-_STRACE = shutil.which("strace")
+def _find_strace(path=None):
+    """strace as ``shutil.which`` finds it on ``path`` (default this process's PATH), or None."""
+    return shutil.which("strace", path=path)
+
+
+_STRACE = _find_strace()
 
 
 def _strace_cmd(log_path, cmd):
@@ -1256,6 +1261,24 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
         # a PATH that holds no strace still starts it: the invocation does not depend on the child's PATH
         r = subprocess.run(cmd, capture_output=True, env={"PATH": "/nonexistent"}, timeout=60, check=False)
         self.assertEqual(r.returncode, 0, r.stderr[-300:])
+
+    def test_a_relative_path_entry_still_gives_an_absolute_strace(self):
+        """CodeRabbit on #456 (5056551893): with a relative PATH entry (tools:/usr/bin) shutil.which returns
+        tools/strace, which the previews cannot start once _run moves cwd to the work dir."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = os.path.join(tmp, "tools", "strace")
+            os.mkdir(os.path.dirname(tool))
+            with open(tool, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(tool, 0o755)
+            here = os.getcwd()
+            os.chdir(tmp)
+            try:
+                found = _find_strace("tools" + os.pathsep + "/nonexistent")
+            finally:
+                os.chdir(here)
+            self.assertEqual(found, tool)
+            self.assertIsNone(_find_strace("/nonexistent"), "no strace on the path stays None")
 
     def test_the_python_audit_sees_a_write_then_remove_the_snapshots_miss(self):
         inside, outside, events, _ = self._run_control(traced=False)
