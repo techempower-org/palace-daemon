@@ -344,10 +344,23 @@ class TestOneLoadAtATime(_Base):
         fcntl.flock(fd, fcntl.LOCK_EX)  # the first daemon's load
         result = []
         env = {"PALACE_RERANK_CACHE_DIR": str(cache)}
+        reached = threading.Event()
+        real_lock = rerank._cache_lock
+
+        @contextlib.contextmanager
+        def cache_lock(path):
+            reached.set()  # the second load is at the lock (CodeRabbit on #412: not a fixed join)
+            with real_lock(path):
+                yield
+
         second = threading.Thread(target=lambda: result.append(self._load(env)), daemon=True)
+        lock_patch = patch.object(rerank, "_cache_lock", cache_lock)
+        lock_patch.start()
+        self.addCleanup(lock_patch.stop)
         try:
             second.start()
-            second.join(0.5)
+            self.assertTrue(reached.wait(5), f"the second load never reached the lock: {rerank._ranker_load_error}")
+            second.join(0.3)
             self.assertTrue(second.is_alive(), f"the second daemon did not wait: {rerank._ranker_load_error}")
             os.chmod(part, 0o644)  # the first daemon finishes: tightened and recorded
             rerank._write_manifest(cache, rerank._RERANK_MODEL)
@@ -356,6 +369,44 @@ class TestOneLoadAtATime(_Base):
             second.join(5)
         self.assertEqual(len(result), 1)
         self.assertIsNotNone(result[0], rerank._ranker_load_error)
+
+    def _a_held_lock_is_refused_without_waiting(self, make_lock):
+        import fcntl
+        import threading
+
+        cache = self.base / "flashrank"
+        cache.mkdir()
+        os.chmod(cache, 0o700)
+        lock = cache / ".load.lock"
+        make_lock(lock)
+        fd = os.open(lock, os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)  # whoever left it holds it
+        self.addCleanup(os.close, fd)
+        result = []
+        env = {"PALACE_RERANK_CACHE_DIR": str(cache)}
+        loader = threading.Thread(target=lambda: result.append(self._load(env)), daemon=True)
+        loader.start()
+        loader.join(5)
+        self.assertFalse(loader.is_alive(), "the load waited on a lock file it had not checked")
+        self.assertEqual(result, [None])
+        self.assertIn(".load.lock", rerank._ranker_load_error or "")
+
+    def test_a_lock_file_others_can_write_is_refused_before_waiting(self):
+        """CodeRabbit on #412 (5052357816): the chain-only walk let the loader wait on a .load.lock another user
+        could have made and still hold, in a cache that was exposed before its mode was fixed."""
+
+        def make_lock(lock):
+            os.close(os.open(lock, os.O_RDWR | os.O_CREAT, 0o600))
+            os.chmod(lock, 0o666)
+
+        self._a_held_lock_is_refused_without_waiting(make_lock)
+
+    def test_a_hard_linked_lock_file_is_refused_before_waiting(self):
+        def make_lock(lock):
+            os.close(os.open(lock, os.O_RDWR | os.O_CREAT, 0o600))
+            os.link(lock, self.base / "elsewhere.lock")
+
+        self._a_held_lock_is_refused_without_waiting(make_lock)
 
     def test_nothing_in_the_cache_is_read_before_the_lock(self):
         """CodeRabbit on #412 (round 4): only the chain to the cache is checked before the lock (the lock lives
