@@ -754,8 +754,10 @@ _STRACE_CALLS = ("open,openat,openat2,creat,unlink,unlinkat,rename,renameat,rena
 # strace as the probe finds it on this process's PATH, run by that absolute path: the previews run with
 # PATH=/usr/bin:/bin, where an strace in /usr/local/bin or a user directory is not found (CodeRabbit on #453)
 def _find_strace(path=None):
-    """strace as ``shutil.which`` finds it on ``path`` (default this process's PATH), or None."""
-    return shutil.which("strace", path=path)
+    """strace as ``shutil.which`` finds it on ``path`` (default this process's PATH), made absolute, or None.
+    which keeps a relative PATH entry (tools/strace), which no longer resolves once _run moves cwd."""
+    found = shutil.which("strace", path=path)
+    return os.path.abspath(found) if found else None
 
 
 _STRACE = _find_strace()
@@ -1257,7 +1259,7 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
         Every invocation names the probe's absolute path."""
         cmd = _strace_cmd(os.devnull, [shutil.which("true")])
         self.assertTrue(os.path.isabs(cmd[0]), cmd[0])
-        self.assertEqual(cmd[0], shutil.which("strace"))
+        self.assertEqual(cmd[0], os.path.abspath(shutil.which("strace")))
         # a PATH that holds no strace still starts it: the invocation does not depend on the child's PATH
         r = subprocess.run(cmd, capture_output=True, env={"PATH": "/nonexistent"}, timeout=60, check=False)
         self.assertEqual(r.returncode, 0, r.stderr[-300:])
