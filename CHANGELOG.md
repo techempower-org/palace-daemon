@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed — *the mine drain after a rebuild runs alone*
+
+- The background drainer checks for a rebuild only between passes, so a pass that began before a rebuild runs on.
+  When the rebuild ended, `/repair` called `_drain_pending_mines()` directly, and two passes could share
+  `.processing`. A `/mine` kick during that post-repair pass also started a second drainer, because the direct
+  call was not the drainer task. The post-repair pass now waits out the running drainer and then runs as the
+  drainer task (`_drain_pending_mines_alone`) (Flow cc518ac8, from palace-daemon#447's review).
+- A `/mine` kick during that pass finds it running and returns, so when the pass ends with entries still queued it
+  starts the background drainer itself; they no longer wait for the next kick (CodeRabbit on palace-daemon#449).
+- The post-repair pass asks the background drainer to stop at its next pass boundary and waits out that one pass,
+  never the whole loop: a debounced session entry kept the loop going for up to its 6 h interval, past the repair
+  caller's timeout. The drainer also sleeps `_LOCK_REQUEUE_DELAY_S` after a pass that drained nothing while the
+  queue remains, where it ran its 10,000-pass bound with no pause (CodeRabbit on palace-daemon#449).
+- Tests: `tests/test_post_repair_drain_serialized.py`.
+
 ### Fixed — *a mining hold never ages out*
 
 The bench lock reaped every marker in its refcount directory older than `PALACE_BENCH_LOCK_MAX_AGE_SECONDS` (6 h), which is right for a crashed bench and wrong for a hold. On 2026-12-24 a hold on mining unredacted transcripts, written as `<lane>-<why>.marker` at 10:31, was reaped at 16:31; the drain resumed and mined a held transcript until 16:48 (Flow f295c831; the drawers it filed were quarantined).
