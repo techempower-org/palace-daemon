@@ -16,6 +16,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import types
 import unittest
 import zipfile
@@ -439,6 +440,51 @@ class TestOneLoadAtATime(_Base):
         self.assertEqual(result, [None])
         self.assertIn("held", rerank._ranker_load_error or "")
         self.assertEqual(self.flashrank.calls, [])
+
+    def _lock_on_a_clock(self, wait: str, free_at: float):
+        """``_cache_lock`` on a fake clock: the holder lets go at ``free_at``; returns the sleeps taken and the
+        error (None if the lock was taken)."""
+        cache = self.base / "flashrank"
+        cache.mkdir()
+        os.chmod(cache, 0o700)
+        clock, sleeps = [0.0], []
+
+        def sleep(s):
+            sleeps.append(s)
+            clock[0] += s
+
+        def flock(fd, op):
+            if clock[0] < free_at:
+                raise BlockingIOError
+
+        fake = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
+        with patch.dict(os.environ, {"PALACE_RERANK_LOCK_WAIT_S": wait}), \
+                patch.object(rerank, "_time", fake), patch.object(rerank.fcntl, "flock", flock):
+            try:
+                with rerank._cache_lock(cache):
+                    pass
+            except rerank.CacheDirError as exc:
+                return sleeps, exc
+        return sleeps, None
+
+    def test_a_lock_freed_after_the_deadline_is_not_taken(self):
+        """xreview r4 on #412 (finding 2): with a 0.01 s wait the first failed try slept the whole 0.05 s poll and
+        the next try took a lock freed at 0.03 s, past the deadline. A sleep never runs past the deadline, and
+        no try is made once it has passed: the load fails closed."""
+        sleeps, err = self._lock_on_a_clock("0.01", free_at=0.03)
+        self.assertIsNotNone(err, "the lock was taken after the deadline")
+        self.assertIn("held", str(err))
+        self.assertLessEqual(sum(sleeps), 0.01 + 1e-9, sleeps)
+
+    def test_a_zero_wait_still_tries_once(self):
+        sleeps, err = self._lock_on_a_clock("0", free_at=0.0)
+        self.assertIsNone(err)
+        self.assertEqual(sleeps, [])
+
+    def test_a_lock_freed_before_the_deadline_is_taken(self):
+        sleeps, err = self._lock_on_a_clock("0.2", free_at=0.12)
+        self.assertIsNone(err)
+        self.assertLessEqual(sum(sleeps), 0.2 + 1e-9, sleeps)
 
     def test_the_probe_checks_an_existing_lock_as_the_loader_does(self):
         """xreview r3 on #412 (finding 5): the read-only probe validates a lock that is there (and makes none)."""
@@ -938,6 +984,65 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         self.assertEqual(len(self.urls), 1)
         for where in [self.cache / self.model, *(self.cache / self.model).rglob("*")]:
             self.assertFalse(_mode(where) & 0o002, f"{where} is writable by anyone")
+
+    def reload_bounded(self, after_inside, unblock=None, limit=20.0):
+        """Reload with ``after_inside(path)`` run right after the cache's content check, in a thread that must
+        finish within ``limit`` seconds (a read that blocks or never ends fails the test instead of hanging it)."""
+        _Base._reset()
+        real = rerank._check_inside
+
+        def check_then(path, euid):
+            real(path, euid)
+            if Path(path) == self.cache:
+                after_inside(path)
+
+        done = []
+
+        def run():
+            with patch.object(rerank, "_check_inside", check_then):
+                self.load(ok=False)
+            done.append(True)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(limit)
+        alive = t.is_alive()
+        if alive and unblock:
+            unblock()
+            t.join(limit)
+        self.assertFalse(alive, f"the reload did not finish within {limit:g} s")
+        self.assertEqual(done, [True])
+        self.assertIn("changed since this daemon downloaded it", rerank._ranker_load_error or "")
+        self.assertEqual(len(self.sessions), 1, "the changed model was loaded")
+
+    # xreview r4 on #412 (finding 3): the manifest check's fingerprint opened a file by path and read it to EOF. A
+    # FIFO put in a recorded file's place (through a kept descriptor on a once group-writable model directory)
+    # between the content check and the fingerprint blocked the load, under the lock, for ever
+    def test_a_fifo_put_in_before_the_fingerprint_is_refused_without_blocking(self):
+        self.load()
+        f = self.model_file()
+
+        def swap(_path):
+            os.unlink(f)
+            os.mkfifo(f, 0o600)
+
+        def unblock():
+            os.close(os.open(f, os.O_WRONLY | os.O_NONBLOCK))
+
+        self.reload_bounded(swap, unblock)
+
+    # xreview r4 on #412 (finding 3): a recorded file grown (sparse) before the fingerprint was hashed to its new
+    # end. The fingerprint stops at the first byte past the recorded size
+    def test_a_file_grown_before_the_fingerprint_is_read_only_to_its_recorded_size(self):
+        self.load()
+        f = self.model_file()
+        fd = os.open(f, os.O_WRONLY)
+        self.addCleanup(os.close, fd)
+
+        def grow(_path):
+            os.ftruncate(fd, os.fstat(fd).st_size + (1 << 38))  # 256 GiB of hole: hours to hash, nothing on disk
+
+        self.reload_bounded(grow)
 
 
 
