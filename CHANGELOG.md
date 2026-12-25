@@ -11,6 +11,10 @@
   drainer task (`_drain_pending_mines_alone`) (Flow cc518ac8, from palace-daemon#447's review).
 - A `/mine` kick during that pass finds it running and returns, so when the pass ends with entries still queued it
   starts the background drainer itself; they no longer wait for the next kick (CodeRabbit on palace-daemon#449).
+- The post-repair pass asks the background drainer to stop at its next pass boundary and waits out that one pass,
+  never the whole loop: a debounced session entry kept the loop going for up to its 6 h interval, past the repair
+  caller's timeout. The drainer also sleeps `_LOCK_REQUEUE_DELAY_S` after a pass that drained nothing while the
+  queue remains, where it ran its 10,000-pass bound with no pause (CodeRabbit on palace-daemon#449).
 - Tests: `tests/test_post_repair_drain_serialized.py`.
 
 ### Fixed — *a mining hold never ages out*

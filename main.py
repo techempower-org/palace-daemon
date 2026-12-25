@@ -2571,6 +2571,8 @@ async def _drain_pending_mines() -> int:
 
 
 _mine_drain_task: "asyncio.Task | None" = None
+# set by the post-repair pass: the background loop stops at its next pass boundary (CodeRabbit on #449)
+_mine_drain_yield = False
 
 
 def _kick_mine_drain() -> None:
@@ -2589,13 +2591,17 @@ def _kick_mine_drain() -> None:
     async def _loop():
         try:
             for _ in range(10_000):  # bound: never spin forever on a stuck queue
+                if _mine_drain_yield:
+                    return  # the post-repair pass is waiting for this boundary
                 if _repair_state.get("in_progress") and _repair_state.get("mode") == "rebuild":
                     return  # the post-repair drain takes over
                 drained = await _drain_pending_mines()
                 if not os.path.isfile(_pending_mines_path()):
                     return
-                if drained == 0 and not os.path.isfile(_pending_mines_path()):
-                    return
+                if drained == 0:
+                    # nothing claimed or nothing due (a pass that cannot rename the queue returns at once):
+                    # pace the next try, never spin (CodeRabbit on #449)
+                    await asyncio.sleep(_LOCK_REQUEUE_DELAY_S)
         except Exception:
             _log.exception("mine-drain: background drainer raised")
 
@@ -2607,13 +2613,19 @@ async def _drain_pending_mines_alone() -> int:
     rebuild only between passes, so a pass begun before one runs on), then run the pass AS the drainer task, so a
     /mine kick meanwhile sees it running and starts nothing. Two passes at once would share ``.processing``. A kick
     that returned meanwhile left its entry queued, so when the pass ends with the queue still there it starts the
-    background drainer, one pass at a time as before (CodeRabbit on #449)."""
-    global _mine_drain_task
-    while _mine_drain_task is not None and not _mine_drain_task.done():
-        try:
-            await asyncio.shield(_mine_drain_task)
-        except Exception:  # noqa: BLE001 (the drainer logs its own failure; this pass still runs)
-            pass
+    background drainer, one pass at a time as before (CodeRabbit on #449). The drainer is asked to stop at its next
+    pass boundary, so this waits out one pass, never the whole loop: a debounced entry keeps the loop going for
+    hours (CodeRabbit on #449)."""
+    global _mine_drain_task, _mine_drain_yield
+    _mine_drain_yield = True
+    try:
+        while _mine_drain_task is not None and not _mine_drain_task.done():
+            try:
+                await asyncio.shield(_mine_drain_task)
+            except Exception:  # noqa: BLE001 (the drainer logs its own failure; this pass still runs)
+                pass
+    finally:
+        _mine_drain_yield = False
     task = asyncio.get_running_loop().create_task(_drain_pending_mines())
     _mine_drain_task = task
     try:
