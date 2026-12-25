@@ -327,6 +327,61 @@ class TestOneLoadAtATime(_Base):
         self.assertIsNotNone(self._load({"PALACE_RERANK_CACHE_DIR": str(cache)}), rerank._ranker_load_error)
         self.assertEqual(held, [True], "another daemon could check the cache during this load")
 
+    def test_a_second_daemon_waits_for_a_download_in_progress(self):
+        """CodeRabbit on #412 (round 4): the contents were scanned before the lock, so a second daemon saw the
+        first one's download under umask 000 before it was tightened, and cached a load failure."""
+        import fcntl
+        import threading
+
+        cache = self.base / "flashrank"
+        model_dir = cache / rerank._RERANK_MODEL
+        model_dir.mkdir(parents=True)
+        os.chmod(cache, 0o700)
+        part = model_dir / "model.onnx"
+        part.write_bytes(b"half a download")
+        os.chmod(part, 0o666)  # the first daemon's download, not yet tightened
+        fd = os.open(cache / ".load.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)  # the first daemon's load
+        result = []
+        env = {"PALACE_RERANK_CACHE_DIR": str(cache)}
+        second = threading.Thread(target=lambda: result.append(self._load(env)), daemon=True)
+        try:
+            second.start()
+            second.join(0.5)
+            self.assertTrue(second.is_alive(), f"the second daemon did not wait: {rerank._ranker_load_error}")
+            os.chmod(part, 0o644)  # the first daemon finishes: tightened and recorded
+            rerank._write_manifest(cache, rerank._RERANK_MODEL)
+        finally:
+            os.close(fd)
+            second.join(5)
+        self.assertEqual(len(result), 1)
+        self.assertIsNotNone(result[0], rerank._ranker_load_error)
+
+    def test_nothing_in_the_cache_is_read_before_the_lock(self):
+        """CodeRabbit on #412 (round 4): only the chain to the cache is checked before the lock (the lock lives
+        in it); what the cache holds is read only under the lock, where no other load is changing it."""
+        import fcntl
+
+        cache = self.base / "flashrank"
+        unlocked = []
+        real = rerank._check_inside
+
+        def check_inside(path, euid):
+            fd = os.open(cache / ".load.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                unlocked.append(True)
+            except BlockingIOError:
+                unlocked.append(False)
+            finally:
+                os.close(fd)
+            return real(path, euid)
+
+        with patch.object(rerank, "_check_inside", check_inside):
+            self.assertIsNotNone(self._load({"PALACE_RERANK_CACHE_DIR": str(cache)}), rerank._ranker_load_error)
+        self.assertTrue(unlocked, "the cache's contents were never checked")
+        self.assertNotIn(True, unlocked, "the cache's contents were read with no lock held")
+
 
 class TestTheDeterminismProbe(_Base):
     """CodeRabbit on #412 (architecture): the probe stands in for the daemon's first load after a restart, so it
