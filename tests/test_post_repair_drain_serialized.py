@@ -123,6 +123,67 @@ class TestThePostRepairDrainIsSerialized(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(os.path.exists(self.queue), "the entry queued during the post-repair pass was never drained")
         self.assertEqual(self.max_active, 1, "the continuation ran beside the post-repair pass")
 
+    async def test_the_post_repair_pass_waits_for_the_current_pass_not_the_whole_loop(self):
+        # CodeRabbit on #449 (5051624882): a debounced entry keeps the background loop going pass after pass until its
+        # debounce ends (6 h for a session mine). /repair must hand off at the next pass boundary, not wait it out.
+        with open(self.queue, "w") as f:
+            f.write('{"payload": {}}\n')
+
+        async def _debounced_pass():  # the entry is requeued every pass; the file never empties
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            self.passes += 1
+            try:
+                if self.passes == 1:  # a pass under way when the rebuild starts, still running when it ends
+                    await self.first_pass_gate.wait()
+                else:
+                    await asyncio.sleep(0.02)
+            finally:
+                self.active -= 1
+            return 0
+
+        with patch.object(main, "_drain_pending_mines", _debounced_pass), patch.object(
+            main, "_LOCK_REQUEUE_DELAY_S", 0.02
+        ):
+            main._kick_mine_drain()
+            for _ in range(200):
+                if self.active:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(self.active, 1)
+            repair = asyncio.create_task(main.repair(_Req(), x_api_key=None, dry_run=False))
+            await asyncio.sleep(1.0)  # the rebuild (0.5 s settle) is over and its flag cleared
+            self.first_pass_gate.set()  # the background pass ends; the loop would go on over the debounced entry
+            try:
+                out = await asyncio.wait_for(repair, 5)
+            finally:
+                os.remove(self.queue)  # let whatever loop runs now end
+            self.assertEqual(out["mode"], "rebuild")
+            self.assertEqual(self.max_active, 1, "the post-repair pass ran beside a background pass")
+
+    async def test_the_drainer_paces_itself_when_a_pass_drains_nothing(self):
+        # CodeRabbit on #449 (5051624887): a pass that cannot claim the queue returns 0 at once; the loop must not
+        # spin through its 10,000-pass bound with no pause
+        with open(self.queue, "w") as f:
+            f.write('{"payload": {}}\n')
+        calls = 0
+
+        async def _unclaimable_pass():
+            nonlocal calls
+            calls += 1
+            return 0
+
+        with patch.object(main, "_drain_pending_mines", _unclaimable_pass), patch.object(
+            main, "_LOCK_REQUEUE_DELAY_S", 0.1
+        ):
+            main._kick_mine_drain()
+            await asyncio.sleep(0.35)
+            seen = calls
+            os.remove(self.queue)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(main._mine_drain_task, 2)
+        self.assertLess(seen, 10, f"the drainer ran {seen} passes in 0.35 s with nothing drained")
+
 
 if __name__ == "__main__":
     unittest.main()
