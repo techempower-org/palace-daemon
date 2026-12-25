@@ -21,6 +21,11 @@ The contract (two compatible shapes — see #196 refcount):
    auto-mine resumes only when the **last** bench deregisters. Dead-PID
    markers are reaped so a crashed bench can't wedge auto-mine forever.
 
+3. **Holds**: a ``<lane>-<why>.hold`` file in the refcount directory pauses mining until its owner removes it.
+   A hold is not a bench: it is never aged and never reaped (a mining hold for unredacted transcripts written as a
+   ``.marker`` was reaped at 6 h on 2026-12-24, and the drain mined what it held for 17 minutes). Write one with
+   the reason inside; remove it when the reason is gone. Benches keep their aged ``.marker`` files.
+
 Both shapes share the same ``PALACE_BENCH_LOCK_PATH`` / stale-age contract.
 ``bench_lock_active()`` auto-detects which shape is present, so old plain-file
 callers and new refcounted callers interoperate against the same daemon.
@@ -100,8 +105,9 @@ def _max_age_seconds() -> float:
 def _refcount_active(dir_path: str, max_age: float, reap: bool = True) -> tuple[bool, str]:
     """Refcount mode: the lock path is a directory of ``<pid>.marker`` files.
 
-    Active while ≥1 non-stale marker exists. A marker is stale purely by
-    **age** (mtime older than ``max_age``). Stale markers are reaped
+    Active while ≥1 non-stale marker or any hold (``<name>.hold``) exists. A
+    marker is stale purely by **age** (mtime older than ``max_age``); a hold
+    never is, and is never reaped. Stale markers are reaped
     (best-effort) so a crashed bench can't wedge auto-mine forever.
 
     We deliberately do **not** reap on PID-liveness. SME benches run on
@@ -121,6 +127,7 @@ def _refcount_active(dir_path: str, max_age: float, reap: bool = True) -> tuple[
     live = 0
     reaped = 0
     newest_age = None
+    holds = sorted(name[: -len(".hold")] for name in entries if name.endswith(".hold") and len(name) > len(".hold"))
     for name in entries:
         if not name.endswith(".marker"):
             continue
@@ -141,12 +148,16 @@ def _refcount_active(dir_path: str, max_age: float, reap: bool = True) -> tuple[
         if newest_age is None or age < newest_age:
             newest_age = age
 
+    held = f" holds={','.join(holds)}" if holds else ""
     if live > 0:
         return (
             True,
             f"refcount dir={dir_path} active={live} reaped={reaped} "
-            f"newest_age={int(newest_age) if newest_age is not None else '?'}s",
+            f"newest_age={int(newest_age) if newest_age is not None else '?'}s{held}",
         )
+    if holds:
+        # A hold is never aged: it stands until its owner removes the file.
+        return (True, f"refcount dir={dir_path} active=0 reaped={reaped}{held}")
     return (False, f"refcount dir={dir_path} no live markers (reaped={reaped})")
 
 

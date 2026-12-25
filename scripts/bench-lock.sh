@@ -89,7 +89,10 @@ _migrate_legacy_file() {
     fi
 }
 
-# Reap markers stale-by-AGE only, and echo the count of LIVE markers.
+# Reap markers stale-by-AGE only, and echo the count of LIVE markers plus holds.
+# A hold (`<lane>-<why>.hold`) is not a bench: it is never aged or reaped, and it
+# keeps the count above 0 (so the last bench out leaves mining paused) until its
+# owner removes it (2026-12-24: a hold written as a .marker was reaped at 6 h).
 # We do NOT reap on PID-liveness: SME benches SSH in from katana and record
 # their katana PID, which isn't in this host's process table — a `kill -0`
 # here would wrongly reap a live remote bench. The age guard (default 6 h,
@@ -108,6 +111,9 @@ _reap_and_count() {
             continue
         fi
         live=$(( live + 1 ))
+    done
+    for m in "$LOCK_PATH"/*.hold; do
+        [ -e "$m" ] && live=$(( live + 1 ))
     done
     echo "$live"
 }
@@ -228,6 +234,10 @@ status() {
             mtime=$(stat -c %Y "$m" 2>/dev/null || stat -f %m "$m" 2>/dev/null || echo "$now")
             age=$(( now - mtime ))
             printf '  - %s (age %ds)\n' "${base%.marker}" "$age"
+        done
+        for m in "$LOCK_PATH"/*.hold; do
+            [ -e "$m" ] || continue
+            printf '  - hold %s (never ages; remove the file to lift it)\n' "$(basename "${m%.hold}")"
         done
     else
         age=$(($(date +%s) - $(stat -c %Y "$LOCK_PATH" 2>/dev/null || stat -f %m "$LOCK_PATH")))

@@ -202,3 +202,101 @@ class TestBenchLockRefcount(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAHoldNeverAgesOut(unittest.TestCase):
+    """A hold (``<lane>-<why>.hold`` in the refcount dir) is not a bench: it pauses mining until its owner removes it.
+
+    2026-12-24: a mining hold for unredacted transcripts was written as ``<lane>-<why>.marker``. At 6 h the age
+    reaper removed it like a crashed bench's, the drain resumed, and a held transcript was mined for 17 minutes. A
+    hold is never aged and never reaped; benches keep their aged ``.marker`` contract.
+    """
+
+    def setUp(self):
+        import tempfile
+        self.dir_path = tempfile.mkdtemp(prefix="bench-hold-")
+        os.environ["PALACE_BENCH_LOCK_PATH"] = self.dir_path
+        os.environ["PALACE_BENCH_LOCK_MAX_AGE_SECONDS"] = "60"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir_path, ignore_errors=True)
+        os.environ.pop("PALACE_BENCH_LOCK_PATH", None)
+        os.environ.pop("PALACE_BENCH_LOCK_MAX_AGE_SECONDS", None)
+
+    def _file(self, name, age_s=0):
+        path = os.path.join(self.dir_path, name)
+        with open(path, "w") as f:
+            f.write("why: held transcripts\n")
+        if age_s:
+            ts = time.time() - age_s
+            os.utime(path, (ts, ts))
+        return path
+
+    def test_a_hold_older_than_the_max_age_keeps_mining_paused_and_stays(self):
+        hold = self._file("lane-money-pin.hold", age_s=7 * 86400)
+        active, reason = main._bench_lock_active()
+        self.assertTrue(active, reason)
+        self.assertIn("lane-money-pin", reason)
+        self.assertTrue(os.path.exists(hold), "the hold was reaped")
+
+    def test_a_stale_bench_marker_beside_a_hold_is_still_reaped(self):
+        hold = self._file("lane-money-pin.hold", age_s=7 * 86400)
+        stale = self._file("12345.marker", age_s=300)
+        active, reason = main._bench_lock_active()
+        self.assertTrue(active, reason)
+        self.assertFalse(os.path.exists(stale), "a crashed bench's marker must still age out")
+        self.assertTrue(os.path.exists(hold))
+        self.assertIn("reaped=1", reason)
+
+    def test_the_mine_pause_names_the_hold(self):
+        self._file("lane-money-pin.hold", age_s=7 * 86400)
+        why = main._mine_pause_problem()
+        self.assertIsNotNone(why)
+        self.assertIn("lane-money-pin", why)
+
+    def test_without_a_hold_the_old_rules_stand(self):
+        self._file("12345.marker", age_s=300)
+        active, reason = main._bench_lock_active()
+        self.assertFalse(active)
+        self.assertIn("no live markers", reason)
+
+
+class TestTheCliKeepsAHold(unittest.TestCase):
+    """``scripts/bench-lock.sh`` reaps by age too: it must count a hold as live, never remove it, and list it."""
+
+    SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "bench-lock.sh")
+
+    def setUp(self):
+        import tempfile
+        self.dir_path = tempfile.mkdtemp(prefix="bench-hold-cli-")
+        self.hold = os.path.join(self.dir_path, "lane-money-pin.hold")
+        with open(self.hold, "w") as f:
+            f.write("why\n")
+        ts = time.time() - 7 * 86400
+        os.utime(self.hold, (ts, ts))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir_path, ignore_errors=True)
+
+    def run_cli(self, verb):
+        import subprocess
+        env = dict(os.environ, PALACE_BENCH_LOCK_PATH=self.dir_path, PALACE_BENCH_LOCK_MAX_AGE_SECONDS="60",
+                   PALACE_BENCH_MANAGE_EXTRACTOR="0", PALACE_BENCH_PID="4242")
+        return subprocess.run(["bash", self.SCRIPT, verb], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_status_lists_the_hold_and_keeps_it(self):
+        out = self.run_cli("status")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("lane-money-pin", out.stdout)
+        self.assertIn("hold", out.stdout)
+        self.assertTrue(os.path.exists(self.hold), "status reaped the hold")
+
+    def test_the_last_bench_out_leaves_mining_paused_while_a_hold_stands(self):
+        self.assertEqual(self.run_cli("acquire").returncode, 0)
+        out = self.run_cli("release")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(os.path.exists(self.hold), "release reaped the hold")
+        self.assertTrue(os.path.isdir(self.dir_path), "release dropped the lock dir under a hold")
+        self.assertNotIn("refcount now 0", out.stdout)

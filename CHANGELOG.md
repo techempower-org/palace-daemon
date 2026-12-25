@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed — *a mining hold never ages out*
+
+The bench lock reaped every marker in its refcount directory older than `PALACE_BENCH_LOCK_MAX_AGE_SECONDS` (6 h), which is right for a crashed bench and wrong for a hold. On 2026-12-24 a hold on mining unredacted transcripts, written as `<lane>-<why>.marker` at 10:31, was reaped at 16:31; the drain resumed and mined a held transcript until 16:48 (Flow f295c831; the drawers it filed were quarantined).
+
+- A **hold** is a `<lane>-<why>.hold` file in the refcount directory (`.bench-active.lock/`), with the reason inside. While one exists mining stays paused, whatever its age; it is never reaped. Its owner removes it when the reason is gone.
+- Benches are unchanged: `<pid>.marker`, aged and reaped as before, including beside a hold.
+- The pause reason names the holds (`holds=<name>,...`), in the drain's and `POST /mine`'s log lines.
+- `scripts/bench-lock.sh` counts a hold as live and never removes it, so the last bench's `release` leaves the directory and the pause; `status` lists each hold.
+- Tests: `tests/test_bench_lock.py` `TestAHoldNeverAgesOut` (a week-old hold keeps mining paused and stays; a stale marker beside it is still reaped; the pause reason names it; without a hold the old rules stand) and `TestTheCliKeepsAHold` (status lists and keeps it; acquire then release leaves it).
+
 ### Fixed — *a deeply nested queue line is junk like any unreadable one*
 
 - A queue line nested past the JSON parser's depth limit raises `RecursionError`, which the drain's handlers did not
