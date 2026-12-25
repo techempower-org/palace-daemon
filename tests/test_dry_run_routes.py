@@ -1198,6 +1198,43 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
                 TestRealDryRunMineWritesNothing._assert_no_writes(self, "isolated", audit_log)
             self.assertIn("never ran", str(cm.exception))
 
+    def test_a_run_whose_audit_log_write_failed_is_not_a_pass(self):
+        """CodeRabbit on #453 (5054802207): a log that stops taking lines after "installed" drops the write events
+        that follow it, and an installed-only log then reads as no writes. Fill the log's size allowance
+        (RLIMIT_FSIZE, SIGXFSZ ignored so the write fails with EFBIG instead of killing the child), make a write the
+        hook must log, and the same assertion the real previews use must refuse the run."""
+        with tempfile.TemporaryDirectory() as logs:
+            env = {"HOME": logs, "PATH": "/usr/bin:/bin"}
+            audit_log = TestRealDryRunMineWritesNothing._instrument(None, env, logs)
+            target = os.path.join(logs, "unlogged-write")
+            code = (
+                "import os, resource, signal, sys\n"
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+                "size = os.path.getsize(sys.argv[1])\n"
+                "resource.setrlimit(resource.RLIMIT_FSIZE, (size, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))\n"
+                "open(sys.argv[2], 'w').close()\n"
+            )
+            r = subprocess.run([sys.executable, "-c", code, audit_log, target], capture_output=True, text=True,
+                               env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            self.assertTrue(os.path.exists(target), "the control write did not happen")
+            self.assertNotIn("open-write", open(audit_log, encoding="utf-8").read(),
+                             "precondition: the log took the write event, so nothing failed")
+            with self.assertRaises(AssertionError) as cm:
+                TestRealDryRunMineWritesNothing._assert_no_writes(self, "log-full", audit_log)
+            self.assertIn("audit log", str(cm.exception))
+
+    @unittest.skipUnless(_HAVE_STRACE, "strace is not usable here")
+    def test_strace_runs_from_the_path_the_probe_found(self):
+        """CodeRabbit on #453 (5054802212): the probe finds strace on the inherited PATH and the previews run with
+        PATH=/usr/bin:/bin, so an strace found elsewhere (/usr/local/bin) passed the probe and then could not start.
+        Every invocation names the probe's absolute path."""
+        cmd = _strace_cmd(os.devnull, ["true"])
+        self.assertTrue(os.path.isabs(cmd[0]), cmd[0])
+        self.assertEqual(cmd[0], shutil.which("strace"))
+        r = subprocess.run(cmd, capture_output=True, env={"PATH": "/nonexistent"}, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+
     def test_the_python_audit_sees_a_write_then_remove_the_snapshots_miss(self):
         inside, outside, events, _ = self._run_control(traced=False)
         for path in (inside, outside):
