@@ -753,11 +753,17 @@ _STRACE_CALLS = ("open,openat,openat2,creat,unlink,unlinkat,rename,renameat,rena
 
 # strace as the probe finds it on this process's PATH, run by that absolute path: the previews run with
 # PATH=/usr/bin:/bin, where an strace in /usr/local/bin or a user directory is not found (CodeRabbit on #453)
-def _find_strace(path=None):
-    """strace as ``shutil.which`` finds it on ``path`` (default this process's PATH), made absolute, or None.
-    which keeps a relative PATH entry (tools/strace), which no longer resolves once _run moves cwd."""
-    found = shutil.which("strace", path=path)
+def _find_tool(name, path=None):
+    """``name`` as ``shutil.which`` finds it on ``path`` (default this process's PATH), made absolute, or None.
+    which keeps a relative or empty PATH entry (tools/strace, a bare "true"), which no longer resolves once
+    _run moves cwd or the child's PATH holds nothing."""
+    found = shutil.which(name, path=path)
     return os.path.abspath(found) if found else None
+
+
+def _find_strace(path=None):
+    """strace as ``_find_tool`` finds it, or None."""
+    return _find_tool("strace", path)
 
 
 _STRACE = _find_strace()
@@ -765,7 +771,7 @@ _STRACE = _find_strace()
 
 def _true_cmd():
     """``true`` as the command a traced run starts, for a child whose PATH holds nothing."""
-    return [shutil.which("true")]
+    return [_find_tool("true")]
 
 
 def _strace_cmd(log_path, cmd):
