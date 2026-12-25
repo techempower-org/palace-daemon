@@ -320,18 +320,80 @@ class TestAdmissionClosesWhenTheDaemonHasStarted(unittest.TestCase):
         class_only_errors.close_admission()
         self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "error_perm")
 
-    def test_the_driver_and_daemon_classes_are_tabled_by_the_close(self):
-        """What the close must not lose: the driver errors the 500 path names, once the daemon's own modules are
-        loaded (importing main loads them, as startup does)."""
-        import psycopg
-        import psycopg2
+    def test_every_daemon_exception_class_keeps_its_name_after_the_close(self):
+        """xreview r3 on #454: in a fresh interpreter that only imports the daemon, the close leaves each exception
+        class the daemon's own modules define (and the driver errors) with its production name."""
+        import subprocess
 
-        import main  # noqa: F401
+        code = (
+            "import importlib, class_only_errors as c\n"
+            "import main  # noqa: F401\n"
+            "c.close_admission()\n"
+            "mods = ['backfill_routes', 'bg_cache', 'cypher_rewrite', 'log_redaction', 'postgres', 'rerank',\n"
+            "        'status_snapshot']\n"
+            "seen, bad = [], []\n"
+            "for m in mods:\n"
+            "    for k, v in vars(importlib.import_module(m)).items():\n"
+            "        if isinstance(v, type) and issubclass(v, BaseException) and v.__module__ == m and v.__name__ == k:\n"
+            "            seen.append(k)\n"
+            "            if c.class_name(v.__new__(v)) != k:\n"
+            "                bad.append(k)\n"
+            "import psycopg, psycopg2\n"
+            "for cls in (psycopg2.OperationalError, psycopg.errors.QueryCanceled):\n"
+            "    seen.append(cls.__name__)\n"
+            "    if c.class_name(cls.__new__(cls)) != cls.__name__:\n"
+            "        bad.append(cls.__name__)\n"
+            "import sys\n"
+            "sys.stderr.write(f\"RESULT {len(seen)} {sorted(set(bad))} {'_DaemonToolError' in seen}\\n\")\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=_ROOT, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        line = [ln for ln in r.stderr.splitlines() if ln.startswith("RESULT ")][-1]  # mempalace sends stdout to stderr
+        count, rest = line[len("RESULT "):].split(None, 1)
+        bad, has_tool_error = rest.rsplit(None, 1)
+        self.assertGreaterEqual(int(count), 8, "the fresh interpreter found too few exception classes to prove anything")
+        self.assertEqual(bad, "[]", f"classes that lost their name at the close: {bad}")
+        self.assertEqual(has_tool_error.strip(), "True")
 
-        class_only_errors.close_admission()
-        self.assertEqual(class_only_errors.class_name(psycopg2.OperationalError("x")), "OperationalError")
-        self.assertEqual(class_only_errors.class_name(psycopg.errors.QueryCanceled("x")), "QueryCanceled")
-        self.assertEqual(class_only_errors.class_name(_ModuleLevelError()), "_ModuleLevelError")
+    def test_a_scan_under_way_when_the_close_runs_finishes_before_the_close_returns(self):
+        """xreview r3 on #454: the entry guard protects scans that start after the close; a scan already running
+        (it snapshotted the modules, then paused) must hold the lock the close waits for."""
+        gate, paused = threading.Event(), threading.Event()
+        pw = _password()
+        cls = type(pw, (LookupError,), {})
+        mod = types.ModuleType("class_only_inflight_" + secrets.token_hex(4))
+        mod.__file__ = class_only_errors.__file__  # a daemon file: tabled while the table is open
+        setattr(mod, pw, cls)
+        sys.modules[mod.__name__] = mod
+        self.addCleanup(sys.modules.pop, mod.__name__, None)
+        real = class_only_errors._type_name
+
+        def slow(value):
+            if value is cls:
+                paused.set()
+                gate.wait(10)
+            return real(value)
+
+        at_close = {}
+
+        def close():
+            class_only_errors.close_admission()
+            at_close["size"] = len(class_only_errors._NAMES)
+
+        with unittest.mock.patch.object(class_only_errors, "_type_name", slow):
+            scan = threading.Thread(target=class_only_errors._scan_modules)
+            scan.start()
+            self.assertTrue(paused.wait(10), "the scan never reached the planted class")
+            sys.modules.pop(mod.__name__, None)  # the close's own scan cannot see it any more
+            closer = threading.Thread(target=close)
+            closer.start()
+            time.sleep(0.3)
+            gate.set()
+            scan.join(10)
+            closer.join(10)
+        self.assertFalse(scan.is_alive() or closer.is_alive(), "a thread never finished")
+        self.assertEqual(len(class_only_errors._NAMES), at_close["size"],
+                         "a scan under way added a class after the close had returned")
 
     def test_the_close_loads_the_drivers_itself(self):
         """xreview r2 on #454: nothing in startup is promised to have imported the drivers (`_driver_classes` and
