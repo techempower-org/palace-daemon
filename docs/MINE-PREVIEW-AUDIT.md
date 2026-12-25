@@ -23,7 +23,8 @@ tracebacks and error text were not examined):
 - the **full basename** (a normal mine cuts it at 50 characters);
 - the **room (or memory types) a file would get**, for files a normal mine would skip as already filed. A normal mine
   prints a room only in the end-of-run room counts, over files it filed;
-- every file in the directory, mined before or not.
+- every eligible, readable file the miner selects in the directory, mined before or not (an unreadable one is left
+  out).
 
 In those inspected lines neither run prints file text or a path below the directory the caller named; stderr is
 returned verbatim and was not audited, so a warning or traceback could carry more. One more preview line exists in

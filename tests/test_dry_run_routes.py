@@ -25,6 +25,7 @@ import sys
 import tempfile
 import types
 import threading
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -784,6 +785,33 @@ def _strace_exempt(call, detail, audit_log):
     return bool(quoted) and quoted[0] in (audit_log, os.devnull)
 
 
+def _read_until(proc, marker, seconds, seen):
+    """Read ``proc.stdout`` lines into ``seen`` until one holds ``marker``, with a deadline: a child that stalls before
+    printing it is not waited for forever (xreview r3 on #453). True if the marker line arrived."""
+    box = {}
+
+    def _reader():
+        for line in proc.stdout:
+            seen.append(line)
+            if marker in line:
+                box["hit"] = True
+                return
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    t.join(seconds)
+    return bool(box.get("hit"))
+
+
+def _drain(proc, seconds):
+    """The rest of ``proc.stdout`` after a kill, bounded."""
+    box = {}
+    t = threading.Thread(target=lambda: box.update(rest=proc.stdout.read()), daemon=True)
+    t.start()
+    t.join(seconds)
+    return box.get("rest", "")
+
+
 @unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
 class TestRealDryRunMineWritesNothing(unittest.TestCase):
     """The command /mine builds for a preview, run for real (review round 1: a flag is not a proof).
@@ -867,8 +895,12 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
             after = (self._tree(home), self._tree(work))
             self._assert_no_writes(mode, audit_log, strace_log)
             if not expect_ok:
-                # the miner reports nothing for a missing directory (it exits 0 today); whatever its exit,
-                # nothing may change
+                # the witness that the miner reached the missing-directory handling (xreview r3 on #453): it
+                # named the nonexistent source on stderr and finished a dry run that processed no file. An import
+                # error, a rejected argument or a startup crash shows neither.
+                self.assertIn(src, r.stderr, f"{mode}: the miner never mentioned the missing source: {r.stderr[-300:]}")
+                self.assertIn("DRY RUN", r.stdout, f"{mode}: no dry-run banner: {r.stdout[-300:]}")
+                self.assertIn("Files processed: 0", r.stdout, f"{mode}: it did not finish a dry run of nothing")
                 self.assertEqual(after, before, f"{mode}: a preview of a missing directory changed a file")
                 return
             after = (self._tree(home), self._tree(work))
@@ -978,10 +1010,11 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
         self.assertNotIn("locked.jsonl", out)
 
     def test_a_preview_killed_mid_run_changes_nothing(self):
-        """Review round 4: a preview's process is killed while it reads a large transcript (as shutdown or a
-        cancelled request does); nothing under HOME or the work tree changes. Round 5: the kill lands after the
-        miner has listed the transcript and printed its preview header (an unbuffered stdout barrier), it is the
-        kill that ends the process, and the transcript's own line was never printed."""
+        """Review round 4: a preview's process is killed mid-run (as shutdown or a cancelled request does);
+        nothing under HOME or the work tree changes. Round 5: the kill lands after the miner has listed the
+        transcript and printed its preview header (an unbuffered stdout barrier: it proves the run was past listing
+        and before completion, not that the transcript read had begun), it is the kill that ends the process, and the
+        transcript's own line was never printed. The header wait is bounded (120 s)."""
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work, \
                 tempfile.TemporaryDirectory() as logs:
             src = os.path.join(work, "src")
@@ -1004,18 +1037,16 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                                     text=True)
             seen = []
             try:
-                for line in proc.stdout:  # the barrier: the header comes after the listing, before any file
-                    seen.append(line)
-                    if "DRY RUN" in line:
-                        break
+                got = _read_until(proc, "DRY RUN", 120, seen)  # the barrier: after the listing and header
                 proc.kill()
-                rest = proc.stdout.read()
+                rest = _drain(proc, 60) if got else ""
                 proc.wait(timeout=60)
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=60)
             self.assertTrue(seen and "DRY RUN" in seen[-1], f"the miner never printed its preview header: {seen[-3:]}")
+            self.assertTrue(got)
             self.assertEqual(proc.returncode, -signal.SIGKILL, "the miner had already ended: the kill proved nothing")
             self.assertNotIn("[DRY RUN] session.jsonl", rest, "the transcript was finished before the kill")
             self.assertEqual((self._tree(home), self._tree(work)), before, "a killed preview changed a file")
@@ -1082,6 +1113,18 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
             self.assertEqual((snap(None, home), snap(None, outside)), before, "the control left a file behind")
             return (inside_file, outside_file, _audit_events(audit_log),
                     _strace_events(strace_log) if strace_log else None)
+
+    def test_a_child_that_never_prints_the_marker_does_not_hang_the_reader(self):
+        """xreview r3 on #453: the bounded reader gives up on a silent child, and the caller then kills it."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE,
+                                text=True)
+        try:
+            t0 = time.monotonic()
+            self.assertFalse(_read_until(proc, "DRY RUN", 1, []))
+            self.assertLess(time.monotonic() - t0, 10)
+        finally:
+            proc.kill()
+            proc.wait(timeout=30)
 
     def test_only_the_exact_instrument_paths_are_exempt_from_the_strace_check(self):
         """xreview r2 on #453: a write to a path that merely contains the audit-log path or /dev/null is a write."""
