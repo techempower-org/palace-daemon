@@ -35,6 +35,8 @@ then reads the model's files from it (``flashrank/Ranker.py`` lines 77-104,
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import logging
@@ -236,6 +238,11 @@ def _check_model(path: Path, model: str) -> bool:
     manifest = _manifest_path(path, model)
     redo = f"delete {model_dir} and {manifest.name} so the daemon downloads the model itself"
     try:
+        mode = stat.S_IMODE(os.lstat(manifest).st_mode)
+        if mode & 0o077:
+            # the daemon writes it 0600: one others could have written records nothing (CodeRabbit on #412)
+            raise _refuse(path, f"its manifest {manifest.name} has mode {mode:04o}: others may have written it; "
+                                f"{redo}")
         with open(manifest, "rb") as f:
             recorded = json.load(f)["files"]
     except FileNotFoundError:
@@ -260,11 +267,45 @@ def _write_manifest(path: Path, model: str) -> None:
     fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, body)
+        view = memoryview(body)
+        while view:  # os.write may write part of it (CodeRabbit on #412)
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError(f"no progress writing {staged.name}")
+            view = view[n:]
         os.fsync(fd)
     finally:
         os.close(fd)
     os.replace(staged, manifest)
+
+
+def _tighten(model_dir: Path) -> None:
+    """Take write-by-anyone off the entries of a model FlashRank has just downloaded into the checked cache (a
+    download under umask 000 leaves them 0666 and 0777, which the next start refuses). These are the daemon's
+    own new files inside its 0700 chain; a symlink is left for :func:`_check_inside` to refuse."""
+    pending = [model_dir]
+    while pending:
+        where = pending.pop()
+        st = os.lstat(where)
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if st.st_mode & 0o002:
+            os.chmod(where, stat.S_IMODE(st.st_mode) & ~0o002)
+        if stat.S_ISDIR(st.st_mode):
+            with os.scandir(where) as entries:
+                pending.extend(Path(e.path) for e in entries)
+
+
+@contextlib.contextmanager
+def _cache_lock(path: Path):
+    """One load at a time per cache: daemons of one account share the default cache, and the daemon lock is per
+    port, so without it one could check the cache while another's download is not yet recorded and refuse it."""
+    fd = os.open(path / ".load.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _ensure_cache_dir() -> tuple[str, bool]:
@@ -310,15 +351,21 @@ def _get_ranker():
             return None
         try:
             from flashrank import Ranker  # type: ignore[import-not-found]
-            cache_dir, present = _ensure_cache_dir()
+            cache = cache_dir_path()
+            _walk(cache, create=True)  # the lock lives in the checked cache
             t0 = _time.monotonic()
-            ranker = Ranker(
-                model_name=_RERANK_MODEL,
-                cache_dir=cache_dir,
-                max_length=_RERANK_MAX_LENGTH,
-            )
-            if not present and (Path(cache_dir) / _RERANK_MODEL).is_dir():
-                _write_manifest(Path(cache_dir), _RERANK_MODEL)  # FlashRank just downloaded it
+            with _cache_lock(cache):
+                cache_dir, present = _ensure_cache_dir()  # checked again under the lock
+                ranker = Ranker(
+                    model_name=_RERANK_MODEL,
+                    cache_dir=cache_dir,
+                    max_length=_RERANK_MAX_LENGTH,
+                )
+                if not present and (Path(cache_dir) / _RERANK_MODEL).is_dir():
+                    # FlashRank just downloaded it: recorded only as the next start will check it
+                    _tighten(Path(cache_dir) / _RERANK_MODEL)
+                    _check_inside(Path(cache_dir), os.geteuid())
+                    _write_manifest(Path(cache_dir), _RERANK_MODEL)
             _ranker = ranker
             _log.info(
                 "FlashRank loaded model=%s max_length=%d from %s in %.0fms",
