@@ -17,14 +17,16 @@ side-by-side run**):
 | Footer | files processed, skipped, drawers filed, room counts | the same fields |
 | stderr | warnings and tracebacks | the same code paths |
 
-What a preview adds, and nothing else:
+What a preview adds, among the intentional output lines inspected (the stdout summary paths named below; warnings,
+tracebacks and error text were not examined):
 
 - the **full basename** (a normal mine cuts it at 50 characters);
 - the **room (or memory types) a file would get**, for files a normal mine would skip as already filed. A normal mine
   prints a room only in the end-of-run room counts, over files it filed;
 - every file in the directory, mined before or not.
 
-Neither run prints file text or a path below the directory the caller named. One more preview line exists in
+In those inspected lines neither run prints file text or a path below the directory the caller named; stderr is
+returned verbatim and was not audited, so a warning or traceback could carry more. One more preview line exists in
 `convo_miner.py` (a `[DRY RUN] <name> → <drawer_id> (<n> exchanges)` form, in a function the `mempalace mine` path does
 not appear to reach; not traced), and a drawer id is derived from the file, not secret. The caller who
 can run a preview can run the real mine on the same directory, which stores the content itself, so the preview's
@@ -48,8 +50,10 @@ removed, or a write outside both trees, leaves no difference there. The same tes
   half; each real-preview test then writes a line to stderr saying it was watched by the audit hook only. CI is not
   required to have `strace` (wiring that is a workflow change, left to the lane lead).
 
-A run counts only if the audit hook says it was installed in the miner (an `installed` line in its log; an
-isolated interpreter, `-S` or another startup that skips it fails the test instead of passing on an empty log).
+A run counts only if the audit hook says it was installed in at least one interpreter of the miner (an
+`installed` line in its log; a run where no interpreter loaded it fails the test instead of passing on an empty
+log). That does not cover every Python child: a child started with `-I` or `-S` skips `sitecustomize`, and its
+writes are seen only by `strace` (where usable) and the before/after snapshots.
 Both must be empty for `projects`, `convos`, `session`, tunnels on, an old checkpoint store, an unreadable
 transcript, a killed preview (audit only) and a missing directory. The positive control
 (`TestWriteTraceSeesWhatSnapshotsMiss`): a child that writes a file and removes it, in HOME and outside both trees,

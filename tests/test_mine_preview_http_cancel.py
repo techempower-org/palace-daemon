@@ -69,6 +69,7 @@ class TestMinePreviewCancelledOverHttp(unittest.TestCase):
             fh.write("# sample built for the test\n")
         self.stores = []
         self.pid = None
+        self.client = None
         self.outcome = {}
         real_mkdtemp = tempfile.mkdtemp
 
@@ -113,12 +114,25 @@ class TestMinePreviewCancelledOverHttp(unittest.TestCase):
     def _stop_everything(self):
         self.server.should_exit = True
         self.thread.join(30)
-        if self.pid is not None and _alive(self.pid):  # only after a failure above: never leave the sleeper behind
+        if self.client is not None:
+            self.client.join(30)
+        # only after a failure above: never leave the sleeper behind. The pid may not have been read by the test
+        # (a timed-out wait), so look at the store once more, and reap it if it is our child
+        pid = self.pid
+        if pid is None:
             try:
-                os.kill(self.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                pid = self._published_pid()
+            except (OSError, ValueError):
+                pid = None
+        if pid is not None and _alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, os.WNOHANG)  # not our child process (the daemon's): reaped by init; harmless here
+            except (ProcessLookupError, ChildProcessError):
                 pass
         self.assertFalse(self.thread.is_alive(), "the server thread did not stop")
+        if self.client is not None:
+            self.assertFalse(self.client.is_alive(), "the client request thread did not end")
 
     def _post(self):
         try:
@@ -138,7 +152,7 @@ class TestMinePreviewCancelledOverHttp(unittest.TestCase):
             return int(fh.read())
 
     def test_a_cancelled_live_preview_reaps_its_child_and_removes_its_store(self):
-        client = threading.Thread(target=self._post, daemon=True)
+        client = self.client = threading.Thread(target=self._post, daemon=True)
         client.start()
         self.pid = _wait_for(self._published_pid, 30, "the preview's child to publish its pid")
         pid, store = self.pid, self.stores[0]

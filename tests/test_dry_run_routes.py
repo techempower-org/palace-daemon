@@ -737,7 +737,10 @@ def _strace_usable():
     if not shutil.which("strace"):
         return False
     try:
-        return subprocess.run(["strace", "-o", os.devnull, "true"], capture_output=True, timeout=30).returncode == 0
+        # the whole invocation the tests use, filter included: an older strace rejects a syscall name it does not
+        # know (xreview r2 on #453), and then the tests must take the audit-only path, not fail
+        return subprocess.run(["strace", "-f", "-qq", "-o", os.devnull, "-e", f"trace={_STRACE_CALLS}", "true"],
+                              capture_output=True, timeout=30).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -767,6 +770,18 @@ def _strace_events(log_path):
                 continue
             out.append((call, line.strip()))
     return out
+
+
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def _strace_exempt(call, detail, audit_log):
+    """True only for the instrument's own opens: an open-family call whose path argument is exactly the audit log or
+    exactly /dev/null. A substring test would also hide a write to a path that merely contains either (xreview r2)."""
+    if call not in ("open", "openat", "openat2"):
+        return False
+    quoted = _QUOTED.findall(detail)
+    return bool(quoted) and quoted[0] in (audit_log, os.devnull)
 
 
 @unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
@@ -818,7 +833,7 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
             sys.stderr.write(f"[{mode}: strace unusable here, so this preview was watched by the audit hook only]\n")
         if strace_log is not None:
             # not the instrument's own log, and not /dev/null (a child's discarded output)
-            calls = [c for c in _strace_events(strace_log) if audit_log not in c[1] and "/dev/null" not in c[1]]
+            calls = [c for c in _strace_events(strace_log) if not _strace_exempt(c[0], c[1], audit_log)]
             self.assertEqual(calls, [], f"{mode}: the preview made a write-class syscall: {calls[:5]}")
 
     def _run(self, mode, make, mined, *, no_tunnels=True, seed=None, src_name="src", expect_ok=True):
@@ -1067,6 +1082,32 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
             self.assertEqual((snap(None, home), snap(None, outside)), before, "the control left a file behind")
             return (inside_file, outside_file, _audit_events(audit_log),
                     _strace_events(strace_log) if strace_log else None)
+
+    def test_only_the_exact_instrument_paths_are_exempt_from_the_strace_check(self):
+        """xreview r2 on #453: a write to a path that merely contains the audit-log path or /dev/null is a write."""
+        log = "/work/logs/audit.log"
+        ok = 'openat(AT_FDCWD, "%s", O_WRONLY|O_CREAT|O_APPEND, 0666) = 3'
+        self.assertTrue(_strace_exempt("openat", ok % log, log))
+        self.assertTrue(_strace_exempt("openat", ok % "/dev/null", log))
+        for path in ("/tmp/work/dev/null-canary", "/dev/null/../etc/x", "/x" + log, log + ".bak", "/dev/nullx"):
+            self.assertFalse(_strace_exempt("openat", ok % path, log), path)
+        # only opens are exempt: an unlink of the very same path is not
+        self.assertFalse(_strace_exempt("unlinkat", 'unlinkat(AT_FDCWD, "/dev/null", 0) = 0', log))
+        # a path that is not first (a rename onto the log) is not an open of it
+        self.assertFalse(_strace_exempt("rename", 'rename("/a", "%s") = 0' % log, log))
+
+    @unittest.skipUnless(_HAVE_STRACE, "strace is not usable here")
+    def test_a_native_write_to_a_lookalike_path_is_seen(self):
+        """The control with a non-Python child: touch a file whose name contains /dev/null, and see it in the trace."""
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "dev"))
+            target = os.path.join(d, "dev", "null-canary")
+            strace_log = os.path.join(d, "strace.log")
+            r = subprocess.run(["strace", "-f", "-qq", "-o", strace_log, "-e", f"trace={_STRACE_CALLS}",
+                                "touch", target], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            seen = [c for c in _strace_events(strace_log) if not _strace_exempt(c[0], c[1], os.path.join(d, "audit.log"))]
+            self.assertTrue(any(target in detail for _, detail in seen), f"the lookalike write was hidden: {seen[:3]}")
 
     def test_a_run_whose_hook_never_loaded_is_not_a_pass(self):
         """xreview r1 on #453: a missing or marker-less log is no evidence of no writes. An isolated interpreter
