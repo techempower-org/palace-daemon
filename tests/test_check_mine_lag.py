@@ -689,7 +689,7 @@ class LookupEach(unittest.TestCase):
     def test_each_path_is_its_own_lookup_and_the_results_merge(self):
         rows = {"/a": ("/a", "2026-12-14T12:00:00", None, 1), "/b": ("/b", None, NOW, 2)}
         conn = self.Conn(rows=rows)
-        clock = iter([0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.25]).__next__
+        clock = iter([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.25]).__next__
         with _tz("UTC"):
             got = ml.lookup_each(conn, ["/a", "/b"], clock=clock)
         self.assertEqual(conn.calls, ["/a", "/b"])
@@ -734,6 +734,49 @@ class LookupEach(unittest.TestCase):
         got = ml.lookup_each(User(cancel={"/c"}), ["/a", "/b", "/c"], clock=lambda: 0.0)
         self.assertEqual(got.cancelled, ["/b", "/c"])
         self.assertEqual(got.timed_out, 1)
+
+    def test_a_set_that_spends_the_budget_starts_no_lookup(self):
+        """xreview r1 on #452: the time left is read again after the SET round trip; a lookup is not started on a
+        budget the SET itself used up."""
+        t = [0.0]
+
+        class SlowSet(self.Conn):
+            def execute(inner, sql, params=None):
+                if sql.startswith("SET "):
+                    t[0] += ml.RUN_BUDGET_S + 1
+                return super().execute(sql, params)
+
+        conn = SlowSet()
+        got = ml.lookup_each(conn, ["/a", "/b"], clock=lambda: t[0])
+        self.assertEqual(conn.calls, [])
+        self.assertEqual(got.not_run, ["/a", "/b"])
+
+    def test_a_cancel_the_run_budget_cut_short_says_so(self):
+        """xreview r1 on #452: a lookup given 2 s of budget is cancelled at 2 s, and the line does not call it 5 s."""
+        t = [0.0]
+
+        class Cut(self.Conn):
+            def execute(inner, sql, params=None):
+                if params and "paths" in params:
+                    t[0] += 6.0 if params["paths"] == ["/a"] else 0.0
+                    if params["paths"] == ["/b"]:
+                        inner.calls.append("/b")
+                        raise QC(TIMEOUT_MSG)
+                return super().execute(sql, params)
+
+        with mock.patch.object(ml, "RUN_BUDGET_S", 8):
+            got = ml.lookup_each(Cut(), ["/a", "/b"], clock=lambda: t[0])
+        self.assertEqual((got.cancelled, got.timed_out, list(got.cut)), (["/b"], 1, [2.0]))
+        self.assertEqual(ml._lookups_counted(got, 2),
+                         "1 of 2 lookups cancelled at 5 s, 1 cut by the run budget to as little as 2 s (not retried)")
+
+    def test_the_servers_message_decides_not_the_exceptions_text(self):
+        """When the diagnostic and the exception's own text disagree, the diagnostic (what the server said) wins."""
+        exc = QC(TIMEOUT_MSG)
+        exc.diag = types.SimpleNamespace(message_primary=USER_MSG)
+        self.assertFalse(ml.cancel_is_timeout(exc))
+        exc.diag = types.SimpleNamespace(message_primary=TIMEOUT_MSG)
+        self.assertTrue(ml.cancel_is_timeout(QC(USER_MSG)) is False and ml.cancel_is_timeout(exc))
 
     def test_another_error_raises(self):
         conn = self.Conn(error=("/b", ConnectionError("gone")))
