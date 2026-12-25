@@ -101,7 +101,9 @@ def _required_files(model):
     ``_get_tokenizer`` opens ``config.json``, ``tokenizer_config.json``,
     ``special_tokens_map.json`` and ``tokenizer.json``. ``vocab.txt`` is
     deliberately absent: that one is guarded by ``if vocab_file.exists()``,
-    so requiring it would refuse a complete model.
+    so requiring it would refuse a complete model. A listwise ranker
+    (``flashrank.Config.listwise_rankers``) takes the other branch of
+    ``__init__`` and needs only its weights file (daemon#280).
     """
     names = [
         "config.json",
@@ -110,8 +112,13 @@ def _required_files(model):
         "tokenizer.json",
     ]
     try:
-        from flashrank.Config import model_file_map
+        from flashrank.Config import listwise_rankers, model_file_map
 
+        if model in listwise_rankers:
+            # Listwise rankers load a GGUF through llama_cpp and never call
+            # _get_tokenizer, so the json set is not theirs to require
+            # (daemon#280).
+            names = []
         weights = model_file_map.get(model)
         if weights:
             names.append(weights)
