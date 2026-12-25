@@ -32,12 +32,13 @@ The model (after six review rounds of edge cases on reading names from the class
   standard library, the listed packages and this daemon's own modules hold at module level, each with the
   name it was held under when its module was first scanned; a later write to ``__name__``, a forged
   ``__module__`` or ``__qualname__``, a metaclass, or a class built at run time cannot change what is shown.
-  A module's own ``__file__`` and ``__spec__`` are claims, not evidence: it is tabled only if the import system
-  (``sys.meta_path``, asked by name, never ``sys.modules``) resolves its name to that same trusted file, so a module
-  made at run time cannot plant a class name by naming a real file (pd#428 WARN, Flow 0a796ee3). Not closed here:
-  code that drives the import machinery itself (a real finder and spec for a name, then a module object built from
-  them) already runs in the daemon's process, past this table's threat model. A module the finders cannot resolve
-  to a file (``zipimport``, frozen) is not tabled: its classes answer their base's name.
+  A module's name and ``__file__`` are claims a module made at run time can make true (named ``ftplib``,
+  pointing at the real ``ftplib.py``, before ftplib is first imported), and nothing asked about the module can tell
+  it from the real one (xreview r1 on #454). So admission is a phase: ``close_admission`` (the lifespan, once startup
+  is done) scans what is loaded and shuts the table; a module that appears later is never tabled, and its classes
+  answer their nearest tabled base. Not closed: code that runs in the daemon's process before that point (at import,
+  or in startup) is past this table's threat model; and a lazily imported module's own exceptions show their base's
+  name (psycopg, psycopg2 and the daemon's modules are all loaded by then).
   A class not in the table answers its nearest base that is, else ``Exception``. Entries are matched by
   identity (``id`` plus ``is``), so no hook of the class runs.
 - **A frame shows its file's base name and line only**, for a real file under the daemon's or the
@@ -153,6 +154,7 @@ _SCANNED: set = set()
 _SCANNED_COUNT = -1
 _PENDING = False  # a module was still importing at the last scan: look again on the next call
 _NAMES_LOCK = threading.Lock()
+_CLOSED = False  # set by close_admission(): the table never takes another entry
 _SCANNING = threading.local()  # .on while this thread scans: a re-entrant call never waits on the lock it holds
 _ModuleSpec = importlib.machinery.ModuleSpec  # read only as this exact type
 
@@ -170,44 +172,11 @@ def _ns_get(items: list, name: str):
     return None
 
 
-def _import_system_file(modname: str):
-    """The source file the import system itself resolves ``modname`` to, asked of ``sys.meta_path`` the way an
-    import asks it and never of ``sys.modules`` (a module object made at run time puts whatever it likes in its own
-    ``__file__`` and ``__spec__``): the first finder that knows the name answers, each dotted component through its
-    parent's search locations. The real path of its ``origin``, or None when no finder resolves the name to a file
-    (pd#428 WARN, Flow 0a796ee3)."""
-    spec = None
-    path = None
-    parts = str.split(modname, ".")
-    for i in range(1, len(parts) + 1):
-        name = ".".join(parts[:i])
-        spec = None
-        for finder in list(sys.meta_path):
-            try:
-                spec = finder.find_spec(name, path)
-            except Exception:  # noqa: BLE001 -- a finder that fails knows nothing about the name
-                spec = None
-            if spec is not None:
-                break
-        if spec is None:
-            return None
-        locations = spec.submodule_search_locations
-        path = list(locations) if locations is not None else None
-        if i < len(parts) and path is None:
-            return None  # a parent that is not a package has no submodules
-    origin = spec.origin
-    if type(origin) is not str or not os.path.isabs(origin):
-        return None
-    return os.path.realpath(origin)
-
-
 def _table_module(modname: str, items: list) -> bool:
     """A module whose exception classes go in the table: a builtin module, or one with a real source file under
     the daemon's or the interpreter's own directories whose top-level name is in the standard library, the listed
     packages, or the daemon's own (a module object made at run time, or one claiming a path that is no file, is
-    not: xreview r1 on #428), **and** whose name the import system resolves to that very file, asked
-    independently of the module (a run-time module naming a real trusted file as its ``__file__`` is not believed;
-    pd#428 WARN, Flow 0a796ee3)."""
+    not: xreview r1 on #428)."""
     if modname in sys.builtin_module_names:
         return True
     source = _ns_get(items, "__file__")
@@ -217,14 +186,11 @@ def _table_module(modname: str, items: list) -> bool:
     if not os.path.isfile(real):
         return False
     top = str.partition(modname, ".")[0]
-    if not (
-        real.startswith(_HERE + os.sep)
-        or ((top in sys.stdlib_module_names or top in _TRUSTED_PACKAGES) and any(
-            real.startswith(root) for root in _SOURCE_ROOTS
-        ))
-    ):
-        return False
-    return _import_system_file(modname) == real
+    if real.startswith(_HERE + os.sep):
+        return True
+    return (top in sys.stdlib_module_names or top in _TRUSTED_PACKAGES) and any(
+        real.startswith(root) for root in _SOURCE_ROOTS
+    )
 
 
 def _still_importing(items: list) -> bool:
@@ -281,7 +247,7 @@ def _locked_scan(only_if_stale: bool = False) -> None:
     inside the scan (xreview r2 on #428) answers from the table as it stands instead of waiting on the lock this
     thread holds."""
     with _NAMES_LOCK:
-        if only_if_stale and not _stale():
+        if _CLOSED or (only_if_stale and not _stale()):
             return
         _SCANNING.on = True
         try:
@@ -290,8 +256,17 @@ def _locked_scan(only_if_stale: bool = False) -> None:
             _SCANNING.on = False
 
 
+def close_admission() -> None:
+    """Scan what is loaded one last time and close the table for good (idempotent). Called by the daemon's
+    lifespan once startup is done (pd#428 WARN, Flow 0a796ee3)."""
+    global _CLOSED
+    _locked_scan()
+    with _NAMES_LOCK:
+        _CLOSED = True
+
+
 def _refresh_names() -> None:
-    if not getattr(_SCANNING, "on", False) and _stale():
+    if not _CLOSED and not getattr(_SCANNING, "on", False) and _stale():
         _locked_scan(only_if_stale=True)
 
 

@@ -320,6 +320,19 @@ class TestAdmissionClosesWhenTheDaemonHasStarted(unittest.TestCase):
         class_only_errors.close_admission()
         self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "error_perm")
 
+    def test_the_driver_and_daemon_classes_are_tabled_by_the_close(self):
+        """What the close must not lose: the driver errors the 500 path names, once the daemon's own modules are
+        loaded (importing main loads them, as startup does)."""
+        import psycopg
+        import psycopg2
+
+        import main  # noqa: F401
+
+        class_only_errors.close_admission()
+        self.assertEqual(class_only_errors.class_name(psycopg2.OperationalError("x")), "OperationalError")
+        self.assertEqual(class_only_errors.class_name(psycopg.errors.QueryCanceled("x")), "QueryCanceled")
+        self.assertEqual(class_only_errors.class_name(_ModuleLevelError()), "_ModuleLevelError")
+
     def test_closing_is_final_and_repeatable(self):
         class_only_errors.close_admission()
         size = len(class_only_errors._NAMES)
