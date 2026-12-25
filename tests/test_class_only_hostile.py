@@ -305,6 +305,24 @@ class TestAModuleMadeAtRunTimeNamesNoClassBeforeItsFirstScan(unittest.TestCase):
         self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "error_perm")
 
 
+    def test_a_finder_that_raises_does_not_break_the_scan_or_admit_anything(self):
+        class _Broken:
+            @staticmethod
+            def find_spec(name, path=None, target=None):
+                raise RuntimeError("a finder that fails")
+
+        cls = self._plant("class_only_planted_" + secrets.token_hex(4), class_only_errors.__file__)
+        class_only_errors._SCANNED.discard("ftplib")
+        sys.modules.pop("ftplib", None)
+        self.addCleanup(sys.modules.pop, "ftplib", None)
+        import ftplib  # imported before the broken finder is put first: only the scan meets it
+
+        with unittest.mock.patch.object(sys, "meta_path", [_Broken(), *sys.meta_path]):
+            class_only_errors._locked_scan()
+        self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
+        self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "error_perm")
+
+
 class _ServerErr(Exception):
     """A server-shaped error, at module level so its module holds it by name (xreview r5)."""
 

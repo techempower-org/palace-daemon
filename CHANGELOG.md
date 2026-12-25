@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Security — *a module made at run time cannot plant a class name by naming a real file* (pd#428 WARN; Flow 0a796ee3)
+
+`class_only_errors` tables the exception classes of modules it trusts, so an exception's class name shown in a 500 body or log line comes from the table, never from the class. A module made at run time whose `__file__` named a real trusted file (the daemon's own, a listed package's, the standard library's) passed the file test and could plant a class name before its first scan.
+
+- A module is now tabled only if the import system, asked by name through `sys.meta_path` (never `sys.modules`: a module's own `__file__` and `__spec__` are claims), resolves that name to the same real file. Each dotted component is resolved through its parent's search locations; a finder that raises knows nothing about the name.
+- Cost and coverage, measured on a daemon import (gpu0, Python 3.12): the startup scan went from 0.20 s to 0.34 s, once; 531 classes tabled against 532. The one lost is `zipimport.ZipImportError` (frozen, no file origin): it now answers its base, `ImportError`.
+- Not closed (stated in the module docstring): code that drives the import machinery itself, with a real finder and spec for a name, is already in the daemon's process.
+
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
 On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mining while the Stop hook's diary checkpoints kept writing into the held wing: 9355 of the 11573 runs the secret check counted were diary drawers, filed through `mempalace_diary_write`, which no hold reached.
