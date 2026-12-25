@@ -584,7 +584,13 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
             done, _ = await asyncio.wait({task}, timeout=10)
             if task not in done:
                 child.finish()  # release the cleanup so the task ends before the test reports
-                await asyncio.wait({task}, timeout=10)
+                released, _ = await asyncio.wait({task}, timeout=10)
+                if task not in released:
+                    # still running after the release: cancel it again and say so, rather than leave it behind
+                    # (xreview r6 on #453)
+                    task.cancel()
+                    self.fail("the cancelled request did not finish in 10 s, nor in 10 s more once its child was "
+                              "released: its cleanup is stuck on something other than the child")
                 self.fail("the cancelled request did not finish in 10 s: its child was waited for, never killed")
             with self.assertRaises(asyncio.CancelledError):
                 task.result()
@@ -745,14 +751,23 @@ _STRACE_CALLS = ("open,openat,openat2,creat,unlink,unlinkat,rename,renameat,rena
                  "fremovexattr,fallocate,copy_file_range")
 
 
+# strace as the probe finds it on this process's PATH, run by that absolute path: the previews run with
+# PATH=/usr/bin:/bin, where an strace in /usr/local/bin or a user directory is not found (CodeRabbit on #453)
+_STRACE = shutil.which("strace")
+
+
+def _strace_cmd(log_path, cmd):
+    """``cmd`` under ``strace -f`` writing the write-class calls to ``log_path``, strace named by absolute path."""
+    return [_STRACE, "-f", "-qq", "-o", log_path, "-e", f"trace={_STRACE_CALLS}"] + list(cmd)
+
+
 def _strace_usable():
-    if not shutil.which("strace"):
+    if not _STRACE:
         return False
     try:
         # the whole invocation the tests use, filter included: an older strace rejects a syscall name it does not
         # know (xreview r2 on #453), and then the tests must take the audit-only path, not fail
-        return subprocess.run(["strace", "-f", "-qq", "-o", os.devnull, "-e", f"trace={_STRACE_CALLS}", "true"],
-                              capture_output=True, timeout=30).returncode == 0
+        return subprocess.run(_strace_cmd(os.devnull, ["true"]), capture_output=True, timeout=30).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -788,12 +803,13 @@ _QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 
 def _strace_exempt(call, detail, audit_log):
-    """True only for the instrument's own opens: an open-family call whose path argument is exactly the audit log or
-    exactly /dev/null. A substring test would also hide a write to a path that merely contains either (xreview r2)."""
+    """True only for the instrument's own opens: an open-family call whose path argument is exactly the audit log,
+    exactly its failure flag (``<log>.failed``) or exactly /dev/null. A substring test would also hide a write to a
+    path that merely contains one of them (xreview r2)."""
     if call not in ("open", "openat", "openat2"):
         return False
     quoted = _QUOTED.findall(detail)
-    return bool(quoted) and quoted[0] in (audit_log, os.devnull)
+    return bool(quoted) and quoted[0] in (audit_log, audit_log + ".failed", os.devnull)
 
 
 def _read_until(proc, marker, seconds, seen):
@@ -872,6 +888,11 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
         # a log with no "installed" line means the hook never ran in the miner (an isolated interpreter, -S, a
         # different startup): an empty log would then prove nothing (xreview r1 on #453)
         self.assertTrue([e for e in events if e[0] == "installed"], f"{mode}: the audit hook never ran in the miner")
+        # the hook marks <log>.failed when a log line was not written whole: the log is then incomplete, and an
+        # absence of write events in it proves nothing (CodeRabbit on #453)
+        failed = audit_log + ".failed"
+        self.assertFalse(os.path.exists(failed) and os.path.getsize(failed) > 0,
+                         f"{mode}: the audit log lost lines (a write to it failed or was short), so it is incomplete")
         writes = [e for e in events if e[0] not in ("spawn", "installed")]
         self.assertEqual(writes, [], f"{mode}: the preview wrote (python audit): {writes[:5]}")
         if strace_log is None:
@@ -907,7 +928,7 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
             )
             self.assertEqual(cmd[-1], "--dry-run")
             strace_log = os.path.join(logs, "strace.log") if _HAVE_STRACE else None
-            traced = ["strace", "-f", "-qq", "-o", strace_log, "-e", f"trace={_STRACE_CALLS}"] + cmd if strace_log else cmd
+            traced = _strace_cmd(strace_log, cmd) if strace_log else cmd
             r = subprocess.run(traced, capture_output=True, text=True, env=env, timeout=600, cwd=work)
             after = (self._tree(home), self._tree(work))
             self._assert_no_writes(mode, audit_log, strace_log)
@@ -1125,7 +1146,7 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
             strace_log = None
             if traced:
                 strace_log = os.path.join(logs, "strace.log")
-                cmd = ["strace", "-f", "-qq", "-o", strace_log, "-e", f"trace={_STRACE_CALLS}"] + cmd
+                cmd = _strace_cmd(strace_log, cmd)
             r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
             self.assertEqual(r.returncode, 0, r.stderr[-300:])
             self.assertEqual((snap(None, home), snap(None, outside)), before, "the control left a file behind")
@@ -1180,8 +1201,7 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
             os.makedirs(os.path.join(d, "dev"))
             target = os.path.join(d, "dev", "null-canary")
             strace_log = os.path.join(d, "strace.log")
-            r = subprocess.run(["strace", "-f", "-qq", "-o", strace_log, "-e", f"trace={_STRACE_CALLS}",
-                                "touch", target], capture_output=True, text=True, timeout=60)
+            r = subprocess.run(_strace_cmd(strace_log, ["touch", target]), capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr[-300:])
             seen = [c for c in _strace_events(strace_log) if not _strace_exempt(c[0], c[1], os.path.join(d, "audit.log"))]
             self.assertTrue(any(target in detail for _, detail in seen), f"the lookalike write was hidden: {seen[:3]}")
@@ -1215,11 +1235,12 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
                 "open(sys.argv[2], 'w').close()\n"
             )
             r = subprocess.run([sys.executable, "-c", code, audit_log, target], capture_output=True, text=True,
-                               env=env, timeout=60)
+                               env=env, timeout=60, check=False)
             self.assertEqual(r.returncode, 0, r.stderr[-300:])
             self.assertTrue(os.path.exists(target), "the control write did not happen")
-            self.assertNotIn("open-write", open(audit_log, encoding="utf-8").read(),
-                             "precondition: the log took the write event, so nothing failed")
+            with open(audit_log, encoding="utf-8") as fh:
+                logged = fh.read()
+            self.assertNotIn("open-write", logged, "precondition: the log took the write event, so nothing failed")
             with self.assertRaises(AssertionError) as cm:
                 TestRealDryRunMineWritesNothing._assert_no_writes(self, "log-full", audit_log)
             self.assertIn("audit log", str(cm.exception))
@@ -1229,10 +1250,11 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
         """CodeRabbit on #453 (5054802212): the probe finds strace on the inherited PATH and the previews run with
         PATH=/usr/bin:/bin, so an strace found elsewhere (/usr/local/bin) passed the probe and then could not start.
         Every invocation names the probe's absolute path."""
-        cmd = _strace_cmd(os.devnull, ["true"])
+        cmd = _strace_cmd(os.devnull, [shutil.which("true")])
         self.assertTrue(os.path.isabs(cmd[0]), cmd[0])
         self.assertEqual(cmd[0], shutil.which("strace"))
-        r = subprocess.run(cmd, capture_output=True, env={"PATH": "/nonexistent"}, timeout=60)
+        # a PATH that holds no strace still starts it: the invocation does not depend on the child's PATH
+        r = subprocess.run(cmd, capture_output=True, env={"PATH": "/nonexistent"}, timeout=60, check=False)
         self.assertEqual(r.returncode, 0, r.stderr[-300:])
 
     def test_the_python_audit_sees_a_write_then_remove_the_snapshots_miss(self):

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Tests — *the `/mine` preview's write trace refuses an incomplete log; strace by absolute path* (Flow 26c5d004; CodeRabbit and xreview r6 on #453)
+
+- **Incomplete audit log.** A line the audit hook could not write whole (a failed or short write) puts a byte in `<log>.failed`, opened before the hook is installed; `_assert_no_writes` then refuses the run, since a log missing lines proves no absence of writes. Before, the hook dropped the line and an installed-only log passed. Red: a child whose log hits its `RLIMIT_FSIZE` allowance after `installed`. The one case left: a write to the flag that fails as well.
+- **strace by absolute path.** The availability probe and every traced run use the path `shutil.which("strace")` found, so an strace outside `/usr/bin:/bin` (the previews' `PATH`) no longer passes the probe and then fails to start.
+- **Cancel fallback.** When the cancelled request's cleanup is released after the 10 s bound, the test now checks that the task ended, and cancels it again and says so if not.
+- **Docs.** `docs/MINE-PREVIEW-AUDIT.md` §3 names the in-repo script instead of the scratch copies; the #329 entry says the snapshot limits are the snapshots', and that the write trace covers them.
+
 ### Tests — *`POST /mine?dry_run=true`: a write trace, a live HTTP cancel, the checkpoint-variable contract, an audit* (pd#418 WARNs; Flow 2890e52f, dfff6240, b2dc41c2, 370a9f55)
 
 - **Write trace.** The real-miner preview tests compared HOME and the work tree before and after, which sees the final state only. The same previews now also run under a CPython audit hook (`tests/_write_audit/sitecustomize.py`, through `PYTHONPATH`) and, where `strace` works, `strace -f`; both must record no write, so a file made and removed or a write outside both trees is caught. A positive control (a child that writes and removes a file) proves both instruments see what the snapshots miss. Bytecode writes are switched off for these runs. A run counts only if the hook logged that it was installed in the miner (an empty log is not a pass); the strace filter covers the path-based calls and the descriptor-based metadata calls (`fchmod`, `fchown`, `ftruncate`, …), not writes through descriptors inherited at exec; a host without `strace` (or whose `strace` rejects the filter) says so per test; only the exact audit-log and `/dev/null` opens are exempt from the strace check (xreview r2 on #453); the killed-preview test's wait for the preview header is bounded (120 s) with a silent-child control, the missing-directory test requires the miner to name the source and finish a dry run of nothing, and the audit's claims are scoped to eligible readable files and to a kill after the header (xreview r3 on #453); the barrier is the convos preview's own header (a file's `[DRY RUN]` line no longer passes for it), the transcript line is looked for in all captured output, and a drain that never reached EOF fails the test instead of passing as an empty rest (xreview r4 on #453).
@@ -213,8 +220,9 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
     jsonl_checkpoint; a preview's throwaway store now contains it either way). Also: a convos preview over a
     directory holding a file it cannot read (the miner leaves that file out when it lists the directory and
     previews the readable one), and a preview killed after its header, both changing nothing (xreview r5 on
-    #453). Not
-    covered: writes made and removed within a run, and writes outside HOME and the work tree.
+    #453). The
+    snapshots alone do not see writes made and removed within a run, or writes outside HOME and the work tree;
+    the write trace (see *Tests — `POST /mine?dry_run=true`* above) covers those, within its own limits.
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 

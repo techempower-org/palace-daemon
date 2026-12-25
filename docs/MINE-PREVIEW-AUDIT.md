@@ -70,7 +70,7 @@ half only.
 The preview gives the miner a fresh private directory through this variable and removes it afterwards. An
 environment variable confines nothing for a miner that does not read it. `requirements.txt` asks for
 `mempalace>=3.3.2`. Every PyPI wheel from 3.3.2 to 3.12.1 was downloaded (no dependencies installed) and its
-`.py` files searched (`scratch/morpheus-palace-workers/morpheus-palace-w4/matrix.py` and `matrix.out`):
+`.py` files searched (`scripts/mine-preview-wheel-matrix.py`; its output is `docs/mine-preview-wheel-matrix.md`):
 
 | Release | Reads `MEMPALACE_MINE_CHECKPOINT_DIR` | Has `jsonl_checkpoint` (the store) | `--dry-run` for `mine` |
 | --- | --- | --- | --- |
