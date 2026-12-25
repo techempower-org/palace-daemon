@@ -105,14 +105,18 @@ class TestTheRerankCacheDir(_Base):
         self.assertEqual(_mode(want.parent), 0o700)
         self.assertNotEqual(self.flashrank.calls[0].get("cache_dir"), "/tmp")
 
-    def test_an_existing_0700_dir_with_a_copied_model_is_used_as_it_is(self):
+    def test_an_existing_0700_dir_with_a_copied_model_is_refused_and_left_alone(self):
+        # Review round 2: a model the daemon did not download may have been written to by anyone who held it before
         want = self.base / "flashrank"
         want.mkdir(mode=0o700)
         (want / "ms-marco-TinyBERT-L-2-v2").mkdir()
-        got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
-        self.assertIsNotNone(got, rerank._ranker_load_error)
-        self.assertEqual(self.flashrank.calls[0].get("cache_dir"), str(want))
-        self.assertTrue((want / "ms-marco-TinyBERT-L-2-v2").is_dir())
+        (want / "ms-marco-TinyBERT-L-2-v2" / "config.json").write_text("{}")
+        with self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
+            got = self._load({"PALACE_RERANK_CACHE_DIR": str(want)})
+        self.assertIsNone(got)
+        self.assertEqual(self.flashrank.calls, [])
+        self.assertIn("not a model this daemon downloaded", "\n".join(logs.output))
+        self.assertTrue((want / "ms-marco-TinyBERT-L-2-v2" / "config.json").is_file(), "the copy was deleted")
 
     def test_an_existing_dir_with_group_or_other_bits_is_refused_and_left_alone(self):
         for mode in (0o777, 0o755, 0o750, 0o701):
@@ -369,15 +373,20 @@ class TestNothingInsideLeadsOut(_Base):
         with patch.object(rerank, "_TREE_MAX", 3):
             self.refused("more than 3 entries")
 
-    def test_a_model_unzipped_under_umask_002_is_accepted(self):
-        # The cache's 0700 keeps the group out; a model extracted with group bits (as the deployed one was) loads.
-        d = self.model_dir()
-        os.chmod(d, 0o775)
-        f = d / "config.json"
-        f.write_text("{}")
+    def test_a_model_moved_in_with_a_descriptor_still_open_is_refused(self):
+        # Review round 2, findings 2 and 3: a group member opens the old model for writing while it is in /tmp, then
+        # the tree is moved into the 0700 cache. Owner, modes, types and link counts all pass, and the descriptor
+        # still writes. Only refusing a tree the daemon did not download keeps it out of the load.
+        src = self.outside / self.MODEL
+        os.chmod(src, 0o775)
+        f = src / "config.json"
         os.chmod(f, 0o664)
-        self.assertIsNotNone(self._load({"PALACE_RERANK_CACHE_DIR": str(self.cache)}), rerank._ranker_load_error)
-        self.assertEqual(len(self.flashrank.calls), 1)
+        fd = os.open(f, os.O_WRONLY)
+        self.addCleanup(os.close, fd)
+        os.rename(src, self.cache / self.MODEL)
+        self.refused("not a model this daemon downloaded")
+        os.write(fd, b"planted")
+        self.assertEqual((self.cache / self.MODEL / "config.json").read_text(), "planted")
 
 
 class TestACheckThatCannotRun(_Base):
@@ -404,7 +413,9 @@ class TestACheckThatCannotRun(_Base):
 
 
 _AUDITED = ("open", "os.mkdir", "os.remove", "os.rename", "os.replace", "os.symlink", "os.link", "os.chmod",
-            "socket.connect", "socket.getaddrinfo")
+            "socket.__new__", "socket.connect", "socket.getaddrinfo")
+# The two-path events: every path argument is checked, not only the first (review round 2, finding 4)
+_TWO_PATHS = ("os.rename", "os.replace", "os.symlink", "os.link")
 _EVENTS: list = []
 _LISTENING = [False]
 
@@ -438,9 +449,11 @@ class _Download:
 
 class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
     """FlashRank's own ``Ranker`` (the pinned version), not a stand-in. The download is answered from memory with a
-    zip of the model's files and the ONNX session is stubbed (the bytes are not a real model). Every file the loader
-    writes, and every model file it reads, is inside the cache; it opens no socket; it downloads only when the model
-    is missing."""
+    zip of the model's files and the ONNX session is stubbed (the bytes are not a real model), so what ONNX Runtime
+    itself would read is not observed; nor are reads a native library makes, which Python's audit hooks do not see.
+    What is observed: every path Python opens, creates, renames, links or removes is inside the cache or the
+    interpreter's own installation; no socket is created; the model is downloaded only when it is missing; and a
+    model is loaded again only as the daemon downloaded it."""
 
     def setUp(self):
         try:
@@ -481,7 +494,7 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         self.addCleanup(_Base._reset)
         _Base._reset()
 
-    def load(self):
+    def load(self, ok=True):
         def get(url, stream=False):
             self.urls.append(url)
             return _Download(self.zip)
@@ -500,8 +513,25 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
                 ranker = rerank._get_ranker()
             finally:
                 _LISTENING[0] = False
-        self.assertIsNotNone(ranker, rerank._ranker_load_error)
+        if ok:
+            self.assertIsNotNone(ranker, rerank._ranker_load_error)
+        else:
+            self.assertIsNone(ranker)
         return ranker, list(_EVENTS)
+
+    def reload_refused(self, expect: str):
+        _Base._reset()
+        with self.assertLogs("palace-daemon.rerank", level="WARNING") as logs:
+            self.load(ok=False)
+        self.assertIn(expect, "\n".join(logs.output))
+        self.assertEqual(len(self.sessions), 1, "the changed model was loaded")
+
+    @staticmethod
+    def interpreter_roots() -> list:
+        import site
+        roots = {sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix, _ROOT}
+        roots.update(site.getsitepackages() + [site.getusersitepackages()])
+        return [os.path.realpath(r) for r in roots]
 
     def inside(self, path) -> bool:
         real, cache = os.path.realpath(os.fsdecode(path)), os.path.realpath(self.cache)
@@ -516,14 +546,21 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         self.assertEqual([e for e in events if e[0].startswith("socket.")], [])
         paths = [(event, args) for event, args in events
                  if not event.startswith("socket.") and not isinstance(args[0], int)]
-        writes = [args[0] for event, args in paths if event != "open"]
+        writes = [a for event, args in paths if event in _TWO_PATHS for a in args[:2]]
+        writes += [args[0] for event, args in paths if event not in _TWO_PATHS and event != "open"]
         writes += [args[0] for event, args in paths if event == "open"
                    and (any(c in (args[1] or "") for c in "wax+") or (args[2] or 0) & (os.O_WRONLY | os.O_RDWR))]
         self.assertTrue(writes, "the audit hook saw no write: it is not listening")  # the positive control
         self.assertEqual([w for w in writes if not self.inside(w)], [])
-        reads = [args[0] for event, args in paths if event == "open" and self.model in os.fsdecode(args[0])]
-        self.assertTrue(reads)
-        self.assertEqual([r for r in reads if not self.inside(r)], [])
+        reads = [args[0] for event, args in paths if event == "open"]
+        self.assertTrue([r for r in reads if self.inside(r)], "no read inside the cache was seen")
+        roots = self.interpreter_roots()
+
+        def installed(path) -> bool:
+            real = os.path.realpath(os.fsdecode(path))
+            return any(real == r or real.startswith(r + os.sep) for r in roots)
+
+        self.assertEqual([r for r in reads if not self.inside(r) and not installed(r)], [])
         self.assertFalse((self.cache / f"{self.model}.zip").exists(), "the staged zip was left behind")
 
     def test_a_cached_model_is_not_downloaded_again(self):
@@ -532,6 +569,47 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         self.load()
         self.assertEqual(len(self.urls), 1)
         self.assertEqual(len(self.sessions), 2)
+
+    def model_file(self, name="config.json") -> Path:
+        return self.cache / self.model / name
+
+    def test_the_download_is_recorded_in_a_manifest_only_the_daemon_can_read(self):
+        self.load()
+        manifest = self.cache / f"{self.model}.manifest.json"
+        self.assertEqual(_mode(manifest), 0o600)
+        names = sorted(json.loads(manifest.read_text())["files"])
+        self.assertEqual(names, sorted(p.name for p in (self.cache / self.model).iterdir()))
+
+    def test_a_model_written_to_after_its_download_is_refused(self):
+        self.load()
+        with open(self.model_file(), "r+") as f:  # the same inode, new bytes
+            f.write('{"pad_token_id": 1}')
+        self.reload_refused("changed since this daemon downloaded it")
+
+    def test_a_model_file_replaced_after_its_download_is_refused(self):
+        self.load()
+        f = self.model_file()
+        twin = f.with_name("twin")
+        twin.write_bytes(f.read_bytes())  # the same bytes in a new inode, which may have been held open elsewhere
+        os.replace(twin, f)
+        self.reload_refused("changed since this daemon downloaded it")
+
+    def test_a_file_added_after_its_download_is_refused(self):
+        self.load()
+        self.model_file("vocab.txt").write_text("[PAD]\n")
+        self.reload_refused("changed since this daemon downloaded it")
+
+    def test_a_model_downloaded_under_umask_002_loads_again(self):
+        # Group bits on files the daemon made inside its 0700 chain are harmless: no one else ever reached them
+        old = os.umask(0o002)
+        try:
+            self.load()
+            self.assertTrue(_mode(self.model_file()) & 0o020, "the positive control: the download is group-writable")
+            _Base._reset()
+            self.load()
+        finally:
+            os.umask(old)
+        self.assertEqual(len(self.urls), 1)
 
 
 if __name__ == "__main__":
