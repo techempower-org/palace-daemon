@@ -24,7 +24,8 @@ real directory owned by the daemon's user with no group or other bits, only
 if the path to it passes through no symlink and no directory that lets
 another user swap it, and only if nothing in it leads outside it (see
 :func:`_walk`); else the load fails like any other (rerank off, logged once,
-not retried until a restart).
+not retried until a restart). A model already in it is loaded only if this
+daemon downloaded it and it has not changed since (:func:`_check_model`).
 
 FlashRank 0.2.10 (the pinned version) touches nothing outside the directory
 it is given: it creates it if missing, downloads the model's zip into it only
@@ -34,6 +35,8 @@ then reads the model's files from it (``flashrank/Ranker.py`` lines 77-104,
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import stat
@@ -76,10 +79,12 @@ _AFTER_THE_FIX = "then restart the daemon: a failed load is not retried until a 
 _TREE_MAX = 1000
 
 
-def check_cache_dir(path: Path) -> None:
+def check_cache_dir(path: Path, model: str | None = None) -> None:
     """Raise :class:`CacheDirError` (or ``OSError`` if a directory cannot be read) unless ``path`` is safe to
-    load the model from. Reads only; see :func:`_walk` for the rules."""
+    load ``model`` (default ``PALACE_RERANK_MODEL``) from. Reads only; see :func:`_walk` and
+    :func:`_check_model` for the rules."""
     _walk(path, create=False)
+    _check_model(path, model or _RERANK_MODEL)
 
 
 def _refuse(path: Path, what: str) -> CacheDirError:
@@ -117,8 +122,10 @@ def _check_cache(path: Path, st: os.stat_result, euid: int) -> None:
 def _check_inside(path: Path, euid: int) -> None:
     """Everything already in the cache stays in it: no symlink (a link to a model in /tmp, say), nothing but
     files and directories, all the daemon's, none writable by others, and no file with a second hard link
-    (which could sit outside the cache). Group bits inside are allowed: the cache's own 0700 keeps the group
-    out, and a model unzipped under umask 002 has them."""
+    (which could sit outside the cache). Group bits inside are allowed: the only model loaded is one this
+    daemon downloaded into its 0700 chain (:func:`_check_model`), whose files no other user ever reached, and a
+    download under umask 002 has them. Modes alone could not keep out a tree moved in from elsewhere: a
+    descriptor opened for writing before the move still writes after it."""
     pending, seen = [path], 0
     while pending:
         with os.scandir(pending.pop()) as entries:
@@ -162,8 +169,9 @@ def _walk(path: Path, create: bool) -> None:
       (:func:`_check_inside`).
 
     With ``create``, a missing directory is made (0700) only after the one above it has passed, so nothing
-    is created under a directory that fails. Once the chain passes, no other user can change it: the
-    check holds through the load, not only at the moment it runs."""
+    is created under a directory that fails. Once the chain passes, no other user can reach the cache by its
+    path, for as long as it keeps passing. That does not revoke a descriptor opened before a tree was moved
+    into the cache, so a model is loaded only as this daemon downloaded it (:func:`_check_model`)."""
     if not path.is_absolute() or ".." in path.parts:
         raise _refuse(path, "PALACE_RERANK_CACHE_DIR must be an absolute path without '..'")
     euid = os.geteuid()
@@ -189,15 +197,86 @@ def _walk(path: Path, create: bool) -> None:
     _check_inside(path, euid)
 
 
-def _ensure_cache_dir() -> str:
-    """Check the cache's chain, creating missing directories 0700 on the way (:func:`_walk`).
+def _manifest_path(cache: Path, model: str) -> Path:
+    return cache / f"{model}.manifest.json"
+
+
+def _fingerprint(model_dir: Path) -> dict:
+    """Every regular file under ``model_dir`` (already checked by :func:`_check_inside`): its path relative to
+    the model directory, size, sha256 and inode."""
+    files, pending = {}, [model_dir]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                where = Path(entry.path)
+                st = os.lstat(where)
+                if stat.S_ISDIR(st.st_mode):
+                    pending.append(where)
+                    continue
+                digest = hashlib.sha256()
+                with open(where, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        digest.update(chunk)
+                files[where.relative_to(model_dir).as_posix()] = {
+                    "size": st.st_size, "sha256": digest.hexdigest(), "dev": st.st_dev, "ino": st.st_ino}
+    return files
+
+
+def _check_model(path: Path, model: str) -> bool:
+    """A model directory already in the cache is loaded only if this daemon downloaded it there and nothing in
+    it has changed since: the same files, bytes and inodes as the manifest written after the download
+    (:func:`_write_manifest`). A copied or moved-in model is refused: anyone who held it before could have kept
+    a descriptor open on it, and writes through that descriptor still land after the move. Returns whether the
+    model is present; an absent one is downloaded by FlashRank into the checked cache."""
+    model_dir = path / model
+    try:
+        os.lstat(model_dir)
+    except FileNotFoundError:
+        return False
+    manifest = _manifest_path(path, model)
+    redo = f"delete {model_dir} and {manifest.name} so the daemon downloads the model itself"
+    try:
+        with open(manifest, "rb") as f:
+            recorded = json.load(f)["files"]
+    except FileNotFoundError:
+        raise _refuse(path, f"{model_dir} is not a model this daemon downloaded (a copied or moved-in model may "
+                            f"be written to by whoever held it before); {redo}") from None
+    except (ValueError, KeyError, TypeError):
+        raise _refuse(path, f"its manifest {manifest.name} cannot be read; {redo}") from None
+    if _fingerprint(model_dir) != recorded:
+        raise _refuse(path, f"{model_dir} changed since this daemon downloaded it; {redo}")
+    return True
+
+
+def _write_manifest(path: Path, model: str) -> None:
+    """Record the model FlashRank just downloaded into the checked cache, 0600, replaced atomically."""
+    manifest = _manifest_path(path, model)
+    staged = manifest.with_name(manifest.name + ".tmp")
+    body = json.dumps({"model": model, "files": _fingerprint(path / model)}, sort_keys=True).encode()
+    try:
+        os.unlink(staged)  # a crash's leftover; the cache is the daemon's alone
+    except FileNotFoundError:
+        pass
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, body)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(staged, manifest)
+
+
+def _ensure_cache_dir() -> tuple[str, bool]:
+    """Check the cache's chain, creating missing directories 0700 on the way (:func:`_walk`), and the model
+    already in it (:func:`_check_model`). Returns the path and whether the model is present.
 
     The default's parent, ``~/.cache/palace-daemon``, is created 0700 too (the daemon's lock and restart
     history live there). A directory that already exists is never chmod-ed: a wrong mode or owner may be
     someone else's doing, so it is reported for the operator to fix, and the ranker is not loaded from it."""
     path = cache_dir_path()
     _walk(path, create=True)
-    return str(path)
+    return str(path), _check_model(path, _RERANK_MODEL)
 
 
 def is_enabled() -> bool:
@@ -231,13 +310,16 @@ def _get_ranker():
             return None
         try:
             from flashrank import Ranker  # type: ignore[import-not-found]
-            cache_dir = _ensure_cache_dir()
+            cache_dir, present = _ensure_cache_dir()
             t0 = _time.monotonic()
-            _ranker = Ranker(
+            ranker = Ranker(
                 model_name=_RERANK_MODEL,
                 cache_dir=cache_dir,
                 max_length=_RERANK_MAX_LENGTH,
             )
+            if not present and (Path(cache_dir) / _RERANK_MODEL).is_dir():
+                _write_manifest(Path(cache_dir), _RERANK_MODEL)  # FlashRank just downloaded it
+            _ranker = ranker
             _log.info(
                 "FlashRank loaded model=%s max_length=%d from %s in %.0fms",
                 _RERANK_MODEL, _RERANK_MAX_LENGTH, cache_dir,

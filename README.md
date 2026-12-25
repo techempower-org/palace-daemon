@@ -236,9 +236,10 @@ The rerank model (FlashRank `ms-marco-TinyBERT-L-2-v2`) is kept in `PALACE_RERAN
 - is owned by another user;
 - is a symlink, or its path passes through one (use the real path), or the path is relative or has `..`;
 - sits under a directory that another user could use to swap it: one not owned by root or the daemon's user, or one writable by group or other without the sticky bit;
-- holds anything that leads out of it: a symlink, a file with a second hard link, or an entry another user owns or anyone can write.
+- holds anything that leads out of it: a symlink, a file with a second hard link, or an entry another user owns or anyone can write;
+- holds a model the daemon did not download itself, or one changed since: after its download the daemon records each file's sha256 and inode in `<model>.manifest.json`, and loads the model only while it matches.
 
-Fix the directory (for example `chmod 700`), or point the variable elsewhere. Then restart the daemon (`sudo systemctl restart palace-daemon`): a failed load is not retried until a restart. FlashRank's own default is `/tmp`, which other users can write to. Let FlashRank download the model into the new directory on first use rather than copying one from `/tmp`: a copy is only as trustworthy as `/tmp` was.
+Fix the directory (for example `chmod 700`), or point the variable elsewhere. Then restart the daemon (`sudo systemctl restart palace-daemon`): a failed load is not retried until a restart. FlashRank's own default is `/tmp`, which other users can write to. Let FlashRank download the model into the new directory on first use: a model copied or moved in is refused, since whoever held it before may still hold it open for writing. For that refusal, delete the model directory and its manifest, then restart.
 
 > [!CAUTION]
 > **Don't expose port 8085 without setting `PALACE_API_KEY`.** The `/mine` endpoint accepts arbitrary filesystem paths.

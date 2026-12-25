@@ -65,7 +65,7 @@ def rerank_model_status(cache_dir=None, model=None):
         except Exception as exc:  # noqa: BLE001 -- any import failure means "cannot tell": skip
             return False, f"cannot import the rerank cache check ({type(exc).__name__})"
         try:
-            check_cache_dir(Path(cache_dir))
+            check_cache_dir(Path(cache_dir), model)
         except CacheDirError as exc:
             return False, f"the loader would refuse the rerank cache: {exc}"
         except OSError as exc:  # unreadable, or gone since lexists(): the loader would fail too

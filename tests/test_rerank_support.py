@@ -24,11 +24,20 @@ from tests._rerank_support import _required_files, rerank_model_status  # noqa: 
 _MODEL = "ms-marco-TinyBERT-L-2-v2"
 
 
+def _record(root: Path, model: str = _MODEL) -> None:
+    """The manifest the daemon writes after its own download: the loader refuses a model without one."""
+    import rerank
+
+    rerank._write_manifest(root, model)
+
+
 def _complete_model(root: Path, model: str = _MODEL) -> Path:
     d = root / model
     d.mkdir(parents=True)
     for name in _required_files(model):
         (d / name).write_text("{}")
+    if os.path.isdir(root) and not os.path.islink(root):
+        _record(root, model)
     return d
 
 
@@ -96,10 +105,26 @@ class TestRerankModelStatus(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = _complete_model(Path(tmp))
             os.remove(d / "tokenizer.json")
+            # as a killed download leaves it: no manifest matches, so the loader refuses it
+            ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
+            self.assertFalse(ok, "a model missing a file the loader opens is not usable")
+            self.assertIn("changed since this daemon downloaded it", why)
+            _record(Path(tmp))  # recorded without the file: the probe's own completeness check still says which
             ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
         self.assertFalse(ok, "a model missing a file the loader opens is not usable")
         self.assertIn("incomplete", why)
         self.assertIn("tokenizer.json", why, "say WHICH file is missing")
+
+    def test_a_model_the_daemon_did_not_download_is_unavailable(self):
+        # Review round 2 (pd#412): the loader refuses a copied model, so the live tests must skip there
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / _MODEL
+            d.mkdir()
+            for name in _required_files(_MODEL):
+                (d / name).write_text("{}")
+            ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
+        self.assertFalse(ok)
+        self.assertIn("not a model this daemon downloaded", why)
 
     def test_an_empty_directory_is_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
