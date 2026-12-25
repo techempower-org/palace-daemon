@@ -497,12 +497,19 @@ def _lookups_counted(looked: Lookups, total: int) -> str:
     """'N of M lookups cancelled at the bound (not retried)', plus the ones the budget left unrun. A cancel that was
     not the statement timeout is not said to be at the bound: the count then says how many were."""
     # a lookup the run budget cut short was cancelled at its shorter limit, not at the bound: say so
-    cut = f", {len(looked.cut)} cut by the run budget to as little as {min(looked.cut):g} s" if looked.cut else ""
-    if looked.timed_out == len(looked.cancelled):
-        text = f"{len(looked.cancelled)} of {total} lookups cancelled at {QUERY_TIMEOUT_S} s{cut} (not retried)"
+    full = looked.timed_out - len(looked.cut)
+    other = len(looked.cancelled) - looked.timed_out
+    if not looked.cut and not other:
+        text = f"{len(looked.cancelled)} of {total} lookups cancelled at {QUERY_TIMEOUT_S} s (not retried)"
     else:
-        text = (f"{len(looked.cancelled)} of {total} lookups cancelled "
-                f"({looked.timed_out} at the {QUERY_TIMEOUT_S} s statement timeout{cut}, not retried)")
+        parts = []
+        if full:
+            parts.append(f"{full} at the {QUERY_TIMEOUT_S} s statement timeout")
+        if looked.cut:
+            parts.append(f"{len(looked.cut)} cut by the run budget to as little as {min(looked.cut):g} s")
+        if other:
+            parts.append(f"{other} other than the statement timeout")
+        text = f"{len(looked.cancelled)} of {total} lookups cancelled ({', '.join(parts)}, not retried)"
     if looked.not_run:
         text += f", {len(looked.not_run)} not run (the {RUN_BUDGET_S} s budget)"
     return text
