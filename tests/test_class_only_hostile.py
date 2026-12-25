@@ -259,11 +259,21 @@ class TestClassNames(unittest.TestCase):
             self.assertEqual(class_only_errors.class_name(ValueError()), "Exception")
 
 
-class TestAModuleMadeAtRunTimeNamesNoClassBeforeItsFirstScan(unittest.TestCase):
+class TestAdmissionClosesWhenTheDaemonHasStarted(unittest.TestCase):
     """palace-daemon#428 WARN (Flow 0a796ee3, Sen's cut at r2: the in-process provenance class of #408 r1-r6 and
-    #428 r1-r2): a module made at run time whose ``__file__`` names a real trusted file passed the file test, so a
-    class it holds could plant a name before its module's first scan. The module's own claims are not evidence; the
-    import system's answer for the module's *name* is, read independently of ``sys.modules``."""
+    #428 r1-r2). A module's name and its ``__file__`` are claims a module made at run time can make true: it can
+    be named ``ftplib`` and point at the real ``ftplib.py`` before ftplib is first imported (xreview r1 on #454),
+    and no finder, asked by name, can tell it from the real one. So admission is a phase the daemon closes once it
+    has started (``close_admission``, from the lifespan): every module that matters is loaded and scanned by then,
+    and a module that appears later is never tabled; its classes answer their nearest tabled base."""
+
+    def setUp(self):
+        self.addCleanup(setattr, class_only_errors, "_CLOSED", False)  # the table is shared by the whole process
+        class_only_errors._CLOSED = False
+        for name in ("ftplib", "class_only_planted"):
+            sys.modules.pop(name, None)
+            class_only_errors._SCANNED.discard(name)
+            self.addCleanup(sys.modules.pop, name, None)
 
     def _plant(self, modname, file):
         pw = _password()
@@ -272,55 +282,61 @@ class TestAModuleMadeAtRunTimeNamesNoClassBeforeItsFirstScan(unittest.TestCase):
         cls = type(pw, (LookupError,), {})
         setattr(mod, pw, cls)  # held under its own name, as the scan requires
         sys.modules[modname] = mod
-        self.addCleanup(sys.modules.pop, modname, None)
-        class_only_errors._locked_scan()  # the scan the next request's refresh makes, whatever the module count says
         return cls
 
-    def test_a_daemon_file_named_by_a_module_no_finder_knows_is_not_believed(self):
-        cls = self._plant("class_only_planted_" + secrets.token_hex(4), class_only_errors.__file__)
-        self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
-
-    def test_a_listed_package_file_named_by_a_module_no_finder_knows_is_not_believed(self):
-        import psycopg2
-
-        cls = self._plant("psycopg2.planted_" + secrets.token_hex(4), psycopg2.__file__)
-        self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
-
-    def test_a_stdlib_file_named_by_a_module_no_finder_knows_is_not_believed(self):
-        import json
-
-        cls = self._plant("json.planted_" + secrets.token_hex(4), json.__file__)
-        self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
-
-    def test_control_a_module_imported_later_through_the_import_system_is_still_admitted(self):
-        """The instrument must be able to see an admission: a real stdlib module first imported after the table
-        was filled gets its classes in (ftplib holds ``error_perm`` under that name)."""
-        saved = sys.modules.pop("ftplib", None)
-        class_only_errors._SCANNED.discard("ftplib")
-        self.addCleanup(lambda: saved is not None and sys.modules.__setitem__("ftplib", saved))
-        self.addCleanup(sys.modules.pop, "ftplib", None)
+    def _ftplib_file(self):
         import ftplib
 
-        class_only_errors._locked_scan()  # what the next request's refresh does (the module count is unchanged here)
-        self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "error_perm")
-
-
-    def test_a_finder_that_raises_does_not_break_the_scan_or_admit_anything(self):
-        class _Broken:
-            @staticmethod
-            def find_spec(name, path=None, target=None):
-                raise RuntimeError("a finder that fails")
-
-        cls = self._plant("class_only_planted_" + secrets.token_hex(4), class_only_errors.__file__)
-        class_only_errors._SCANNED.discard("ftplib")
+        path = ftplib.__file__
         sys.modules.pop("ftplib", None)
-        self.addCleanup(sys.modules.pop, "ftplib", None)
-        import ftplib  # imported before the broken finder is put first: only the scan meets it
+        class_only_errors._SCANNED.discard("ftplib")
+        return path
 
-        with unittest.mock.patch.object(sys, "meta_path", [_Broken(), *sys.meta_path]):
-            class_only_errors._locked_scan()
+    def test_a_module_named_like_a_real_one_and_pointing_at_its_file_is_not_admitted_after_the_close(self):
+        file = self._ftplib_file()
+        class_only_errors.close_admission()
+        cls = self._plant("ftplib", file)  # the planted module's name and file are both real
+        class_only_errors._locked_scan()  # what the next request's refresh would do
         self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
+
+    def test_the_same_plant_before_the_close_is_the_open_phase_the_daemon_controls(self):
+        """The control: the instrument sees an admission. Before the close the scan believes the module, which is why
+        nothing untrusted may run before the daemon has started."""
+        file = self._ftplib_file()
+        cls = self._plant("ftplib", file)
+        class_only_errors._locked_scan()
+        self.assertEqual(class_only_errors.class_name(cls()), cls.__name__)
+
+    def test_a_real_module_imported_after_the_close_answers_its_base(self):
+        class_only_errors.close_admission()
+        import ftplib
+
+        class_only_errors._locked_scan()
+        self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "Exception")
+
+    def test_a_real_module_imported_before_the_close_keeps_its_name(self):
+        import ftplib
+
+        class_only_errors.close_admission()
         self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "error_perm")
+
+    def test_closing_is_final_and_repeatable(self):
+        class_only_errors.close_admission()
+        size = len(class_only_errors._NAMES)
+        class_only_errors.close_admission()
+        class_only_errors._locked_scan()
+        class_only_errors._refresh_names()
+        self.assertEqual(len(class_only_errors._NAMES), size)
+
+    def test_the_lifespan_closes_admission_when_startup_is_done(self):
+        import inspect
+
+        import main
+
+        src = inspect.getsource(main.lifespan)
+        call = src.index("_class_only_errors.close_admission()")
+        self.assertLess(call, src.index("\n    yield\n"), "the lifespan closes admission after yield, not before")
+        self.assertGreater(call, src.index("File-watcher startup failed"), "the close is before the last startup step")
 
 
 class _ServerErr(Exception):
