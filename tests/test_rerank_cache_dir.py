@@ -301,6 +301,61 @@ class TestThePathIsCheckedAsTraversed(_Base):
             self.assertEqual(_mode(d), 0o700, d)
 
 
+class TestOneLoadAtATime(_Base):
+    """CodeRabbit on #412 (architecture): two daemons of one account share the default cache, and the daemon lock
+    is per port. One that checks the cache while the other's download is unrecorded refuses it, so the check,
+    the download and the manifest are one step under a lock in the cache."""
+
+    def test_the_load_holds_a_lock_in_the_cache(self):
+        import fcntl
+
+        cache = self.base / "flashrank"
+        held = []
+
+        class Ranker:
+            def __init__(self, **kwargs):
+                fd = os.open(cache / ".load.lock", os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+                finally:
+                    os.close(fd)
+
+        self.flashrank.module.Ranker = Ranker
+        self.assertIsNotNone(self._load({"PALACE_RERANK_CACHE_DIR": str(cache)}), rerank._ranker_load_error)
+        self.assertEqual(held, [True], "another daemon could check the cache during this load")
+
+
+class TestTheDeterminismProbe(_Base):
+    """CodeRabbit on #412 (architecture): the probe stands in for the daemon's first load after a restart, so it
+    loads the model the way the daemon does, from the daemon's checked cache."""
+
+    def test_the_probe_loads_from_the_daemons_cache(self):
+        import importlib.util
+
+        cache = self.base / "flashrank"
+
+        class Ranker:
+            def __init__(self, **kwargs):
+                fake.calls.append(kwargs)
+
+            def rerank(self, request):
+                return [{"id": p["id"], "score": 0.0} for p in request.passages]
+
+        fake = self.flashrank
+        fake.module.Ranker = Ranker
+        fake.module.RerankRequest = lambda query, passages: types.SimpleNamespace(query=query, passages=passages)
+        spec = importlib.util.spec_from_file_location(
+            "rerank_determinism_probe", Path(rerank.__file__).parent / "scripts" / "evals" / "rerank_determinism_probe.py")
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        with patch.dict(os.environ, {"PALACE_RERANK_CACHE_DIR": str(cache)}):
+            probe._rerank_once()
+        self.assertEqual([c.get("cache_dir") for c in fake.calls], [str(cache)])
+
+
 class TestNothingInsideLeadsOut(_Base):
     """Review round 1: only the cache's root was checked, so a model directory or file inside it could be a symlink
     to a model anyone can replace."""
@@ -610,6 +665,40 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         finally:
             os.umask(old)
         self.assertEqual(len(self.urls), 1)
+
+    # CodeRabbit on #412 (5051991538): a manifest others could have written is no record of the daemon's download
+    def test_a_group_writable_manifest_is_refused(self):
+        self.load()
+        os.chmod(self.cache / f"{self.model}.manifest.json", 0o660)
+        self.reload_refused("manifest")
+
+    # CodeRabbit on #412 (5051991545): os.write may write part of the body; the manifest is written whole
+    def test_a_short_write_still_records_the_whole_manifest(self):
+        real = os.write
+
+        def short(fd, data):
+            return real(fd, bytes(data)[:16])
+
+        with patch.object(rerank.os, "write", short):
+            self.load()
+        _Base._reset()
+        self.load()
+        self.assertEqual(len(self.urls), 1)
+
+    # CodeRabbit on #412 (5051991546): a download under umask 000 is recorded only after its modes pass the next
+    # start's checks, so it loads again instead of being refused and downloaded once more
+    def test_a_model_downloaded_under_umask_000_loads_again(self):
+        old = os.umask(0)
+        try:
+            self.load()
+            _Base._reset()
+            self.load()
+        finally:
+            os.umask(old)
+        self.assertEqual(len(self.urls), 1)
+        for where in [self.cache / self.model, *(self.cache / self.model).rglob("*")]:
+            self.assertFalse(_mode(where) & 0o002, f"{where} is writable by anyone")
+
 
 
 if __name__ == "__main__":
