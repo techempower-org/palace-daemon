@@ -166,4 +166,10 @@ class TestRerankModelStatus(unittest.TestCase):
             shutil.copytree(
                 cache_dir_path() / _MODEL, Path(tmp) / _MODEL
             )
+            # A bare copy is refused (pd#412 r2: not a model this daemon downloaded): that is the loader's rule,
+            # so the probe says unavailable. Recorded as a download is, the copy's own files must pass.
+            ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
+            self.assertFalse(ok)
+            self.assertIn("not a model this daemon downloaded", why)
+            _record(Path(tmp))
             self.assertEqual(rerank_model_status(cache_dir=tmp, model=_MODEL)[0], True)
