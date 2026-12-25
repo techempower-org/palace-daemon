@@ -454,9 +454,12 @@ class TestOneLoadAtATime(_Base):
             sleeps.append(s)
             clock[0] += s + overshoot  # a real sleep can wake late
 
+        self.tries = []
+
         def flock(fd, op):
             if op & fcntl.LOCK_UN:
                 return
+            self.tries.append(clock[0])
             if clock[0] < free_at:
                 raise BlockingIOError
             clock[0] += acquire_takes  # descheduled inside a successful try
@@ -483,6 +486,7 @@ class TestOneLoadAtATime(_Base):
     def test_no_try_is_made_after_a_sleep_that_woke_past_the_deadline(self):
         sleeps, err = self._lock_on_a_clock("0.01", free_at=0.0105, overshoot=0.001)
         self.assertIsNotNone(err, "a try was made after the deadline")
+        self.assertTrue(all(at <= 0.01 for at in self.tries), self.tries)
 
     def test_a_lock_acquired_past_the_deadline_is_let_go(self):
         """xreview r5 on #412 (finding 1): a try that passed the deadline check and was descheduled until after the

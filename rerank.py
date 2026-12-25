@@ -241,22 +241,23 @@ _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
 def _model_entries(model_dir: Path):
     """Walk ``model_dir`` by descriptor, never following a symlink at any level (an entry swapped for one after
     :func:`_check_inside` fails the open instead): yields ``(dir_fd, name, rel)`` for every non-directory entry,
-    ``dir_fd`` valid only until the next item. Bounded by ``_TREE_MAX`` entries."""
+    ``dir_fd`` valid only until the next item. Bounded by ``_TREE_MAX`` entries, counted as each is listed, so a
+    directory given many entries through a kept descriptor is not listed past the bound (xreview r5 on #412)."""
     stack, seen = [(os.open(model_dir, _DIR_FLAGS), "")], 0
     try:
         while stack:
             dfd, prefix = stack.pop()
             try:
                 with os.scandir(dfd) as entries:
-                    names = [e.name for e in entries]
-                for name in names:
-                    seen += 1
-                    if seen > _TREE_MAX:
-                        raise _Changed(f"it holds more than {_TREE_MAX} entries")
-                    if stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
-                        stack.append((os.open(name, _DIR_FLAGS, dir_fd=dfd), f"{prefix}{name}/"))
-                    else:
-                        yield dfd, name, prefix + name
+                    for entry in entries:
+                        seen += 1
+                        if seen > _TREE_MAX:
+                            raise _Changed(f"it holds more than {_TREE_MAX} entries")
+                        name = entry.name
+                        if stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+                            stack.append((os.open(name, _DIR_FLAGS, dir_fd=dfd), f"{prefix}{name}/"))
+                        else:
+                            yield dfd, name, prefix + name
             finally:
                 os.close(dfd)
     finally:
@@ -267,8 +268,8 @@ def _model_entries(model_dir: Path):
 def _fingerprint(model_dir: Path, recorded: dict | None = None) -> dict:
     """Every regular file under ``model_dir``: its path relative to the model directory, size, sha256 and inode,
     all read from the one descriptor hashed. With ``recorded`` (a manifest's files), a file it does not name is
-    not read, and none is read past its recorded size, so a file grown through a kept descriptor (sparse: no
-    bytes on disk) cannot make the check hash without end; anything but a regular file is refused before a byte
+    not read, and none more than one byte past its recorded size, so a file grown through a kept descriptor
+    (sparse: no bytes on disk) cannot make the check hash without end; anything but a regular file is refused before a byte
     is read (xreview r4 on #412). Raises :class:`_Changed`."""
     files = {}
     for dfd, name, rel in _model_entries(model_dir):
@@ -284,7 +285,8 @@ def _fingerprint(model_dir: Path, recorded: dict | None = None) -> dict:
                 raise _Changed(f"{rel} is not a regular file")
             digest, size = hashlib.sha256(), 0
             while True:
-                chunk = os.read(fd, 1 << 20)
+                # with a cap, never more than one byte past it is read (xreview r5 on #412)
+                chunk = os.read(fd, 1 << 20 if cap is None else min(1 << 20, cap - size + 1))
                 if not chunk:
                     break
                 size += len(chunk)
@@ -457,17 +459,26 @@ def _cache_lock(path: Path):
         deadline = _time.monotonic() + wait
         held = _refuse(path, f"{lock} was held for more than {wait:g} s; if no other daemon is loading the model, "
                              f"delete it")
+        first = True
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the first try is made even with a zero wait
-                break
             except BlockingIOError:
-                left = deadline - _time.monotonic()
-                if left <= 0:
-                    raise held from None
-                _time.sleep(min(_LOCK_POLL_S, left))  # never past the deadline (xreview r4 on #412)
-                if _time.monotonic() > deadline:  # and no try once it has passed
-                    raise held from None
+                pass
+            else:
+                if first or _time.monotonic() <= deadline:
+                    break
+                # a later try that passed the check below and ran past the deadline before it got the lock
+                # (descheduled): let it go, so no load starts after its deadline (xreview r5 on #412)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                raise held
+            first = False
+            left = deadline - _time.monotonic()
+            if left <= 0:
+                raise held
+            _time.sleep(min(_LOCK_POLL_S, left))  # capped at the time left (xreview r4 on #412)
+            if _time.monotonic() > deadline:  # a late wakeup makes no try
+                raise held
         yield
     finally:
         os.close(fd)
