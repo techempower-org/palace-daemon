@@ -229,24 +229,105 @@ def _manifest_path(cache: Path, model: str) -> Path:
     return cache / f"{model}.manifest.json"
 
 
-def _fingerprint(model_dir: Path) -> dict:
-    """Every regular file under ``model_dir`` (already checked by :func:`_check_inside`): its path relative to
-    the model directory, size, sha256 and inode."""
-    files, pending = {}, [model_dir]
-    while pending:
-        with os.scandir(pending.pop()) as entries:
-            for entry in entries:
-                where = Path(entry.path)
-                st = os.lstat(where)
-                if stat.S_ISDIR(st.st_mode):
-                    pending.append(where)
-                    continue
-                digest = hashlib.sha256()
-                with open(where, "rb") as f:
-                    for chunk in iter(lambda: f.read(1 << 20), b""):
-                        digest.update(chunk)
-                files[where.relative_to(model_dir).as_posix()] = {
-                    "size": st.st_size, "sha256": digest.hexdigest(), "dev": st.st_dev, "ino": st.st_ino}
+class _Changed(Exception):
+    """The model tree is not what was recorded (or not a tree of regular files): refused by the caller."""
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# O_NONBLOCK: a FIFO put in a file's place opens at once and is refused by fstat instead of blocking the open
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+
+
+def _model_entries(model_dir: Path):
+    """Walk ``model_dir`` by descriptor, never following a symlink at any level (an entry swapped for one after
+    :func:`_check_inside` fails the open instead): yields ``(dir_fd, name, rel)`` for every non-directory entry,
+    ``dir_fd`` valid only until the next item. Bounded by ``_TREE_MAX`` entries."""
+    stack, seen = [(os.open(model_dir, _DIR_FLAGS), "")], 0
+    try:
+        while stack:
+            dfd, prefix = stack.pop()
+            try:
+                with os.scandir(dfd) as entries:
+                    names = [e.name for e in entries]
+                for name in names:
+                    seen += 1
+                    if seen > _TREE_MAX:
+                        raise _Changed(f"it holds more than {_TREE_MAX} entries")
+                    if stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+                        stack.append((os.open(name, _DIR_FLAGS, dir_fd=dfd), f"{prefix}{name}/"))
+                    else:
+                        yield dfd, name, prefix + name
+            finally:
+                os.close(dfd)
+    finally:
+        for dfd, _ in stack:
+            os.close(dfd)
+
+
+def _fingerprint(model_dir: Path, recorded: dict | None = None) -> dict:
+    """Every regular file under ``model_dir``: its path relative to the model directory, size, sha256 and inode,
+    all read from the one descriptor hashed. With ``recorded`` (a manifest's files), a file it does not name is
+    not read, and none is read past its recorded size, so a file grown through a kept descriptor (sparse: no
+    bytes on disk) cannot make the check hash without end; anything but a regular file is refused before a byte
+    is read (xreview r4 on #412). Raises :class:`_Changed`."""
+    files = {}
+    for dfd, name, rel in _model_entries(model_dir):
+        cap = None
+        if recorded is not None:
+            if rel not in recorded:
+                raise _Changed(f"{rel} is not in the manifest")
+            cap = recorded[rel]["size"]
+        fd = os.open(name, _FILE_FLAGS, dir_fd=dfd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise _Changed(f"{rel} is not a regular file")
+            digest, size = hashlib.sha256(), 0
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if cap is not None and size > cap:
+                    raise _Changed(f"{rel} is larger than recorded")
+                digest.update(chunk)
+        finally:
+            os.close(fd)
+        files[rel] = {"size": size, "sha256": digest.hexdigest(), "dev": st.st_dev, "ino": st.st_ino}
+    return files
+
+
+# The daemon's manifest is a few hundred bytes per file; a larger one is not the daemon's
+_MANIFEST_MAX = 1 << 20
+
+
+def _read_manifest(path: Path, model: str) -> dict:
+    """The recorded files, from the manifest as opened: a regular file, the daemon's, 0600, one link, at most
+    ``_MANIFEST_MAX`` bytes (its mode and owner read from the descriptor read, not from a path looked up
+    before). Raises ``FileNotFoundError``, :class:`_Changed` or ``ValueError``/``KeyError``/``TypeError``."""
+    fd = os.open(_manifest_path(path, model), _FILE_FLAGS)
+    try:
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
+            raise _Changed("its manifest is not a regular file of this daemon's with one link")
+        if mode & 0o077:
+            # the daemon writes it 0600: one others could have written records nothing (CodeRabbit on #412)
+            raise _Changed(f"its manifest has mode {mode:04o}: others may have written it")
+        body = b""
+        while len(body) <= _MANIFEST_MAX:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            body += chunk
+        if len(body) > _MANIFEST_MAX:
+            raise _Changed(f"its manifest is larger than {_MANIFEST_MAX} bytes")
+    finally:
+        os.close(fd)
+    files = json.loads(body)["files"]
+    if not isinstance(files, dict) or not all(
+            isinstance(w, dict) and isinstance(w.get("size"), int) for w in files.values()):
+        raise TypeError("manifest files")
     return files
 
 
@@ -255,7 +336,11 @@ def _check_model(path: Path, model: str) -> bool:
     it has changed since: the same files, bytes and inodes as the manifest written after the download
     (:func:`_write_manifest`). A copied or moved-in model is refused: anyone who held it before could have kept
     a descriptor open on it, and writes through that descriptor still land after the move. Returns whether the
-    model is present; an absent one is downloaded by FlashRank into the checked cache."""
+    model is present; an absent one is downloaded by FlashRank into the checked cache.
+
+    The manifest is the daemon's own record, not a proof of origin: where a model and its manifest were once
+    writable by others who opened them, a descriptor kept on each can write a forged pair this check accepts.
+    For such a cache the fix is deleting both (README), not this check (xreview r4 on #412)."""
     model_dir = path / model
     try:
         os.lstat(model_dir)
@@ -264,19 +349,19 @@ def _check_model(path: Path, model: str) -> bool:
     manifest = _manifest_path(path, model)
     redo = f"delete {model_dir} and {manifest.name} so the daemon downloads the model itself"
     try:
-        mode = stat.S_IMODE(os.lstat(manifest).st_mode)
-        if mode & 0o077:
-            # the daemon writes it 0600: one others could have written records nothing (CodeRabbit on #412)
-            raise _refuse(path, f"its manifest {manifest.name} has mode {mode:04o}: others may have written it; "
-                                f"{redo}")
-        with open(manifest, "rb") as f:
-            recorded = json.load(f)["files"]
+        recorded = _read_manifest(path, model)
     except FileNotFoundError:
         raise _refuse(path, f"{model_dir} is not a model this daemon downloaded (a copied or moved-in model may "
                             f"be written to by whoever held it before); {redo}") from None
+    except _Changed as exc:
+        raise _refuse(path, f"{exc} ({manifest.name}); {redo}") from None
     except (ValueError, KeyError, TypeError):
         raise _refuse(path, f"its manifest {manifest.name} cannot be read; {redo}") from None
-    if _fingerprint(model_dir) != recorded:
+    try:
+        files = _fingerprint(model_dir, recorded)
+    except _Changed as exc:
+        raise _refuse(path, f"{model_dir} changed since this daemon downloaded it ({exc}); {redo}") from None
+    if files != recorded:
         raise _refuse(path, f"{model_dir} changed since this daemon downloaded it; {redo}")
     return True
 
@@ -370,15 +455,19 @@ def _cache_lock(path: Path):
         _check_lock(path, lock, fd)
         wait = _lock_wait_s()
         deadline = _time.monotonic() + wait
+        held = _refuse(path, f"{lock} was held for more than {wait:g} s; if no other daemon is loading the model, "
+                             f"delete it")
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the first try is made even with a zero wait
                 break
             except BlockingIOError:
-                if _time.monotonic() >= deadline:
-                    raise _refuse(path, f"{lock} was held for more than {wait:g} s; if no other daemon is loading "
-                                        f"the model, delete it") from None
-                _time.sleep(_LOCK_POLL_S)
+                left = deadline - _time.monotonic()
+                if left <= 0:
+                    raise held from None
+                _time.sleep(min(_LOCK_POLL_S, left))  # never past the deadline (xreview r4 on #412)
+                if _time.monotonic() > deadline:  # and no try once it has passed
+                    raise held from None
         yield
     finally:
         os.close(fd)
@@ -404,9 +493,11 @@ def _copy_recorded(path: Path, model: str, fresh: Path) -> None:
     files after this check never reaches the load: the bytes loaded are the bytes hashed (xreview r3 on #412)."""
     model_dir = path / model
     redo = f"delete {model_dir} and {_manifest_path(path, model).name} so the daemon downloads the model itself"
-    with open(_manifest_path(path, model), "rb") as f:
-        recorded = json.load(f)["files"]
-    present = set(_fingerprint_names(model_dir))
+    try:
+        recorded = _read_manifest(path, model)
+        present = set(_fingerprint_names(model_dir))
+    except _Changed as exc:
+        raise _refuse(path, f"{model_dir} changed since this daemon downloaded it ({exc}); {redo}") from None
     if present != set(recorded):
         raise _refuse(path, f"{model_dir} changed since this daemon downloaded it; {redo}")
     for rel, want in recorded.items():
@@ -444,17 +535,8 @@ def _copy_recorded(path: Path, model: str, fresh: Path) -> None:
 
 
 def _fingerprint_names(model_dir: Path) -> list:
-    """The relative paths of the regular files under ``model_dir`` (already checked by :func:`_check_inside`)."""
-    names, pending = [], [model_dir]
-    while pending:
-        with os.scandir(pending.pop()) as entries:
-            for entry in entries:
-                where = Path(entry.path)
-                if stat.S_ISDIR(os.lstat(where).st_mode):
-                    pending.append(where)
-                else:
-                    names.append(where.relative_to(model_dir).as_posix())
-    return names
+    """The relative paths of the entries under ``model_dir`` other than directories (:func:`_model_entries`)."""
+    return [rel for _dfd, _name, rel in _model_entries(model_dir)]
 
 
 def _ensure_cache_dir() -> tuple[str, bool]:

@@ -441,7 +441,7 @@ class TestOneLoadAtATime(_Base):
         self.assertIn("held", rerank._ranker_load_error or "")
         self.assertEqual(self.flashrank.calls, [])
 
-    def _lock_on_a_clock(self, wait: str, free_at: float):
+    def _lock_on_a_clock(self, wait: str, free_at: float, overshoot: float = 0.0):
         """``_cache_lock`` on a fake clock: the holder lets go at ``free_at``; returns the sleeps taken and the
         error (None if the lock was taken)."""
         cache = self.base / "flashrank"
@@ -451,7 +451,7 @@ class TestOneLoadAtATime(_Base):
 
         def sleep(s):
             sleeps.append(s)
-            clock[0] += s
+            clock[0] += s + overshoot  # a real sleep can wake late
 
         def flock(fd, op):
             if clock[0] < free_at:
@@ -475,6 +475,10 @@ class TestOneLoadAtATime(_Base):
         self.assertIsNotNone(err, "the lock was taken after the deadline")
         self.assertIn("held", str(err))
         self.assertLessEqual(sum(sleeps), 0.01 + 1e-9, sleeps)
+
+    def test_no_try_is_made_after_a_sleep_that_woke_past_the_deadline(self):
+        sleeps, err = self._lock_on_a_clock("0.01", free_at=0.0105, overshoot=0.001)
+        self.assertIsNotNone(err, "a try was made after the deadline")
 
     def test_a_zero_wait_still_tries_once(self):
         sleeps, err = self._lock_on_a_clock("0", free_at=0.0)
@@ -985,7 +989,7 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         for where in [self.cache / self.model, *(self.cache / self.model).rglob("*")]:
             self.assertFalse(_mode(where) & 0o002, f"{where} is writable by anyone")
 
-    def reload_bounded(self, after_inside, unblock=None, limit=20.0):
+    def reload_bounded(self, after_inside, unblock=None, limit=20.0, detail=""):
         """Reload with ``after_inside(path)`` run right after the cache's content check, in a thread that must
         finish within ``limit`` seconds (a read that blocks or never ends fails the test instead of hanging it)."""
         _Base._reset()
@@ -1013,6 +1017,7 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         self.assertFalse(alive, f"the reload did not finish within {limit:g} s")
         self.assertEqual(done, [True])
         self.assertIn("changed since this daemon downloaded it", rerank._ranker_load_error or "")
+        self.assertIn(detail, rerank._ranker_load_error or "")
         self.assertEqual(len(self.sessions), 1, "the changed model was loaded")
 
     # xreview r4 on #412 (finding 3): the manifest check's fingerprint opened a file by path and read it to EOF. A
@@ -1029,7 +1034,7 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         def unblock():
             os.close(os.open(f, os.O_WRONLY | os.O_NONBLOCK))
 
-        self.reload_bounded(swap, unblock)
+        self.reload_bounded(swap, unblock, detail="config.json is not a regular file")
 
     # xreview r4 on #412 (finding 3): a recorded file grown (sparse) before the fingerprint was hashed to its new
     # end. The fingerprint stops at the first byte past the recorded size
@@ -1042,7 +1047,18 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         def grow(_path):
             os.ftruncate(fd, os.fstat(fd).st_size + (1 << 38))  # 256 GiB of hole: hours to hash, nothing on disk
 
-        self.reload_bounded(grow)
+        self.reload_bounded(grow, detail="config.json is larger than recorded")
+
+    # a file the manifest does not name is refused before a byte of it is read (it has no recorded size to stop at)
+    def test_a_file_added_before_the_fingerprint_is_refused_unread(self):
+        self.load()
+
+        def add(_path):
+            fd = os.open(self.model_file("planted.bin"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.ftruncate(fd, 1 << 38)
+            os.close(fd)
+
+        self.reload_bounded(add, detail="planted.bin is not in the manifest")
 
 
 
