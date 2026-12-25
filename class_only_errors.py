@@ -210,6 +210,8 @@ def _scan_modules() -> None:
     for a later scan; once scanned, a module is never scanned again. Only exact modules, read through
     ``ModuleType``'s own ``__dict__`` descriptor (a module subclass's hooks never run)."""
     global _SCANNED_COUNT, _PENDING
+    if _CLOSED:  # the table takes no entry once closed, whoever calls this
+        return
     modules = list(dict.items(sys.modules))
     pending = False
     for modname, mod in modules:
@@ -257,11 +259,21 @@ def _locked_scan(only_if_stale: bool = False) -> None:
 
 
 def close_admission() -> None:
-    """Scan what is loaded one last time and close the table for good (idempotent). Called by the daemon's
-    lifespan once startup is done (pd#428 WARN, Flow 0a796ee3)."""
+    """Import the drivers, scan what is loaded one last time and close the table for good, in one critical section
+    (idempotent). Called by the daemon's lifespan once startup is done (pd#428 WARN, Flow 0a796ee3). The drivers
+    are imported here because nothing in startup is promised to have loaded them (``_driver_classes`` and
+    ``/cypher`` import them lazily), and a driver imported after the close would answer its base's name
+    (xreview r2 on #454)."""
     global _CLOSED
-    _locked_scan()
+    _driver_classes()
     with _NAMES_LOCK:
+        if _CLOSED:
+            return
+        _SCANNING.on = True
+        try:
+            _scan_modules()
+        finally:
+            _SCANNING.on = False
         _CLOSED = True
 
 
