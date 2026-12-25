@@ -55,18 +55,23 @@ PASSAGES = [
 ]
 
 
+def _load_ranker():
+    """The daemon's own first load (rerank._get_ranker): its checked cache, its manifest, its settings."""
+    import rerank
+    ranker = rerank._get_ranker()
+    if ranker is None:
+        raise RuntimeError(f"the daemon's ranker did not load: {rerank._ranker_load_error}")
+    return ranker
+
+
 def _rerank_once() -> list[dict]:
     """Load a FRESH Ranker and rerank the fixed input once.
 
     Fresh load each call = simulates the daemon's first-call singleton load
     after a restart. Returns [{id, score}] in reranked order.
     """
-    from flashrank import Ranker, RerankRequest
-    import os
-    ranker = Ranker(
-        model_name=os.getenv("PALACE_RERANK_MODEL", "ms-marco-TinyBERT-L-2-v2"),
-        max_length=int(os.getenv("PALACE_RERANK_MAX_LENGTH", "512")),
-    )
+    from flashrank import RerankRequest
+    ranker = _load_ranker()
     passages = [{"id": i, "text": t} for i, t in enumerate(PASSAGES)]
     scored = ranker.rerank(RerankRequest(query=QUERY, passages=passages))
     return [{"id": int(s["id"]), "score": float(s["score"])} for s in scored]
@@ -100,12 +105,8 @@ def main(argv=None) -> int:
     print("=" * 70)
 
     # Check 1 — in-process repeat (load once, rerank 5×).
-    from flashrank import Ranker, RerankRequest
-    import os
-    ranker = Ranker(
-        model_name=os.getenv("PALACE_RERANK_MODEL", "ms-marco-TinyBERT-L-2-v2"),
-        max_length=512,
-    )
+    from flashrank import RerankRequest
+    ranker = _load_ranker()
     runs = []
     for _ in range(5):
         passages = [{"id": i, "text": t} for i, t in enumerate(PASSAGES)]

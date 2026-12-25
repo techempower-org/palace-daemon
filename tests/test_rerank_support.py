@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import sys
@@ -23,15 +24,65 @@ from tests._rerank_support import _required_files, rerank_model_status  # noqa: 
 _MODEL = "ms-marco-TinyBERT-L-2-v2"
 
 
+def _record(root: Path, model: str = _MODEL) -> None:
+    """The manifest the daemon writes after its own download: the loader refuses a model without one."""
+    import rerank
+
+    rerank._write_manifest(root, model)
+
+
 def _complete_model(root: Path, model: str = _MODEL) -> Path:
     d = root / model
     d.mkdir(parents=True)
     for name in _required_files(model):
         (d / name).write_text("{}")
+    if os.path.isdir(root) and not os.path.islink(root):
+        _record(root, model)
     return d
 
 
 class TestRerankModelStatus(unittest.TestCase):
+    def test_a_complete_model_in_a_cache_the_loader_refuses_is_unavailable(self):
+        # The loader refuses a cache with group or other bits, or a symlink: the live tests must skip there,
+        # not run and fail on a load that is refused.
+        with tempfile.TemporaryDirectory() as tmp:
+            opened = Path(tmp) / "open"
+            opened.mkdir()
+            _complete_model(opened)
+            os.chmod(opened, 0o755)
+            link = Path(tmp) / "link"
+            private = Path(tmp) / "private"
+            private.mkdir(mode=0o700)
+            _complete_model(private)
+            link.symlink_to(private)
+            for cache in (opened, link):
+                with self.subTest(cache=cache.name):
+                    ok, why = rerank_model_status(cache_dir=str(cache), model=_MODEL)
+                    self.assertFalse(ok)
+                    self.assertIn("refuse", why)
+            # the control: the same complete model in a 0700 cache is available
+            self.assertTrue(rerank_model_status(cache_dir=str(private), model=_MODEL)[0])
+
+    def test_a_check_that_raises_oserror_makes_the_model_unavailable(self):
+        # Review round 1: only CacheDirError was caught, so an unreadable cache (or one gone since lexists) failed
+        # the live tests' setup instead of skipping them.
+        with tempfile.TemporaryDirectory() as tmp:
+            _complete_model(Path(tmp))
+            for error in (PermissionError(13, "Permission denied"), FileNotFoundError(2, "No such file")):
+                with self.subTest(error=type(error).__name__), \
+                        unittest.mock.patch("rerank.check_cache_dir", side_effect=error):
+                    ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
+                self.assertFalse(ok)
+                self.assertIn(f"cannot check the rerank cache {tmp} ({type(error).__name__})", why)
+
+    def test_the_probe_never_creates_the_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "not" / "there"
+            with unittest.mock.patch.dict(os.environ, {"PALACE_RERANK_CACHE_DIR": str(missing)}):
+                ok, _why = rerank_model_status(model=_MODEL)
+            self.assertFalse(ok)
+            self.assertFalse(missing.parent.exists())
+
     def test_a_complete_cache_is_available(self):
         with tempfile.TemporaryDirectory() as tmp:
             _complete_model(Path(tmp))
@@ -54,10 +105,26 @@ class TestRerankModelStatus(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = _complete_model(Path(tmp))
             os.remove(d / "tokenizer.json")
+            # as a killed download leaves it: no manifest matches, so the loader refuses it
+            ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
+            self.assertFalse(ok, "a model missing a file the loader opens is not usable")
+            self.assertIn("changed since this daemon downloaded it", why)
+            _record(Path(tmp))  # recorded without the file: the probe's own completeness check still says which
             ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
         self.assertFalse(ok, "a model missing a file the loader opens is not usable")
         self.assertIn("incomplete", why)
         self.assertIn("tokenizer.json", why, "say WHICH file is missing")
+
+    def test_a_model_the_daemon_did_not_download_is_unavailable(self):
+        # Review round 2 (pd#412): the loader refuses a copied model, so the live tests must skip there
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / _MODEL
+            d.mkdir()
+            for name in _required_files(_MODEL):
+                (d / name).write_text("{}")
+            ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
+        self.assertFalse(ok)
+        self.assertIn("not a model this daemon downloaded", why)
 
     def test_an_empty_directory_is_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,10 +160,16 @@ class TestRerankModelStatus(unittest.TestCase):
         ok, _why = rerank_model_status()
         if not ok:
             self.skipTest("no real model cached here to copy")
-        from flashrank.Ranker import default_cache_dir
+        from rerank import cache_dir_path
 
         with tempfile.TemporaryDirectory() as tmp:
             shutil.copytree(
-                Path(default_cache_dir) / _MODEL, Path(tmp) / _MODEL
+                cache_dir_path() / _MODEL, Path(tmp) / _MODEL
             )
+            # A bare copy is refused (pd#412 r2: not a model this daemon downloaded): that is the loader's rule,
+            # so the probe says unavailable. Recorded as a download is, the copy's own files must pass.
+            ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
+            self.assertFalse(ok)
+            self.assertIn("not a model this daemon downloaded", why)
+            _record(Path(tmp))
             self.assertEqual(rerank_model_status(cache_dir=tmp, model=_MODEL)[0], True)

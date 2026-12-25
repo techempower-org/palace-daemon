@@ -231,6 +231,17 @@ System unit is the only supported configuration. Per `CLAUDE.md` "Service Manage
 > [!CAUTION]
 > **Never install BOTH the system unit AND a `~/.config/systemd/user/palace-daemon.service`.** Both run with `ExecStartPre=/usr/bin/fuser -k 8085/tcp` and will kill each other's listener in a cascade — the second instance's startup hook kills the first's listener, then the first restarts and kills the second. Restart counters in the hundreds within minutes is the symptom. If you have both, delete the user unit at `~/.config/systemd/user/palace-daemon.service` (along with any `.bak` siblings) and run `systemctl --user daemon-reload`.
 
+The rerank model (FlashRank `ms-marco-TinyBERT-L-2-v2`) is kept in `PALACE_RERANK_CACHE_DIR`, by default `~/.cache/palace-daemon/flashrank` of the unit's `User=`. The daemon creates it with mode 0700. The daemon refuses that directory, and rerank stays off with the reason logged once, if it:
+- already exists with group or other bits set;
+- is owned by another user;
+- is a symlink, or its path passes through one (use the real path), or the path is relative or has `..`;
+- sits under a directory that another user could use to swap it: one not owned by root or the daemon's user, or one writable by group or other without the sticky bit;
+- holds anything that leads out of it: a symlink, a file with a second hard link, or an entry another user owns or anyone can write;
+- holds a model the daemon did not download itself, or one changed since: after its download the daemon records each file's sha256 and inode in `<model>.manifest.json`, and uses the model only while it matches. The ranker loads a fresh copy of it, hash-checked as it is written, never the cached files themselves. The manifest is the daemon's own record, an authority only while no one else could open it: see the deletion below for a cache others could reach;
+- has a `.load.lock` held for more than `PALACE_RERANK_LOCK_WAIT_S` (default 300 s) by any holder, another daemon's slow load included.
+
+Fix the directory (for example `chmod 700`), or point the variable elsewhere. Then restart the daemon (`sudo systemctl restart palace-daemon`): a failed load is not retried until a restart. FlashRank's own default is `/tmp`, which other users can write to. Let FlashRank download the model into the new directory on first use: a model copied or moved in is refused, since whoever held it before may still hold it open for writing. For that refusal, stop every daemon that shares the cache, delete the model directory, its manifest and any `<model>.zip` FlashRank left (a failed extraction keeps it), then start them all: a daemon that loads while the files go caches the failed check or copy and does not retry until it restarts. A `.load.lock` another user could have made is refused too: stop every daemon that shares the cache, then delete it (a daemon that recreates the lock while another still holds the old one clears that one's load directory). Do the same after fixing a directory that others could reach while it held the model: tightening its modes does not revoke a descriptor someone opened for writing meanwhile. A daemon stopped mid-download leaves only a `.load-*` directory, which the next load removes before downloading again; one stopped after the model was moved into the cache and before its manifest was written leaves a model without one, which is refused the same way.
+
 > [!CAUTION]
 > **Don't expose port 8085 without setting `PALACE_API_KEY`.** The `/mine` endpoint accepts arbitrary filesystem paths.
 
