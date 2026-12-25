@@ -28,6 +28,7 @@ class TestThePostRepairDrainIsSerialized(unittest.IsolatedAsyncioTestCase):
         self.max_active = 0
         self.passes = 0
         self.first_pass_gate = asyncio.Event()
+        self.queue = os.path.join(self.tmp, "pending.jsonl")
 
         async def _fake_pass():
             self.active += 1
@@ -36,11 +37,14 @@ class TestThePostRepairDrainIsSerialized(unittest.IsolatedAsyncioTestCase):
             try:
                 if self.passes == 1:
                     await self.first_pass_gate.wait()
-                else:
-                    await asyncio.sleep(0.05)
+                    return 0
+                await asyncio.sleep(0.05)
+                with contextlib.suppress(FileNotFoundError):  # a later pass drains what was queued
+                    os.remove(self.queue)
+                    return 1
+                return 0
             finally:
                 self.active -= 1
-            return 0
 
         @contextlib.asynccontextmanager
         async def _no_lock():
@@ -48,7 +52,7 @@ class TestThePostRepairDrainIsSerialized(unittest.IsolatedAsyncioTestCase):
 
         self._patches = [
             patch.object(main, "_drain_pending_mines", _fake_pass),
-            patch.object(main, "_pending_mines_path", lambda: os.path.join(self.tmp, "absent.jsonl")),
+            patch.object(main, "_pending_mines_path", lambda: self.queue),
             patch.object(main, "_check_auth", lambda _k: None),
             patch.object(main, "_exclusive_palace", _no_lock),
             patch.object(main, "_drain_pending_writes", AsyncMock(return_value=0)),
@@ -97,6 +101,27 @@ class TestThePostRepairDrainIsSerialized(unittest.IsolatedAsyncioTestCase):
         self.first_pass_gate.set()
         await asyncio.wait_for(repair, 10)
         self.assertEqual(self.max_active, 1, "a kick started a pass beside the post-repair one")
+
+    async def test_an_entry_queued_during_the_post_repair_pass_gets_a_later_pass(self):
+        # CodeRabbit on #449 (5051221991): the kick returns while the post-repair pass runs, so the pass's end must
+        # start the drainer itself when the queue still holds work, or the accepted entry waits for the next kick
+        repair = asyncio.create_task(main.repair(_Req(), x_api_key=None, dry_run=False))
+        for _ in range(200):
+            if self.active:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(self.active, 1)
+        with open(self.queue, "w") as f:  # a /mine POST appends its entry, then kicks
+            f.write('{"payload": {}}\n')
+        main._kick_mine_drain()
+        self.first_pass_gate.set()
+        await asyncio.wait_for(repair, 10)
+        for _ in range(200):
+            if not os.path.exists(self.queue):
+                break
+            await asyncio.sleep(0.01)
+        self.assertFalse(os.path.exists(self.queue), "the entry queued during the post-repair pass was never drained")
+        self.assertEqual(self.max_active, 1, "the continuation ran beside the post-repair pass")
 
 
 if __name__ == "__main__":
