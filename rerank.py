@@ -328,9 +328,15 @@ def _read_manifest(path: Path, model: str) -> dict:
         os.close(fd)
     files = json.loads(body)["files"]
     if not isinstance(files, dict) or not all(
-            isinstance(w, dict) and isinstance(w.get("size"), int) for w in files.values()):
+            isinstance(w, dict) and _is_size(w.get("size")) for w in files.values()):
         raise TypeError("manifest files")
     return files
+
+
+def _is_size(v) -> bool:
+    """A recorded size is a count of bytes: an int (not a bool) of zero or more. A negative one reached ``os.read``
+    as a count out of range, an ``OverflowError`` no caller catches (CodeRabbit on bb1dacb9)."""
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
 def _check_model(path: Path, model: str) -> bool:
