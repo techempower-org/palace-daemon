@@ -41,8 +41,10 @@ index changes the cost, not the answer.
 
 A cancelled lookup (an instance of the driver's ``psycopg.errors.QueryCanceled``, never matched by class name) is
 counted, never retried (Sen 2026-12-24 06:33, Flow 8846ed23: a retry uses the symptom to hide
-its cause). The line says "N of M lookups cancelled at 5 s" and, when some cancel was not the statement timeout (a user cancel
-shares its SQLSTATE), "N of M lookups cancelled (T at the 5 s statement timeout)"; it is a warn, with those transcripts left out of the lag
+its cause). The line says "N of M lookups cancelled at 5 s" when every cancel was the statement timeout at its full limit;
+otherwise it counts the kinds apart, each cancel once: "N of M lookups cancelled (F at the 5 s statement timeout, C cut
+by the run budget to as little as X s, O other than the statement timeout)" (a user cancel shares the SQLSTATE; the
+server's message tells them apart); it is a warn, with those transcripts left out of the lag
 verdict (the head still counts every transcript found, and says how many were not judged); lookups the budget left
 unrun are counted with them. It fails only when the median lookup itself breaks the bound: the median of all M lookup
 times, a cancelled or unrun lookup counted at ``QUERY_TIMEOUT_S``, at or over it, whether or not any was cancelled.
@@ -351,7 +353,7 @@ def lookup_each(conn, paths: list[str], clock=None) -> Lookups:
             if cancel_is_timeout(exc):
                 timed_out += 1
                 if limit < QUERY_TIMEOUT_S:
-                    cut.append(round(limit, 3))
+                    cut.append(limit)
             cancelled.append(path)
             seconds.append(float(QUERY_TIMEOUT_S))
             continue
