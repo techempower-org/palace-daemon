@@ -259,6 +259,52 @@ class TestClassNames(unittest.TestCase):
             self.assertEqual(class_only_errors.class_name(ValueError()), "Exception")
 
 
+class TestAModuleMadeAtRunTimeNamesNoClassBeforeItsFirstScan(unittest.TestCase):
+    """palace-daemon#428 WARN (Flow 0a796ee3, Sen's cut at r2: the in-process provenance class of #408 r1-r6 and
+    #428 r1-r2): a module made at run time whose ``__file__`` names a real trusted file passed the file test, so a
+    class it holds could plant a name before its module's first scan. The module's own claims are not evidence; the
+    import system's answer for the module's *name* is, read independently of ``sys.modules``."""
+
+    def _plant(self, modname, file):
+        pw = _password()
+        mod = types.ModuleType(modname)
+        mod.__file__ = file
+        cls = type(pw, (LookupError,), {})
+        setattr(mod, pw, cls)  # held under its own name, as the scan requires
+        sys.modules[modname] = mod
+        self.addCleanup(sys.modules.pop, modname, None)
+        class_only_errors._locked_scan()  # the scan the next request's refresh makes, whatever the module count says
+        return cls
+
+    def test_a_daemon_file_named_by_a_module_no_finder_knows_is_not_believed(self):
+        cls = self._plant("class_only_planted_" + secrets.token_hex(4), class_only_errors.__file__)
+        self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
+
+    def test_a_listed_package_file_named_by_a_module_no_finder_knows_is_not_believed(self):
+        import psycopg2
+
+        cls = self._plant("psycopg2.planted_" + secrets.token_hex(4), psycopg2.__file__)
+        self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
+
+    def test_a_stdlib_file_named_by_a_module_no_finder_knows_is_not_believed(self):
+        import json
+
+        cls = self._plant("json.planted_" + secrets.token_hex(4), json.__file__)
+        self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
+
+    def test_control_a_module_imported_later_through_the_import_system_is_still_admitted(self):
+        """The instrument must be able to see an admission: a real stdlib module first imported after the table
+        was filled gets its classes in (ftplib holds ``error_perm`` under that name)."""
+        saved = sys.modules.pop("ftplib", None)
+        class_only_errors._SCANNED.discard("ftplib")
+        self.addCleanup(lambda: saved is not None and sys.modules.__setitem__("ftplib", saved))
+        self.addCleanup(sys.modules.pop, "ftplib", None)
+        import ftplib
+
+        class_only_errors._locked_scan()  # what the next request's refresh does (the module count is unchanged here)
+        self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "error_perm")
+
+
 class _ServerErr(Exception):
     """A server-shaped error, at module level so its module holds it by name (xreview r5)."""
 
