@@ -333,6 +333,34 @@ class TestAdmissionClosesWhenTheDaemonHasStarted(unittest.TestCase):
         self.assertEqual(class_only_errors.class_name(psycopg.errors.QueryCanceled("x")), "QueryCanceled")
         self.assertEqual(class_only_errors.class_name(_ModuleLevelError()), "_ModuleLevelError")
 
+    def test_the_close_loads_the_drivers_itself(self):
+        """xreview r2 on #454: nothing in startup is promised to have imported the drivers (`_driver_classes` and
+        `/cypher` import them lazily). In a fresh interpreter that imported nothing else, the close alone must
+        leave the driver errors with their own names."""
+        import subprocess
+
+        code = (
+            "import sys\n"
+            "import class_only_errors as c\n"
+            "assert 'psycopg2' not in sys.modules and 'psycopg' not in sys.modules\n"
+            "c.close_admission()\n"
+            "import psycopg, psycopg2\n"
+            "print(c.class_name(psycopg2.OperationalError('x')), c.class_name(psycopg.errors.QueryCanceled('x')))\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=_ROOT, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertEqual(r.stdout.split(), ["OperationalError", "QueryCanceled"])
+
+    def test_scanning_directly_after_the_close_adds_nothing(self):
+        class_only_errors.close_admission()
+        size = len(class_only_errors._NAMES)
+        sys.modules.pop("ftplib", None)
+        class_only_errors._SCANNED.discard("ftplib")
+        import ftplib  # noqa: F401
+
+        class_only_errors._scan_modules()  # no production caller does this; the closed table still refuses
+        self.assertEqual(len(class_only_errors._NAMES), size)
+
     def test_closing_is_final_and_repeatable(self):
         class_only_errors.close_admission()
         size = len(class_only_errors._NAMES)
