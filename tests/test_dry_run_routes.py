@@ -763,6 +763,11 @@ def _find_strace(path=None):
 _STRACE = _find_strace()
 
 
+def _true_cmd():
+    """``true`` as the command a traced run starts, for a child whose PATH holds nothing."""
+    return [shutil.which("true")]
+
+
 def _strace_cmd(log_path, cmd):
     """``cmd`` under ``strace -f`` writing the write-class calls to ``log_path``, strace named by absolute path."""
     return [_STRACE, "-f", "-qq", "-o", log_path, "-e", f"trace={_STRACE_CALLS}"] + list(cmd)
@@ -1257,7 +1262,7 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
         """CodeRabbit on #453 (5054802212): the probe finds strace on the inherited PATH and the previews run with
         PATH=/usr/bin:/bin, so an strace found elsewhere (/usr/local/bin) passed the probe and then could not start.
         Every invocation names the probe's absolute path."""
-        cmd = _strace_cmd(os.devnull, [shutil.which("true")])
+        cmd = _strace_cmd(os.devnull, _true_cmd())
         self.assertTrue(os.path.isabs(cmd[0]), cmd[0])
         self.assertEqual(cmd[0], os.path.abspath(shutil.which("strace")))
         # a PATH that holds no strace still starts it: the invocation does not depend on the child's PATH
@@ -1281,6 +1286,23 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
                 os.chdir(here)
             self.assertEqual(found, tool)
             self.assertIsNone(_find_strace("/nonexistent"), "no strace on the path stays None")
+
+    def test_the_traced_command_is_named_by_absolute_path(self):
+        """CodeRabbit on #456 (5057213367): with an empty PATH entry (:/usr/bin:/bin) and an executable true in
+        the working directory, shutil.which("true") is the bare name, which the strace child (PATH=/nonexistent)
+        cannot find."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "true"), "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(os.path.join(tmp, "true"), 0o755)
+            here = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with patch.dict(os.environ, {"PATH": os.pathsep + "/usr/bin" + os.pathsep + "/bin"}):
+                    cmd = _true_cmd()
+            finally:
+                os.chdir(here)
+            self.assertTrue(os.path.isabs(cmd[0]), cmd[0])
 
     def test_the_python_audit_sees_a_write_then_remove_the_snapshots_miss(self):
         inside, outside, events, _ = self._run_control(traced=False)
