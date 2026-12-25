@@ -392,6 +392,14 @@ class TestMineStatusEndpoint(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(out["drainer_running"])
         self.assertEqual([n["dir"] for n in out["next"]], ["/a.jsonl", "/b.jsonl", "/c.jsonl"])
 
+    async def test_a_deeply_nested_line_does_not_break_the_peek(self):
+        # Flow 8588c7cd: /mine/status peeks the queue; a RecursionError there was a 500
+        with open(self._queue_path, "w") as f:
+            f.write("[" * 200000 + "]" * 200000 + "\n")
+            f.write(json.dumps({"payload": {"dir": "/a.jsonl", "wing": "wa", "mode": "convos"}}) + "\n")
+        out = await main.mine_status(x_api_key=None)
+        self.assertEqual([n["dir"] for n in out["next"]], ["/a.jsonl"])
+
     async def test_empty_queue(self):
         out = await main.mine_status(x_api_key=None)
         self.assertEqual((out["queued"], out["processing"], out["next"]), (0, 0, []))
@@ -1066,6 +1074,17 @@ class TestQueueByPriority(unittest.TestCase):
         self.assertEqual(counts, {"2": 2, "1": 1})
         self.assertGreaterEqual(oldest["2"], 899)
         self.assertLess(oldest["1"], 120)
+
+    def test_a_deeply_nested_line_is_skipped_like_bad_json(self):
+        # Flow 8588c7cd: RecursionError is not a ValueError
+        import tempfile
+        d = tempfile.mkdtemp()
+        live = os.path.join(d, "q.jsonl")
+        with open(live, "w") as f:
+            f.write("[" * 200000 + "]" * 200000 + "\n")
+            f.write(json.dumps({"payload": {"dir": "/t/a.jsonl", "wing": "jp", "mode": "convos"}}) + "\n")
+        counts, _oldest, errors = main._queue_by_priority((live,))
+        self.assertEqual((counts, errors), ({"2": 1}, 0))
 
     def test_an_unreadable_queue_file_is_a_read_error_not_an_empty_queue(self):
         # review #344 r4: `except OSError: continue` reported an unreadable queue as ({}, {})

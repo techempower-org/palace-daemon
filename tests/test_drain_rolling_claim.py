@@ -411,6 +411,32 @@ class TestMalformedLinesDoNotStallTheDrain(_DrainHarness):
         self.assertFalse(os.path.exists(self.queue + ".processing"), "the pass must complete")
 
 
+# Flow 8588c7cd (pd#447 r1): a line nested past the parser's depth limit raises RecursionError, not ValueError.
+_DEEP = "[" * 200000 + "]" * 200000
+
+
+class TestADeeplyNestedLineIsJunkToo(_DrainHarness):
+    async def test_at_pass_start_it_is_quarantined_and_the_pass_completes(self):
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_BATCH": "4"}):
+            self.write_queue([_DEEP, _entry("/d0"), _entry("/d1")])
+            await self.drain()
+        self.assertEqual(self.ran, ["/d0", "/d1"])
+        quarantined = glob.glob(self.queue + ".processing.failed-*")
+        self.assertEqual(len(quarantined), 1, "the deep line is quarantined, not dropped")
+        with open(quarantined[0], encoding="utf-8") as f:
+            self.assertEqual([ln.strip() for ln in f if ln.strip()], [_DEEP])
+        self.assertFalse(os.path.exists(self.queue + ".processing"), "the pass must complete")
+
+    async def test_at_a_boundary_it_does_not_take_the_arrivals_with_it(self):
+        with patch.dict(os.environ, {"MEMPALACE_DRAIN_BATCH": "4"}):
+            self.write_queue([_entry("/d0"), _entry("/d1"), _entry("/d2")])
+            self.inject_after["/d0"] = [_DEEP, _entry("/ok", mode="projects")]
+            await self.drain()
+        self.assertIn("/ok", self.ran, "a valid arrival beside the deep line was lost")
+        self.assertEqual(sorted(self.ran), ["/d0", "/d1", "/d2", "/ok"])
+        self.assertFalse(os.path.exists(self.queue + ".processing"), "the pass must complete")
+
+
 class TestAbsorbedMetricMeansAFinishedPass(_DrainHarness):
     async def test_last_pass_is_a_snapshot_and_this_pass_counts_live(self):
         """F4: the drainer loops back-to-back on a never-empty queue, so a single
