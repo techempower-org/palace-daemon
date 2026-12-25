@@ -16,6 +16,12 @@ On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mini
 - Only the diary path: other writers (`/memory`, add_drawer) are not gated by wing.
 - The gate sanitizes the unstripped name, as the tool does (cut at 256 characters, then strip), so a padded name (spaces, the wing, more spaces) cannot pass the gate and still be filed in the held wing; an unreadable hold is warned about once per name, not once per write. Oracle r2 on #459.
 
+### Fixed — *CHECK palace-mine-lag: a cancel is the driver's class, the budget is hard, the line says what cancelled* (pd#446 follow-ups; Flow 386683a3, f352d13a, f4619207, d088772d)
+
+- A cancelled lookup is recognised by `isinstance(exc, psycopg.errors.QueryCanceled)`, not by a class named `QueryCanceled`: a look-alike from anywhere else is a database failure. A cancel that is not the statement timeout (SQLSTATE 57014 also covers a user cancel) is not said to be "at 5 s": the line reads "N of M lookups cancelled (T at the 5 s statement timeout, not retried)".
+- Each lookup runs under `statement_timeout = min(5 s, run budget left)`, so no lookup passes the 60 s budget (it was soft: the last lookup could run its own 5 s past it).
+- Tests: a minority of unrun lookups with a fast median (the head counts every transcript, the budget suffix is on the line), `assess({}, ..., not_judged=N)`, and a real-driver test in `test_check_mine_lag_live.py` (`MINE_LAG_TEST_DSN`): a `pg_sleep` past a 100 ms timeout is cancelled and the next lookup on the same autocommit connection succeeds.
+
 ### Fixed — *CHECK palace-secret-drawers judges by the rules palace-daemon loaded* (row fee2d43c)
 
 On 2026-12-26 the check failed with 11573 raw runs: it judges with the redactor on disk and took "since the rules loaded" from the daemon's start, but the daemon had run a pre-#812 redactor since 12-24 10:13 while the disk held #812 from 12-25 20:44, so every drawer the daemon filed under its older rules read as a writer that skipped redaction.

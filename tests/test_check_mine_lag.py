@@ -525,7 +525,7 @@ class Body(unittest.TestCase):
     def test_a_lagging_transcript_still_names_itself_beside_a_cancelled_one(self):
         a, b, c, rows = self._three()
         QueryCanceled = QC
-        text, _ = self._run(rows=rows, query_exc={b: QueryCanceled()})
+        text, _ = self._run(rows=rows, query_exc={b: QueryCanceled(TIMEOUT_MSG)})
         self.assertIn("CHECK palace-mine-lag warn · 1 lagging over 2 d: raven/135bb02c (16.0 d", text)
         self.assertIn("3 session transcripts written in the last 24 h: 1 mined within 2 d, 0 new and not mined yet,"
                       " 1 not judged", text)
@@ -534,7 +534,7 @@ class Body(unittest.TestCase):
     def test_two_of_three_cancelled_fails_on_the_median(self):
         a, b, c, rows = self._three()
         QueryCanceled = QC
-        text, cap = self._run(rows=rows, query_exc={a: QueryCanceled(), b: QueryCanceled()})
+        text, cap = self._run(rows=rows, query_exc={a: QueryCanceled(TIMEOUT_MSG), b: QueryCanceled(TIMEOUT_MSG)})
         self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
                       f" (5.00 s): 2 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried)", text)
         self.assertEqual(len(cap["lookups"]), 3)
@@ -558,7 +558,7 @@ class Body(unittest.TestCase):
         d = _write(self.root / f"{HOME}-Projects-x" / "dddddddd-dddd.jsonl")
         rows.append((d, dt.datetime.now().isoformat(), None, 0))
         QueryCanceled = QC
-        text, _ = self._run(rows=rows, query_exc={a: QueryCanceled(), b: QueryCanceled()})
+        text, _ = self._run(rows=rows, query_exc={a: QueryCanceled(TIMEOUT_MSG), b: QueryCanceled(TIMEOUT_MSG)})
         self.assertIn("CHECK palace-mine-lag warn · 4 session transcripts", text)
         self.assertIn("; 2 of 4 lookups cancelled at 5 s (not retried); median lookup 2.50 s", text)
 

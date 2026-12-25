@@ -32,14 +32,16 @@ Threat model, stated so nothing here overclaims: the two indexes are made and dr
 palace database has no other DDL author. Before the lookup the check asks the catalog whether both exist on the
 table, valid and ready; if not it fails ("not built") without running the lookup. That is a detector for "not built
 yet" or "a build failed", not a guarantee against someone replacing an index meanwhile. The lookup has a
-``QUERY_TIMEOUT_S`` (5 s) statement timeout per transcript: the check runs one lookup per transcript, and starts no
-new lookup once ``RUN_BUDGET_S`` (60 s) has passed since the first (a soft budget: the lookup started last may run its
-own 5 s, and connecting, the catalog check and the transcript walk are outside it). With the indexes gone or wrong, an inefficient plan may do substantial IO, up to
+statement timeout per transcript of the lesser of ``QUERY_TIMEOUT_S`` (5 s) and the ``RUN_BUDGET_S`` (60 s) left: the
+check runs one lookup per transcript, starts none once the budget has passed since the first, and no lookup runs past
+it (connecting, the catalog check and the transcript walk are outside the budget). With the indexes gone or wrong, an inefficient plan may do substantial IO, up to
 repeated table scans for a path, before cancellation; a lookup that completes returns its normal result. A wrong
 index changes the cost, not the answer.
 
-A cancelled lookup is counted, never retried (Sen 2026-12-24 06:33, Flow 8846ed23: a retry uses the symptom to hide
-its cause). The line says "N of M lookups cancelled" and is a warn, with those transcripts left out of the lag
+A cancelled lookup (an instance of the driver's ``psycopg.errors.QueryCanceled``, never matched by class name) is
+counted, never retried (Sen 2026-12-24 06:33, Flow 8846ed23: a retry uses the symptom to hide
+its cause). The line says "N of M lookups cancelled at 5 s" and, when some cancel was not the statement timeout (a user cancel
+shares its SQLSTATE), "N of M lookups cancelled (T at the 5 s statement timeout)"; it is a warn, with those transcripts left out of the lag
 verdict (the head still counts every transcript found, and says how many were not judged); lookups the budget left
 unrun are counted with them. It fails only when the median lookup itself breaks the bound: the median of all M lookup
 times, a cancelled or unrun lookup counted at ``QUERY_TIMEOUT_S``, at or over it, whether or not any was cancelled.
@@ -287,40 +289,65 @@ def newest_drawers(conn, paths: list[str]) -> tuple[dict[str, dt.datetime], int]
     return _lookup(conn, paths)
 
 
+def is_cancel(exc: BaseException) -> bool:
+    """A cancelled statement: an instance of the driver's ``psycopg.errors.QueryCanceled``. Never the class name
+    (a class of that name from anywhere else is a database failure, xreview r1 #3 on #446). False when the driver
+    is not importable: nothing could have been cancelled by it."""
+    try:
+        import psycopg
+
+        return isinstance(exc, psycopg.errors.QueryCanceled)
+    except (ImportError, AttributeError):
+        return False
+
+
+def cancel_is_timeout(exc: BaseException) -> bool:
+    """Whether a cancel was the statement timeout. SQLSTATE 57014 also covers a user cancel (pg_cancel_backend,
+    SIGINT), so the server's message says which: 'canceling statement due to statement timeout'."""
+    diag = getattr(exc, "diag", None)
+    return "statement timeout" in (getattr(diag, "message_primary", None) or str(exc))
+
+
 class Lookups(NamedTuple):
     newest: dict           # {path: newest drawer instant} for the lookups that completed
     excluded: int          # drawers whose filed_at is of neither shape, over those lookups
     seconds: list          # each completed lookup's time; a cancelled one counted at QUERY_TIMEOUT_S
-    cancelled: list        # paths whose lookup was cancelled at its statement timeout (not retried)
+    cancelled: list        # paths whose lookup was cancelled (not retried)
     not_run: list          # paths the run budget left unrun
+    timed_out: int = 0     # how many of the cancelled were the statement timeout's (the rest: another cancel)
 
 
 def lookup_each(conn, paths: list[str], clock=None) -> Lookups:
-    """One lookup per path under the session's statement timeout, within RUN_BUDGET_S. A cancel is counted and
-    never retried; any other error raises. The catalog check comes first, as in newest_drawers."""
+    """One lookup per path, within RUN_BUDGET_S, each under its own statement timeout: the lesser of
+    QUERY_TIMEOUT_S and the budget left, so no lookup runs past the budget. A cancel is counted and never retried;
+    any other error raises. The catalog check comes first, as in newest_drawers."""
     _check_indexes(conn)
     clock = clock or _clock
     newest: dict[str, dt.datetime] = {}
     excluded = 0
     seconds: list[float] = []
     cancelled: list[str] = []
+    timed_out = 0
     start = clock()
     for i, path in enumerate(paths):
-        if clock() - start >= RUN_BUDGET_S:
-            return Lookups(newest, excluded, seconds, cancelled, list(paths[i:]))
+        left = RUN_BUDGET_S - (clock() - start)
+        if left <= 0:
+            return Lookups(newest, excluded, seconds, cancelled, list(paths[i:]), timed_out)
+        conn.execute(f"SET statement_timeout = '{max(1, int(min(QUERY_TIMEOUT_S, left) * 1000))}ms'")
         t0 = clock()
         try:
             got, n = _lookup(conn, [path])
         except Exception as exc:
-            if type(exc).__name__ != "QueryCanceled":
+            if not is_cancel(exc):
                 raise
+            timed_out += cancel_is_timeout(exc)
             cancelled.append(path)
             seconds.append(float(QUERY_TIMEOUT_S))
             continue
         seconds.append(clock() - t0)
         newest.update(got)
         excluded += n
-    return Lookups(newest, excluded, seconds, cancelled, [])
+    return Lookups(newest, excluded, seconds, cancelled, [], timed_out)
 
 
 def _lookup(conn, paths: list[str]) -> tuple[dict[str, dt.datetime], int]:
@@ -419,14 +446,18 @@ def body() -> None:
         with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
             conn.execute(READ_ONLY_SQL)
             conn.execute(f"SET statement_timeout = '{QUERY_TIMEOUT_S}s'")
-            looked = lookup_each(conn, list(recent)) if recent else Lookups({}, 0, [], [], [])
+            looked = lookup_each(conn, list(recent)) if recent else Lookups({}, 0, [], [], [], 0)
     except IndexesMissing as exc:
         emit(NAME, line(NAME, "fail", f"the drawer lookup indexes are not built or not valid ({exc.args[0]}); not run."
                                       " Build them off-peak with scripts/checks/mine_lag_build_indexes.py", NEXT))
         return
     except Exception as exc:  # noqa: BLE001 -- any database failure is a fail line
-        why = (f"the drawer lookup ran past {QUERY_TIMEOUT_S} s" if type(exc).__name__ == "QueryCanceled"
-               else "the palace database could not be read")
+        if not is_cancel(exc):
+            why = "the palace database could not be read"
+        elif cancel_is_timeout(exc):
+            why = f"the drawer lookup ran past {QUERY_TIMEOUT_S} s"
+        else:
+            why = "the palace database lookup was cancelled"
         emit(NAME, line(NAME, "fail", f"{why} ({type(exc).__name__})", NEXT))
         return
     unread = set(looked.cancelled) | set(looked.not_run)
@@ -452,8 +483,13 @@ def body() -> None:
 
 
 def _lookups_counted(looked: Lookups, total: int) -> str:
-    """'N of M lookups cancelled at the bound (not retried)', plus the ones the budget left unrun."""
-    text = f"{len(looked.cancelled)} of {total} lookups cancelled at {QUERY_TIMEOUT_S} s (not retried)"
+    """'N of M lookups cancelled at the bound (not retried)', plus the ones the budget left unrun. A cancel that was
+    not the statement timeout is not said to be at the bound: the count then says how many were."""
+    if looked.timed_out == len(looked.cancelled):
+        text = f"{len(looked.cancelled)} of {total} lookups cancelled at {QUERY_TIMEOUT_S} s (not retried)"
+    else:
+        text = (f"{len(looked.cancelled)} of {total} lookups cancelled "
+                f"({looked.timed_out} at the {QUERY_TIMEOUT_S} s statement timeout, not retried)")
     if looked.not_run:
         text += f", {len(looked.not_run)} not run (the {RUN_BUDGET_S} s budget)"
     return text
