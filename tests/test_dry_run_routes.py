@@ -804,12 +804,18 @@ def _read_until(proc, marker, seconds, seen):
 
 
 def _drain(proc, seconds):
-    """The rest of ``proc.stdout`` after a kill, bounded."""
+    """The rest of ``proc.stdout`` after a kill, bounded; None when it did not reach EOF in time, so a held pipe is
+    never read as an empty rest (xreview r4 on #453)."""
     box = {}
     t = threading.Thread(target=lambda: box.update(rest=proc.stdout.read()), daemon=True)
     t.start()
     t.join(seconds)
-    return box.get("rest", "")
+    return box.get("rest")
+
+
+# The convos preview's own header (mempalace convo_miner): printed before any file. "DRY RUN" alone also matches a
+# file's "[DRY RUN] name" line, so a barrier on it could stop after a finished transcript (xreview r4 on #453).
+_PREVIEW_HEADER = "DRY RUN -- nothing will be filed"
 
 
 @unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
@@ -1037,18 +1043,19 @@ class TestRealDryRunMineWritesNothing(unittest.TestCase):
                                     text=True)
             seen = []
             try:
-                got = _read_until(proc, "DRY RUN", 120, seen)  # the barrier: after the listing and header
+                got = _read_until(proc, _PREVIEW_HEADER, 120, seen)  # the barrier: after the listing and header
                 proc.kill()
-                rest = _drain(proc, 60) if got else ""
+                rest = _drain(proc, 60) if got else None
                 proc.wait(timeout=60)
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=60)
-            self.assertTrue(seen and "DRY RUN" in seen[-1], f"the miner never printed its preview header: {seen[-3:]}")
+            self.assertTrue(seen and _PREVIEW_HEADER in seen[-1], f"the miner never printed its preview header: {seen[-3:]}")
             self.assertTrue(got)
             self.assertEqual(proc.returncode, -signal.SIGKILL, "the miner had already ended: the kill proved nothing")
-            self.assertNotIn("[DRY RUN] session.jsonl", rest, "the transcript was finished before the kill")
+            self.assertIsNotNone(rest, "the output after the kill never reached EOF: its absence proves nothing")
+            self.assertNotIn("[DRY RUN] session.jsonl", "".join(seen) + rest, "the transcript was finished before the kill")
             self.assertEqual((self._tree(home), self._tree(work)), before, "a killed preview changed a file")
             self._assert_no_writes("convos (killed)", audit_log)
 
@@ -1120,11 +1127,27 @@ class TestWriteTraceSeesWhatSnapshotsMiss(unittest.TestCase):
                                 text=True)
         try:
             t0 = time.monotonic()
-            self.assertFalse(_read_until(proc, "DRY RUN", 1, []))
+            self.assertFalse(_read_until(proc, _PREVIEW_HEADER, 1, []))
             self.assertLess(time.monotonic() - t0, 10)
         finally:
             proc.kill()
             proc.wait(timeout=30)
+
+    def test_a_drain_that_never_reaches_eof_is_no_evidence(self):
+        """xreview r4 on #453: a pipe still held open gives None, never an empty rest an absence check would pass on."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE,
+                                text=True)
+        try:
+            self.assertIsNone(_drain(proc, 1))
+        finally:
+            proc.kill()
+            proc.wait(timeout=30)
+
+    def test_the_barrier_is_the_preview_header_not_a_file_line(self):
+        """xreview r4 on #453: a finished file's own preview line must not pass for the header."""
+        self.assertNotIn(_PREVIEW_HEADER, "    [DRY RUN] session.jsonl -> room:general (3 drawers)")
+        self.assertNotIn(_PREVIEW_HEADER, "    [DRY RUN] session.jsonl -> 3 memories (decision)")
+        self.assertIn(_PREVIEW_HEADER, "  DRY RUN -- nothing will be filed\n")
 
     def test_only_the_exact_instrument_paths_are_exempt_from_the_strace_check(self):
         """xreview r2 on #453: a write to a path that merely contains the audit-log path or /dev/null is a write."""
