@@ -79,7 +79,7 @@ environment variable confines nothing for a miner that does not read it. `requir
 
 Observed: no literal `MEMPALACE_MINE_CHECKPOINT_DIR` and no `jsonl_checkpoint` module or reference in any inspected
 wheel (the file names, versions and sha256 of the wheels, and the script that did the search, are
-`docs/mine-preview-wheel-matrix.txt` and `docs/mine-preview-wheel-matrix.py`; rerun the script to reproduce). A
+`docs/mine-preview-wheel-matrix.md` and `scripts/mine-preview-wheel-matrix.py`; rerun the script to reproduce). A
 search of `.py` text shows the absence of that literal and that module, not that no release builds the variable name
 dynamically, delegates elsewhere or has another checkpoint mechanism.
 

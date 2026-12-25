@@ -1,6 +1,6 @@
 """Which mempalace releases (>= the daemon's floor, requirements.txt) read MEMPALACE_MINE_CHECKPOINT_DIR, and which
 modules of each reach the checkpoint store. Downloads wheels (no deps) from PyPI into a fresh dir, reads them as zips.
-Usage: python3 matrix.py <workdir> [--floor 3.3.2]"""
+Usage: python3 scripts/mine-preview-wheel-matrix.py <workdir> [--floor 3.3.2]"""
 import io
 import json
 import re

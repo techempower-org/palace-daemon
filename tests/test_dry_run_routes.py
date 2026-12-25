@@ -325,12 +325,16 @@ class TestRepairDryRun(_Base):
     def test_rebuild_dry_run_on_a_cold_daemon_never_opens_the_collection(self):
         """Review round 3: opening may initialize storage; a preview on a cold daemon answers without a count."""
 
+        opened = []
+
         def _must_not_open(*a, **k):
+            opened.append(1)  # recorded first: a caller that swallows the raise is still caught (xreview r5 on #453)
             raise AssertionError("a preview opened the collection")
 
         with patch.object(main, "_open_collection_or_none", lambda: None), \
                 patch.object(main._mp, "_get_collection", _must_not_open):
             r = self.client.post("/repair", params={"dry_run": "true"}, json={"mode": "rebuild"})
+        self.assertEqual(opened, [], "a preview tried to open the collection")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual((r.json()["would_rebuild_drawers"], r.json()["collection_open"]), (None, False))
         self.assertEqual(self.mutations, [])
@@ -575,8 +579,15 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(started.wait(), 10)
             await asyncio.sleep(0)
             task.cancel()
+            # bounded: a preview whose cleanup waits on a child it never killed must fail here, not hang the suite
+            # (xreview r5 on #453)
+            done, _ = await asyncio.wait({task}, timeout=10)
+            if task not in done:
+                child.finish()  # release the cleanup so the task ends before the test reports
+                await asyncio.wait({task}, timeout=10)
+                self.fail("the cancelled request did not finish in 10 s: its child was waited for, never killed")
             with self.assertRaises(asyncio.CancelledError):
-                await task
+                task.result()
         return child
 
     async def test_a_cancelled_preview_kills_and_reaps_its_child_before_the_store_goes(self):
