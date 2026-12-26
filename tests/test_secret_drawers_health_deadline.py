@@ -314,6 +314,17 @@ class SkewStateEdges(unittest.TestCase):
         self.assertIn("first run after 6 h", doc)
 
 
+class RealBugsSurface(unittest.TestCase):
+    def test_a_bug_in_the_read_is_raised_not_reported_as_unknown(self):
+        # Oracle r2 on #466: the worker caught bare Exception, so a TypeError read as "unknown sha" (no skew)
+        server = RawServer([(_HEAD + b"Content-Length: %d\r\n\r\n" % len(_OK) + _OK, 0)])
+        self.addCleanup(server.close)
+        with mock.patch.dict(os.environ, {"PALACE_DAEMON_URL": f"http://127.0.0.1:{server.port}"}), \
+                mock.patch.object(sd, "_read_bounded", side_effect=TypeError("bug")):
+            with self.assertRaises(TypeError):
+                sd.daemon_redact_sha()
+
+
 class SkewLineAge(unittest.TestCase):
     def test_a_young_skew_is_a_warn_that_says_its_age(self):
         out = sd.assess([], {}, {("money", "code"): 7}, 0, 10, NOW, skew=True, skew_age=dt.timedelta(hours=2, minutes=5))
