@@ -120,6 +120,14 @@ class TheHelper(_LockDir):
         self.assertIsInstance(got, bench_lock.WingHeld)
         self.assertIsNone(bench_lock.refuse_if_held([bench_lock.wing_spellings("Ops", agent=True)]))
 
+    def test_a_hold_on_the_raw_slug_refuses_the_write(self):
+        # POST /memory slugs the raw name: "mo<0x01>ney" is filed in mo_ney there, so a hold on mo_ney (the second
+        # spelling, not the first) refuses it
+        self.hold(text="why\nwings: mo_ney\n")
+        got = bench_lock.refuse_if_held([bench_lock.wing_spellings("mo\x01ney")])
+        self.assertIsInstance(got, bench_lock.WingHeld)
+        self.assertEqual(got.holds, [HOLD])
+
     def test_main_keeps_no_copy_of_the_spelling_rule(self):
         self.assertFalse(hasattr(main, "_diary_wing_names"))
         self.assertFalse(hasattr(main, "_diary_held_reason"))
@@ -308,14 +316,14 @@ class McpWriteToolsControls(_LockDir):
             "jsonrpc": "2.0", "id": 6, "method": "tools/call",
             "params": {"name": "mempalace_update_drawer", "arguments": {"drawer_id": "d1", "content": "y"}},
         }
+        # a mock, not a raising side effect: the gate logs and swallows a failed drawer read
         with (
             mock.patch.object(main, "_sem_for", side_effect=_Reached("tool")),
-            mock.patch.object(
-                main, "_drawer_wing_of", side_effect=AssertionError("a drawer read with no wing held"), create=True
-            ),
+            mock.patch.object(main, "_drawer_wing_of", return_value="money", create=True) as read,
             self.assertRaises(_Reached),
         ):
             asyncio.run(main._call(req))
+        read.assert_not_called()
 
 
 # ── the diary paths answer with the same named error ───────────────────────

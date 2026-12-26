@@ -281,13 +281,15 @@ def wing_spellings(name, *, agent: bool = False) -> list[str]:
     name with control characters stripped as mempalace's ``sanitize_write_name`` strips them, after cutting the
     unstripped name at its length cap, as the store does (Oracle r1-r2 on #459), then the raw name's slug, which
     the slugging endpoints file to. ``agent``: the name is an agent's, which tool_diary_write files in
-    ``wing_<agent>``, spaces as underscores. [] for no name. The one copy of this rule (#459 had it in main.py)."""
+    ``wing_<agent>``: it is slugged with that prefix, so agent "Wing Ops" is wing_wing_ops, normalized wing_ops
+    (the slug turns spaces into underscores). [] for no name. The one copy of this rule (#459 had it in main.py)."""
     from rooms import normalize_wing_slug
 
     given = "" if name is None else str(name)
-    raw = given.strip().replace(" ", "_") if agent else given.strip()
+    raw = given.strip()
     if not raw:
         return []
+    prefix = "wing_" if agent else ""
     names: list[str] = []
     try:
         from mempalace.write_sanitizer import sanitize_write_name
@@ -295,10 +297,10 @@ def wing_spellings(name, *, agent: bool = False) -> list[str]:
         clean = sanitize_write_name(given, "wing")
         if not clean["error"]:
             cut = clean["cleaned"].strip()
-            names.append(normalize_wing_slug(cut.replace(" ", "_") if agent else cut))
+            names.append(normalize_wing_slug(prefix + cut))
     except Exception as exc:  # noqa: BLE001
         _log.warning("wing sanitize failed (%s): the raw name alone is checked", type(exc).__name__)
-    raw_slug = normalize_wing_slug(raw)
+    raw_slug = normalize_wing_slug(prefix + raw)
     if raw_slug not in names:
         names.append(raw_slug)
     return [n for n in names if n]
