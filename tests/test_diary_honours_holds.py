@@ -291,7 +291,7 @@ class AnUnreadableHoldIsLogged(_LockDir):
         (self.dir / "x-why.hold").mkdir()  # a directory named like a hold: open() fails
         with self.assertLogs("bench_lock", level="WARNING") as cm:
             # fail closed (Sen 2026-12-26 10:51, Oracle r1 M2 on #464): its wings cannot be known, so any wing
-            self.assertEqual(bench_lock.held_wings(), {bench_lock.ANY_WING: ["x-why"]})
+            self.assertEqual(bench_lock.held_wings(), {bench_lock.UNREADABLE: ["x-why"]})
         self.assertIn("x-why.hold", " ".join(cm.output))
 
     def test_the_skip_is_logged_once_per_name(self):

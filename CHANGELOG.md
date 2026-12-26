@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Hold visibility (Flow a930b6e9; the pd#464 Oracle round 2 lows)
+
+Fail closed stays as Sen ruled (2026-12-26 10:51): while any hold file is unreadable, every wing write is refused with `wing_held` until the file is readable or removed. What changes is what an operator sees.
+
+- `/health` carries `unreadable_holds`: the paths of the holds the daemon cannot read (never their contents). `bench_lock_active`'s reason adds `unreadable=<path>,…`.
+- `scripts/bench-lock.sh status` lists a broken-symlink `*.hold` as unreadable (it skipped it), and the refcount counts it, as the daemon does.
+- A hold removed between the listing and the read is gone, not unreadable: only ENOENT on a name that no longer exists. A dangling symlink is still there and stays unreadable; every other error too.
+- A `wings: *` line answers `all wings are held (<hold>): not written`, not "a hold is unreadable", and still refuses every write (`held_wings` keeps unreadable holds under their own key).
+- **Known limit (L7):** the held-wing drawer lookup for update and rate still runs on the default executor, outside the in-flight counter and the tool timeout. A timeout would cancel the await but not the thread (the thread-outlives-slot outage `_call` documents). The reason is written at `_drawer_wing_of`.
+
 ### Security — *a wing hold binds every writer* (Sen 2026-12-26 09:04, row b67aa239; follow-up to #459)
 
 #459 kept the diary path out of a held wing; every other writer still filed into it. Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary path and any upsert refuse a held wing with one named error, via bench_lock in ONE shared helper, not per endpoint; … the lead-run refile is the one flagged exception."

@@ -2945,7 +2945,13 @@ def _wing_target(value) -> list[str]:
 def _drawer_wing_of(drawer_id: str) -> "str | None":
     """The wing a drawer is filed in, read as the update tool reads the drawer (a logical drawer's chunk group
     included); None when it is not found or has no wing. Runs in an executor: it reads the collection, which the
-    write that follows opens anyway. Only called while a hold names a wing."""
+    write that follows opens anyway. Only called while a hold names a wing.
+
+    Known limit (Oracle r1 L7 / r2 on #464, Flow a930b6e9): the pre-slot read runs on the default executor, outside
+    the in-flight counter and the tool timeout. A timeout here would cancel the await but not the thread, and a read
+    moved inside the slot under ``asyncio.wait_for`` would free the slot while the thread still runs: the exact
+    thread-outlives-slot outage ``_call`` documents. Bounding it properly means running it on the slot's own
+    thread with the slot held until the thread ends. It is one row by id, and only while a wing is held."""
     col = _mp._get_collection()
     # the update tool's own resolver first (tools_write._logical_drawer_record), else the collection's
     resolve = getattr(_mp, "_logical_drawer_record", None) or getattr(_mp, "_collection_logical_drawer_record", None)
@@ -3949,6 +3955,12 @@ async def health():
         "db_errors": db_errors,
         "redact_sha": _REDACT_SHA,
     }
+    # Holds the daemon cannot read, by path (never contents): while one stands every wing write is refused (fail
+    # closed, Sen 2026-12-26 10:51), so the operator sees why here (Flow a930b6e9). Informational: never a 503.
+    try:
+        payload["unreadable_holds"] = _unreadable_holds()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("/health: hold scan failed (%s)", type(exc).__name__)
     if memcg is not None:
         payload["postgres_memcg"] = memcg
     # 503 only when palace_ok=False (the daemon truly can't serve). A
@@ -4413,6 +4425,7 @@ from bench_lock import bench_lock_path as _bench_lock_path  # noqa: E402
 from bench_lock import bench_lock_active as _bench_lock_active  # noqa: E402
 from bench_lock import automine_disabled as _automine_disabled  # noqa: E402 (#190)
 from bench_lock import held_wings as _held_wings  # noqa: E402 (ruling (a) on da26f153)
+from bench_lock import unreadable_holds as _unreadable_holds  # noqa: E402 (Flow a930b6e9)
 from bench_lock import ANY_WING as _ANY_WING  # noqa: E402 (row b67aa239)
 from bench_lock import WING_HELD as _WING_HELD  # noqa: E402
 from bench_lock import WingHeld  # noqa: E402

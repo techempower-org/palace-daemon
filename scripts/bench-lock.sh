@@ -115,7 +115,8 @@ _reap_and_count() {
         live=$(( live + 1 ))
     done
     for m in "$LOCK_PATH"/*.hold; do
-        [ -e "$m" ] && live=$(( live + 1 ))
+        # a dangling symlink counts, as the daemon's refcount counts it by name (Flow a930b6e9)
+        { [ -e "$m" ] || [ -L "$m" ]; } && live=$(( live + 1 ))
     done
     echo "$live"
 }
@@ -238,7 +239,8 @@ status() {
             printf '  - %s (age %ds)\n' "${base%.marker}" "$age"
         done
         for m in "$LOCK_PATH"/*.hold; do
-            [ -e "$m" ] || continue
+            # a dangling symlink is still a hold (the daemon counts it and refuses writes): list it (Flow a930b6e9)
+            [ -e "$m" ] || [ -L "$m" ] || continue
             local wings
             if ! { [ -f "$m" ] && [ -r "$m" ]; }; then
                 # A hold that cannot be read: its wings cannot be known, so a daemon that cannot read it refuses
