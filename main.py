@@ -97,6 +97,7 @@ import rerank as _rerank
 # block further down. The re-export block stays where it is to keep
 # its documentary intent.
 import rooms as _rooms
+import remine_tail as _remine_tail
 
 # ── Config (env vars override CLI defaults) ───────────────────────────────────
 
@@ -1462,6 +1463,10 @@ def _drain_entry_priority(entry: dict) -> int:
     """Sort key for one queue entry; lower runs first."""
     if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
         return 0
+    # The re-mine tail pass (Flow b459078a) fills idle time: behind every hook entry, still under the
+    # escape hatch above, so it cannot starve.
+    if entry.get("origin") == _REMINE_ORIGIN:
+        return 3
     payload = entry.get("payload") or {}
     if payload.get("wing") in _DRAIN_SMALL_WINGS:
         return 1
@@ -1614,7 +1619,7 @@ def _mined_state_key(directory: str, mode: str) -> str:
 def _source_witness(directory: str) -> "dict | None":
     """``{"mtime", "size"}`` for a FILE, else ``None``.
 
-    ``None`` means "no opinion", which callers must treat as "mine it":
+    (and ``"ino"``). ``None`` means "no opinion", which callers must treat as "mine it":
     directories are excluded because a directory's mtime says nothing about
     what changed inside it, and a path this host cannot stat may still be
     one the miner can reach through ``PALACE_DAEMON_PATH_MAP``.
@@ -1625,7 +1630,9 @@ def _source_witness(directory: str) -> "dict | None":
         return None
     if not os.path.isfile(directory):
         return None
-    return {"mtime": stat.st_mtime, "size": stat.st_size}
+    # ``ino`` too (Flow b459078a): a rename into place keeps neither inode nor, usually, size and mtime,
+    # but when it does keep both, the inode is the only sign the file was replaced.
+    return {"mtime": stat.st_mtime, "size": stat.st_size, "ino": stat.st_ino}
 
 
 _TRANSCRIPT_MODES = frozenset({"convos", "session"})
@@ -1751,9 +1758,12 @@ def _drain_should_skip_unchanged(directory: str, mode: str, state: dict) -> bool
     recorded = state.get(_mined_state_key(directory, mode))
     if not isinstance(recorded, dict):
         return False
+    # A witness written before ``ino`` was recorded matches on size and mtime alone, as before.
+    recorded_ino = recorded.get("ino")
     return (
         recorded.get("size") == witness["size"]
         and recorded.get("mtime") == witness["mtime"]
+        and (not isinstance(recorded_ino, int) or recorded_ino == witness["ino"])
     )
 
 
@@ -2031,15 +2041,26 @@ def _rebalance_claim(
     # Dedup arrivals against the claim and against each other, newest wins but
     # the HIGHEST deferral count survives — same rule the pass-level dedup uses,
     # so a target that keeps being reposted while being deferred still escapes.
+    owned = list(owned)
     by_key: dict = {}
-    for _ln, e in owned:
+    owned_at: dict = {}
+    for i, (_ln, e) in enumerate(owned):
         by_key[_dedup_key(e)] = e
+        owned_at[_dedup_key(e)] = i
     unique_arrivals: list = []
     for ln, e in reversed(arrivals):
         k = _dedup_key(e)
         prior = by_key.get(k)
         if prior is not None:
-            d = int(e.get("drain_deferrals", 0) or 0)
+            d = max(int(e.get("drain_deferrals", 0) or 0), int(prior.get("drain_deferrals", 0) or 0))
+            if k in owned_at and prior.get("origin") == _REMINE_ORIGIN and e.get("origin") != _REMINE_ORIGIN:
+                # A request someone made replaces the re-mine pass's inferred one: its extract, tunnels and
+                # limit are what run (CodeRabbit on pd#403). The highest deferral count still survives.
+                if d:
+                    e["drain_deferrals"] = d
+                owned[owned_at[k]] = (ln, e)
+                by_key[k] = e
+                continue
             if d > int(prior.get("drain_deferrals", 0) or 0):
                 prior["drain_deferrals"] = d
             continue
@@ -2197,6 +2218,14 @@ async def _drain_pending_mines() -> int:
                     # taking the newest copy's count would reset its claim to
                     # the escape hatch on every repost.
                     kept = seen[key]
+                    if kept.get("origin") == _REMINE_ORIGIN and entry.get("origin") != _REMINE_ORIGIN:
+                        # Except over a re-mine pass's line: an older request someone made wins over the
+                        # inferred one (CodeRabbit on pd#403).
+                        entry["drain_deferrals"] = max(deferrals, int(kept.get("drain_deferrals", 0) or 0))
+                        idx = next(i for i, (_l, e) in enumerate(unique_entries) if e is kept)
+                        unique_entries[idx] = (line, entry)
+                        seen[key] = entry
+                        continue
                     if deferrals > int(kept.get("drain_deferrals", 0) or 0):
                         kept["drain_deferrals"] = deferrals
                     continue
@@ -2278,7 +2307,12 @@ async def _drain_pending_mines() -> int:
                 if not isinstance(raw_dir, str) or not raw_dir:
                     _log.warning("drain-mine: skipping entry — invalid 'dir'")
                     continue
-                directory = _translate_client_path(raw_dir)
+                # A re-mine tail entry already holds the daemon-side path (it came from the witness
+                # map, which records translated paths); every other entry is in the client's namespace.
+                if entry.get("origin") == _REMINE_ORIGIN:
+                    directory = raw_dir
+                else:
+                    directory = _translate_client_path(raw_dir)
                 dir_path = Path(directory)
                 # Same path-shape gate as /mine (absolute + no traversal).
                 if not dir_path.is_absolute() or ".." in dir_path.parts:
@@ -2296,6 +2330,10 @@ async def _drain_pending_mines() -> int:
                     _log.warning("drain-mine: skipping %s — invalid mode %r", directory, mode)
                     continue
                 problem = _mineable_path_problem(dir_path, mode)
+                if not problem and entry.get("origin") == _REMINE_ORIGIN and not _is_regular_file(directory):
+                    # A re-mine refreshes ONE witnessed transcript; it never becomes a directory mine, whatever
+                    # replaced the file after it was queued (CodeRabbit on pd#403).
+                    problem = "a re-mine entry that is no longer one regular file"
                 if problem:
                     _log.warning("drain-mine: skipping %s — %s", directory, problem)
                     continue
@@ -2467,6 +2505,9 @@ async def _drain_pending_mines() -> int:
                     if pre_mine_witness is not None:
                         mined_state[_mined_state_key(directory, mode)] = {
                             **pre_mine_witness, "mined_at": _time.time(),
+                            # What was ASKED, so the re-mine tail pass (Flow b459078a) can queue
+                            # this file again the same way after its session has ended.
+                            **_witness_request(payload),
                         }
                         # Flushed HERE, after each successful mine, not once
                         # at the end of the pass. The end-of-pass version was
@@ -2501,6 +2542,7 @@ async def _drain_pending_mines() -> int:
                     else:
                         _log.warning("drain-mine: giving up on %s after %d lock retries", directory, tries)
                         failed_lines.append(line)
+                        _remine_hold_failed(entry)
                 else:
                     _log.warning(
                         "drain-mine: replay returned %s for %s\n  stderr: %s",
@@ -2509,6 +2551,7 @@ async def _drain_pending_mines() -> int:
                         _stderr_excerpt(stderr),
                     )
                     failed_lines.append(line)
+                    _remine_hold_failed(entry)
             except asyncio.CancelledError:
                 # A cancel between the pop and the mine's result (the slot wait, the
                 # needle wait, the read before, the spawn, the mine itself: every await
@@ -2521,6 +2564,7 @@ async def _drain_pending_mines() -> int:
             except Exception:
                 _log.exception("drain-mine: entry replay raised")
                 failed_lines.append(line)
+                _remine_hold_failed(entry)
             finally:
                 try:
                     # Budget is entries CONSUMED, matching #261's "deduped targets
@@ -2633,6 +2677,219 @@ async def _drain_pending_mines_alone() -> int:
     finally:
         if os.path.isfile(_pending_mines_path()):
             _kick_mine_drain()
+
+
+# ── Flow b459078a: re-mine a transcript's tail after its session ends ─────────
+#
+# A producer, not a second miner: the pass appends stale transcripts to the pending-mines queue and the
+# drain mines them under every rule it has. Pure selection logic is in remine_tail.py.
+_REMINE_ORIGIN = "remine"
+_REMINE_STATE = _remine_tail.PassState()
+_REMINE_STATUS: dict = {}
+_remine_task: "asyncio.Task | None" = None
+
+# The fields of a /mine request the drain records in a witness (the caller's own values, as asked).
+_WITNESS_REQUEST_FIELDS = ("wing", "extract", "tunnels", "limit")  # limit: a re-mine keeps the caller's bound
+
+
+def _witness_request(payload: dict) -> dict:
+    return {k: payload[k] for k in _WITNESS_REQUEST_FIELDS if payload.get(k) is not None}
+
+
+# A hook does not post a transcript under this size (mempalace hooks_cli._ingest_transcript).
+_HOOK_MIN_TRANSCRIPT_BYTES = 100
+
+
+def _remine_path_problem(path: str, mode: str) -> "str | None":
+    """The gates a hook mine of ``path`` would meet, checked again at queue time; ``None`` = may queue.
+
+    Being in the witness map once is not enough: a rule can change after the file was mined. These are
+    the hook's transcript validator (suffix, no traversal, at least 100 bytes), the gates POST /mine and
+    the drain apply (absolute, no traversal, ``_mineable_path_problem`` for the mode), and the miner's own
+    single-file skips (a symlink, a non-regular file). There is no path-based private-path guard in the
+    daemon or the miner to apply (searched 2026-12-16); private content is routed by the miner's content
+    markers inside the mine, which a re-mine runs unchanged.
+    """
+    p = Path(path)
+    if not p.is_absolute() or ".." in p.parts:
+        return "non-absolute or contains '..'"
+    if p.suffix.lower() not in (".jsonl", ".json"):
+        return f"suffix {p.suffix or '<none>'} is not a transcript"
+    if p.is_symlink():
+        return "a symlink (the miner skips those)"
+    problem = _mineable_path_problem(p, mode)
+    if problem:
+        return problem
+    try:
+        if p.stat().st_size < _HOOK_MIN_TRANSCRIPT_BYTES:
+            return f"under {_HOOK_MIN_TRANSCRIPT_BYTES} bytes (a hook does not post those)"
+    except OSError as e:
+        return f"stat failed: {e.strerror or e}"
+    return None
+
+
+def _is_regular_file(path: str) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _remine_hold_failed(entry) -> None:
+    """A re-mine entry's mine failed: its backoff runs from now (CodeRabbit on pd#403). Never raises."""
+    try:
+        if not isinstance(entry, dict) or entry.get("origin") != _REMINE_ORIGIN:
+            return
+        payload = entry.get("payload") or {}
+        path, mode = payload.get("dir"), payload.get("mode", "convos")
+        if isinstance(path, str) and isinstance(mode, str):
+            _remine_tail.hold_failed(_REMINE_STATE, path, mode, _remine_tail.config_from_env())
+    except Exception:  # noqa: BLE001 - bookkeeping; the failure itself is already recorded
+        _log.exception("remine: could not hold a failed entry")
+
+
+def _remine_over_cap(path: str) -> bool:
+    return _instruments.transcript_over_cap(path) is not None
+
+
+def _remine_wing_lookup(path: str) -> tuple:
+    """``(wing, None)`` when every drawer of ``path`` is in one wing, else ``(None, reason)``.
+
+    For a witness written before the drain recorded the wing. Two indexed lookups on ``source_file``
+    (mempalace#567): one drawer's wing, then any drawer of the same file in another wing. Never a guess.
+    """
+    try:
+        col = _mp._get_collection()
+        if col is None:
+            return None, "no_wing"
+        first = col.get(where={"source_file": path}, limit=1, include=["metadatas"])
+        metas = first.get("metadatas") or []
+        wing = (metas[0] or {}).get("wing") if metas else None
+        if not isinstance(wing, str) or not wing:
+            return None, "no_wing"
+        other = col.get(
+            where={"$and": [{"source_file": path}, {"wing": {"$ne": wing}}]},
+            limit=1,
+            include=["metadatas"],
+        )
+        if other.get("ids"):
+            return None, "wing_ambiguous"
+        return wing, None
+    except Exception as e:
+        _log.warning("remine: wing lookup failed for %s: %s", path, e)
+        return None, "no_wing"
+
+
+def _queue_is_busy() -> bool:
+    """True while hook mines are queued or a drain is running: the pass only fills idle time."""
+    path = _pending_mines_path()
+    for p in (path, path + ".processing"):
+        try:
+            if os.path.getsize(p) > 0:
+                return True
+        except OSError:
+            continue
+    task = _mine_drain_task
+    return task is not None and not task.done()
+
+
+async def _remine_pass(cfg: "_remine_tail.Config | None" = None) -> dict:
+    """One pass: queue the transcripts whose tail never reached the palace. Returns its status."""
+    cfg = cfg or _remine_tail.config_from_env()
+    status: dict = {"enabled": cfg.enabled, "interval_s": cfg.interval_s, "last_pass_at": _time.time()}
+    # The status carries a fixed code, never the reason's text: a disk-floor or bench-lock reason can name a path
+    # (CodeRabbit on pd#403). The text goes to the log.
+    paused = None
+    floor = _mine_disk_floor_problem()
+    pause = None if floor else _mine_pause_problem()
+    if floor:
+        paused = "disk_floor"
+    elif pause:
+        paused = "mining_paused"
+    elif _repair_state.get("in_progress") and _repair_state.get("mode") == "rebuild":
+        paused = "rebuild"
+    if paused:
+        _log.info("remine: pass skipped, %s", floor or pause or "a rebuild is in progress")
+        status["skipped_reason"] = f"paused: {paused}"
+    elif _queue_is_busy():
+        status["skipped_reason"] = "queue busy"
+    if "skipped_reason" in status:
+        _REMINE_STATUS.clear()
+        _REMINE_STATUS.update(status)
+        return status
+    state = await asyncio.to_thread(_load_mined_state)
+    # One read slot for the selection: its legacy-wing lookups open the collection, and _exclusive_palace takes
+    # every read slot, so it never runs while a lookup does (CodeRabbit on pd#403; it matters for a Chroma palace).
+    async with _read_sem:
+        targets, counters = await asyncio.to_thread(
+            _remine_tail.select,
+            state,
+            cfg,
+            _REMINE_STATE,
+            problem=_remine_path_problem,
+            over_cap=_remine_over_cap,
+            wing_lookup=_remine_wing_lookup,
+        )
+    path = _pending_mines_path()
+    appended: list = []
+    try:
+        await _remine_append(path, targets, appended)
+    finally:
+        # What was written is held and drained even when a later append failed: the next pass would find the
+        # queue non-empty and skip as "queue busy", stranding it (CodeRabbit on pd#403).
+        _remine_tail.hold(_REMINE_STATE, appended, cfg)
+        if appended:
+            _kick_mine_drain()
+    targets = appended
+    if targets:
+        _log.info(
+            "remine: queued %d transcript tail(s) (%d stale of %d scanned)",
+            len(targets), counters["stale"], counters["scanned"],
+        )
+    status.update(counters)
+    _REMINE_STATUS.clear()
+    _REMINE_STATUS.update(status)
+    return status
+
+
+async def _remine_append(path: str, targets: list, appended: list) -> None:
+    """Append one queue line per target, recording each in ``appended`` once it is written."""
+    for t in targets:
+        payload = {"dir": t.path, "wing": t.wing, "mode": t.mode}
+        for k in ("extract", "tunnels", "limit"):
+            if t.record.get(k) is not None:
+                payload[k] = t.record[k]
+        line = json.dumps(
+            {"payload": payload, "enqueued_at": datetime.now().isoformat(), "origin": _REMINE_ORIGIN}
+        )
+        await asyncio.to_thread(_append_pending_mine_line, path, line)
+        appended.append(t)
+
+
+async def _remine_loop(cfg: "_remine_tail.Config") -> None:
+    """Every ``cfg.interval_s``, one pass. The first runs one interval after startup, never at boot."""
+    while True:
+        await asyncio.sleep(cfg.interval_s)
+        try:
+            await _remine_pass(cfg)
+        except Exception:
+            _log.exception("remine: pass raised; the next one runs on schedule")
+
+
+def _start_remine_task() -> "asyncio.Task | None":
+    """Start the pass when ``PALACE_REMINE_TAIL=1``; otherwise no task exists at all."""
+    global _remine_task
+    cfg = _remine_tail.config_from_env()
+    _REMINE_STATUS.clear()
+    _REMINE_STATUS.update({"enabled": cfg.enabled, "interval_s": cfg.interval_s})
+    if not cfg.enabled:
+        return None
+    _remine_task = asyncio.get_running_loop().create_task(_remine_loop(cfg))
+    _log.info(
+        "remine: tail pass on (every %ds, quiet %ds, at most %d files / %d MiB a pass)",
+        int(cfg.interval_s), int(cfg.quiet_s), cfg.max_files, cfg.max_bytes // (1024 * 1024),
+    )
+    return _remine_task
 
 
 async def _drain_pending_writes() -> int:
@@ -3360,6 +3617,9 @@ async def lifespan(app: FastAPI):
         app.state.watchdog_task = asyncio.create_task(_watchdog_loop(wdog_secs))
         logger.info("Systemd watchdog active (interval=%ds, tick=%ds).", wdog_secs, _watchdog_tick(wdog_secs))
 
+    # Flow b459078a: the re-mine tail pass. Off unless PALACE_REMINE_TAIL=1.
+    app.state.remine_task = _start_remine_task()
+
     # File-watcher service: mines configured directories on file change.
     # Configured via PALACE_WATCH_DIRS (comma-separated path[=wing]).
     # Mirrors the pattern used by the /mine endpoint above.
@@ -3495,6 +3755,14 @@ async def lifespan(app: FastAPI):
             logger.warning("Shutdown goes on with breakdown scan(s) still in flight (not waited for)")
     except Exception as e:
         logger.error("Error cancelling breakdown scans (non-fatal): %s", type(e).__name__)
+    remine_task = getattr(app.state, "remine_task", None)
+    if remine_task is not None and not remine_task.done():
+        # It only queues; a mine it queued belongs to the drain and is stopped with the others below.
+        remine_task.cancel()
+        try:
+            await asyncio.wait_for(remine_task, timeout=3.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
     # The redact needle refresher is not stopped here: it is a daemon thread, so it never holds the process,
     # and a stop can wait behind a write-path vault fetch (xreview r2 on #355: a bounded await would still
     # leave that wait on an executor thread that interpreter exit joins).
@@ -4523,6 +4791,8 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         "active_mine": dict(_ACTIVE_MINE_STATE) or None,
         "last_mine": dict(_LAST_MINE_STATE) or None,
         "repair_in_progress": bool(_repair_state.get("in_progress")),
+        # Flow b459078a: the last re-mine tail pass (counts and skip reasons; no paths).
+        "remine": dict(_REMINE_STATUS) or {"enabled": False},
         "next": _peek(path) + _peek(proc_path),
         # #344 r1: the probe drains at priority 1, so its timing no longer shows the transcript backlog;
         # these do (entries per drain priority, and the oldest waiting entry's age per priority, seconds).
