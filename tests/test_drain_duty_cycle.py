@@ -336,12 +336,15 @@ class TestBlksRead(unittest.IsolatedAsyncioTestCase):
                     patch.object(asyncio, "get_running_loop", return_value=ClosedLoop()), \
                     patch.object(main, "_DRAIN_BLKS_READ_TIMEOUT_S", 0.2):
                 self.assertIsNone(await main._drain_blks_read())
-            for _ in range(200):
-                if main._drain_blks_running.is_set():
+            for _ in range(500):  # the marker is set before the hand-off: wait for the thread itself
+                if main._drain_blks_running.is_set() and not any(
+                        t.name == "drain-blks-read" and t.is_alive() for t in threading.enumerate()):
                     break
                 await asyncio.sleep(0.01)
+            alive = [t for t in threading.enumerate() if t.name == "drain-blks-read" and t.is_alive()]
         finally:
             threading.excepthook = old_hook
+        self.assertEqual(alive, [], "the read thread did not end")
         self.assertTrue(main._drain_blks_running.is_set())
         self.assertEqual(errors, [])
 
