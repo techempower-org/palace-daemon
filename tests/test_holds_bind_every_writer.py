@@ -115,6 +115,8 @@ class TheHelper(_LockDir):
         # tool_diary_write files agent "Wing Ops" in wing_wing_ops, which normalizes to wing_ops (one prefix off),
         # not ops: the agent's name is slugged with the prefix the tool gives it, never on its own
         self.assertEqual(bench_lock.wing_spellings("Wing Ops", agent=True), ["wing_ops"])
+        # both spellings carry the prefix: without it on the raw slug, "Wing_Ops" would also be checked as ops
+        self.assertEqual(bench_lock.wing_spellings("Wing_Ops", agent=True), ["wing_ops"])
         self.hold(text="why\nwings: wing_wing_ops\n")
         got = bench_lock.refuse_if_held([bench_lock.wing_spellings("Wing Ops", agent=True)])
         self.assertIsInstance(got, bench_lock.WingHeld)
