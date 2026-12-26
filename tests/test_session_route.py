@@ -80,7 +80,7 @@ class _FakeConn:
         pass
 
     def drawer_queries(self):
-        return [(s, p) for s, p in self.executed if "session_id' = %s" in s]
+        return [(s, p) for s, p in self.executed if "session_id' IN (%s, %s)" in s]
 
 
 def _row(drawer_id, filed_at, *, sid="s-1"):
@@ -189,11 +189,11 @@ class TestSessionRoute(unittest.TestCase):
 class TestSessionSql(unittest.TestCase):
     def test_keyed_on_the_indexed_expression_and_not_ordered_by_id_alone(self):
         sql, params = wq.build_session_sql(session_id="s-1", limit=10)
-        self.assertIn("d.metadata->>'session_id' = %s", sql)
+        self.assertIn("d.metadata->>'session_id' IN (%s, %s)", sql)
         order = sql.split("ORDER BY", 1)[1]
         self.assertIn("filed_at", order)
         self.assertFalse(order.strip().startswith("d.id"))
-        self.assertEqual(params, ["s-1", 10])
+        self.assertEqual(params, ["s-1", "s-1", 10])
 
     def test_ddl_matches_the_lookup_expression_and_mempalace_naming(self):
         self.assertEqual(wq.SESSION_INDEX, "mempalace_drawers_meta_session_id_idx")

@@ -297,16 +297,20 @@ async def session(
 
     _main._check_auth(x_api_key)
 
-    # Normalised as the writers store it (the Oracle REVISE on #422); nothing usable, or the "unknown"
-    # placeholder, is a 400 before the database: no drawer carries such a key.
-    sid = wq.normalize_session_id(session_id or "")
+    # Asked for both as the sanitising writers store it (the Oracle REVISE on #422) and raw, as the session miner,
+    # the sweeper and the adapters store it (Oracle r1 L2). Nothing usable, or the "unknown" placeholder, is a 400
+    # before the database; so is a raw id past its bound.
+    raw = (session_id or "").strip()
+    if len(raw) > wq.RAW_SESSION_ID_MAX_LEN:
+        raise HTTPException(status_code=400, detail=f"session_id is longer than {wq.RAW_SESSION_ID_MAX_LEN} characters")
+    sid = wq.normalize_session_id(raw)
     if not sid:
         raise HTTPException(
             status_code=400,
             detail="session_id has no characters a writer stores ([A-Za-z0-9_-]), or is the 'unknown' placeholder",
         )
     try:
-        sql, params = wq.build_session_sql(session_id=sid, limit=limit)
+        sql, params = wq.build_session_sql(session_id=sid, raw_session_id=raw, limit=limit)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

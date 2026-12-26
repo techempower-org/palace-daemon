@@ -331,7 +331,7 @@ def count_missing_filed_at_sql(*, wing: Optional[str] = None) -> tuple[str, list
 #
 # ``session_id`` is a drawer metadata key (mempalace ``tool_diary_write``
 # stores it; ``/silent-save`` passes it through). The lookup is
-# ``metadata->>'session_id' = %s``, which the metadata GIN index cannot serve
+# ``metadata->>'session_id' IN (%s, %s)``, which the metadata GIN index cannot serve
 # (it serves ``@>``), so without its own expression index it is a sequential
 # scan of every drawer: at production size that is the 30 s statement
 # timeout. The route therefore refuses unless this index is present and
@@ -348,6 +348,9 @@ SESSION_INDEX_DDL = (
 #: Oracle REVISE on #422: a longer read limit only admitted ids that can
 #: never match).
 SESSION_ID_MAX_LEN = 128
+#: The longest raw id the route asks for. Some writers store the id raw, not sanitised (the session-mode miner, the
+#: sweeper, the opencode/warp/hermes adapters; Oracle r1 L2 on #422), so the lookup asks for the raw id as well.
+RAW_SESSION_ID_MAX_LEN = 1024
 _SESSION_ID_STRIP_RE = re.compile(r"[^A-Za-z0-9_-]")
 
 
@@ -381,8 +384,12 @@ def session_index_state_params() -> list:
     return [SESSION_INDEX, TABLE]
 
 
-def build_session_sql(*, session_id: str, limit: int = MAX_PAGE) -> tuple[str, list]:
-    """Every drawer (diary entries included) carrying ``session_id``, in filed order.
+def build_session_sql(
+    *, session_id: str, raw_session_id: str | None = None, limit: int = MAX_PAGE
+) -> tuple[str, list]:
+    """Every drawer (diary entries included) carrying ``session_id`` (as the sanitising writers store it) or
+    ``raw_session_id`` (as the raw writers do; default ``session_id``), in filed order. The expression index
+    serves the ``IN``.
 
     Ordered by ``filed_at`` then id, never by id alone: an ``ORDER BY id
     LIMIT n`` invites the planner to walk the primary key and filter, which
@@ -394,8 +401,13 @@ def build_session_sql(*, session_id: str, limit: int = MAX_PAGE) -> tuple[str, l
         raise ValueError("session_id must not be blank")
     if len(session_id) > SESSION_ID_MAX_LEN:
         raise ValueError(f"session_id is longer than {SESSION_ID_MAX_LEN} characters")
+    raw = session_id if raw_session_id is None else raw_session_id.strip()
+    if not raw:
+        raise ValueError("session_id must not be blank")
+    if len(raw) > RAW_SESSION_ID_MAX_LEN:
+        raise ValueError(f"session_id is longer than {RAW_SESSION_ID_MAX_LEN} characters")
     sql = (
-        f"{_SELECT} FROM {TABLE} d WHERE d.metadata->>'session_id' = %s"
+        f"{_SELECT} FROM {TABLE} d WHERE d.metadata->>'session_id' IN (%s, %s)"
         f" ORDER BY {_FILED_AT} ASC NULLS LAST, d.id ASC LIMIT %s"
     )
-    return sql, [session_id, max(1, min(int(limit), MAX_PAGE))]
+    return sql, [session_id, raw, max(1, min(int(limit), MAX_PAGE))]

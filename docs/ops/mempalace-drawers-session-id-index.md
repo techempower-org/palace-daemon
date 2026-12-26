@@ -9,8 +9,11 @@ indexes, it is built by hand in a window the fleet lead has given a go for; this
 filed order. Its query:
 
     SELECT d.id, d.wing, d.room, d.document, d.metadata, (d.metadata->>'filed_at') AS filed_at
-    FROM mempalace_drawers d WHERE d.metadata->>'session_id' = $1
-    ORDER BY (d.metadata->>'filed_at') ASC NULLS LAST, d.id ASC LIMIT $2
+    FROM mempalace_drawers d WHERE d.metadata->>'session_id' IN ($1, $2)
+    ORDER BY (d.metadata->>'filed_at') ASC NULLS LAST, d.id ASC LIMIT $3
+
+`$1` is the id as the sanitising writers store it, `$2` the id as given (stripped), for the writers that store it
+raw (see "What writes the key"). The expression index serves the `IN`.
 
 The metadata GIN index serves `@>`, not `->>`. A read-only `EXPLAIN` on 2026-12-20, before the index: `Parallel
 Seq Scan on mempalace_drawers d`, cost 392,279, filter on `metadata->>'session_id'`. That is the 30 s statement
@@ -22,6 +25,7 @@ primary-key walk with a filter, the scan the index exists to avoid (mempalace's 
 ## Change
 
     SET statement_timeout = 0;   -- this session only; see manual-vacuum.md
+    SET lock_timeout = '30s';    -- fail fast behind a running VACUUM or DDL instead of waiting without bound
     CREATE INDEX CONCURRENTLY mempalace_drawers_meta_session_id_idx ON public.mempalace_drawers ((metadata->>'session_id'));
     ANALYZE public.mempalace_drawers;
 
@@ -49,6 +53,10 @@ primary-key walk with a filter, the scan the index exists to avoid (mempalace's 
 
 ## What writes the key
 
-- `/silent-save` passes its body's `session_id` to `tool_diary_write` (from #240; before that it was dropped).
-- `mempalace_diary_write` and `mempalace_checkpoint` over MCP do not declare `session_id` in their input schemas,
-  so MCP clients cannot set it yet. That threading is in techempower-org/mempalace, not here.
+- Sanitised (`mempalace.config.sanitize_session_id`: `[A-Za-z0-9_-]` only, cut at 128, `unknown` stored as no
+  key): `tool_diary_write`, which `/silent-save` reaches with its body's `session_id` (already on main: #419,
+  #259; `main.py` `_do_silent_save_write`), and the MCP tools `mempalace_diary_write`, `mempalace_checkpoint` and
+  `mempalace_add_drawer`, whose input schemas declare `session_id` (mempalace `mcp_server/schemas.py`).
+- Raw, as given: the session-mode convo miner (the transcript's file stem), the sweeper (the transcript's
+  `sessionId`) and the opencode, warp and hermes adapters. Claude Code transcript stems are already in the
+  sanitised charset (0 of 1927 outside it, the Oracle's census on 2026-12-26), so for them both forms are the same.
