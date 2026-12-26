@@ -588,7 +588,7 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.read_latency = 3.0
         ended = self.clock[0] - 29.0
         main._drain_burst_pending = (B(0), ended, 5.0)
-        main._drain_cooldown_until = ended + 5.0  # the wall-time rest the mine's end set
+        main._drain_cooldown_until = ended + 5.0  # an arbitrary nonzero sentinel (a 5 s mine's rule answer is 0.0)
         await main._drain_settle_burst()
         self.assertEqual(self.order, ["read"])
         self.assertEqual(main._drain_cooldown_until, ended + 5.0)
