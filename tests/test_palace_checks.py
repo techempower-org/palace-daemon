@@ -1107,13 +1107,29 @@ class PalaceChecks(unittest.TestCase):
         assert out.startswith("CHECK palace-secret-drawers fail"), out
         assert "straddle.aws" in out and fake[:10] not in out and fake[10:] not in out
 
+    def test_body_under_a_redactor_skew_warns_on_untimed_hits_and_never_fails(self):
+        """#458: a daemon on another redactor than the disk's (its /health sha differs) filed every hit with rules
+        the check does not judge by, so an untimed hit is older too, in a row and across a chunk split. Without
+        the skew the same rows fail, as before."""
+        self._production_redact()
+        fake = psec.make_fakes()["aws"]
+        rows = [("w1", None, f"key {fake} x", None, False)]
+        a = ",".join(["alpha", "beta", "gamma"] * 30) + "," + fake[:10]
+        b = fake[10:] + "," + ",".join(["delta", "epsilon"] * 30)
+        for window, straddle in ((rows, ()), ([], self._chunks("p1", "w1", None, [a, b]))):
+            out, _seen = self._run_body(window, straddle, daemon_sha="a" * 64)
+            assert out.startswith("CHECK palace-secret-drawers warn"), out
+            assert "palace-daemon runs an older redactor than the disk" in out and fake[:10] not in out
+            out, _seen = self._run_body(window, straddle)
+            assert out.startswith("CHECK palace-secret-drawers fail"), out
+
     def test_body_ok_line_counts_the_split_drawers_joined(self):
         self._production_redact()
         out, _seen = self._run_body([], self._chunks("p1", "w1", None, ["one clean", "two clean", "three"]))
         assert out.startswith("CHECK palace-secret-drawers ok"), out
         assert "1 split drawers joined (2 chunk boundaries, any age)" in out
 
-    def _run_body(self, window_rows, straddle_rows=()):
+    def _run_body(self, window_rows, straddle_rows=(), daemon_sha=None):
         """body() through a stub psycopg (SQL shape only, no database): the hashed query returns nothing, the
         streamed window query (a named cursor) returns ``window_rows`` for the shared table, and the
         split-drawer query ``straddle_rows``. (line, the SQL it was sent)."""
@@ -1167,7 +1183,7 @@ class PalaceChecks(unittest.TestCase):
         with (
             mock.patch.dict(sys.modules, {"psycopg": fake_pg}),
             mock.patch.object(secrets, "daemon_start", lambda: None),
-            mock.patch.object(secrets, "daemon_redact_sha", lambda: None),  # never the host's daemon
+            mock.patch.object(secrets, "daemon_redact_sha", lambda: daemon_sha),  # never the host's daemon
             self.env(PALACE_CHECKS_DIR=str(self.tmp), PALACE_CHECKS_DSN_FILE=str(dsn)),
         ):
             out = self.stdout(lambda: secrets.main())

@@ -8,6 +8,8 @@ On 2026-12-26 the check failed with 11573 raw runs: it judges with the redactor 
 
 - **`/health` names `redact_sha`**: the sha256 of the `mempalace.redact` source the daemon imported, read once at import (`main._REDACT_SHA`; null when it cannot be read).
 - **The check compares it** with the sha256 of the redact source it imported itself (`rules_since_for`). The same: since the daemon started, as before. Different: the daemon has not loaded the disk's rules, so every hit counts as older and the line warns `palace-daemon runs an older redactor than the disk …`, with the restart-and-refile step. Unknown (an older daemon, `/health` not answering): the daemon's start, as before.
+- **Under a known skew every hit is older**, timed or untimed, in a row or across a chunk split, a drawer filed while the check scans included; a known skew stands when the daemon's start cannot be read; a failing line, should one arise, still leads with the skew and the restart step (CodeRabbit on #458).
+- **`/health` is read bounded**: at most 64 KiB within one 10 s deadline; a 503 body (a degraded daemon) is read for its sha, any other HTTP error, a truncated, oversized or slow answer is unknown (Oracle r1/r2 on #458).
 - Only `redact.py` is hashed: a change in another module the redactor imports is not seen. Config patterns and vault needles reload at run time and are not code.
 
 ### Security — *`palace_secrets.py --refile` re-files drawers with the full redact(), PIN pass included* (Flow da26f153)

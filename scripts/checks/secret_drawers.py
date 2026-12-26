@@ -229,11 +229,12 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
 _END = object()
 
 
-def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
+def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None, skew: bool = False):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
     from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
     ``<field>.<kind>`` (field from ``_NAMED_META`` or "other_metadata"), and a metadata walk cut short
-    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current."""
+    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current. With ``skew``
+    (the daemon runs another redactor than the disk's) every hit is older, timed or not (CodeRabbit on #458)."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
@@ -242,7 +243,7 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
         wing, stamp, doc = row[:3]
         n += 1
         when = filed(stamp)
-        bucket = older if rules_since and when and when < rules_since else raw
+        bucket = older if skew or (rules_since and when and when < rules_since) else raw
         doc = doc or ""
         unhashed += sum(
             1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
@@ -421,7 +422,9 @@ def _straddles(docs: list[str], redact, late=None):
     return found, uncertain
 
 
-def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, deadline: float | None = None):
+def scan_split_drawers(
+    rows: Iterable[tuple], redact, rules_since, raw, older, deadline: float | None = None, skew: bool = False
+):
     """Join each split drawer and scan it. Returns (drawers joined, chunk boundaries joined, not joined).
 
     ``rows`` are (parent, chunk_index, wing, filed_at, document) for every chunk row of both tables, in ONE
@@ -434,7 +437,7 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
     redactions could not be placed in the text for certain; ``out_of_time``: reached after ``deadline``, a
     ``time.monotonic()`` value). Past the deadline the stream is closed, and ``not joined[SPLIT_UNREAD]`` is
     1. Hits go to ``raw`` or ``older`` as ``(wing, "straddle.<kind>")``; every run of a drawer is dated by
-    the drawer's latest chunk, from all its chunks, against ``rules_since``."""
+    the drawer's latest chunk, from all its chunks, against ``rules_since``; with ``skew`` every run is older."""
     unjoined: collections.Counter = collections.Counter()
     drawers = joined = 0
 
@@ -463,7 +466,7 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
         stamps = [filed(s) for _i, _w, s, _d in chunks]
         # The latest chunk dates the drawer, every run of it; a chunk with no readable filed_at dates it as new.
         when = None if any(s is None for s in stamps) else max(stamps)
-        bucket = older if rules_since and when and when < rules_since else raw
+        bucket = older if skew or (rules_since and when and when < rules_since) else raw
         chunks = sorted(chunks, key=lambda c: c[0])
         runs, run = [], [chunks[0]]
         for c in chunks[1:]:
@@ -668,19 +671,42 @@ def redact_source_sha(module) -> str | None:
         return None
 
 
+_HEALTH_MAX = 65536  # bytes: /health is a few hundred; more is not a health answer
+_HEALTH_DEADLINE_S = 10.0  # one deadline for the whole read: urlopen's timeout is per socket operation
+
+
+def _read_bounded(stream, deadline: float) -> bytes | None:
+    """At most ``_HEALTH_MAX`` bytes of ``stream`` before ``deadline`` (``time.monotonic()``); None past either
+    (Oracle r2 low and CodeRabbit on #458: a large or slow-dripping answer must not hold the check)."""
+    buf = bytearray()
+    while True:
+        if time.monotonic() > deadline:
+            return None
+        chunk = stream.read(4096)
+        if not chunk:
+            return bytes(buf)
+        buf += chunk
+        if len(buf) > _HEALTH_MAX:
+            return None
+
+
 def daemon_redact_sha() -> str | None:
     """The sha256 of the mempalace.redact source palace-daemon imported, from its /health (``redact_sha``,
     keyless); None for a daemon that does not say, or does not answer. A degraded daemon answers 503 with
-    the same body, and its sha is read from it (Oracle r1 on #458); a truncated answer is unknown."""
+    the same body, and its sha is read from it (Oracle r1 on #458); a truncated, oversized or slow answer is
+    unknown (``_read_bounded``)."""
     base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
+    deadline = time.monotonic() + _HEALTH_DEADLINE_S
     try:
         try:
-            with urllib.request.urlopen(f"{base}/health", timeout=10) as r:
-                text = r.read()
+            with urllib.request.urlopen(f"{base}/health", timeout=_HEALTH_DEADLINE_S) as r:
+                text = _read_bounded(r, deadline)
         except urllib.error.HTTPError as err:
             if err.code != 503:
                 return None
-            text = err.read()
+            text = _read_bounded(err, deadline)
+        if text is None:
+            return None
         value = json.loads(text.decode("utf-8", "replace")).get("redact_sha")
     except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return None
@@ -803,7 +829,7 @@ def body() -> None:
                             if (filed(when) or now) >= since:
                                 yield wing, when, doc, TOO_BIG if too_big else meta
 
-            raw, older, unhashed, n = scan_window(window(), redact, rules_since)
+            raw, older, unhashed, n = scan_window(window(), redact, rules_since, skew=skew)
 
             def split_rows():
                 # ONE stream over both tables, ordered by parent then index: a drawer's chunks can sit in
@@ -830,7 +856,7 @@ def body() -> None:
                         yield parent, idx, wing, stamp, TOO_BIG if big else doc
 
             split = scan_split_drawers(
-                split_rows(), redact, rules_since, raw, older, deadline=started + SPLIT_DEADLINE_S
+                split_rows(), redact, rules_since, raw, older, deadline=started + SPLIT_DEADLINE_S, skew=skew
             )
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         emit(

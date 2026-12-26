@@ -116,6 +116,86 @@ class DaemonSha(unittest.TestCase):
             self.assertIsNone(sd.daemon_redact_sha())
 
 
+def _stub(doc):
+    return doc.replace("SECRET", "[redacted litellm sha256:00000000]")
+
+
+class SkewScanners(unittest.TestCase):
+    """Under a known skew every hit is older, timed or not (CodeRabbit on c6a58a13): the daemon filed it with
+    rules the check does not judge by, whatever its stamp says."""
+
+    def test_the_row_scan_puts_timed_and_untimed_hits_in_older(self):
+        rows = [("money", "2026-12-26T12:50:00Z", "a SECRET here"), ("money", None, "another SECRET")]
+        raw, older, _u, n = sd.scan_window(rows, _stub, START, skew=True)
+        self.assertEqual((raw, older, n), ({}, {("money", "litellm"): 2}, 2))
+
+    def test_without_skew_the_untimed_hit_stays_raw(self):
+        rows = [("money", "2026-12-26T12:50:00Z", "a SECRET here"), ("money", None, "another SECRET")]
+        raw, older, _u, _n = sd.scan_window(rows, _stub, START)
+        self.assertEqual((raw, older), ({("money", "litellm"): 2}, {}))
+
+    def test_the_split_scan_puts_an_untimed_straddle_in_older(self):
+        import collections
+
+        rows = [("p1", 0, "money", None, "clean then SEC"), ("p1", 1, "money", None, "RET and clean")]
+        for skew, want_raw, want_older in ((True, {}, {("money", "straddle.litellm"): 1}),
+                                           (False, {("money", "straddle.litellm"): 1}, {})):
+            raw, older = collections.Counter(), collections.Counter()
+            sd.scan_split_drawers(iter(rows), _stub, START, raw, older, skew=skew)
+            self.assertEqual((dict(raw), dict(older)), (want_raw, want_older), skew)
+
+
+class HealthBounded(unittest.TestCase):
+    """/health is read to at most 64 KiB and within one 10 s deadline (Oracle r2 low, CodeRabbit on c6a58a13)."""
+
+    def _resp(self, raw):
+        r = mock.MagicMock()
+        r.__enter__.return_value = io.BytesIO(raw)
+        return r
+
+    def test_an_oversized_answer_is_unknown(self):
+        big = json.dumps({"redact_sha": "c" * 64, "pad": "x" * 70000}).encode()
+        with mock.patch.object(sd.urllib.request, "urlopen", return_value=self._resp(big)):
+            self.assertIsNone(sd.daemon_redact_sha())
+
+    def test_an_oversized_503_body_is_unknown(self):
+        import urllib.error
+
+        big = io.BytesIO(json.dumps({"redact_sha": "d" * 64, "pad": "x" * 70000}).encode())
+        err = urllib.error.HTTPError("http://x/health", 503, "Service Unavailable", {}, big)
+        with mock.patch.object(sd.urllib.request, "urlopen", side_effect=err):
+            self.assertIsNone(sd.daemon_redact_sha())
+
+    def test_a_slow_drip_past_the_deadline_is_unknown(self):
+        body = json.dumps({"status": "ok", "redact_sha": "c" * 64}).encode()
+
+        class Drip:
+            """A complete, valid answer that arrives one byte per clock tick (each read a second later)."""
+
+            def __init__(self):
+                self.left = body
+
+            def read(self, n=-1):
+                if n is None or n < 0:  # an unbounded read waits for all of it, however long it drips
+                    out, self.left = self.left, b""
+                    return out
+                out, self.left = self.left[:1], self.left[1:]
+                return out
+
+        r = mock.MagicMock()
+        r.__enter__.return_value = Drip()
+        clock = iter(range(10_000))
+        with mock.patch.object(sd.urllib.request, "urlopen", return_value=r), mock.patch.object(
+            sd.time, "monotonic", side_effect=lambda: float(next(clock))
+        ):
+            self.assertIsNone(sd.daemon_redact_sha())
+
+    def test_a_normal_answer_still_reads(self):
+        ok = json.dumps({"status": "ok", "redact_sha": "c" * 64}).encode()
+        with mock.patch.object(sd.urllib.request, "urlopen", return_value=self._resp(ok)):
+            self.assertEqual(sd.daemon_redact_sha(), "c" * 64)
+
+
 class SkewLine(unittest.TestCase):
     def test_skew_warns_with_the_restart_and_never_fails(self):
         older = {("money", "code"): 7}
@@ -125,7 +205,8 @@ class SkewLine(unittest.TestCase):
         self.assertIn("restart palace-daemon", out)
 
     def test_a_failing_line_under_skew_still_says_it_and_the_restart(self):
-        # an untimed hit stays raw under skew; the fail line must carry the skew and the restart (CodeRabbit)
+        # the scanners put no hit in raw under skew (SkewScanners); should assess ever see one, the failing line
+        # still carries the skew and the restart (CodeRabbit on 5bbd1b1d)
         out = sd.assess([], {("money", "code"): 1}, {}, 0, 10, NOW, skew=True)
         self.assertTrue(out.startswith("CHECK palace-secret-drawers fail"), out)
         self.assertIn("palace-daemon runs an older redactor than the disk", out)
