@@ -168,10 +168,11 @@ class IndexedLookup(unittest.TestCase):
 
         with unittest.mock.patch.object(ml, "QUERY_TIMEOUT_S", 0.1):
             got = ml.lookup_each(SleepFirst(), [A, E])
+            # the line names the timeout in force, which is read when it is written: inside the patch
+            self.assertEqual(ml._lookups_counted(got, 2), "1 of 2 lookups cancelled at 0.1 s (not retried)")
         self.assertEqual((got.cancelled, got.timed_out), ([A], 1))
         self.assertEqual(got.not_run, [])
         self.assertIn(E, got.newest)  # the next lookup, same connection, ran and found its drawer
-        self.assertEqual(ml._lookups_counted(got, 2), "1 of 2 lookups cancelled at 0.1 s (not retried)")
         conn.close()
 
     def test_an_invalid_index_counts_as_not_built_so_the_lookup_never_runs(self):
