@@ -101,6 +101,16 @@ class DaemonSha(unittest.TestCase):
         with mock.patch.object(sd.urllib.request, "urlopen", side_effect=err):
             self.assertEqual(sd.daemon_redact_sha(), "d" * 64)
 
+    def test_another_http_error_is_unknown_even_with_a_sha_in_its_body(self):
+        # only /health's own degraded answer (503) names the daemon's rules; a proxy's 502 or a 500 does not
+        import urllib.error
+
+        for code in (500, 502, 401):
+            body = io.BytesIO(json.dumps({"redact_sha": "e" * 64}).encode())
+            err = urllib.error.HTTPError("http://x/health", code, "err", {}, body)
+            with mock.patch.object(sd.urllib.request, "urlopen", side_effect=err):
+                self.assertIsNone(sd.daemon_redact_sha(), code)
+
     def test_a_daemon_that_does_not_answer_is_unknown(self):
         with mock.patch.object(sd.urllib.request, "urlopen", side_effect=OSError("refused")):
             self.assertIsNone(sd.daemon_redact_sha())
