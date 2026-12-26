@@ -197,7 +197,7 @@ class HealthBounded(unittest.TestCase):
 
 
 class SkewLine(unittest.TestCase):
-    def test_skew_warns_with_the_restart_and_never_fails(self):
+    def test_a_young_skew_warns_with_the_restart(self):
         older = {("money", "code"): 7}
         out = sd.assess([], {}, older, 0, 10, NOW, skew=True)
         self.assertTrue(out.startswith("CHECK palace-secret-drawers warn"), out)

@@ -86,6 +86,117 @@ class DrippingServer:
         self.sock.close()
 
 
+class RawServer:
+    """Answers one request with ``segments``: (bytes, gap) pairs, each byte of a segment sent ``gap`` s after the
+    one before (gap 0 = all at once). For a drip in the status line, the headers or the chunked framing."""
+
+    def __init__(self, segments):
+        self.segments = segments
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.stop = False
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        self.sock.settimeout(0.2)
+        while not self.stop:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            threading.Thread(target=self._one, args=(conn,), daemon=True).start()
+
+    def _one(self, conn):
+        try:
+            conn.settimeout(2)
+            conn.recv(4096)
+            for data, gap in self.segments:
+                if gap == 0:
+                    conn.sendall(data)
+                    continue
+                for i in range(len(data)):
+                    if self.stop:
+                        return
+                    time.sleep(gap)
+                    conn.sendall(data[i : i + 1])
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def close(self):
+        self.stop = True
+        self.sock.close()
+
+
+_OK = b'{"redact_sha": "' + b"a" * 64 + b'"}'
+_HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+_CHUNKED = _HEAD + b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+_BODY = b"%x\r\n" % len(_OK) + _OK + b"\r\n"
+
+
+class WholeExchangeHoldsTheDeadline(unittest.TestCase):
+    """Oracle r1 on #466 (M1): the deadline covered only the body; the status line, the headers and the chunked
+    framing were bounded only by the per-recv socket timeout, so a drip in any of them held the check 6 s past a
+    1.5 s deadline (and a server dripping forever would hold it until systemd killed the unit)."""
+
+    DEADLINE = 1.5
+    CASES = {
+        "status line": [(b"HTTP/1.1 200 OK", 0.4), (b"\r\nContent-Length: %d\r\n\r\n" % len(_OK) + _OK, 0)],
+        "headers": [(_HEAD, 0), (b"X-Pad: aaaaaaaaaaaaaa", 0.4),
+                    (b"\r\nContent-Length: %d\r\n\r\n" % len(_OK) + _OK, 0)],
+        "chunk-size line": [(_CHUNKED, 0), (b"0000000000000" + b"%x" % len(_OK), 0.4),
+                            (b"\r\n" + _OK + b"\r\n0\r\n\r\n", 0)],
+        "chunked trailer": [(_CHUNKED + _BODY + b"0\r\n", 0), (b"X-Trailer: aaaaaaaaaa", 0.4), (b"\r\n\r\n", 0)],
+    }
+
+    def _run(self, segments):
+        server = RawServer(segments)
+        self.addCleanup(server.close)
+        env = {"PALACE_DAEMON_URL": f"http://127.0.0.1:{server.port}"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(sd, "_HEALTH_DEADLINE_S", self.DEADLINE):
+            started = time.monotonic()
+            got = sd.daemon_redact_sha()
+            return got, time.monotonic() - started
+
+    def test_a_drip_anywhere_in_the_exchange_ends_at_the_deadline(self):
+        for name, segments in self.CASES.items():
+            with self.subTest(drip=name):
+                got, took = self._run(segments)
+                self.assertIsNone(got)
+                self.assertLess(took, self.DEADLINE + 1.0, f"{name}: the deadline was {self.DEADLINE} s; held {took:.1f} s")
+
+    def test_each_framing_reads_when_it_does_not_drip(self):
+        quick = {
+            "plain": [(_HEAD + b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(_OK) + _OK, 0)],
+            "chunked": [(_CHUNKED + _BODY + b"0\r\n\r\n", 0)],
+        }
+        for name, segments in quick.items():
+            with self.subTest(framing=name):
+                got, took = self._run(segments)
+                self.assertEqual(got, "a" * 64)
+                self.assertLess(took, 1.0)
+
+    def test_the_socket_timeout_shrinks_to_the_time_left(self):
+        # L1: one recv must not be allowed a whole fresh timeout
+        seen = []
+        real = sd.urllib.request.urlopen
+
+        def spy(url, timeout=None, **kw):
+            seen.append(timeout)
+            return real(url, timeout=timeout, **kw)
+
+        server = RawServer([(_HEAD + b"Content-Length: %d\r\n\r\n" % len(_OK) + _OK, 0)])
+        self.addCleanup(server.close)
+        with mock.patch.dict(os.environ, {"PALACE_DAEMON_URL": f"http://127.0.0.1:{server.port}"}), \
+                mock.patch.object(sd.urllib.request, "urlopen", side_effect=spy):
+            sd.daemon_redact_sha()
+        self.assertEqual(len(seen), 1)
+        self.assertLess(seen[0], sd._HEALTH_DEADLINE_S)  # the time left, never a whole fresh timeout
+
+
 class SlowDripHoldsTheDeadline(unittest.TestCase):
     DEADLINE = 1.5
 
@@ -168,6 +279,41 @@ class SkewAge(unittest.TestCase):
         self.assertEqual(set(data), {"loaded", "disk", "since"})
 
 
+class SkewStateEdges(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "skew.json"
+
+    def test_an_unknown_sha_leaves_the_state_alone(self):
+        # Oracle r1 on #466 (L2): one flaky /health read must not restart a long skew's clock
+        sd.skew_age(self.state, A, B, NOW)
+        self.assertIsNone(sd.skew_age(self.state, None, B, NOW + dt.timedelta(hours=3)))
+        self.assertIsNone(sd.skew_age(self.state, A, None, NOW + dt.timedelta(hours=4)))
+        self.assertTrue(self.state.exists())
+        self.assertEqual(sd.skew_age(self.state, A, B, NOW + dt.timedelta(hours=7)), dt.timedelta(hours=7))
+
+    def test_each_write_uses_its_own_temp_name(self):
+        # L6: overlapping runs must not share one fixed .tmp name
+        names = []
+        real = os.replace
+
+        def spy(src, dst):
+            names.append(str(src))
+            return real(src, dst)
+
+        with mock.patch.object(sd.os, "replace", side_effect=spy):
+            sd.skew_age(self.state, A, B, NOW)
+            sd.skew_age(self.state, A, "c" * 64, NOW)
+        self.assertEqual(len(names), 2)
+        self.assertNotEqual(names[0], names[1])
+        self.assertEqual([p.name for p in Path(self.tmp.name).iterdir()], ["skew.json"])
+
+    def test_the_docs_say_the_fail_comes_at_the_first_run_after_the_limit(self):
+        doc = (ROOT / "docs" / "CHECKS.md").read_text(encoding="utf-8")
+        self.assertIn("first run after 6 h", doc)
+
+
 class SkewLineAge(unittest.TestCase):
     def test_a_young_skew_is_a_warn_that_says_its_age(self):
         out = sd.assess([], {}, {("money", "code"): 7}, 0, 10, NOW, skew=True, skew_age=dt.timedelta(hours=2, minutes=5))
@@ -179,6 +325,7 @@ class SkewLineAge(unittest.TestCase):
         self.assertTrue(out.startswith("CHECK palace-secret-drawers fail"), out)
         self.assertIn("restart palace-daemon", out)
         self.assertIn("older redactor", out)
+        self.assertIn("skew for over 6 h", out)  # why it failed (L4)
 
     def test_just_under_the_limit_is_still_a_warn(self):
         out = sd.assess([], {}, {}, 0, 10, NOW, skew=True, skew_age=sd.SKEW_FAIL_AFTER - dt.timedelta(minutes=1))
