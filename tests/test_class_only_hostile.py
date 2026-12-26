@@ -259,6 +259,189 @@ class TestClassNames(unittest.TestCase):
             self.assertEqual(class_only_errors.class_name(ValueError()), "Exception")
 
 
+class TestAdmissionClosesWhenTheDaemonHasStarted(unittest.TestCase):
+    """palace-daemon#428 WARN (Flow 0a796ee3, Sen's cut at r2: the in-process provenance class of #408 r1-r6 and
+    #428 r1-r2). A module's name and its ``__file__`` are claims a module made at run time can make true: it can
+    be named ``ftplib`` and point at the real ``ftplib.py`` before ftplib is first imported (xreview r1 on #454),
+    and no finder, asked by name, can tell it from the real one. So admission is a phase the daemon closes once it
+    has started (``close_admission``, from the lifespan): every module that matters is loaded and scanned by then,
+    and a module that appears later is never tabled; its classes answer their nearest tabled base."""
+
+    def setUp(self):
+        self.addCleanup(setattr, class_only_errors, "_CLOSED", False)  # the table is shared by the whole process
+        class_only_errors._CLOSED = False
+        for name in ("ftplib", "class_only_planted"):
+            sys.modules.pop(name, None)
+            class_only_errors._SCANNED.discard(name)
+            self.addCleanup(sys.modules.pop, name, None)
+
+    def _plant(self, modname, file):
+        pw = _password()
+        mod = types.ModuleType(modname)
+        mod.__file__ = file
+        cls = type(pw, (LookupError,), {})
+        setattr(mod, pw, cls)  # held under its own name, as the scan requires
+        sys.modules[modname] = mod
+        return cls
+
+    def _ftplib_file(self):
+        import ftplib
+
+        path = ftplib.__file__
+        sys.modules.pop("ftplib", None)
+        class_only_errors._SCANNED.discard("ftplib")
+        return path
+
+    def test_a_module_named_like_a_real_one_and_pointing_at_its_file_is_not_admitted_after_the_close(self):
+        file = self._ftplib_file()
+        class_only_errors.close_admission()
+        cls = self._plant("ftplib", file)  # the planted module's name and file are both real
+        class_only_errors._locked_scan()  # what the next request's refresh would do
+        self.assertEqual(class_only_errors.class_name(cls()), "LookupError")
+
+    def test_the_same_plant_before_the_close_is_the_open_phase_the_daemon_controls(self):
+        """The control: the instrument sees an admission. Before the close the scan believes the module, which is why
+        nothing untrusted may run before the daemon has started."""
+        file = self._ftplib_file()
+        cls = self._plant("ftplib", file)
+        class_only_errors._locked_scan()
+        self.assertEqual(class_only_errors.class_name(cls()), cls.__name__)
+
+    def test_a_real_module_imported_after_the_close_answers_its_base(self):
+        class_only_errors.close_admission()
+        import ftplib
+
+        class_only_errors._locked_scan()
+        self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "Exception")
+
+    def test_a_real_module_imported_before_the_close_keeps_its_name(self):
+        import ftplib
+
+        class_only_errors.close_admission()
+        self.assertEqual(class_only_errors.class_name(ftplib.error_perm()), "error_perm")
+
+    def test_every_daemon_exception_class_keeps_its_name_after_the_close(self):
+        """xreview r3 on #454: in a fresh interpreter that only imports the daemon, the close leaves each exception
+        class the daemon's own modules define (and the driver errors) with its production name."""
+        import subprocess
+
+        code = (
+            "import importlib, class_only_errors as c\n"
+            "import main  # noqa: F401\n"
+            "c.close_admission()\n"
+            "mods = ['backfill_routes', 'bg_cache', 'cypher_rewrite', 'log_redaction', 'postgres', 'rerank',\n"
+            "        'status_snapshot']\n"
+            "seen, bad = [], []\n"
+            "for m in mods:\n"
+            "    for k, v in vars(importlib.import_module(m)).items():\n"
+            "        if isinstance(v, type) and issubclass(v, BaseException) and v.__module__ == m and v.__name__ == k:\n"
+            "            seen.append(k)\n"
+            "            if c.class_name(v.__new__(v)) != k:\n"
+            "                bad.append(k)\n"
+            "import psycopg, psycopg2\n"
+            "for cls in (psycopg2.OperationalError, psycopg.errors.QueryCanceled):\n"
+            "    seen.append(cls.__name__)\n"
+            "    if c.class_name(cls.__new__(cls)) != cls.__name__:\n"
+            "        bad.append(cls.__name__)\n"
+            "import sys\n"
+            "sys.stderr.write(f\"RESULT {len(seen)} {sorted(set(bad))} {'_DaemonToolError' in seen}\\n\")\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=_ROOT, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        line = [ln for ln in r.stderr.splitlines() if ln.startswith("RESULT ")][-1]  # mempalace sends stdout to stderr
+        count, rest = line[len("RESULT "):].split(None, 1)
+        bad, has_tool_error = rest.rsplit(None, 1)
+        self.assertGreaterEqual(int(count), 8, "the fresh interpreter found too few exception classes to prove anything")
+        self.assertEqual(bad, "[]", f"classes that lost their name at the close: {bad}")
+        self.assertEqual(has_tool_error.strip(), "True")
+
+    def test_a_scan_under_way_when_the_close_runs_finishes_before_the_close_returns(self):
+        """xreview r3 on #454: the entry guard protects scans that start after the close; a scan already running
+        (it snapshotted the modules, then paused) must hold the lock the close waits for."""
+        gate, paused = threading.Event(), threading.Event()
+        pw = _password()
+        cls = type(pw, (LookupError,), {})
+        mod = types.ModuleType("class_only_inflight_" + secrets.token_hex(4))
+        mod.__file__ = class_only_errors.__file__  # a daemon file: tabled while the table is open
+        setattr(mod, pw, cls)
+        sys.modules[mod.__name__] = mod
+        self.addCleanup(sys.modules.pop, mod.__name__, None)
+        real = class_only_errors._type_name
+
+        def slow(value):
+            if value is cls:
+                paused.set()
+                gate.wait(10)
+            return real(value)
+
+        at_close = {}
+
+        def close():
+            class_only_errors.close_admission()
+            at_close["size"] = len(class_only_errors._NAMES)
+
+        with unittest.mock.patch.object(class_only_errors, "_type_name", slow):
+            scan = threading.Thread(target=class_only_errors._scan_modules)
+            scan.start()
+            self.assertTrue(paused.wait(10), "the scan never reached the planted class")
+            sys.modules.pop(mod.__name__, None)  # the close's own scan cannot see it any more
+            closer = threading.Thread(target=close)
+            closer.start()
+            time.sleep(0.3)
+            gate.set()
+            scan.join(10)
+            closer.join(10)
+        self.assertFalse(scan.is_alive() or closer.is_alive(), "a thread never finished")
+        self.assertEqual(len(class_only_errors._NAMES), at_close["size"],
+                         "a scan under way added a class after the close had returned")
+
+    def test_the_close_loads_the_drivers_itself(self):
+        """xreview r2 on #454: nothing in startup is promised to have imported the drivers (`_driver_classes` and
+        `/cypher` import them lazily). In a fresh interpreter that imported nothing else, the close alone must
+        leave the driver errors with their own names."""
+        import subprocess
+
+        code = (
+            "import sys\n"
+            "import class_only_errors as c\n"
+            "assert 'psycopg2' not in sys.modules and 'psycopg' not in sys.modules\n"
+            "c.close_admission()\n"
+            "import psycopg, psycopg2\n"
+            "print(c.class_name(psycopg2.OperationalError('x')), c.class_name(psycopg.errors.QueryCanceled('x')))\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=_ROOT, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertEqual(r.stdout.split(), ["OperationalError", "QueryCanceled"])
+
+    def test_scanning_directly_after_the_close_adds_nothing(self):
+        class_only_errors.close_admission()
+        size = len(class_only_errors._NAMES)
+        sys.modules.pop("ftplib", None)
+        class_only_errors._SCANNED.discard("ftplib")
+        import ftplib  # noqa: F401
+
+        class_only_errors._scan_modules()  # no production caller does this; the closed table still refuses
+        self.assertEqual(len(class_only_errors._NAMES), size)
+
+    def test_closing_is_final_and_repeatable(self):
+        class_only_errors.close_admission()
+        size = len(class_only_errors._NAMES)
+        class_only_errors.close_admission()
+        class_only_errors._locked_scan()
+        class_only_errors._refresh_names()
+        self.assertEqual(len(class_only_errors._NAMES), size)
+
+    def test_the_lifespan_closes_admission_when_startup_is_done(self):
+        import inspect
+
+        import main
+
+        src = inspect.getsource(main.lifespan)
+        call = src.index("_class_only_errors.close_admission()")
+        self.assertLess(call, src.index("\n    yield\n"), "the lifespan closes admission after yield, not before")
+        self.assertGreater(call, src.index("File-watcher startup failed"), "the close is before the last startup step")
+
+
 class _ServerErr(Exception):
     """A server-shaped error, at module level so its module holds it by name (xreview r5)."""
 

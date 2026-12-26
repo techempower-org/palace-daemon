@@ -32,6 +32,14 @@ The model (after six review rounds of edge cases on reading names from the class
   standard library, the listed packages and this daemon's own modules hold at module level, each with the
   name it was held under when its module was first scanned; a later write to ``__name__``, a forged
   ``__module__`` or ``__qualname__``, a metaclass, or a class built at run time cannot change what is shown.
+  A module's name and ``__file__`` are claims a module made at run time can make true (named ``ftplib``,
+  pointing at the real ``ftplib.py``, before ftplib is first imported), and nothing asked about the module can tell
+  it from the real one (xreview r1 on #454). So admission is a phase: ``close_admission`` (the lifespan, once startup
+  is done) scans what is loaded and shuts the table; a module that appears later is never tabled, and its classes
+  answer their nearest tabled base. Not closed: code that runs in the daemon's process before that point (at import,
+  or in startup) is past this table's threat model; and a lazily imported module's own exceptions, or those of a
+  module still importing at the close (the final scan skips it and does not retry), show their base's name (the
+  drivers are imported by the close itself; the daemon's exception-defining modules are imported at the top of main).
   A class not in the table answers its nearest base that is, else ``Exception``. Entries are matched by
   identity (``id`` plus ``is``), so no hook of the class runs.
 - **A frame shows its file's base name and line only**, for a real file under the daemon's or the
@@ -146,7 +154,8 @@ _NAMES: dict = {}
 _SCANNED: set = set()
 _SCANNED_COUNT = -1
 _PENDING = False  # a module was still importing at the last scan: look again on the next call
-_NAMES_LOCK = threading.Lock()
+_NAMES_LOCK = threading.RLock()  # re-entrant: _scan_modules takes it itself, and the locked callers hold it
+_CLOSED = False  # set by close_admission(): the table never takes another entry
 _SCANNING = threading.local()  # .on while this thread scans: a re-entrant call never waits on the lock it holds
 _ModuleSpec = importlib.machinery.ModuleSpec  # read only as this exact type
 
@@ -196,7 +205,7 @@ def _still_importing(items: list) -> bool:
     return type(state) is dict and dict.get(state, "_initializing", False) is True
 
 
-def _scan_modules() -> None:
+def _scan_loaded() -> None:
     """Add the exception classes of every loaded module not scanned before: each one its module holds at module
     level under its own name (an alias, held under another name, is skipped). A module still importing is left
     for a later scan; once scanned, a module is never scanned again. Only exact modules, read through
@@ -230,6 +239,15 @@ def _scan_modules() -> None:
     _PENDING = pending
 
 
+def _scan_modules() -> None:
+    """``_scan_loaded`` under the table's lock, refused once the table is closed: the one entry to a scan, so a
+    scan that is under way when ``close_admission`` runs holds the lock the close waits for, and nothing enters
+    the table after the close has returned (xreview r3 on #454)."""
+    with _NAMES_LOCK:
+        if not _CLOSED:
+            _scan_loaded()
+
+
 def _stale() -> bool:
     return _PENDING or len(sys.modules) != _SCANNED_COUNT
 
@@ -239,7 +257,7 @@ def _locked_scan(only_if_stale: bool = False) -> None:
     inside the scan (xreview r2 on #428) answers from the table as it stands instead of waiting on the lock this
     thread holds."""
     with _NAMES_LOCK:
-        if only_if_stale and not _stale():
+        if _CLOSED or (only_if_stale and not _stale()):
             return
         _SCANNING.on = True
         try:
@@ -248,8 +266,27 @@ def _locked_scan(only_if_stale: bool = False) -> None:
             _SCANNING.on = False
 
 
+def close_admission() -> None:
+    """Import the drivers, scan what is loaded one last time and close the table for good, in one critical section
+    (idempotent). Called by the daemon's lifespan once startup is done (pd#428 WARN, Flow 0a796ee3). The drivers
+    are imported here because nothing in startup is promised to have loaded them (``_driver_classes`` and
+    ``/cypher`` import them lazily), and a driver imported after the close would answer its base's name
+    (xreview r2 on #454)."""
+    global _CLOSED
+    _driver_classes()
+    with _NAMES_LOCK:
+        if _CLOSED:
+            return
+        _SCANNING.on = True
+        try:
+            _scan_modules()
+        finally:
+            _SCANNING.on = False
+        _CLOSED = True
+
+
 def _refresh_names() -> None:
-    if not getattr(_SCANNING, "on", False) and _stale():
+    if not _CLOSED and not getattr(_SCANNING, "on", False) and _stale():
         _locked_scan(only_if_stale=True)
 
 

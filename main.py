@@ -3471,6 +3471,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("File-watcher startup failed (non-fatal): %s", e)
 
+    # Startup is done: every module that matters is loaded. Close the exception-class name table (pd#428).
+    _class_only_errors.close_admission()
+
     yield
 
     # --- Shutdown: cancel background tasks first so uvicorn isn't blocked ---
