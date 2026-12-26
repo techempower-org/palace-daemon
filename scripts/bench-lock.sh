@@ -240,6 +240,13 @@ status() {
         for m in "$LOCK_PATH"/*.hold; do
             [ -e "$m" ] || continue
             local wings
+            if ! { [ -f "$m" ] && [ -r "$m" ]; }; then
+                # A hold that cannot be read: its wings cannot be known, so a daemon that cannot read it refuses
+                # every wing write (fail closed, Sen 2026-12-26 10:51). Reading it here killed status (sed, exit 4).
+                printf '  - hold %s (never ages; remove the file to lift it); unreadable: every wing write refused\n' \
+                    "$(basename "${m%.hold}")"
+                continue
+            fi
             # A "wings: a, b" line keeps every writer out of those wings too (bench_lock.refuse_if_held).
             wings=$(sed -nE 's/^[[:space:]]*[Ww][Ii][Nn][Gg][Ss][[:space:]]*[:=][[:space:]]*(.*)$/\1/p' "$m" 2>/dev/null \
                 | tr -s ' \t,' '\n' | sed '/^$/d' | tr 'A-Z' 'a-z' | paste -sd, - | sed 's/,/, /g')
