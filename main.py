@@ -1380,8 +1380,11 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
     dedup keeps the last line's payload and the group's highest count, so the newer request runs, with the count.
 
     A re-mine pass line (``origin`` ``"remine"``, pd#403) on disk never supersedes an owed line someone requested:
-    the owed line is kept, so the hook's extract and limit run (Oracle r1 L3 on #447)."""
-    queued: dict = {}  # key -> the newer request on disk (the last one seen)
+    the owed line is compared with the last NON-remine line for its key, and is kept only when every disk line for
+    the key is a re-mine line, so the hook's extract and limit run (Oracle r1 L3 and r2 on #447). The newer request
+    a line is dropped against, and a carrier copies, is that last non-remine line when there is one."""
+    queued: dict = {}  # key -> the last disk line for it
+    requested: dict = {}  # key -> the last disk line for it that is not a re-mine line
     for name in files:
         try:
             with open(name, encoding="utf-8") as f:
@@ -1392,6 +1395,8 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
             key = _owed_line_key(ln)
             if key is not None:
                 queued[key] = ln
+                if _line_origin(ln) != _INFERRED_ORIGIN:
+                    requested[key] = ln
     kept = []
     carried: dict = {}
     for ln in lines:
@@ -1399,12 +1404,13 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
         if key is None or key not in queued:  # a line it cannot key is kept: a raise would skip the write
             kept.append(ln)
             continue
-        newer = json.loads(queued[key])
-        if newer.get("origin") == _INFERRED_ORIGIN and _line_origin(ln) != _INFERRED_ORIGIN:
-            kept.append(ln)  # appended after the re-mine line, and #403's dedup prefers it either way round
+        if key not in requested and _line_origin(ln) != _INFERRED_ORIGIN:
+            kept.append(ln)  # appended after the re-mine lines, and #403's dedup prefers it either way round
             continue
-        earned = max(_line_deferrals(ln), _line_deferrals(queued[key]), carried.get(key, (0,))[0])
-        if earned > _line_deferrals(queued[key]):
+        newer_line = requested.get(key, queued[key])
+        newer = json.loads(newer_line)
+        earned = max(_line_deferrals(ln), _line_deferrals(newer_line), carried.get(key, (0,))[0])
+        if earned > _line_deferrals(newer_line):
             newer["drain_deferrals"] = earned
             carried[key] = (earned, json.dumps(newer))
     kept.extend(line for _earned, line in carried.values())

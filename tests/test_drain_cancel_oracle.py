@@ -108,6 +108,14 @@ class TestR2ANewerHookLineBehindARemineLineStillWins(_Dir):
         hook = _line("/x", "exchange")
         self.assertEqual(main._drain_lines_not_superseded((self.live,), [hook]), [hook])
 
+    def test_an_owed_remine_line_behind_remine_lines_alone_is_carried_on_the_last_one(self):
+        with open(self.live, "w", encoding="utf-8") as f:
+            f.write(_line("/x", "general", origin="remine") + "\n")
+            f.write(_line("/x", "closets", origin="remine") + "\n")
+        [carrier] = main._drain_lines_not_superseded((self.live,), [_line("/x", "exchange", 6, origin="remine")])
+        entry = json.loads(carrier)
+        self.assertEqual((entry["payload"]["extract"], entry["drain_deferrals"]), ("closets", 6))
+
 
 if __name__ == "__main__":
     unittest.main()
