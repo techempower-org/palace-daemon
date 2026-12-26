@@ -51,6 +51,7 @@ Neither mode ranks, and neither touches the embedding column.
 
 from __future__ import annotations
 
+import re
 import base64
 import binascii
 from typing import Optional
@@ -343,9 +344,30 @@ SESSION_INDEX = f"{TABLE}_meta_session_id_idx"
 SESSION_INDEX_DDL = (
     f"CREATE INDEX CONCURRENTLY {SESSION_INDEX} ON {TABLE} ((metadata->>'session_id'))"
 )
-#: A session id is opaque, but bounded: the hooks write a Claude Code session
-#: UUID (36 chars), sanitized to ``[A-Za-z0-9_-]``.
-SESSION_ID_MAX_LEN = 256
+#: The longest id a writer stores: mempalace's ``MAX_NAME_LENGTH`` (the
+#: Oracle REVISE on #422: a longer read limit only admitted ids that can
+#: never match).
+SESSION_ID_MAX_LEN = 128
+_SESSION_ID_STRIP_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _fallback_sanitize_session_id(value) -> str:
+    """``mempalace.config.sanitize_session_id``, for when mempalace cannot be imported: the same charset, the same
+    cut, and the bare ``unknown`` placeholder (any case) stored as no key. A test keeps the two in step."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = _SESSION_ID_STRIP_RE.sub("", value)[:SESSION_ID_MAX_LEN]
+    return "" if cleaned.casefold() == "unknown" else cleaned
+
+
+def normalize_session_id(value) -> str:
+    """The id a writer would have stored for ``value``; ``""`` when it stores none (the Oracle REVISE on #422:
+    reads and writes must normalise alike, or ``abc.def`` misses the stored ``abcdef``)."""
+    try:
+        from mempalace.config import sanitize_session_id
+    except Exception:  # noqa: BLE001 - the daemon still answers without mempalace's helper
+        return _fallback_sanitize_session_id(value)
+    return sanitize_session_id(value)
 
 #: One row (valid and ready) when the index exists on the table; no row when
 #: it is absent. Both names resolve through search_path, as the page query does.

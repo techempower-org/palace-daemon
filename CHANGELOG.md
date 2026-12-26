@@ -288,8 +288,11 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
   parallel sequential scan of every drawer (read-only `EXPLAIN`, 2026-12-20: cost 392,279), so the route answers
   503 naming the index instead of scanning. The index is not built yet; run-book:
   `docs/ops/mempalace-drawers-session-id-index.md`.
-- `/silent-save` now passes its body's `session_id` to `tool_diary_write`. The body accepted it before, but it was
-  dropped, so the entry had no key to look up. A body without one calls exactly as before.
+- The `session_id` is normalised as the writers store it (`mempalace.config.sanitize_session_id`: only
+  `[A-Za-z0-9_-]`, cut at 128, with the same rules in a fallback when mempalace cannot be imported), so
+  `abc.def` finds the stored `abcdef` and an overlong id is cut as the writer cut it. An id with nothing usable
+  left, or the `unknown` placeholder (which writers store as no key), is a 400 before the database.
+- `/silent-save` already passes `session_id` through on main (#419, #259), so this change no longer touches it.
 - Tests: `tests/test_session_route.py`.
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
