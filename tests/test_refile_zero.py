@@ -1,0 +1,210 @@
+"""CHECK palace-refile-zero: a nightly dry run of the refile that must read zero (Flow 0346b107).
+
+Fakes only: a connection answering the three queries the refile makes, and a fake redactor (a fixed needle).
+There is no database here, and nothing below can reach one.
+"""
+
+from __future__ import annotations
+
+import collections
+import datetime as dt
+import importlib.util
+import re
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+CHECKS = Path(__file__).resolve().parent.parent / "scripts" / "checks"
+sys.path.insert(0, str(CHECKS))
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(f"check_{name}", CHECKS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+psec = _load("palace_secrets")
+rz = _load("refile_zero")
+
+NEEDLE = "SECRETVALUE12"
+NOW = dt.datetime(2026, 12, 26, 9, 0, tzinfo=dt.timezone.utc)
+SHAPE = r"^CHECK palace-refile-zero (ok|warn|fail) · .+ · .+$"
+
+
+def fake_redact(text):
+    return text.replace(NEEDLE, "[redacted fake]")
+
+
+def row(did, wing="w", doc="plain", filed="2026-12-26T08:00:00+00:00", **meta):
+    return (did, wing, doc, {"filed_at": filed, **meta}, "a", "b", "c")
+
+
+class Conn:
+    """Answers the window query, the slice query (id > last, slice k of n, ordered, limited) and the split-chunk
+    query, over one table's ``rows``. Records every statement; a write would be a test failure."""
+
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.sql = []
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+        assert not sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")), sql
+        res = mock.MagicMock()
+        if "mod(get_byte" in sql:
+            last, n, k, limit = params
+            res.fetchall.return_value = sorted(
+                (r for r in self.rows if r[0] > last and psec.slice_of(r[0], n) == k), key=lambda r: r[0]
+            )[:limit]
+        elif "parent_drawer_id' = ANY" in sql:
+            wanted = set(params[0])
+            res.fetchall.return_value = [
+                r for r in self.rows if (r[3].get("parent_drawer_id") or r[3].get("parent_entry_id")) in wanted
+            ]
+        else:
+            res.fetchall.return_value = list(self.rows)
+        return res
+
+
+def patched():
+    return [
+        mock.patch.object(psec, "full_redactor", lambda: fake_redact),
+        mock.patch.object(psec, "TABLES", ("mempalace_drawers",)),
+        mock.patch.object(psec, "strong_passes", lambda: (None, None)),
+    ]
+
+
+class Measured(unittest.TestCase):
+    def setUp(self):
+        for p in patched():
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_check(self, rows, **kw):
+        conn = Conn(rows)
+        m = rz.measure(conn, NOW, **kw)
+        return m, rz.render(m), conn
+
+    def test_a_clean_window_and_slice_read_ok(self):
+        m, text, _c = self.run_check([row(f"d{i}") for i in range(40)])
+        self.assertRegex(text, SHAPE)
+        self.assertTrue(text.startswith("CHECK palace-refile-zero ok"), text)
+        self.assertEqual((m["a"]["found"], m["b"]["found"]), (0, 0))
+        self.assertTrue(m["b"]["complete"])
+
+    def test_a_drawer_in_the_window_that_a_current_rule_takes_is_a_fail(self):
+        m, text, _c = self.run_check([row("d1", wing="money", doc=f"has {NEEDLE}"), row("d2")])
+        self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
+        self.assertEqual(m["a"]["found"], 1)
+        self.assertIn("money×1", text)
+        self.assertIn("--refile", text)
+        self.assertIn("--wing money", text)
+
+    def test_an_old_drawer_in_todays_slice_is_a_warn_and_names_the_command(self):
+        today = rz.today_slice(NOW, 7)
+        ids = [f"old{i}" for i in range(400) if psec.slice_of(f"old{i}", 7) == today][:3]
+        old = [row(i, wing="diary", doc=f"x {NEEDLE}", filed="2026-12-01T08:00:00+00:00") for i in ids]
+        m, text, _c = self.run_check(old + [row("fresh")])
+        self.assertTrue(text.startswith("CHECK palace-refile-zero warn"), text)
+        self.assertEqual((m["a"]["found"], m["b"]["found"]), (0, 3))
+        self.assertIn("diary×3", text)
+        self.assertIn("--refile --since", text)
+
+    def test_the_window_beats_the_slice_when_both_find(self):
+        today = rz.today_slice(NOW, 7)
+        did = next(f"o{i}" for i in range(400) if psec.slice_of(f"o{i}", 7) == today)
+        _m, text, _c = self.run_check([row("d1", doc=NEEDLE), row(did, doc=NEEDLE, filed="2026-11-01T00:00:00+00:00")])
+        self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
+
+    def test_a_split_with_no_split_total_is_refused_and_not_a_failure(self):
+        rows = [row("p_c0", doc=f"a {NEEDLE}", parent_drawer_id="p", chunk_index=0)]
+        m, text, _c = self.run_check(rows)
+        self.assertTrue(text.startswith("CHECK palace-refile-zero ok"), text)
+        self.assertIn("no split_total", text)
+        self.assertEqual(m["a"]["found"], 0)
+
+    def test_the_session_is_read_only_the_check_never_writes(self):
+        _m, _t, conn = self.run_check([row("d1", doc=NEEDLE)])
+        self.assertTrue(conn.sql)
+        body_src = (CHECKS / "refile_zero.py").read_text()
+        self.assertIn("SET default_transaction_read_only = on", body_src)
+        self.assertNotIn("redact_rows", body_src)
+        self.assertNotIn("commit=True", body_src)
+
+    def test_no_value_reaches_the_line(self):
+        planted = "AKIAFAKEPLANTED999"
+
+        def redact(text):
+            return text.replace(planted, "[redacted fake]")
+
+        rows = [row("d1", wing="money", doc=f"k {planted}", **{"aaak_source": f"also {planted}"})]
+        with mock.patch.object(psec, "full_redactor", lambda: redact):
+            _m, text, _c = self.run_check(rows)
+        self.assertNotIn(planted, text)
+        self.assertNotIn("d1", re.sub(r"[^a-z0-9]", "", text.split("·")[1].replace("window", "")) or "")
+        self.assertRegex(text, SHAPE)
+
+
+class Slices(unittest.TestCase):
+    def test_a_drawers_slice_is_stable_and_seven_nights_cover_every_id(self):
+        ids = [f"drawer_{i}_{'x' * (i % 7)}" for i in range(3000)]
+        first = {i: psec.slice_of(i, 7) for i in ids}
+        self.assertEqual(first, {i: psec.slice_of(i, 7) for i in ids})
+        nights = [dt.datetime(2026, 12, 26, 9, tzinfo=dt.timezone.utc) + dt.timedelta(days=d) for d in range(7)]
+        covered = set()
+        for night in nights:
+            k = rz.today_slice(night, 7)
+            covered |= {i for i in ids if first[i] == k}
+        self.assertEqual(covered, set(ids))
+        self.assertEqual(sorted(rz.today_slice(n, 7) for n in nights), list(range(7)))
+
+    def test_the_sql_and_the_python_agree_on_a_slice(self):
+        ids = [f"id{i}" for i in range(200)]
+        conn = Conn([row(i) for i in ids])
+        with mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
+            psec, "TABLES", ("mempalace_drawers",)
+        ):
+            progress = {}
+            psec.refile_slice(conn, 3, 7, collections.Counter(), progress)
+        self.assertEqual(progress["rows"], sum(1 for i in ids if psec.slice_of(i, 7) == 3))
+        self.assertTrue(progress["complete"])
+
+
+class Budget(unittest.TestCase):
+    def setUp(self):
+        for p in patched():
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_budget_stops_at_a_page_boundary_and_says_how_far(self):
+        today = rz.today_slice(NOW, 7)
+        ids = [f"b{i}" for i in range(3000) if psec.slice_of(f"b{i}", 7) == today][:50]
+        conn = Conn([row(i, filed="2026-12-01T00:00:00+00:00") for i in ids])
+        clock = iter([0.0, 0.0, 100.0, 100.0, 100.0])  # the deadline is 0 + 60 s: the second page is past it
+        with mock.patch.object(rz.time, "monotonic", lambda: 0.0), mock.patch.object(
+            psec.time, "monotonic", lambda: next(clock, 100.0)
+        ):
+            m = rz.measure(conn, NOW, budget=60, page=20)
+        self.assertTrue(m["b"]["stopped"])
+        self.assertFalse(m["b"]["complete"])
+        self.assertEqual(m["b"]["read"], 20)
+        text = rz.render(m)
+        self.assertTrue(text.startswith("CHECK palace-refile-zero warn"), text)
+        self.assertIn("stopped at the budget", text)
+        self.assertIn("read 20", text)
+
+    def test_settings_are_clamped_and_overridable(self):
+        with mock.patch.dict("os.environ", {"PALACE_REFILE_BUDGET_S": "5", "PALACE_REFILE_SLICES": "9999",
+                                             "PALACE_REFILE_WINDOW_H": "x"}):
+            self.assertEqual(rz.budget_s(), 60)
+            self.assertEqual(rz.slices(), 64)
+            self.assertEqual(rz.window_hours(), 26)
+        with mock.patch.dict("os.environ", {"PALACE_REFILE_BUDGET_S": "900"}):
+            self.assertEqual(rz.budget_s(), 900)
+
+
+if __name__ == "__main__":
+    unittest.main()
