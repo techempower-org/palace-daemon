@@ -8,9 +8,11 @@ complete one.
 import os
 import shutil
 import tempfile
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
+from unittest import mock
 
 import sys
 
@@ -22,6 +24,32 @@ if _ROOT not in sys.path:
 from tests._rerank_support import _required_files, rerank_model_status  # noqa: E402
 
 _MODEL = "ms-marco-TinyBERT-L-2-v2"
+_LISTWISE = "rank_zephyr_7b_v1_full"
+
+
+def _stub_flashrank():
+    """A stand-in ``flashrank`` carrying only what the probe reads (#280).
+
+    The probe imports ``flashrank``, ``flashrank.Config`` (``model_file_map``,
+    ``listwise_rankers``) and ``flashrank.Ranker`` (``default_cache_dir``).
+    Values are copied from the pinned flashrank==0.2.10, so the synthetic
+    tests run identically on a host without it — the hermetic contract the
+    rest of the rerank tests keep. Drift from the real package is caught by
+    ``TestAgainstRealFlashrank``, which uses the real thing or skips.
+    """
+    pkg = types.ModuleType("flashrank")
+    pkg.__path__ = []
+    config = types.ModuleType("flashrank.Config")
+    config.default_cache_dir = "/tmp"
+    config.listwise_rankers = {_LISTWISE}
+    config.model_file_map = {
+        _MODEL: "flashrank-TinyBERT-L-2-v2.onnx",
+        _LISTWISE: "rank_zephyr_7b_v1_full.Q4_K_M.gguf",
+    }
+    ranker = types.ModuleType("flashrank.Ranker")
+    ranker.default_cache_dir = config.default_cache_dir
+    pkg.Config = config
+    return {"flashrank": pkg, "flashrank.Config": config, "flashrank.Ranker": ranker}
 
 
 def _record(root: Path, model: str = _MODEL) -> None:
@@ -42,6 +70,11 @@ def _complete_model(root: Path, model: str = _MODEL) -> Path:
 
 
 class TestRerankModelStatus(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(sys.modules, _stub_flashrank())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_a_complete_model_in_a_cache_the_loader_refuses_is_unavailable(self):
         # The loader refuses a cache with group or other bits, or a symlink: the live tests must skip there,
         # not run and fail on a load that is refused.
@@ -144,6 +177,51 @@ class TestRerankModelStatus(unittest.TestCase):
             ok, why = rerank_model_status(cache_dir=tmp, model=_MODEL)
         self.assertTrue(ok, why)
 
+    def test_a_listwise_ranker_needs_no_tokenizer_files(self):
+        """#280: the listwise branch never calls ``_get_tokenizer``.
+
+        Demanding the four tokenizer files would report a complete gguf
+        model as an interrupted download — a false skip.
+        """
+        names = _required_files(_LISTWISE)
+        self.assertEqual(names, ["rank_zephyr_7b_v1_full.Q4_K_M.gguf"])
+        with tempfile.TemporaryDirectory() as tmp:
+            _complete_model(Path(tmp), _LISTWISE)
+            with mock.patch.dict(sys.modules, {"llama_cpp": types.ModuleType("llama_cpp")}):
+                ok, why = rerank_model_status(cache_dir=tmp, model=_LISTWISE)
+        self.assertTrue(ok, why)
+
+    def test_a_listwise_ranker_without_its_weights_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / _LISTWISE).mkdir()
+            (Path(tmp) / _LISTWISE / "tokenizer.json").write_text("{}")
+            with mock.patch.dict(sys.modules, {"llama_cpp": types.ModuleType("llama_cpp")}):
+                ok, why = rerank_model_status(cache_dir=tmp, model=_LISTWISE)
+                self.assertFalse(ok)  # no manifest: the loader refuses it first (pd#412)
+                _record(Path(tmp), _LISTWISE)  # recorded: the probe's own check names the missing weights
+                ok, why = rerank_model_status(cache_dir=tmp, model=_LISTWISE)
+        self.assertFalse(ok)
+        self.assertIn("Q4_K_M.gguf", why)
+
+    def test_a_listwise_ranker_without_llama_cpp_is_unavailable(self):
+        """Its loader raises ImportError without llama_cpp: skip, don't fail."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _complete_model(Path(tmp), _LISTWISE)
+            with mock.patch.dict(sys.modules, {"llama_cpp": None}):
+                ok, why = rerank_model_status(cache_dir=tmp, model=_LISTWISE)
+        self.assertFalse(ok)
+        self.assertIn("llama_cpp", why)
+
+    def test_without_flashrank_the_probe_says_so(self):
+        with mock.patch.dict(sys.modules, {"flashrank": None}):
+            ok, why = rerank_model_status(cache_dir="/nonexistent", model=_MODEL)
+        self.assertFalse(ok)
+        self.assertIn("flashrank not installed", why)
+
+
+class TestAgainstRealFlashrank(unittest.TestCase):
+    """The two checks that need the real package; they skip without it."""
+
     def test_the_required_set_matches_what_flashrank_opens(self):
         """Derived from the loader, not hand-maintained."""
         names = set(_required_files(_MODEL))
@@ -154,6 +232,19 @@ class TestRerankModelStatus(unittest.TestCase):
         except Exception:
             self.skipTest("flashrank not installed")
         self.assertIn(model_file_map[_MODEL], names, "the weights file must be required")
+
+    def test_the_stub_matches_the_real_package(self):
+        """Keeps ``_stub_flashrank`` honest about the values it copies."""
+        try:
+            from flashrank.Config import listwise_rankers, model_file_map
+            from flashrank.Ranker import default_cache_dir
+        except Exception:
+            self.skipTest("flashrank not installed")
+        stub = _stub_flashrank()
+        self.assertEqual(stub["flashrank.Config"].listwise_rankers, set(listwise_rankers))
+        for model, weights in stub["flashrank.Config"].model_file_map.items():
+            self.assertEqual(model_file_map[model], weights)
+        self.assertEqual(stub["flashrank.Ranker"].default_cache_dir, default_cache_dir)
 
     def test_the_real_cache_agrees_with_a_copy_of_itself(self):
         """A true positive against the model actually on this machine."""
