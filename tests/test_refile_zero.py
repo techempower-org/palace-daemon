@@ -9,7 +9,6 @@ from __future__ import annotations
 import collections
 import datetime as dt
 import importlib.util
-import re
 import sys
 import unittest
 from pathlib import Path
@@ -153,7 +152,8 @@ class Measured(unittest.TestCase):
     def test_a_probe_wing_row_in_the_slice_is_left_out(self):
         today = rz.today_slice(NOW, 7)
         did = next(f"p{i}" for i in range(400) if psec.slice_of(f"p{i}", 7) == today)
-        m, text, _c = self.run_check([row(did, wing=psec.PROBE_WING, doc=NEEDLE, filed="2026-11-01T00:00:00+00:00")])
+        m, text, _c = self.run_check([row(did, wing=psec.PROBE_WING, doc=NEEDLE, filed="2026-11-01T00:00:00+00:00"),
+                                      row("in-window")])  # a window that reads something: not blind
         self.assertEqual((m["b"]["found"], m["a"]["found"]), (0, 0))
         self.assertTrue(text.startswith("CHECK palace-refile-zero ok"), text)
 
@@ -364,8 +364,10 @@ class UndatedAndNextStep(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_l1_an_undated_hit_is_counted_apart_and_says_refile_by_id(self):
-        undated = ("d1", "money", NEEDLE, {}, "a", "b", "c")  # no filed_at at all
-        garbled = row("d2", wing="money", doc=NEEDLE, filed="not a date")
+        today = rz.today_slice(NOW, 7)
+        ids = [f"u{i}" for i in range(400) if psec.slice_of(f"u{i}", 7) == today][:2]
+        undated = (ids[0], "money", NEEDLE, {}, "a", "b", "c")  # no filed_at at all
+        garbled = row(ids[1], wing="money", doc=NEEDLE, filed="not a date")
         m = rz.measure(Conn([undated, garbled]), NOW)
         self.assertEqual(m["b"]["undated"] + m["a"]["undated"], 2)
         text = rz.render(m)
@@ -407,6 +409,15 @@ class StoppedLine(unittest.TestCase):
             text = rz.stopped_line("inv-1", "timeout", "killed", "TERM")
         self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
         self.assertIn("no line from this run", text)
+
+    def test_a_receipt_of_another_run_is_not_this_runs_line(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": tmp}):
+            rz.write_receipt("yesterday")
+            self.assertIsNotNone(rz.stopped_line("today", "success", "exited", "0"))
+
+    def test_outside_systemd_only_a_success_counts_as_a_line(self):
+        self.assertIsNone(rz.stopped_line("", "success", "exited", "0"))
+        self.assertIsNotNone(rz.stopped_line("", "timeout", "killed", "TERM"))
 
     def test_stopped_is_silent_when_the_receipt_matches(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": tmp}):

@@ -24,14 +24,18 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import contextlib
 import os
+import re
+import secrets
+import string
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import palace_secrets as psec
-from checklib import emit, exc_reason, label, line, read_var, run
+from checklib import checks_dir, emit, exc_reason, label, line, read_var, run
 
 NAME = "palace-refile-zero"
 
@@ -57,13 +61,44 @@ def today_slice(now: dt.datetime, n: int) -> int:
     return now.astimezone(dt.timezone.utc).date().toordinal() % n
 
 
+SAFE_WING = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+SKEW_STATE = "palace-secret-drawers.skew"  # secret_drawers' state file: the daemon runs an older redactor (#466)
+
+
+def fake_secret() -> str:
+    """A secret-shaped value built at run time (as needle_probe builds its fake AWS key); never written anywhere."""
+    return "AKIA" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(16))
+
+
+def positive_control(redact) -> bool:
+    """True when ``redact`` changes a fake secret: a zero from a redactor that cannot see is not evidence."""
+    key = fake_secret()
+    text = f"aws_access_key_id = {key}"
+    try:
+        return redact(text) != text
+    except Exception:  # noqa: BLE001 -- a redactor that raises is not proven
+        return False
+
+
+def _undated(r) -> bool:
+    """A hit whose own filed_at is missing or unparseable: the window and --since can never reach it."""
+    meta = r[4] if isinstance(r[4], dict) else {}
+    return psec._sd().filed(meta.get("filed_at")) is None
+
+
 def _tally(found, passes, placeholder) -> tuple:
-    """(Counter of wings, Counter of kinds) of the rows a refile would change: labels, never values."""
-    wings = collections.Counter(psec.safe_label(r[2] or "-", passes, placeholder) for r in found)
+    """(Counter of wings, Counter of kinds, undated count, {label: raw wing}) of the rows a refile would change:
+    labels, never values (the raw wing only feeds the suggested command, and only when it is plain)."""
+    wings, raw = collections.Counter(), {}
     kinds = collections.Counter()
+    undated = 0
     for r in found:
+        lab = psec.safe_label(r[2] or "-", passes, placeholder)
+        wings[lab] += 1
+        raw.setdefault(lab, r[2] or "")
         kinds += r[5]
-    return wings, kinds
+        undated += _undated(r)
+    return wings, kinds, undated, raw
 
 
 def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=None) -> dict:
@@ -82,7 +117,7 @@ def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=
     refused_a, progress_a = collections.Counter(), {}
     found_a, read_a = psec.refile_scope(conn, args, refused_a, progress_a)
     out["a"] = {"read": read_a, "found": len(found_a), "refused": refused_a}
-    out["a"]["wings"], out["a"]["kinds"] = _tally(found_a, passes, placeholder)
+    out["a"]["wings"], out["a"]["kinds"], out["a"]["undated"], out["a"]["raw"] = _tally(found_a, passes, placeholder)
 
     refused_b, progress_b = collections.Counter(), {}
     kwargs = {} if page is None else {"page": page}
@@ -96,7 +131,9 @@ def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=
         "stopped": bool(progress_b.get("stopped")),
         "complete": bool(progress_b.get("complete")),
     }
-    out["b"]["wings"], out["b"]["kinds"] = _tally(found_b.values(), passes, placeholder)
+    out["b"]["wings"], out["b"]["kinds"], out["b"]["undated"], out["b"]["raw"] = _tally(
+        found_b.values(), passes, placeholder
+    )
     return out
 
 
@@ -104,6 +141,14 @@ def _counts(c: collections.Counter, limit: int = 6) -> str:
     items = c.most_common(limit)
     text = ", ".join(f"{label(k)}×{v}" for k, v in items)
     return text + (f", +{len(c) - limit} more" if len(c) > limit else "")
+
+
+def _skewed() -> bool:
+    """secret_drawers' state file exists: the daemon runs an older redactor than the disk (read only)."""
+    try:
+        return (checks_dir() / SKEW_STATE).exists()
+    except OSError:
+        return False
 
 
 def render(m: dict) -> str:
@@ -121,17 +166,31 @@ def render(m: dict) -> str:
         parts.append(f"wings {_counts(b['wings'])}; kinds {_counts(b['kinds'])}")
     if not b["complete"] and state == "ok":
         state = "warn"
+    undated = a.get("undated", 0) + b.get("undated", 0)
+    if undated:
+        parts.append(f"{undated} of them have no filed_at: refile by id (--since cannot reach them)")
+    if a["read"] == 0:
+        state = "warn" if state == "ok" else state
+        parts.append("blind (window read 0 rows)")
     refused = a["refused"] + b["refused"]
     if refused:
         parts.append("refused (not a failure): " + ", ".join(f"{label(k)} {v}" for k, v in sorted(refused.items())))
     nxt = "owner palace lane"
+    dated = a["found"] + b["found"] - undated
     if a["found"] or b["found"]:
-        wings = [w for w, _n in (a["wings"] + b["wings"]).most_common(3)]
-        flags = " ".join(f"--wing {w}" for w in wings)
-        nxt = (
-            "owner palace lane: dry run `palace_secrets.py --refile --since 2000-01-01 " + flags
-            + "`, then the same with `--commit`"
-        )
+        raw = {**a.get("raw", {}), **b.get("raw", {})}
+        wings = [raw.get(w, "") for w, _n in (a["wings"] + b["wings"]).most_common(3)]
+        flags = " ".join(f"--wing {w}" for w in wings if SAFE_WING.fullmatch(w))
+        step = (
+            "dry run `palace_secrets.py --refile --since 2000-01-01 " + (flags + " " if flags else "")
+        ).rstrip() + "`, then the same with `--commit`"
+        if dated <= 0:
+            step = "refile the undated drawers by id"
+        if _skewed():
+            step = "restart palace-daemon first (CHECK palace-secret-drawers: it runs an older redactor), then " + step
+        nxt = "owner palace lane: " + step
+    elif a["read"] == 0:
+        nxt = "owner palace lane: did the filed_at format or the window query change? read the table"
     elif not b["complete"]:
         nxt = "owner palace lane: raise PALACE_REFILE_BUDGET_S or PALACE_REFILE_SLICES"
     return line(NAME, state, "; ".join(parts), nxt)
@@ -145,7 +204,11 @@ def body() -> None:
     if not dsn:
         emit(NAME, line(NAME, "fail", "no DSN in the daemon env file", "owner palace lane: set PALACE_CHECKS_DSN_FILE"))
         return
-    psec.full_redactor()  # mempalace importable before any connection
+    redact = psec.full_redactor()  # mempalace importable before any connection
+    if not positive_control(redact):
+        emit(NAME, line(NAME, "fail", "blind: the redactor did not change a fake secret (positive control)",
+                        "owner palace lane: mempalace.redact stopped matching"))
+        return
     try:
         with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
             conn.execute("SET default_transaction_read_only = on")  # a dry run, enforced by the session
@@ -157,8 +220,43 @@ def body() -> None:
     emit(NAME, render(m))
 
 
+def _receipt() -> Path:
+    return checks_dir() / "palace-refile-zero.receipt"
+
+
+def write_receipt(invocation: str) -> None:
+    """After this invocation's line is written: its $INVOCATION_ID, for ExecStopPost (as palace_secrets does)."""
+    if invocation:
+        with contextlib.suppress(OSError):
+            _receipt().write_text(invocation, encoding="ascii")
+
+
+def stopped_line(invocation: str, result: str, code: str, status: str) -> str | None:
+    """ExecStopPost: None when this invocation wrote its line, else a fail line in systemd's words, so a kill
+    never leaves yesterday's line current."""
+    if invocation:
+        with contextlib.suppress(OSError, ValueError):
+            if _receipt().read_text(encoding="ascii") == invocation:
+                return None
+    elif result == "success":
+        return None
+    safe = "".join(c for c in f"{result} {code} {status}".strip() if c.isalnum() or c in " -_")[:80]
+    return line(NAME, "fail", f"the service ended ({safe or 'no result'}) with no line from this run",
+                "owner palace lane: read the unit's journal; the reads are budgeted (statement_timeout, "
+                "PALACE_REFILE_BUDGET_S)")
+
+
 def main() -> int:
-    return run(NAME, body)
+    invocation = os.environ.get("INVOCATION_ID", "")
+    if sys.argv[1:] == ["--stopped"]:
+        env = (os.environ.get(v, "") for v in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
+        text = stopped_line(invocation, *env)
+        if text:
+            emit(NAME, text)
+        return 0
+    rc = run(NAME, body)
+    write_receipt(invocation)
+    return rc
 
 
 if __name__ == "__main__":
