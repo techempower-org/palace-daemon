@@ -1,0 +1,118 @@
+"""CHECK palace-secret-drawers judges "since the rules loaded" by the rules the daemon loaded (row fee2d43c).
+
+2026-12-26 04:46: the check failed with 11573 raw runs. The daemon had run a pre-#812 redactor since 12-24 10:13,
+while the disk held #812 from 12-25 20:44. The check judges with the disk redactor and took rules_since from the
+daemon's start, so every drawer the daemon filed under its older rules read as a writer that skipped redaction.
+Now /health names the sha256 of the mempalace.redact source the daemon imported (redact_sha), and the check
+compares it with the source it imported itself: equal, rules_since is the daemon's start, as before; different,
+the daemon has not loaded the disk rules, so nothing it filed was judged by them (every hit is "older"), and the
+line says the daemon runs an older redactor and must be restarted. Unknown (an older daemon, /health down),
+the check keeps the daemon's start, as before.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import hashlib
+import importlib.util
+import io
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+CHECKS = ROOT / "scripts" / "checks"
+sys.path.insert(0, str(CHECKS))
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(f"check_{name}", CHECKS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sd = _load("secret_drawers")
+START = dt.datetime(2026, 12, 24, 18, 13, tzinfo=dt.timezone.utc)
+NOW = dt.datetime(2026, 12, 26, 12, 46, tzinfo=dt.timezone.utc)
+
+
+class RulesSince(unittest.TestCase):
+    def test_the_same_rules_keep_the_daemon_start(self):
+        self.assertEqual(sd.rules_since_for(START, "a" * 64, "a" * 64, NOW), (START, False))
+
+    def test_other_rules_on_disk_make_every_hit_older_and_say_skew(self):
+        self.assertEqual(sd.rules_since_for(START, "a" * 64, "b" * 64, NOW), (NOW, True))
+
+    def test_unknown_loaded_rules_keep_the_daemon_start(self):
+        self.assertEqual(sd.rules_since_for(START, None, "b" * 64, NOW), (START, False))
+        self.assertEqual(sd.rules_since_for(START, "a" * 64, None, NOW), (START, False))
+
+    def test_an_unknown_start_stays_unknown(self):
+        self.assertEqual(sd.rules_since_for(None, "a" * 64, "b" * 64, NOW), (None, False))
+
+    def test_the_disk_sha_is_the_source_the_check_imported(self):
+        mod = mock.MagicMock(__file__=__file__)
+        self.assertEqual(sd.redact_source_sha(mod), hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+        self.assertIsNone(sd.redact_source_sha(mock.MagicMock(__file__="/nonexistent/redact.py")))
+
+
+class DaemonSha(unittest.TestCase):
+    def _resp(self, payload):
+        r = mock.MagicMock()
+        r.__enter__.return_value = io.BytesIO(json.dumps(payload).encode())
+        return r
+
+    def test_read_from_health(self):
+        with mock.patch.object(sd.urllib.request, "urlopen", return_value=self._resp({"redact_sha": "c" * 64})):
+            self.assertEqual(sd.daemon_redact_sha(), "c" * 64)
+
+    def test_an_older_daemon_or_a_bad_value_is_unknown(self):
+        for payload in ({"status": "ok"}, {"redact_sha": "not a sha"}, {"redact_sha": 5}):
+            with mock.patch.object(sd.urllib.request, "urlopen", return_value=self._resp(payload)):
+                self.assertIsNone(sd.daemon_redact_sha(), payload)
+
+    def test_a_daemon_that_does_not_answer_is_unknown(self):
+        with mock.patch.object(sd.urllib.request, "urlopen", side_effect=OSError("refused")):
+            self.assertIsNone(sd.daemon_redact_sha())
+
+
+class SkewLine(unittest.TestCase):
+    def test_skew_warns_with_the_restart_and_never_fails(self):
+        older = {("money", "code"): 7}
+        out = sd.assess([], {}, older, 0, 10, NOW, skew=True)
+        self.assertTrue(out.startswith("CHECK palace-secret-drawers warn"), out)
+        self.assertIn("palace-daemon runs an older redactor than the disk", out)
+        self.assertIn("restart palace-daemon", out)
+
+    def test_skew_alone_is_a_warn(self):
+        out = sd.assess([], {}, {}, 0, 10, NOW, skew=True)
+        self.assertTrue(out.startswith("CHECK palace-secret-drawers warn"), out)
+
+    def test_no_skew_reads_as_before(self):
+        self.assertTrue(sd.assess([], {}, {}, 0, 10, NOW).startswith("CHECK palace-secret-drawers ok"))
+
+
+class HealthNamesTheLoadedRedactor(unittest.TestCase):
+    def test_health_carries_the_sha_of_the_imported_redact_source(self):
+        sys.path.insert(0, str(ROOT))
+        from mempalace import redact
+
+        import main
+
+        want = hashlib.sha256(Path(redact.__file__).read_bytes()).hexdigest()
+        self.assertEqual(main._REDACT_SHA, want)
+        with mock.patch.object(main._mp, "handle_request", return_value={"result": {}}), mock.patch.object(
+            main._mp, "_get_collection", return_value=object()
+        ), mock.patch.object(main, "_crash_loop_state", return_value={}), mock.patch.object(
+            main, "_db_errors_summary", return_value={}
+        ), mock.patch.object(main, "_memcg_snapshot", return_value=None):
+            body = asyncio.run(main.health())
+        self.assertEqual(body["redact_sha"], want)
+
+
+if __name__ == "__main__":
+    unittest.main()

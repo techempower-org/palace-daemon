@@ -1167,6 +1167,7 @@ class PalaceChecks(unittest.TestCase):
         with (
             mock.patch.dict(sys.modules, {"psycopg": fake_pg}),
             mock.patch.object(secrets, "daemon_start", lambda: None),
+            mock.patch.object(secrets, "daemon_redact_sha", lambda: None),  # never the host's daemon
             self.env(PALACE_CHECKS_DIR=str(self.tmp), PALACE_CHECKS_DSN_FILE=str(dsn)),
         ):
             out = self.stdout(lambda: secrets.main())
