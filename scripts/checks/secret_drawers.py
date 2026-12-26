@@ -29,12 +29,16 @@ from __future__ import annotations
 import bisect
 import collections
 import datetime as dt
+import hashlib
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -225,11 +229,12 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
 _END = object()
 
 
-def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
+def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None, skew: bool = False):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
     from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
     ``<field>.<kind>`` (field from ``_NAMED_META`` or "other_metadata"), and a metadata walk cut short
-    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current."""
+    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current. With ``skew``
+    (the daemon runs another redactor than the disk's) every hit is older, timed or not (CodeRabbit on #458)."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
@@ -238,7 +243,7 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None):
         wing, stamp, doc = row[:3]
         n += 1
         when = filed(stamp)
-        bucket = older if rules_since and when and when < rules_since else raw
+        bucket = older if skew or (rules_since and when and when < rules_since) else raw
         doc = doc or ""
         unhashed += sum(
             1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
@@ -417,7 +422,9 @@ def _straddles(docs: list[str], redact, late=None):
     return found, uncertain
 
 
-def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, deadline: float | None = None):
+def scan_split_drawers(
+    rows: Iterable[tuple], redact, rules_since, raw, older, deadline: float | None = None, skew: bool = False
+):
     """Join each split drawer and scan it. Returns (drawers joined, chunk boundaries joined, not joined).
 
     ``rows`` are (parent, chunk_index, wing, filed_at, document) for every chunk row of both tables, in ONE
@@ -430,7 +437,7 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
     redactions could not be placed in the text for certain; ``out_of_time``: reached after ``deadline``, a
     ``time.monotonic()`` value). Past the deadline the stream is closed, and ``not joined[SPLIT_UNREAD]`` is
     1. Hits go to ``raw`` or ``older`` as ``(wing, "straddle.<kind>")``; every run of a drawer is dated by
-    the drawer's latest chunk, from all its chunks, against ``rules_since``."""
+    the drawer's latest chunk, from all its chunks, against ``rules_since``; with ``skew`` every run is older."""
     unjoined: collections.Counter = collections.Counter()
     drawers = joined = 0
 
@@ -459,7 +466,7 @@ def scan_split_drawers(rows: Iterable[tuple], redact, rules_since, raw, older, d
         stamps = [filed(s) for _i, _w, s, _d in chunks]
         # The latest chunk dates the drawer, every run of it; a chunk with no readable filed_at dates it as new.
         when = None if any(s is None for s in stamps) else max(stamps)
-        bucket = older if rules_since and when and when < rules_since else raw
+        bucket = older if skew or (rules_since and when and when < rules_since) else raw
         chunks = sorted(chunks, key=lambda c: c[0])
         runs, run = [], [chunks[0]]
         for c in chunks[1:]:
@@ -542,10 +549,22 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
     )
 
 
+SKEW_WARN = "palace-daemon runs an older redactor than the disk (its writes were not judged by these rules)"
+SKEW_STEP = "palace lane: restart palace-daemon at a boundary, then refile the window"
+
+
 def assess(
-    new, raw, older, unhashed: int, n: int, since: dt.datetime, split: tuple | None = None
+    new,
+    raw,
+    older,
+    unhashed: int,
+    n: int,
+    since: dt.datetime,
+    split: tuple | None = None,
+    skew: bool = False,
 ) -> str:
-    """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined)."""
+    """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
+    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first."""
     window = f"{n} drawers filed since {since:%a %H:%M}"
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
@@ -588,6 +607,9 @@ def assess(
         coverage = "".join(f" [{also}]" for also in (not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
+        if skew:  # an untimed hit stays raw under skew: the failing line says the skew too (CodeRabbit)
+            fact = f"{SKEW_WARN}; {fact}"
+            nxt = f"{SKEW_STEP}; {nxt}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -597,6 +619,8 @@ def assess(
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
     warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
+    if skew:
+        warns.insert(0, SKEW_WARN)
     if new:
         tally = collections.Counter()
         for kind, wings in new:
@@ -615,7 +639,7 @@ def assess(
             f"the rules loaded: {_by_wing(older_split)}"
         )
     if warns:
-        steps = []
+        steps = [SKEW_STEP] if skew else []
         if (
             new or older or older_split
         ):  # the wording the line had before unscanned drawers were reported
@@ -634,6 +658,74 @@ def assess(
     return line(
         NAME, "ok", f"0 new secrets, 0 raw in {window}; {unhashed} unhashed redactions"
     )
+
+
+_SHA_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def redact_source_sha(module) -> str | None:
+    """sha256 of the redact source the check imported (``module.__file__``), or None."""
+    try:
+        return hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+    except (OSError, TypeError, AttributeError):
+        return None
+
+
+_HEALTH_MAX = 65536  # bytes: /health is a few hundred; more is not a health answer
+_HEALTH_DEADLINE_S = 10.0  # one deadline for the whole read: urlopen's timeout is per socket operation
+
+
+def _read_bounded(stream, deadline: float) -> bytes | None:
+    """At most ``_HEALTH_MAX`` bytes of ``stream`` before ``deadline`` (``time.monotonic()``); None past either
+    (Oracle r2 low and CodeRabbit on #458: a large or slow-dripping answer must not hold the check)."""
+    buf = bytearray()
+    while True:
+        if time.monotonic() > deadline:
+            return None
+        chunk = stream.read(4096)
+        if not chunk:
+            return bytes(buf)
+        buf += chunk
+        if len(buf) > _HEALTH_MAX:
+            return None
+
+
+def daemon_redact_sha() -> str | None:
+    """The sha256 of the mempalace.redact source palace-daemon imported, from its /health (``redact_sha``,
+    keyless); None for a daemon that does not say, or does not answer. A degraded daemon answers 503 with
+    the same body, and its sha is read from it (Oracle r1 on #458); a truncated, oversized or slow answer is
+    unknown (``_read_bounded``)."""
+    base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
+    deadline = time.monotonic() + _HEALTH_DEADLINE_S
+    try:
+        try:
+            with urllib.request.urlopen(f"{base}/health", timeout=_HEALTH_DEADLINE_S) as r:
+                text = _read_bounded(r, deadline)
+        except urllib.error.HTTPError as err:
+            if err.code != 503:
+                return None
+            text = _read_bounded(err, deadline)
+        if text is None:
+            return None
+        value = json.loads(text.decode("utf-8", "replace")).get("redact_sha")
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return None
+    return value if isinstance(value, str) and _SHA_RE.fullmatch(value) else None
+
+
+# Under skew every timed hit is older, a drawer filed while the check scans included (CodeRabbit on #458).
+_SKEW_SINCE = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+
+
+def rules_since_for(start, loaded: str | None, disk: str | None) -> tuple:
+    """(rules_since, skew). The check judges with the redactor on disk (``disk``); the daemon's writes were
+    redacted with the one it imported (``loaded``). The same rules: since the daemon started, as before.
+    Other rules: the daemon has not loaded the disk's, so nothing it filed was judged by them: every hit is
+    older (``_SKEW_SINCE``) and the line says so (row fee2d43c, 2026-12-26: 11573 runs read raw for that reason),
+    an unknown start included. Either sha unknown: the daemon's start, as before."""
+    if loaded is not None and disk is not None and loaded != disk:
+        return _SKEW_SINCE, True
+    return start, False
 
 
 def daemon_start() -> dt.datetime | None:
@@ -698,7 +790,11 @@ def body() -> None:
             ),
         )
         return
-    rules_since = daemon_start()
+    from mempalace import redact as _redact_mod
+
+    rules_since, skew = rules_since_for(
+        daemon_start(), daemon_redact_sha(), redact_source_sha(_redact_mod)
+    )
     # filed_at is ISO text, "…Z" or naive local: fetch 14 h wide, then parse and cut exactly.
     stamp = (since - dt.timedelta(hours=14)).strftime("%Y-%m-%dT%H:%M")
     try:
@@ -733,7 +829,7 @@ def body() -> None:
                             if (filed(when) or now) >= since:
                                 yield wing, when, doc, TOO_BIG if too_big else meta
 
-            raw, older, unhashed, n = scan_window(window(), redact, rules_since)
+            raw, older, unhashed, n = scan_window(window(), redact, rules_since, skew=skew)
 
             def split_rows():
                 # ONE stream over both tables, ordered by parent then index: a drawer's chunks can sit in
@@ -760,7 +856,7 @@ def body() -> None:
                         yield parent, idx, wing, stamp, TOO_BIG if big else doc
 
             split = scan_split_drawers(
-                split_rows(), redact, rules_since, raw, older, deadline=started + SPLIT_DEADLINE_S
+                split_rows(), redact, rules_since, raw, older, deadline=started + SPLIT_DEADLINE_S, skew=skew
             )
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         emit(
@@ -785,6 +881,7 @@ def body() -> None:
             n,
             since.astimezone(),
             split,
+            skew,
         ),
     )
 
