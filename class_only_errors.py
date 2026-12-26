@@ -62,6 +62,7 @@ import itertools
 import logging
 import os
 import re
+import stat
 import sys
 import threading
 import traceback
@@ -189,6 +190,9 @@ def _table_module(modname: str, items: list) -> bool:
     top = str.partition(modname, ".")[0]
     if real.startswith(_HERE + os.sep):
         return True
+    for name, root in _PACKAGE_ROOTS:  # a package's own directory, for that package's name only (Flow 8f21cf64)
+        if top == name and real.startswith(root):
+            return True
     return (top in sys.stdlib_module_names or top in _TRUSTED_PACKAGES) and any(
         real.startswith(root) for root in _SOURCE_ROOTS
     )
@@ -352,6 +356,44 @@ def _chain(exc: BaseException, limit: int = _CHAIN_MAX) -> list:
 _SOURCE_ROOTS = tuple(
     sorted({os.path.realpath(r) + os.sep for r in (_HERE, sys.prefix, sys.base_prefix, sys.exec_prefix) if r})
 )
+
+
+# One more root per listed package: the package's own directory (Flow 8f21cf64, pd#454 Oracle r1 L1). familiar
+# installs mempalace editable from ~/Projects/memorypalace, outside the prefixes, so its exception classes answered
+# their base's name. Resolved ONCE, here, when main imports this module at the top, before the lifespan's
+# close_admission: a module made at run time cannot move it, and find_spec is never asked again, so a mempalace
+# planted on sys.path or in sys.modules later is not trusted. A directory any other user can write is never a root
+# (a real .py could be planted there before startup imports it). It admits only modules whose top-level name is the
+# package's own; frame locations (_trusted_file) still use _SOURCE_ROOTS only.
+_ROOTED_PACKAGES = ("mempalace",)
+
+
+def _package_root(name: str) -> str | None:
+    """The realpath of ``name``'s package directory plus a separator, found without running the package; None
+    when it is not a single-directory package or any other user can write the directory."""
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec(name)
+    except Exception:  # noqa: BLE001 - no root, not an error
+        return None
+    locations = getattr(spec, "submodule_search_locations", None) if spec is not None else None
+    if locations is None:
+        return None
+    locations = list(locations)
+    if len(locations) != 1 or type(locations[0]) is not str or not os.path.isabs(locations[0]):
+        return None
+    real = os.path.realpath(locations[0])
+    try:
+        mode = os.stat(real).st_mode
+    except OSError:
+        return None
+    if not stat.S_ISDIR(mode) or mode & stat.S_IWOTH:
+        return None
+    return real + os.sep
+
+
+_PACKAGE_ROOTS = tuple((name, root) for name in _ROOTED_PACKAGES for root in (_package_root(name),) if root)
 
 
 def _trusted_file(filename) -> bool:
