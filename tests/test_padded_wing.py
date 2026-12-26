@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 import main
+import rooms
 from search_models import (
     BackfillAgeBody,
     MemoryBody,
@@ -58,6 +59,28 @@ class PaddedWingBodies(unittest.TestCase):
         self.assertEqual(SilentSaveBody(entry="e", wing=" my wing ").wing, "my_wing")
         self.assertEqual(SilentSaveBody(entry="e", wing="Money").wing, "money")
         self.assertEqual(SilentSaveBody(entry="e", wing="wing_money").wing, "money")
+
+
+class PaddedWingReadFilters(unittest.TestCase):
+    """Oracle r1 on #465 (low 1): the GET query filters (/list, /search/fast, /search, /window) go through
+    rooms.wing_filter_dep -> normalize_wing_filter, which slugged the raw value."""
+
+    def test_the_dependency_strips_a_padded_wing(self):
+        for raw in PADDED:
+            with self.subTest(wing=raw):
+                self.assertEqual(rooms.wing_filter_dep(raw), "money")
+                self.assertEqual(rooms.normalize_wing_filter(raw), "money")
+
+    def test_a_whitespace_only_wing_is_no_filter(self):
+        for raw in ("  ", "\t\n", "\u00a0"):
+            with self.subTest(wing=raw):
+                self.assertIsNone(rooms.wing_filter_dep(raw))
+
+    def test_the_slug_itself_has_no_edge_underscore_from_padding(self):
+        self.assertEqual(rooms.normalize_wing_slug(" money "), "money")
+        self.assertEqual(rooms.normalize_wing_slug(" my wing "), "my_wing")
+        self.assertEqual(rooms.normalize_wing_slug("  "), "unknown")
+        self.assertEqual(rooms.normalize_wing_slug(rooms.normalize_wing_slug(" Money ")), "money")
 
 
 class PaddedWingUnderAHold(_LockDir):
