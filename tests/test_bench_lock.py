@@ -298,11 +298,11 @@ class TestTheCliKeepsAHold(unittest.TestCase):
             f.write("why\nwings: money, sdp_spending\n")
         out = self.run_cli("status")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("diary held: money, sdp_spending", out.stdout)
+        self.assertIn("writes held: money, sdp_spending", out.stdout)
 
     def test_status_of_a_mining_only_hold_names_no_wings(self):
         out = self.run_cli("status")
-        self.assertNotIn("diary held", out.stdout)
+        self.assertNotIn("writes held", out.stdout)
 
     def test_the_last_bench_out_leaves_mining_paused_while_a_hold_stands(self):
         self.assertEqual(self.run_cli("acquire").returncode, 0)

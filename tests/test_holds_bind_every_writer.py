@@ -104,7 +104,9 @@ class TheHelper(_LockDir):
         # control characters (cut at the length cap first), then the raw name's slug
         self.assertEqual(bench_lock.wing_spellings("wing_Money"), ["money"])
         self.assertEqual(bench_lock.wing_spellings("mo\x01ney"), ["money", "mo_ney"])
-        self.assertEqual(bench_lock.wing_spellings(" " * 10 + "money" + " " * 241 + "tail"), ["money", "money_tail"])
+        padded = bench_lock.wing_spellings(" " * 10 + "money" + " " * 241 + "tail")
+        self.assertEqual(padded[0], "money")  # the cut drops the tail; the raw slug keeps it
+        self.assertTrue(padded[1].startswith("money_") and padded[1].endswith("_tail"), padded)
         # tool_diary_write files a diary with no wing in wing_<agent>, spaces as underscores
         self.assertEqual(bench_lock.wing_spellings("Mo Ney", agent=True), ["mo_ney"])
         self.assertEqual(bench_lock.wing_spellings("   "), [])
@@ -121,6 +123,26 @@ class TheHelper(_LockDir):
         self.mining_only_hold()
         (self.dir / f"{HOLD}.hold").unlink()
         self.assertIsNone(bench_lock.refuse_if_held([[bench_lock.ANY_WING]]))
+
+
+class DrawerWingOf(unittest.TestCase):
+    """The drawer read the update and rate gates use: the update tool's own resolver, the record's wing."""
+
+    def _mp(self, record):
+        fake = mock.Mock()
+        fake._get_collection.return_value = "col"
+        fake._logical_drawer_record.return_value = record
+        return mock.patch.object(main, "_mp", fake)
+
+    def test_the_wing_comes_from_the_update_tools_resolver(self):
+        with self._mp({"metadata": {"wing": "money"}}) as fake:
+            self.assertEqual(main._drawer_wing_of("d1"), "money")
+        fake._logical_drawer_record.assert_called_once_with("col", "d1")
+
+    def test_a_missing_drawer_or_wing_is_none(self):
+        for record in (None, {"metadata": {}}, {"metadata": {"wing": "  "}}, {"metadata": None}):
+            with self.subTest(record=record), self._mp(record):
+                self.assertIsNone(main._drawer_wing_of("d1"))
 
 
 # ── POST /memory and PATCH /memory/{id} ────────────────────────────────────

@@ -22,7 +22,8 @@ The contract (two compatible shapes — see #196 refcount):
    markers are reaped so a crashed bench can't wedge auto-mine forever.
 
 3. **Holds**: a ``<lane>-<why>.hold`` file in the refcount directory pauses mining until its owner removes it.
-   A hold that names wings (a ``wings: money, other`` line) also keeps diary writes out of them (``held_wings``).
+   A hold that names wings (a ``wings: money, other`` line) also keeps every writer out of them (``held_wings``,
+   ``refuse_if_held``; Sen 2026-12-26 09:04, row b67aa239).
    A hold is not a bench: it is never aged and never reaped (a mining hold for unredacted transcripts written as a
    ``.marker`` was reaped at 6 h on 2026-12-24, and the drain mined what it held for 17 minutes). Write one with
    the reason inside; remove it when the reason is gone. Benches keep their aged ``.marker`` files.
@@ -242,3 +243,94 @@ def held_wings(_config_provider=None) -> dict[str, list[str]]:
                 if wing and hold not in out.setdefault(wing, []):
                     out[wing].append(hold)
     return out
+
+
+# ── One hold helper for every writer (Sen 2026-12-26 09:04, ruling on row b67aa239) ────────────────────────────
+# "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary path and any upsert refuse a held wing with
+# one named error, via bench_lock in ONE shared helper, not per endpoint". main.py names the wings each write
+# tool files into or upserts in (``_write_hold``); whether a hold refuses it is decided here, once. The lead-run
+# ``scripts/checks/palace_secrets.py --refile`` is the one flagged exception: it writes through its own database
+# connection to remove secrets, never through the daemon, so it never reaches this helper.
+
+WING_HELD = "wing_held"  # the one named error every refused writer answers with
+ANY_WING = "*"  # a target whose wing cannot be known: any wing hold refuses it
+
+
+class WingHeld(Exception):
+    """A write refused because a hold names a wing it files into. The message names the wing and the holds,
+    never any text of the write."""
+
+    def __init__(self, wing: str, holds: list[str]):
+        self.wing = wing
+        self.holds = list(holds)
+        super().__init__(self.message)
+
+    @property
+    def message(self) -> str:
+        names = ", ".join(self.holds)
+        if self.wing == ANY_WING:
+            return f"a held wing may be written ({names}): not written"
+        return f"wing {self.wing} is held ({names}): not written"
+
+    def payload(self) -> dict:
+        return {"success": False, "held": True, "error_code": WING_HELD, "error": self.message}
+
+
+def wing_spellings(name, *, agent: bool = False) -> list[str]:
+    """Every normalized spelling a write given ``name`` can be filed under, first the one the store files to: the
+    name with control characters stripped as mempalace's ``sanitize_write_name`` strips them, after cutting the
+    unstripped name at its length cap, as the store does (Oracle r1-r2 on #459), then the raw name's slug, which
+    the slugging endpoints file to. ``agent``: the name is an agent's, which tool_diary_write files in
+    ``wing_<agent>``, spaces as underscores. [] for no name. The one copy of this rule (#459 had it in main.py)."""
+    from rooms import normalize_wing_slug
+
+    given = "" if name is None else str(name)
+    raw = given.strip().replace(" ", "_") if agent else given.strip()
+    if not raw:
+        return []
+    names: list[str] = []
+    try:
+        from mempalace.write_sanitizer import sanitize_write_name
+
+        clean = sanitize_write_name(given, "wing")
+        if not clean["error"]:
+            cut = clean["cleaned"].strip()
+            names.append(normalize_wing_slug(cut.replace(" ", "_") if agent else cut))
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("wing sanitize failed (%s): the raw name alone is checked", type(exc).__name__)
+    raw_slug = normalize_wing_slug(raw)
+    if raw_slug not in names:
+        names.append(raw_slug)
+    return [n for n in names if n]
+
+
+def refuse_if_held(targets, held: dict | None = None) -> WingHeld | None:
+    """The refusal for a write, or None when no hold names a wing it touches. ``targets`` holds one list of
+    spellings (``wing_spellings``) per wing the write files into or upserts in; ``[ANY_WING]`` is a wing that
+    cannot be known (a mine with no wing, a drawer whose wing cannot be read), held by any wing hold. ``held`` is
+    ``held_wings()`` when the caller has read it already. A hold with no wings line refuses nothing (it pauses
+    mining only), and a failure to read the holds lets the write through, as an unreadable lock lets mining
+    through, and is logged."""
+    targets = [list(t) for t in targets if t]
+    if not targets:
+        return None
+    if held is None:
+        try:
+            held = held_wings()
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("hold check failed (%s): the write goes ahead", type(exc).__name__)
+            return None
+    if not held:
+        return None
+    from rooms import normalize_wing_slug
+
+    by_wing: dict[str, set[str]] = {}
+    for named, holds in held.items():
+        by_wing.setdefault(normalize_wing_slug(named), set()).update(holds)
+    for spellings in targets:
+        if ANY_WING in spellings:
+            return WingHeld(ANY_WING, sorted({h for holds in by_wing.values() for h in holds}))
+        hit = sorted({h for s in spellings for h in by_wing.get(s, ())})
+        if hit:
+            return WingHeld(spellings[0], hit)
+    return None

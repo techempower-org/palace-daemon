@@ -25,6 +25,13 @@ import main
 from search_models import SilentSaveBody
 
 
+def _diary_holds(arguments):
+    """The holds that keep a diary write with these arguments out of its wing, through the shared gate
+    (main._write_hold, row b67aa239: #459's diary-only helper gave way to it)."""
+    held = asyncio.run(main._write_hold("mempalace_diary_write", arguments))
+    return held.holds if held is not None else []
+
+
 class _LockDir(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -84,9 +91,9 @@ class DiaryWing(unittest.TestCase):
     def test_holds_for_a_wing(self):
         held = {"money": ["morpheus-palace-money-pin-hold"]}
         with mock.patch.object(main, "_held_wings", return_value=held):
-            self.assertEqual(main._diary_holds({"wing": "wing_money"}), ["morpheus-palace-money-pin-hold"])
-            self.assertEqual(main._diary_holds({"wing": "palace_nemotron"}), [])
-            self.assertEqual(main._diary_holds({"agent_name": "money"}), ["morpheus-palace-money-pin-hold"])
+            self.assertEqual(_diary_holds({"wing": "wing_money"}), ["morpheus-palace-money-pin-hold"])
+            self.assertEqual(_diary_holds({"wing": "palace_nemotron"}), [])
+            self.assertEqual(_diary_holds({"agent_name": "money"}), ["morpheus-palace-money-pin-hold"])
 
 
 class SilentSave(_LockDir):
@@ -155,7 +162,7 @@ class McpDiaryWrite(_LockDir):
     def test_another_wing_reaches_the_tool(self):
         self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
         with (
-            mock.patch.object(main, "_diary_holds", wraps=main._diary_holds) as gate,
+            mock.patch.object(main, "_write_hold", wraps=main._write_hold) as gate,
             mock.patch.object(main, "_sem_for", side_effect=RuntimeError("reached the slow path")),
             self.assertRaises(RuntimeError),
         ):
@@ -202,7 +209,7 @@ class ControlBytesInTheName(_LockDir):
 
     def test_an_agent_name_with_a_control_byte_is_held(self):
         self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
-        self.assertEqual(main._diary_holds({"agent_name": "mo\x1bney"}), ["morpheus-palace-money-pin-hold"])
+        self.assertEqual(_diary_holds({"agent_name": "mo\x1bney"}), ["morpheus-palace-money-pin-hold"])
 
     def test_a_silent_save_with_a_control_byte_never_reaches_the_held_wing(self):
         # SilentSaveBody slugs the wing on the way in, so this path files "mo<0x01>ney" in mo_ney: a hold on that
@@ -229,13 +236,13 @@ class ControlBytesInTheName(_LockDir):
         name = " " * 10 + "money" + " " * 241 + "tail"
         self.assertEqual(main._diary_wing({"wing": name}), "money")
         self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
-        self.assertEqual(main._diary_holds({"wing": name}), ["morpheus-palace-money-pin-hold"])
-        self.assertEqual(main._diary_holds({"agent_name": name}), ["morpheus-palace-money-pin-hold"])
+        self.assertEqual(_diary_holds({"wing": name}), ["morpheus-palace-money-pin-hold"])
+        self.assertEqual(_diary_holds({"agent_name": name}), ["morpheus-palace-money-pin-hold"])
 
     def test_a_sanitizer_failure_still_checks_the_raw_name(self):
         self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
         with mock.patch("mempalace.write_sanitizer.sanitize_write_name", side_effect=RuntimeError("broken")):
-            self.assertEqual(main._diary_holds({"wing": "Money"}), ["morpheus-palace-money-pin-hold"])
+            self.assertEqual(_diary_holds({"wing": "Money"}), ["morpheus-palace-money-pin-hold"])
 
 
 class TheWriteItselfHonoursTheHold(_LockDir):
