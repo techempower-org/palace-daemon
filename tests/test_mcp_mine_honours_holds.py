@@ -56,16 +56,29 @@ class McpMineOnAHold(unittest.TestCase):
         self.assertTrue(payload["held"])
         self.assertTrue(payload["skipped"])
         self.assertIn("morpheus-palace-money-pin-hold", payload["error"])
+        self.assertEqual(payload["error_code"], "mining_paused")  # a mine into an unheld wing
+
+    def test_the_target_wing_being_held_is_wing_held(self):
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        payload = json.loads(self._mine({"dir": "/srv/x", "wing": "Money"})["result"]["content"][0]["text"])
+        self.assertEqual((payload["held"], payload["error_code"]), (True, "wing_held"))
+
+    def test_no_wing_given_and_a_wing_hold_standing_is_wing_held(self):
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        payload = json.loads(self._mine({"dir": "/srv/x"})["result"]["content"][0]["text"])
+        self.assertEqual(payload["error_code"], "wing_held")
 
     def test_a_mining_only_hold_pauses_it_too(self):
         self.hold("x-bench", "pause the drain\n")
         payload = json.loads(self._mine({"dir": "/srv/x", "wing": "unrelated"})["result"]["content"][0]["text"])
         self.assertTrue(payload["held"])
+        self.assertEqual(payload["error_code"], "mining_paused")
 
     def test_the_bench_lock_file_pauses_it(self):
         (self.dir / "owner").write_text("bench", encoding="utf-8")
-        payload = json.loads(self._mine({"dir": "/srv/x"})["result"]["content"][0]["text"])
+        payload = json.loads(self._mine({"dir": "/srv/x", "wing": "money"})["result"]["content"][0]["text"])
         self.assertTrue(payload["held"])
+        self.assertEqual(payload["error_code"], "mining_paused")
 
     def test_no_hold_lets_the_mine_through_to_the_tool(self):
         with self.assertRaises(AssertionError):  # reaches _sem_for: the slow path, as before
