@@ -30,12 +30,14 @@ import bisect
 import collections
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Iterable
 from pathlib import Path
@@ -661,12 +663,19 @@ def redact_source_sha(module) -> str | None:
 
 def daemon_redact_sha() -> str | None:
     """The sha256 of the mempalace.redact source palace-daemon imported, from its /health (``redact_sha``,
-    keyless); None for a daemon that does not say, or does not answer."""
+    keyless); None for a daemon that does not say, or does not answer. A degraded daemon answers 503 with
+    the same body, and its sha is read from it (Oracle r1 on #458); a truncated answer is unknown."""
     base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
     try:
-        with urllib.request.urlopen(f"{base}/health", timeout=10) as r:
-            value = json.loads(r.read().decode("utf-8", "replace")).get("redact_sha")
-    except (OSError, ValueError, AttributeError):
+        try:
+            with urllib.request.urlopen(f"{base}/health", timeout=10) as r:
+                text = r.read()
+        except urllib.error.HTTPError as err:
+            if err.code != 503:
+                return None
+            text = err.read()
+        value = json.loads(text.decode("utf-8", "replace")).get("redact_sha")
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return None
     return value if isinstance(value, str) and _SHA_RE.fullmatch(value) else None
 

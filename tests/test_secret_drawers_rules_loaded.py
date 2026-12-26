@@ -75,6 +75,21 @@ class DaemonSha(unittest.TestCase):
             with mock.patch.object(sd.urllib.request, "urlopen", return_value=self._resp(payload)):
                 self.assertIsNone(sd.daemon_redact_sha(), payload)
 
+    def test_a_truncated_health_is_unknown_never_a_crash(self):
+        import http.client
+
+        with mock.patch.object(sd.urllib.request, "urlopen", side_effect=http.client.IncompleteRead(b"{")):
+            self.assertIsNone(sd.daemon_redact_sha())
+
+    def test_a_degraded_daemon_still_names_its_rules(self):
+        # /health answers 503 with its body when the palace cannot open; the sha in it is still the daemon's
+        import urllib.error
+
+        body = io.BytesIO(json.dumps({"status": "degraded", "redact_sha": "d" * 64}).encode())
+        err = urllib.error.HTTPError("http://x/health", 503, "Service Unavailable", {}, body)
+        with mock.patch.object(sd.urllib.request, "urlopen", side_effect=err):
+            self.assertEqual(sd.daemon_redact_sha(), "d" * 64)
+
     def test_a_daemon_that_does_not_answer_is_unknown(self):
         with mock.patch.object(sd.urllib.request, "urlopen", side_effect=OSError("refused")):
             self.assertIsNone(sd.daemon_redact_sha())
