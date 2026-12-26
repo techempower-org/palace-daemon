@@ -307,7 +307,12 @@ class TestTheScanRunsNoHook(unittest.TestCase):
             inner.append(class_only_errors.class_name(KeyError()))
             real()
 
+        # Self-contained (row 83afd5f9): the table must already hold KeyError, so one real scan runs first. Run
+        # alone, the patched scan was the process's first, the table was empty and the re-entrant call answered
+        # "Exception"; the test passed only after other class-only tests had scanned.
+        self.assertEqual(class_only_errors.class_name(KeyError()), "KeyError")
         self._module(f"_reentry_module_{os.getpid()}", None)  # sys.modules grew: the next call scans
+        self.assertTrue(class_only_errors._stale(), "the added module must make the next call scan")
         with unittest.mock.patch.object(class_only_errors, "_scan_modules", _reentering):
             got = self._in_a_thread(lambda: class_only_errors.class_name(ValueError()))
         self.assertEqual(got, "ValueError")
