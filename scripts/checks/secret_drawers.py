@@ -37,9 +37,11 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -571,7 +573,9 @@ def skew_age(state: Path, loaded: str | None, disk: str | None, now: dt.datetime
     {loaded, disk, since}, shas and a time, never a value. None when the shas agree or are unknown (the file is
     removed: the next skew starts at zero), and None when the file cannot be written (the age is then unknown).
     A different pair, or an unreadable file, starts at zero."""
-    if loaded is None or disk is None or loaded == disk:
+    if loaded is None or disk is None:
+        return None  # one unknown read (a slow or degraded /health) is not the end of a skew: leave the clock alone
+    if loaded == disk:
         with contextlib.suppress(OSError):
             state.unlink()
         return None
@@ -585,9 +589,14 @@ def skew_age(state: Path, loaded: str | None, disk: str | None, now: dt.datetime
         pass
     try:
         state.parent.mkdir(parents=True, exist_ok=True)
-        tmp = state.with_name(state.name + ".tmp")
-        tmp.write_text(json.dumps({"loaded": loaded, "disk": disk, "since": since.isoformat()}), encoding="utf-8")
-        os.replace(tmp, state)
+        tmp = state.with_name(f"{state.name}.{uuid.uuid4().hex}.tmp")  # its own name: overlapping runs never share one
+        try:
+            tmp.write_text(json.dumps({"loaded": loaded, "disk": disk, "since": since.isoformat()}), encoding="utf-8")
+            os.replace(tmp, state)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
     except OSError:
         return None
     return now - since
@@ -662,7 +671,8 @@ def assess(
     warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
     skew_failed = skew and skew_age is not None and skew_age >= SKEW_FAIL_AFTER
     if skew:
-        warns.insert(0, f"{SKEW_WARN} {_skew_for(skew_age)}")
+        why = f"; failing: skew for over {SKEW_FAIL_AFTER.total_seconds() / 3600:g} h" if skew_failed else ""
+        warns.insert(0, f"{SKEW_WARN} {_skew_for(skew_age)}{why}")
     if new:
         tally = collections.Counter()
         for kind, wings in new:
@@ -736,25 +746,52 @@ def _read_bounded(stream, deadline: float) -> bytes | None:
             return None
 
 
+def _fetch_health(base: str, deadline: float) -> bytes | None:
+    """The /health body (200, or a degraded 503's), at most ``_HEALTH_MAX`` bytes, or None. Runs on a worker
+    thread; the caller bounds the WHOLE exchange (daemon_redact_sha)."""
+    left = max(0.05, deadline - time.monotonic())
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=left) as r:
+            return _read_bounded(r, deadline)
+    except urllib.error.HTTPError as err:
+        if err.code != 503:
+            return None
+        return _read_bounded(err, deadline)
+
+
 def daemon_redact_sha() -> str | None:
     """The sha256 of the mempalace.redact source palace-daemon imported, from its /health (``redact_sha``,
     keyless); None for a daemon that does not say, or does not answer. A degraded daemon answers 503 with
     the same body, and its sha is read from it (Oracle r1 on #458); a truncated, oversized or slow answer is
-    unknown (``_read_bounded``)."""
+    unknown (``_read_bounded``).
+
+    The WHOLE exchange is bounded by one deadline (Oracle r1 on #466, M1): connect, status line, headers, the
+    chunked framing and the body each block on their own recv, and a server dripping in any of them held the
+    check past the deadline (every recv under the socket timeout, their total under nothing). The exchange runs
+    on a daemon thread that is joined with the time left; a thread still running at the deadline is abandoned
+    (it ends at its own socket timeout, which is the time left when it started), and nothing it later returns
+    is read: the result is taken only from a thread that has ended, and the thread writes no line."""
     base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
     deadline = time.monotonic() + _HEALTH_DEADLINE_S
-    try:
+    out: dict = {}
+
+    def work():
         try:
-            with urllib.request.urlopen(f"{base}/health", timeout=_HEALTH_DEADLINE_S) as r:
-                text = _read_bounded(r, deadline)
-        except urllib.error.HTTPError as err:
-            if err.code != 503:
-                return None
-            text = _read_bounded(err, deadline)
-        if text is None:
-            return None
+            out["text"] = _fetch_health(base, deadline)
+        except Exception:  # noqa: BLE001 -- the answer is unknown, whatever went wrong on the wire
+            out["text"] = None
+
+    worker = threading.Thread(target=work, name="secret-drawers-health", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        return None
+    text = out.get("text")
+    if text is None:
+        return None
+    try:
         value = json.loads(text.decode("utf-8", "replace")).get("redact_sha")
-    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+    except (ValueError, AttributeError):
         return None
     return value if isinstance(value, str) and _SHA_RE.fullmatch(value) else None
 

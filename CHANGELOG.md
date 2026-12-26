@@ -22,6 +22,15 @@
   (`palace-secret-drawers.skew`: the two shas and a time, in the check's own line dir, so it survives a restart of the
   check); a state that cannot be written reads "age unknown" and stays a warn. The dead `if skew:` branch of the failing
   line, and its stale comment, are gone: the scanners put no hit in `raw` under skew.
+- Round 2 (Oracle r1 HOLD on #466): the deadline now bounds the WHOLE /health exchange. `urlopen` (connect, status line,
+  headers) and the chunked framing were bounded only per recv, so a drip in any of them held the check 6 s past a 1.5 s
+  deadline, and a server dripping forever until systemd killed the unit. The exchange runs on a daemon thread joined with
+  the time left (an abandoned thread ends at its socket timeout, now the time left, and writes no line); real-socket tests
+  drip the status line, a header, the chunk-size line and a trailer. An unknown sha (a flaky /health) no longer deletes
+  the skew state, so the clock is not restarted; the state write uses its own temp name; the fail line says
+  "skew for over 6 h"; docs say it fails at the first run after 6 h (about a day with the 04:35 timer). Not fixed, by
+  choice: L3 (an unwritable state dir reads "age unknown" and warns forever): it is visible in the line and the dir is
+  the check's own, so a streak counter would need the very state that cannot be written.
 - Tests: `tests/test_secret_drawers_health_deadline.py`.
 
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
