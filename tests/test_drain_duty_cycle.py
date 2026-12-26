@@ -848,10 +848,19 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(self.order.index("needles"), self.order.index("read in slot"), self.order)
 
 
-    def _queued_after_recovery(self):
+    def _queued_after_recovery(self, skip_unreadable: bool = False):
         main._recover_orphaned_processing(self.queue, self.queue + ".processing")
+        out = []
         with open(self.queue) as f:
-            return [json.loads(ln) for ln in f if ln.strip()]
+            for ln in f:
+                if not ln.strip():
+                    continue
+                try:
+                    out.append(json.loads(ln))
+                except (ValueError, RecursionError):
+                    if not skip_unreadable:
+                        raise
+        return out
 
     async def _partial_first_then_cancel(self, **patches):
         """Two entries; the first mine is partial (its next piece is owed, in memory only); the patches cancel
@@ -868,6 +877,95 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
                 self.assertRaises(asyncio.CancelledError):
             await main._drain_pending_mines()
         queued = self._queued_after_recovery()
+        first = self.events[0][1]
+        (second,) = [s for s in self.srcs if s != first]
+        self.assertEqual([q.get("pieces") for q in queued if q["payload"]["dir"] == first], [1], queued)
+        self.assertEqual(len([q for q in queued if q["payload"]["dir"] == second]), 1, queued)
+
+    async def _cancel_in_slot_wait_after_posting(self, posted: list, acquire: int = 1, raw: tuple = ()) -> list:
+        """Two entries; the cancel lands in the ``acquire``th wait for _mine_sem, and the ``posted`` payloads
+        reach the live queue during that wait (the first mine is partial, so its next piece is owed when
+        ``acquire`` is 2). Returns the queue after recovery."""
+        real = main._mine_sem
+        queue = self.queue
+
+        class CancelAtAcquire:
+            n = 0
+
+            def locked(self):
+                return real.locked()
+
+            async def __aenter__(self):
+                CancelAtAcquire.n += 1
+                if CancelAtAcquire.n == acquire:
+                    for payload in posted:
+                        main._append_pending_mine_line(queue, json.dumps({"payload": payload}))
+                    for line in raw:
+                        main._append_pending_mine_line(queue, line)
+                    raise asyncio.CancelledError
+                return await real.__aenter__()
+
+            async def __aexit__(self, *a):
+                return await real.__aexit__(*a)
+
+        for s in self.srcs:
+            await main._enqueue_pending_mine({"dir": s, "wing": "w", "mode": "convos"})
+        partial = iter([1])
+        with patch("asyncio.create_subprocess_exec", side_effect=self._spawn), \
+                patch.object(main, "_phase_partial_files", side_effect=lambda _p: next(partial, 0)), \
+                patch.object(main, "_drain_rest", side_effect=self._rest), \
+                patch.object(main, "_mine_sem", CancelAtAcquire()), \
+                self.assertRaises(asyncio.CancelledError):
+            await main._drain_pending_mines()
+        return self._queued_after_recovery(skip_unreadable=bool(raw))
+
+    def _newer(self, src: str, **extra) -> dict:
+        return {"dir": src, "wing": "w", "mode": "convos", "limit": 7, **extra}
+
+    def _limits(self, queued: list, src: str) -> list:
+        return [q["payload"].get("limit") for q in queued if q["payload"]["dir"] == src]
+
+    async def test_a_newer_request_posted_during_the_slot_wait_wins_on_cancel(self):
+        """CodeRabbit on #445: the cancelled entry is not put back beside a newer request for its target."""
+        queued = await self._cancel_in_slot_wait_after_posting([self._newer(self.srcs[0])])
+        self.assertEqual(self._limits(queued, self.srcs[0]), [7], queued)
+        self.assertEqual(self._limits(queued, self.srcs[1]), [None], queued)
+
+    async def test_a_newer_request_left_on_the_live_queue_wins_on_cancel(self):
+        """The pass's budget is spent, so the boundary leaves the newer request on the live queue: the cancelled
+        entry appended after it would be the line the next pass keeps."""
+        os.environ["MEMPALACE_DRAIN_BATCH"] = "1"
+        queued = await self._cancel_in_slot_wait_after_posting([self._newer(self.srcs[0])])
+        self.assertEqual(self._limits(queued, self.srcs[0]), [7], queued)
+        self.assertEqual(self._limits(queued, self.srcs[1]), [None], queued)
+
+    async def test_a_newer_request_for_another_target_leaves_the_cancelled_entry_owed(self):
+        """Control: the same dir under another mode or wing is another target."""
+        posted = [self._newer(self.srcs[0], mode="projects"), self._newer(self.srcs[0], wing="other")]
+        queued = await self._cancel_in_slot_wait_after_posting(posted)
+        self.assertEqual(
+            sorted((q["payload"]["wing"], q["payload"]["mode"]) for q in queued if q["payload"]["dir"] == self.srcs[0]),
+            [("other", "convos"), ("w", "convos"), ("w", "projects")], queued)
+
+    async def test_a_cancel_with_no_newer_request_still_requeues_the_entry(self):
+        """Control (#445): nothing newer arrived, so the cancelled entry goes back once."""
+        queued = await self._cancel_in_slot_wait_after_posting([])
+        self.assertEqual(sorted(q["payload"]["dir"] for q in queued), sorted(self.srcs), queued)
+
+    async def test_a_newer_request_wins_over_a_piece_owed_from_earlier_in_the_pass(self):
+        """The same for what an earlier entry owes: a partial mine's next piece does not displace a newer
+        request for that target that arrived while a later entry waited."""
+        queued = await self._cancel_in_slot_wait_after_posting([self._newer(self.srcs[0])], acquire=2)
+        self.assertEqual(self.events[0][1], self.srcs[0])
+        self.assertEqual(self._limits(queued, self.srcs[0]), [7], queued)
+        self.assertEqual(self._limits(queued, self.srcs[1]), [None], queued)
+
+    async def test_a_line_too_deep_to_parse_on_the_live_queue_loses_nothing_on_cancel(self):
+        """xreview r1 on #447: json.loads raises RecursionError, not ValueError, on a deeply nested line. A cancel
+        with one on the live queue still keeps the earlier entry's owed piece and the cancelled entry (a guard: the
+        boundary meets the line first; TestOwedLinesTooDeepToParse pins the filter itself)."""
+        deep = "[" * 200_000 + "]" * 200_000
+        queued = await self._cancel_in_slot_wait_after_posting([], acquire=2, raw=(deep,))
         first = self.events[0][1]
         (second,) = [s for s in self.srcs if s != first]
         self.assertEqual([q.get("pieces") for q in queued if q["payload"]["dir"] == first], [1], queued)
@@ -981,3 +1079,59 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOwedLinesNotSuperseded(unittest.TestCase):
+    """An owed line the filter cannot key is kept, never allowed to raise: a raise inside the cancel's write
+    would skip the whole write and lose every owed line with it."""
+
+    def test_an_owed_line_that_cannot_be_keyed_is_kept_and_the_rest_are_still_filtered(self):
+        with tempfile.TemporaryDirectory() as d:
+            live = os.path.join(d, "q.jsonl")
+            with open(live, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos", "limit": 7}}) + "\n")
+                f.write(json.dumps({"payload": {"dir": {"x": 1}, "wing": "w"}}) + "\n")  # unhashable, queued
+            owed = [
+                json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos"}}),  # superseded
+                json.dumps({"payload": "not a dict"}),
+                json.dumps(["not", "an", "entry"]),
+                "{not json",
+                json.dumps({"payload": {"dir": ["/a"], "wing": "w", "mode": "convos"}}),  # unhashable key
+                json.dumps({"payload": {"dir": "/b", "wing": "w", "mode": "convos"}}),
+            ]
+            kept = main._drain_lines_not_superseded((live, os.path.join(d, "missing")), owed)
+        self.assertEqual(kept, owed[1:])
+
+
+class TestOwedLinesTooDeepToParse(unittest.TestCase):
+    """xreview r1 on #447: json.loads raises RecursionError, not ValueError, on a deeply nested line. The filter
+    must key such a line (live or owed) as nothing, never raise: a raise would skip the cancel's whole write."""
+
+    def test_a_line_too_deep_to_parse_supersedes_nothing_and_is_kept_when_owed(self):
+        deep = "[" * 200_000 + "]" * 200_000
+        with tempfile.TemporaryDirectory() as d:
+            live = os.path.join(d, "q.jsonl")
+            with open(live, "w", encoding="utf-8") as f:
+                f.write(deep + "\n")
+                f.write(json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos", "limit": 7}}) + "\n")
+            owed = [
+                json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos"}}),  # superseded
+                deep,
+                json.dumps({"payload": {"dir": "/b", "wing": "w", "mode": "convos"}}),
+            ]
+            kept = main._drain_lines_not_superseded((live, os.path.join(d, "missing")), owed)
+        self.assertEqual(kept, owed[1:])
+
+
+class TestOwedWriteWhenTheFilterFails(unittest.TestCase):
+    """The superseded filter only drops doubles; if it raises for any reason, the cancel writes every owed line."""
+
+    def test_a_filter_error_writes_every_owed_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            live, proc = os.path.join(d, "q.jsonl"), os.path.join(d, "q.jsonl.processing")
+            open(live, "w").close()
+            owed = [json.dumps({"payload": {"dir": "/a", "wing": "w", "mode": "convos"}})]
+            with patch.object(main, "_drain_lines_not_superseded", side_effect=RuntimeError("boom")):
+                main._drain_write_owed_on_cancel(live, proc, [], list(owed))
+            with open(live, encoding="utf-8") as f:
+                self.assertEqual([ln.rstrip("\n") for ln in f if ln.strip()], owed)

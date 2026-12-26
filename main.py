@@ -1367,14 +1367,91 @@ def _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds: float, window
     return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * excess / _DRAIN_BURST_BLOCKS_PER_S)
 
 
+def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
+    """The owed ``lines`` whose target no line in ``files`` names, for a cancel to requeue.
+
+    Called after the pass popped those entries, so a line on the live queue or in ``.processing`` for the same
+    ``_dedup_key`` is a newer request for it (or, after a failed rewrite, the entry's own line, which recovery
+    puts back). The next pass's dedup keeps the line later in the file, so appending the older one would let
+    it win. A file or line that cannot be read supersedes nothing: a double, never a loss.
+
+    A dropped line's earned priority is not lost (CodeRabbit on #447): when its ``drain_deferrals`` is higher than
+    the newer request's, a copy of the NEWER request carrying that count is appended in its place. The next pass's
+    dedup keeps the last line's payload and the group's highest count, so the newer request runs, with the count."""
+    queued: dict = {}  # key -> the newer request on disk (the last one seen)
+    for name in files:
+        try:
+            with open(name, encoding="utf-8") as f:
+                held = f.readlines()
+        except (OSError, UnicodeError):
+            continue
+        for ln in held:
+            key = _owed_line_key(ln)
+            if key is not None:
+                queued[key] = ln
+    kept = []
+    carried: dict = {}
+    for ln in lines:
+        key = _owed_line_key(ln)
+        if key is None or key not in queued:  # a line it cannot key is kept: a raise would skip the write
+            kept.append(ln)
+            continue
+        newer = json.loads(queued[key])
+        earned = max(_line_deferrals(ln), _line_deferrals(queued[key]), carried.get(key, (0,))[0])
+        if earned > _line_deferrals(queued[key]):
+            newer["drain_deferrals"] = earned
+            carried[key] = (earned, json.dumps(newer))
+    kept.extend(line for _earned, line in carried.values())
+    return kept
+
+
+def _line_deferrals(line: str) -> int:
+    """A queue line's ``drain_deferrals`` as an int; 0 for anything else."""
+    try:
+        value = json.loads(line).get("drain_deferrals", 0)
+        return value if type(value) is int and value > 0 else 0
+    except Exception:  # noqa: BLE001 - a count it cannot read is no count
+        return 0
+
+
+def _owed_line_key(line: str):
+    """``_dedup_key`` of a queue line, or None when the line is not JSON, not an entry with a payload dict, or
+    its key cannot go in a set (a list or object as a payload value)."""
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError):  # too deep to parse is unreadable too (xreview r1 on #447)
+        return None
+    if not isinstance(entry, dict) or not isinstance(entry.get("payload"), dict):
+        return None  # only a real payload dict: [] / "" / 0 / false / null are not an empty one (CodeRabbit on #447)
+    key = _dedup_key(entry)
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key
+
+
 def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> None:
     """A drain pass is being cancelled: what earlier entries owe lives only in memory until the end of the pass,
     so write it before the cancel goes on (xreview r2 on #438). Any error from that write is logged, never
-    allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError)."""
-    try:
-        _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
-    except Exception:  # noqa: BLE001
-        _log.exception("drain-mine: owed entries not written on cancel")
+    allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError).
+
+    The filter and the append run under the appenders' lock (CodeRabbit on #447): a /mine POST for the same target
+    that landed between them would sit before the older owed line, which would then win. A lock that cannot be
+    taken is logged and the write goes on without it: an unlocked write risks that order, a skipped one loses work."""
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_pending_mines_lock(path))
+        except Exception:  # noqa: BLE001
+            _log.exception("drain-mine: pending-mines lock unavailable on cancel; writing without it")
+        try:
+            requeue_lines[:] = _drain_lines_not_superseded((path, proc_path), requeue_lines)
+        except Exception:  # noqa: BLE001 -- the filter only drops doubles: on any error write them all
+            _log.exception("drain-mine: superseded filter failed on cancel; every owed line is written")
+        try:
+            _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
+        except Exception:  # noqa: BLE001
+            _log.exception("drain-mine: owed entries not written on cancel")
 
 
 def _drain_blks_read_sync():
