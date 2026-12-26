@@ -198,10 +198,11 @@ class RefileScope(unittest.TestCase):
         return a
 
     def test_probe_rows_and_rows_outside_the_window_are_left_out(self):
+        # stamps carry their offset: a naive one is the host's local time, and CI runs in UTC
         rows = [
-            ("d1", "money", f"in {NEEDLE}", {"filed_at": "2026-12-26T01:00:00"}, "a", "b", "c"),
-            ("d2", psec.PROBE_WING, f"probe {NEEDLE}", {"filed_at": "2026-12-26T01:00:00"}, "a", "b", "c"),
-            ("d3", "money", f"early {NEEDLE}", {"filed_at": "2026-12-25T20:00:00"}, "a", "b", "c"),
+            ("d1", "money", f"in {NEEDLE}", {"filed_at": "2026-12-26T01:00:00-08:00"}, "a", "b", "c"),
+            ("d2", psec.PROBE_WING, f"probe {NEEDLE}", {"filed_at": "2026-12-26T01:00:00-08:00"}, "a", "b", "c"),
+            ("d3", "money", f"early {NEEDLE}", {"filed_at": "2026-12-25T20:00:00-08:00"}, "a", "b", "c"),
         ]
         with mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
             psec, "TABLES", ("mempalace_drawers",)
@@ -212,8 +213,8 @@ class RefileScope(unittest.TestCase):
 
     def test_every_chunk_of_a_split_drawer_in_the_window_is_read_whatever_its_date(self):
         meta = {"parent_drawer_id": "p", "split_total": 2}
-        rows = [("p_c1", "w", "VALUE12 tail", {**meta, "chunk_index": 1, "filed_at": "2026-12-26T01:00:00"}, "a", "b", "c")]
-        chunks = rows + [("p_c0", "w", "head SECRET", {**meta, "chunk_index": 0, "filed_at": "2026-12-20T01:00:00"}, "a", "b", "c")]
+        rows = [("p_c1", "w", "VALUE12 tail", {**meta, "chunk_index": 1, "filed_at": "2026-12-26T01:00:00-08:00"}, "a", "b", "c")]
+        chunks = rows + [("p_c0", "w", "head SECRET", {**meta, "chunk_index": 0, "filed_at": "2026-12-20T01:00:00-08:00"}, "a", "b", "c")]
         conn = _Conn(rows, chunks)
         with mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
             psec, "TABLES", ("mempalace_drawers",)
