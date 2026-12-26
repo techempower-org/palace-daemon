@@ -236,6 +236,7 @@ def held_wings(_config_provider=None) -> dict[str, list[str]]:
                 _WARNED_UNREADABLE.add(name)
                 _log.warning("hold %s unreadable (%s): its wings line, if any, is not read", name, type(exc).__name__)
             continue
+        _WARNED_UNREADABLE.discard(name)  # a good read: the next time it is unreadable is warned (Oracle on #461)
         hold = name[: -len(".hold")]
         for m in _HOLD_WINGS.finditer(text):
             for wing in re.split(r"[\s,]+", m.group(1)):
