@@ -2041,15 +2041,26 @@ def _rebalance_claim(
     # Dedup arrivals against the claim and against each other, newest wins but
     # the HIGHEST deferral count survives — same rule the pass-level dedup uses,
     # so a target that keeps being reposted while being deferred still escapes.
+    owned = list(owned)
     by_key: dict = {}
-    for _ln, e in owned:
+    owned_at: dict = {}
+    for i, (_ln, e) in enumerate(owned):
         by_key[_dedup_key(e)] = e
+        owned_at[_dedup_key(e)] = i
     unique_arrivals: list = []
     for ln, e in reversed(arrivals):
         k = _dedup_key(e)
         prior = by_key.get(k)
         if prior is not None:
-            d = int(e.get("drain_deferrals", 0) or 0)
+            d = max(int(e.get("drain_deferrals", 0) or 0), int(prior.get("drain_deferrals", 0) or 0))
+            if k in owned_at and prior.get("origin") == _REMINE_ORIGIN and e.get("origin") != _REMINE_ORIGIN:
+                # A request someone made replaces the re-mine pass's inferred one: its extract, tunnels and
+                # limit are what run (CodeRabbit on pd#403). The highest deferral count still survives.
+                if d:
+                    e["drain_deferrals"] = d
+                owned[owned_at[k]] = (ln, e)
+                by_key[k] = e
+                continue
             if d > int(prior.get("drain_deferrals", 0) or 0):
                 prior["drain_deferrals"] = d
             continue
@@ -2207,6 +2218,14 @@ async def _drain_pending_mines() -> int:
                     # taking the newest copy's count would reset its claim to
                     # the escape hatch on every repost.
                     kept = seen[key]
+                    if kept.get("origin") == _REMINE_ORIGIN and entry.get("origin") != _REMINE_ORIGIN:
+                        # Except over a re-mine pass's line: an older request someone made wins over the
+                        # inferred one (CodeRabbit on pd#403).
+                        entry["drain_deferrals"] = max(deferrals, int(kept.get("drain_deferrals", 0) or 0))
+                        idx = next(i for i, (_l, e) in enumerate(unique_entries) if e is kept)
+                        unique_entries[idx] = (line, entry)
+                        seen[key] = entry
+                        continue
                     if deferrals > int(kept.get("drain_deferrals", 0) or 0):
                         kept["drain_deferrals"] = deferrals
                     continue
@@ -2311,6 +2330,10 @@ async def _drain_pending_mines() -> int:
                     _log.warning("drain-mine: skipping %s — invalid mode %r", directory, mode)
                     continue
                 problem = _mineable_path_problem(dir_path, mode)
+                if not problem and entry.get("origin") == _REMINE_ORIGIN and not _is_regular_file(directory):
+                    # A re-mine refreshes ONE witnessed transcript; it never becomes a directory mine, whatever
+                    # replaced the file after it was queued (CodeRabbit on pd#403).
+                    problem = "a re-mine entry that is no longer one regular file"
                 if problem:
                     _log.warning("drain-mine: skipping %s — %s", directory, problem)
                     continue
@@ -2519,6 +2542,7 @@ async def _drain_pending_mines() -> int:
                     else:
                         _log.warning("drain-mine: giving up on %s after %d lock retries", directory, tries)
                         failed_lines.append(line)
+                        _remine_hold_failed(entry)
                 else:
                     _log.warning(
                         "drain-mine: replay returned %s for %s\n  stderr: %s",
@@ -2527,6 +2551,7 @@ async def _drain_pending_mines() -> int:
                         _stderr_excerpt(stderr),
                     )
                     failed_lines.append(line)
+                    _remine_hold_failed(entry)
             except asyncio.CancelledError:
                 # A cancel between the pop and the mine's result (the slot wait, the
                 # needle wait, the read before, the spawn, the mine itself: every await
@@ -2539,6 +2564,7 @@ async def _drain_pending_mines() -> int:
             except Exception:
                 _log.exception("drain-mine: entry replay raised")
                 failed_lines.append(line)
+                _remine_hold_failed(entry)
             finally:
                 try:
                     # Budget is entries CONSUMED, matching #261's "deduped targets
@@ -2663,7 +2689,7 @@ _REMINE_STATUS: dict = {}
 _remine_task: "asyncio.Task | None" = None
 
 # The fields of a /mine request the drain records in a witness (the caller's own values, as asked).
-_WITNESS_REQUEST_FIELDS = ("wing", "extract", "tunnels")
+_WITNESS_REQUEST_FIELDS = ("wing", "extract", "tunnels", "limit")  # limit: a re-mine keeps the caller's bound
 
 
 def _witness_request(payload: dict) -> dict:
@@ -2700,6 +2726,26 @@ def _remine_path_problem(path: str, mode: str) -> "str | None":
     except OSError as e:
         return f"stat failed: {e.strerror or e}"
     return None
+
+
+def _is_regular_file(path: str) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _remine_hold_failed(entry) -> None:
+    """A re-mine entry's mine failed: its backoff runs from now (CodeRabbit on pd#403). Never raises."""
+    try:
+        if not isinstance(entry, dict) or entry.get("origin") != _REMINE_ORIGIN:
+            return
+        payload = entry.get("payload") or {}
+        path, mode = payload.get("dir"), payload.get("mode", "convos")
+        if isinstance(path, str) and isinstance(mode, str):
+            _remine_tail.hold_failed(_REMINE_STATE, path, mode, _remine_tail.config_from_env())
+    except Exception:  # noqa: BLE001 - bookkeeping; the failure itself is already recorded
+        _log.exception("remine: could not hold a failed entry")
 
 
 def _remine_over_cap(path: str) -> bool:
@@ -2751,10 +2797,19 @@ async def _remine_pass(cfg: "_remine_tail.Config | None" = None) -> dict:
     """One pass: queue the transcripts whose tail never reached the palace. Returns its status."""
     cfg = cfg or _remine_tail.config_from_env()
     status: dict = {"enabled": cfg.enabled, "interval_s": cfg.interval_s, "last_pass_at": _time.time()}
-    paused = _mine_disk_floor_problem() or _mine_pause_problem()
-    if not paused and _repair_state.get("in_progress") and _repair_state.get("mode") == "rebuild":
-        paused = "a rebuild is in progress"
+    # The status carries a fixed code, never the reason's text: a disk-floor or bench-lock reason can name a path
+    # (CodeRabbit on pd#403). The text goes to the log.
+    paused = None
+    floor = _mine_disk_floor_problem()
+    pause = None if floor else _mine_pause_problem()
+    if floor:
+        paused = "disk_floor"
+    elif pause:
+        paused = "mining_paused"
+    elif _repair_state.get("in_progress") and _repair_state.get("mode") == "rebuild":
+        paused = "rebuild"
     if paused:
+        _log.info("remine: pass skipped, %s", floor or pause or "a rebuild is in progress")
         status["skipped_reason"] = f"paused: {paused}"
     elif _queue_is_busy():
         status["skipped_reason"] = "queue busy"
@@ -2763,36 +2818,52 @@ async def _remine_pass(cfg: "_remine_tail.Config | None" = None) -> dict:
         _REMINE_STATUS.update(status)
         return status
     state = await asyncio.to_thread(_load_mined_state)
-    targets, counters = await asyncio.to_thread(
-        _remine_tail.select,
-        state,
-        cfg,
-        _REMINE_STATE,
-        problem=_remine_path_problem,
-        over_cap=_remine_over_cap,
-        wing_lookup=_remine_wing_lookup,
-    )
+    # One read slot for the selection: its legacy-wing lookups open the collection, and _exclusive_palace takes
+    # every read slot, so it never runs while a lookup does (CodeRabbit on pd#403; it matters for a Chroma palace).
+    async with _read_sem:
+        targets, counters = await asyncio.to_thread(
+            _remine_tail.select,
+            state,
+            cfg,
+            _REMINE_STATE,
+            problem=_remine_path_problem,
+            over_cap=_remine_over_cap,
+            wing_lookup=_remine_wing_lookup,
+        )
     path = _pending_mines_path()
+    appended: list = []
+    try:
+        await _remine_append(path, targets, appended)
+    finally:
+        # What was written is held and drained even when a later append failed: the next pass would find the
+        # queue non-empty and skip as "queue busy", stranding it (CodeRabbit on pd#403).
+        _remine_tail.hold(_REMINE_STATE, appended, cfg)
+        if appended:
+            _kick_mine_drain()
+    targets = appended
+    if targets:
+        _log.info(
+            "remine: queued %d transcript tail(s) (%d stale of %d scanned)",
+            len(targets), counters["stale"], counters["scanned"],
+        )
+    status.update(counters)
+    _REMINE_STATUS.clear()
+    _REMINE_STATUS.update(status)
+    return status
+
+
+async def _remine_append(path: str, targets: list, appended: list) -> None:
+    """Append one queue line per target, recording each in ``appended`` once it is written."""
     for t in targets:
         payload = {"dir": t.path, "wing": t.wing, "mode": t.mode}
-        for k in ("extract", "tunnels"):
+        for k in ("extract", "tunnels", "limit"):
             if t.record.get(k) is not None:
                 payload[k] = t.record[k]
         line = json.dumps(
             {"payload": payload, "enqueued_at": datetime.now().isoformat(), "origin": _REMINE_ORIGIN}
         )
         await asyncio.to_thread(_append_pending_mine_line, path, line)
-    _remine_tail.hold(_REMINE_STATE, targets, cfg)
-    if targets:
-        _log.info(
-            "remine: queued %d transcript tail(s) (%d stale of %d scanned)",
-            len(targets), counters["stale"], counters["scanned"],
-        )
-        _kick_mine_drain()
-    status.update(counters)
-    _REMINE_STATUS.clear()
-    _REMINE_STATUS.update(status)
-    return status
+        appended.append(t)
 
 
 async def _remine_loop(cfg: "_remine_tail.Config") -> None:
