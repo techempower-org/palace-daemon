@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed — *test_status_off_loop no longer waits a fixed second (Flow 10c83b5c)*
+
+- `TestAFailureNobodyWaitsForIsConsumedAndRedacted` slept 1.0 s for the off-loop read to fail with nobody waiting, then
+  asserted the daemon had reported it; under load (pd#463's suite on gpu1) the read took longer and it read "the failed
+  read was never reported". It now polls for the daemon's own report (60 s ceiling). Test-only.
+
 ### Security — *the exception-class name table closes once the daemon has started* (pd#428 WARN; Flow 0a796ee3)
 
 `class_only_errors` tables the exception classes of the modules it trusts, so an exception's class name shown in a 500 body or log line comes from the table, never from the class. A module made at run time whose `__file__` named a real trusted file passed the file test, and could plant a class name before its first scan.

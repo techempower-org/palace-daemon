@@ -966,7 +966,13 @@ class TestAFailureNobodyWaitsForIsConsumedAndRedacted(_Fixture):
             await asyncio.sleep(0.1)
             caller.cancel()
             await asyncio.gather(caller, return_exceptions=True)
-            await asyncio.sleep(1.0)  # the read fails with nobody waiting
+            # the read fails with nobody waiting: wait for the daemon's own report of it, not a clock (a loaded
+            # host takes longer than any fixed sleep; Flow 10c83b5c). The bound is a ceiling, never the usual cost.
+            deadline = loop.time() + 60.0
+            while not any(r.name == "palace-daemon" and "failed" in r.getMessage() for r in records):
+                if loop.time() >= deadline:
+                    break  # the assertion at the end says it was never reported
+                await asyncio.sleep(0.02)
             _reset_caches()  # drop every reference the daemon kept
             gc.collect()
             await asyncio.sleep(0.05)
