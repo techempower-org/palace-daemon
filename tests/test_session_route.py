@@ -158,6 +158,7 @@ class TestSessionRoute(unittest.TestCase):
                 conn = _FakeConn()
                 r = self.client(conn).get("/session", params={"session_id": raw})
                 self.assertEqual(r.status_code, 400)
+                self.assertIn("'unknown' placeholder", r.json()["detail"])  # says why, not just "blank"
                 self.assertEqual(conn.executed, [])
 
     def test_without_mempalace_the_fallback_normalises_the_same_way(self):
