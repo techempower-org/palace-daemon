@@ -431,6 +431,24 @@ def _when(text: str):
     return when if when.tzinfo else when.astimezone()
 
 
+def refile_add_split_chunks(conn, tagged: list) -> None:
+    """Add to ``tagged`` ((table, row) pairs) every chunk, in any table, of each split drawer one of its rows
+    belongs to: a split is judged whole (judge_refile), whatever the date or slice of its other chunks."""
+    # a split's chunks may sit in two tables (shared and private): read them from every table, by either key
+    parents = sorted({p for _t, r in tagged if (p := _parent(r[3]))})
+    if parents:
+        have = {(t, r[0]) for t, r in tagged}
+        for table in TABLES:
+            for r in conn.execute(
+                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} "
+                "WHERE metadata->>'parent_drawer_id' = ANY(%s) OR metadata->>'parent_entry_id' = ANY(%s)",
+                (parents, parents),
+            ).fetchall():
+                if (table, r[0]) not in have:
+                    have.add((table, r[0]))
+                    tagged.append((table, r))
+
+
 def refile_scope(conn, args, refused, progress) -> tuple:
     """(found, rows read) for the window: every table's drawers filed in [since, until), of the given wings and
     rooms, plus every chunk of a split drawer one of them belongs to (whatever its date), probe rows left out."""
@@ -456,22 +474,50 @@ def refile_scope(conn, args, refused, progress) -> tuple:
             if when is None or when < since or (until is not None and when >= until) or r[1] == PROBE_WING:
                 continue
             tagged.append((table, r))
-    # a split's chunks may sit in two tables (shared and private): read them from every table, by either key
-    parents = sorted({p for _t, r in tagged if (p := _parent(r[3]))})
-    if parents:
-        have = {(t, r[0]) for t, r in tagged}
-        for table in TABLES:
-            for r in conn.execute(
-                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} "
-                "WHERE metadata->>'parent_drawer_id' = ANY(%s) OR metadata->>'parent_entry_id' = ANY(%s)",
-                (parents, parents),
-            ).fetchall():
-                if (table, r[0]) not in have:
-                    have.add((table, r[0]))
-                    tagged.append((table, r))
+    refile_add_split_chunks(conn, tagged)
     found = judge_refile("", [r for _t, r in tagged], redact, refused, [t for t, _r in tagged])
     progress["rows"] = len(tagged)
     return found, len(tagged)
+
+
+def slice_of(drawer_id: str, n: int) -> int:
+    """The rotating slice a drawer is in: the first byte of md5(id) mod n (the SQL below says the same)."""
+    import hashlib
+
+    return hashlib.md5(drawer_id.encode()).digest()[0] % n
+
+
+def refile_slice(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE) -> dict:
+    """The full redaction judged over the drawers in slice ``k`` of ``n`` (every table, probe rows left out), in keyset
+    pages by id, so a weekly rotation re-judges the whole palace under today's rules. Chunks of a split drawer are
+    fetched whole whatever their slice (refile_add_split_chunks) and judged with it. Returns {(table, id): row}
+    of the rows the redaction would change (a row a later page sees again is counted once). ``stop_at`` (a
+    ``time.monotonic()`` value) stops at the first page boundary past it. ``progress`` gets "rows" (rows read),
+    "stopped" (budget ran out) and "complete" (every table read to its end)."""
+    redact = full_redactor()
+    progress.update(rows=0, stopped=False, complete=False)
+    found: dict = {}
+    for table in TABLES:
+        last = ""
+        while True:
+            if stop_at is not None and time.monotonic() >= stop_at:
+                progress["stopped"] = True
+                return found
+            rows = conn.execute(
+                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s "
+                "AND mod(get_byte(decode(md5(id), 'hex'), 0), %s) = %s ORDER BY id LIMIT %s",
+                (last, n, k, page),
+            ).fetchall()
+            if not rows:
+                break
+            last = rows[-1][0]
+            progress["rows"] += len(rows)
+            tagged = [(table, r) for r in rows if r[1] != PROBE_WING]
+            refile_add_split_chunks(conn, tagged)
+            for hit in judge_refile("", [r for _t, r in tagged], redact, refused, [t for t, _r in tagged]):
+                found[(hit[0], hit[1])] = hit
+    progress["complete"] = True
+    return found
 
 
 def refile_main(argv) -> int:

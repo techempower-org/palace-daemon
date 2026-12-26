@@ -28,6 +28,7 @@ def _load(name):
 
 psec = _load("palace_secrets")
 rz = _load("refile_zero")
+rz.psec = psec  # one module object, so the patches below reach the check
 
 NEEDLE = "SECRETVALUE12"
 NOW = dt.datetime(2026, 12, 26, 9, 0, tzinfo=dt.timezone.utc)
@@ -49,6 +50,7 @@ class Conn:
     def __init__(self, rows):
         self.rows = list(rows)
         self.sql = []
+        self.slice_params = []
 
     def execute(self, sql, params=None):
         self.sql.append(sql)
@@ -56,6 +58,7 @@ class Conn:
         res = mock.MagicMock()
         if "mod(get_byte" in sql:
             last, n, k, limit = params
+            self.slice_params.append((n, k))
             res.fetchall.return_value = sorted(
                 (r for r in self.rows if r[0] > last and psec.slice_of(r[0], n) == k), key=lambda r: r[0]
             )[:limit]
@@ -123,16 +126,14 @@ class Measured(unittest.TestCase):
         rows = [row("p_c0", doc=f"a {NEEDLE}", parent_drawer_id="p", chunk_index=0)]
         m, text, _c = self.run_check(rows)
         self.assertTrue(text.startswith("CHECK palace-refile-zero ok"), text)
-        self.assertIn("no split_total", text)
+        self.assertRegex(text, r"no.split_total 1")
         self.assertEqual(m["a"]["found"], 0)
 
     def test_the_session_is_read_only_the_check_never_writes(self):
-        _m, _t, conn = self.run_check([row("d1", doc=NEEDLE)])
+        with mock.patch.object(psec, "redact_rows", side_effect=AssertionError("a write")):
+            _m, _t, conn = self.run_check([row("d1", doc=NEEDLE)])
         self.assertTrue(conn.sql)
-        body_src = (CHECKS / "refile_zero.py").read_text()
-        self.assertIn("SET default_transaction_read_only = on", body_src)
-        self.assertNotIn("redact_rows", body_src)
-        self.assertNotIn("commit=True", body_src)
+        self.assertIn("SET default_transaction_read_only = on", (CHECKS / "refile_zero.py").read_text())
 
     def test_no_value_reaches_the_line(self):
         planted = "AKIAFAKEPLANTED999"
@@ -140,12 +141,35 @@ class Measured(unittest.TestCase):
         def redact(text):
             return text.replace(planted, "[redacted fake]")
 
-        rows = [row("d1", wing="money", doc=f"k {planted}", **{"aaak_source": f"also {planted}"})]
+        rows = [row("drawer_id_7731", wing="money", doc=f"k {planted}", **{"aaak_source": f"also {planted}"})]
         with mock.patch.object(psec, "full_redactor", lambda: redact):
             _m, text, _c = self.run_check(rows)
         self.assertNotIn(planted, text)
-        self.assertNotIn("d1", re.sub(r"[^a-z0-9]", "", text.split("·")[1].replace("window", "")) or "")
+        self.assertNotIn("drawer_id_7731", text)
+        self.assertNotIn("also", text)
         self.assertRegex(text, SHAPE)
+
+
+    def test_a_probe_wing_row_in_the_slice_is_left_out(self):
+        today = rz.today_slice(NOW, 7)
+        did = next(f"p{i}" for i in range(400) if psec.slice_of(f"p{i}", 7) == today)
+        m, text, _c = self.run_check([row(did, wing=psec.PROBE_WING, doc=NEEDLE, filed="2026-11-01T00:00:00+00:00")])
+        self.assertEqual((m["b"]["found"], m["a"]["found"]), (0, 0))
+        self.assertTrue(text.startswith("CHECK palace-refile-zero ok"), text)
+
+    def test_a_split_drawer_is_judged_whole_when_only_one_chunk_is_in_the_slice(self):
+        today = rz.today_slice(NOW, 7)
+        ids = [f"c{i}" for i in range(600)]
+        mine = next(i for i in ids if psec.slice_of(i, 7) == today)
+        other = next(i for i in ids if psec.slice_of(i, 7) != today)
+        meta = {"parent_drawer_id": "par", "split_total": 2, "filed_at": "2026-11-01T00:00:00+00:00"}
+        rows = [
+            (other, "w", f"head {NEEDLE}", {**meta, "chunk_index": 0}, "a", "b", "c"),
+            (mine, "w", "tail", {**meta, "chunk_index": 1}, "a", "b", "c"),
+        ]
+        m, _text, _c = self.run_check(rows)
+        self.assertEqual(m["b"]["found"], 1)
+        self.assertEqual(sum(m["b"]["refused"].values()), 0)
 
 
 class Slices(unittest.TestCase):
@@ -160,6 +184,22 @@ class Slices(unittest.TestCase):
             covered |= {i for i in ids if first[i] == k}
         self.assertEqual(covered, set(ids))
         self.assertEqual(sorted(rz.today_slice(n, 7) for n in nights), list(range(7)))
+
+    def test_the_python_slice_is_the_first_byte_of_md5_mod_n(self):
+        # md5("abc") = 900150983cd24fb0d6963f7d28e17f72: first byte 0x90 = 144; 144 % 7 = 4, and the SQL's
+        # get_byte(decode(md5(id), 'hex'), 0) is the same byte
+        self.assertEqual(psec.slice_of("abc", 7), 4)
+        self.assertEqual(psec.slice_of("abc", 256), 144)
+
+    def test_the_slice_query_filters_on_the_byte_and_passes_its_slice(self):
+        conn = Conn([row("x1")])
+        with mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
+            psec, "TABLES", ("mempalace_drawers",)
+        ):
+            psec.refile_slice(conn, 3, 7, collections.Counter(), {})
+        q = next(s for s in conn.sql if "mod(get_byte" in s)
+        self.assertIn("mod(get_byte(decode(md5(id), 'hex'), 0), %s) = %s", q)
+        self.assertEqual(conn.slice_params[0], (7, 3))
 
     def test_the_sql_and_the_python_agree_on_a_slice(self):
         ids = [f"id{i}" for i in range(200)]
