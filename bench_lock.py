@@ -215,15 +215,19 @@ _WARNED_UNREADABLE: set[str] = set()
 def held_wings(_config_provider=None) -> dict[str, list[str]]:
     """``{wing: [hold names]}`` for every hold in the refcount directory that names wings, the wing in lower case
     as written (the daemon normalizes both sides). A hold with no wings line pauses mining only and is not here;
-    a ``.marker`` never is; a plain-file lock names no wings. An unreadable hold is skipped and logged (it still
-    pauses mining through ``bench_lock_active``), and no directory at all holds nothing."""
+    a ``.marker`` never is; a plain-file lock names no wings. An unreadable hold is listed under ``ANY_WING``: its
+    wings cannot be known, and it pauses mining (``bench_lock_active`` counts it by name), so every wing write is
+    refused while it stands (fail closed, Sen 2026-12-26 10:51, Oracle r1 M2 on #464). It is logged once per name
+    until it is read or gone. No directory at all holds nothing."""
     path = bench_lock_path(_config_provider=_config_provider)
     if not os.path.isdir(path):
+        _WARNED_UNREADABLE.clear()
         return {}
     try:
         entries = sorted(os.listdir(path))
     except OSError:
         return {}
+    _WARNED_UNREADABLE.intersection_update(entries)  # a hold that is gone is forgotten (Oracle r1 L3 on #464)
     out: dict[str, list[str]] = {}
     for name in entries:
         if not name.endswith(".hold") or len(name) == len(".hold"):
@@ -234,7 +238,9 @@ def held_wings(_config_provider=None) -> dict[str, list[str]]:
         except OSError as exc:
             if name not in _WARNED_UNREADABLE:  # once per name: this runs on every diary write
                 _WARNED_UNREADABLE.add(name)
-                _log.warning("hold %s unreadable (%s): its wings line, if any, is not read", name, type(exc).__name__)
+                _log.warning("hold %s unreadable (%s): every wing write is refused until it is readable or removed",
+                             name, type(exc).__name__)
+            out.setdefault(ANY_WING, []).append(name[: -len(".hold")])
             continue
         _WARNED_UNREADABLE.discard(name)  # a good read: the next time it is unreadable is warned (Oracle on #461)
         hold = name[: -len(".hold")]
@@ -261,14 +267,17 @@ class WingHeld(Exception):
     """A write refused because a hold names a wing it files into. The message names the wing and the holds,
     never any text of the write."""
 
-    def __init__(self, wing: str, holds: list[str]):
+    def __init__(self, wing: str, holds: list[str], unreadable: bool = False):
         self.wing = wing
         self.holds = list(holds)
+        self.unreadable = unreadable
         super().__init__(self.message)
 
     @property
     def message(self) -> str:
         names = ", ".join(self.holds)
+        if self.unreadable:
+            return f"a hold is unreadable ({names}): no wing is written until it is readable or removed"
         if self.wing == ANY_WING:
             return f"a held wing may be written ({names}): not written"
         return f"wing {self.wing} is held ({names}): not written"
@@ -312,8 +321,9 @@ def refuse_if_held(targets, held: dict | None = None) -> WingHeld | None:
     spellings (``wing_spellings``) per wing the write files into or upserts in; ``[ANY_WING]`` is a wing that
     cannot be known (a mine with no wing, a drawer whose wing cannot be read), held by any wing hold. ``held`` is
     ``held_wings()`` when the caller has read it already. A hold with no wings line refuses nothing (it pauses
-    mining only), and a failure to read the holds lets the write through, as an unreadable lock lets mining
-    through, and is logged."""
+    mining only). An unreadable hold file (``held[ANY_WING]``) refuses every write that names a wing: fail closed,
+    as it pauses mining (Sen 2026-12-26 10:51). A failure to read the lock directory itself lets the write
+    through, as a lock that cannot be stat'ed lets mining through, and is logged."""
     targets = [list(t) for t in targets if t]
     if not targets:
         return None
@@ -325,6 +335,9 @@ def refuse_if_held(targets, held: dict | None = None) -> WingHeld | None:
             return None
     if not held:
         return None
+    unreadable = held.get(ANY_WING)
+    if unreadable:
+        return WingHeld(ANY_WING, sorted(set(unreadable)), unreadable=True)
     from rooms import normalize_wing_slug
 
     by_wing: dict[str, set[str]] = {}
