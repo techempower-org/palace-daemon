@@ -988,5 +988,12 @@ class TestAFailureNobodyWaitsForIsConsumedAndRedacted(_Fixture):
         self.assertTrue(failures, "the failed read was never reported by the daemon")
 
 
+class TestAFailureNobodyWaitsForOnASlowHost(TestAFailureNobodyWaitsForIsConsumedAndRedacted):
+    """Flow 10c83b5c: the same test with the off-loop read taking 2.5 s to fail, as it did under load (pd#463's suite
+    on gpu1, 12:42: "the failed read was never reported by the daemon"). A fixed 1.0 s wait cannot hold it."""
+
+    delay = 2.5
+
+
 if __name__ == "__main__":
     unittest.main()
