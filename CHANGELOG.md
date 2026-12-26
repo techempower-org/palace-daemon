@@ -10,6 +10,29 @@
 - Admission is now a phase. `close_admission()` runs from the lifespan once startup is done: it scans what is loaded one last time and shuts the table. A module that appears later is never tabled, and its classes answer their nearest tabled base (`Exception` for a late stdlib error). `close_admission()` imports the drivers itself (xreview r2 on #454: nothing in startup is promised to have), scans and closes in one critical section; the daemon's own exception-defining modules are all imported at the top of `main`. A test in a fresh interpreter pins the driver classes' names after a close that nothing else prepared.
 - Not closed: code that runs in the daemon's process before the close (at import, or in startup) is past this table's threat model. Cost: a lazily imported module's own exceptions show their base's name, and so do those of a module that is still importing at the close (the final scan skips it and does not retry). A scan already under way when the close runs holds the table's lock, which the close waits for (xreview r3 on #454).
 
+### Fixed — *palace-secret-drawers: the /health read holds its deadline, and a skew that lasts fails (pd#458 r3 lows)*
+
+- `_read_bounded` read with `stream.read(4096)`, which blocks until 4096 bytes or EOF, and urlopen's timeout is per
+  recv: a server sending 1 byte every 2 s (Content-Length 30) held the check 58 s past its 10 s deadline, on the 200 and
+  the 503 path. It now reads with `read1` (one recv per call) and checks the deadline between calls (Flow d1090708).
+  Tested with a real local socket server that drips, not a faked clock.
+- Under a known skew (the daemon's redactor sha is not the disk's) every hit reads "older", so a real skipped redaction
+  stayed a warn with nothing paging. The warn now says how long the skew has lasted, and the line fails after
+  `SKEW_FAIL_AFTER` (6 h) of the same pair of shas, hits or not. The age comes from a small state file
+  (`palace-secret-drawers.skew`: the two shas and a time, in the check's own line dir, so it survives a restart of the
+  check); a state that cannot be written reads "age unknown" and stays a warn. The dead `if skew:` branch of the failing
+  line, and its stale comment, are gone: the scanners put no hit in `raw` under skew.
+- Round 2 (Oracle r1 HOLD on #466): the deadline now bounds the WHOLE /health exchange. `urlopen` (connect, status line,
+  headers) and the chunked framing were bounded only per recv, so a drip in any of them held the check 6 s past a 1.5 s
+  deadline, and a server dripping forever until systemd killed the unit. The exchange runs on a daemon thread joined with
+  the time left (an abandoned thread lives as long as a drip does, which is harmless: one call per run, and exit ends it; it writes no line; a real bug in the read (not OSError/ValueError/HTTPException) is raised on the main thread, not read as unknown); real-socket tests
+  drip the status line, a header, the chunk-size line and a trailer. An unknown sha (a flaky /health) no longer deletes
+  the skew state, so the clock is not restarted; the state write uses its own temp name; the fail line says
+  "skew for over 6 h"; docs say it fails at the first run after 6 h (about a day with the 04:35 timer). Not fixed, by
+  choice: L3 (an unwritable state dir reads "age unknown" and warns forever): it is visible in the line and the dir is
+  the check's own, so a streak counter would need the very state that cannot be written.
+- Tests: `tests/test_secret_drawers_health_deadline.py`.
+
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
 On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mining while the Stop hook's diary checkpoints kept writing into the held wing: 9355 of the 11573 runs the secret check counted were diary drawers, filed through `mempalace_diary_write`, which no hold reached.

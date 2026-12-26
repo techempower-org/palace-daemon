@@ -197,18 +197,10 @@ class HealthBounded(unittest.TestCase):
 
 
 class SkewLine(unittest.TestCase):
-    def test_skew_warns_with_the_restart_and_never_fails(self):
+    def test_a_young_skew_warns_with_the_restart(self):
         older = {("money", "code"): 7}
         out = sd.assess([], {}, older, 0, 10, NOW, skew=True)
         self.assertTrue(out.startswith("CHECK palace-secret-drawers warn"), out)
-        self.assertIn("palace-daemon runs an older redactor than the disk", out)
-        self.assertIn("restart palace-daemon", out)
-
-    def test_a_failing_line_under_skew_still_says_it_and_the_restart(self):
-        # the scanners put no hit in raw under skew (SkewScanners); should assess ever see one, the failing line
-        # still carries the skew and the restart (CodeRabbit on 5bbd1b1d)
-        out = sd.assess([], {("money", "code"): 1}, {}, 0, 10, NOW, skew=True)
-        self.assertTrue(out.startswith("CHECK palace-secret-drawers fail"), out)
         self.assertIn("palace-daemon runs an older redactor than the disk", out)
         self.assertIn("restart palace-daemon", out)
 

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import bisect
 import collections
+import contextlib
 import datetime as dt
 import hashlib
 import http.client
@@ -36,14 +37,16 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from checklib import emit, exc_reason, label, line, read_var, run
+from checklib import checks_dir, emit, exc_reason, label, line, read_var, run
 
 NAME = "palace-secret-drawers"
 WINDOW_HOURS = 24
@@ -551,6 +554,52 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
 
 SKEW_WARN = "palace-daemon runs an older redactor than the disk (its writes were not judged by these rules)"
 SKEW_STEP = "palace lane: restart palace-daemon at a boundary, then refile the window"
+# A skew this old fails the line (Oracle r3 low on #458). Under skew every hit reads "older", so a real skipped
+# redaction could stay a warn for days with nothing paging. 6 h: a restart at the next boundary and a refile are
+# hours of lane work, and the check runs daily, so the second daily run that still sees the same skew fails.
+SKEW_FAIL_AFTER = dt.timedelta(hours=6)
+SKEW_STATE_FILE = "palace-secret-drawers.skew"
+
+
+def _skew_for(age: dt.timedelta | None) -> str:
+    if age is None:
+        return "(age unknown)"
+    minutes = int(age.total_seconds() // 60)
+    return f"(for {minutes // 60} h {minutes % 60} min)"
+
+
+def skew_age(state: Path, loaded: str | None, disk: str | None, now: dt.datetime) -> dt.timedelta | None:
+    """How long this skew (the pair of shas) has lasted, from a small state file in the check's own line dir:
+    {loaded, disk, since}, shas and a time, never a value. None when the shas agree or are unknown (the file is
+    removed: the next skew starts at zero), and None when the file cannot be written (the age is then unknown).
+    A different pair, or an unreadable file, starts at zero."""
+    if loaded is None or disk is None:
+        return None  # one unknown read (a slow or degraded /health) is not the end of a skew: leave the clock alone
+    if loaded == disk:
+        with contextlib.suppress(OSError):
+            state.unlink()
+        return None
+    since = now
+    try:
+        data = json.loads(state.read_text(encoding="utf-8"))
+        if data.get("loaded") == loaded and data.get("disk") == disk:
+            since = min(now, dt.datetime.fromisoformat(data["since"]))
+            return now - since
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    try:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state.with_name(f"{state.name}.{uuid.uuid4().hex}.tmp")  # its own name: overlapping runs never share one
+        try:
+            tmp.write_text(json.dumps({"loaded": loaded, "disk": disk, "since": since.isoformat()}), encoding="utf-8")
+            os.replace(tmp, state)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+    except OSError:
+        return None
+    return now - since
 
 
 def assess(
@@ -562,9 +611,13 @@ def assess(
     since: dt.datetime,
     split: tuple | None = None,
     skew: bool = False,
+    skew_age: dt.timedelta | None = None,
 ) -> str:
     """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
-    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first."""
+    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first, with its age
+    (``skew_age``: since the check first saw this pair of shas; None when that cannot be known). Under skew every
+    scanner puts its hits in ``older``, so ``raw`` is empty and the line could never fail: a skew older than
+    SKEW_FAIL_AFTER fails instead, hits or not."""
     window = f"{n} drawers filed since {since:%a %H:%M}"
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
@@ -607,9 +660,6 @@ def assess(
         coverage = "".join(f" [{also}]" for also in (not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
-        if skew:  # an untimed hit stays raw under skew: the failing line says the skew too (CodeRabbit)
-            fact = f"{SKEW_WARN}; {fact}"
-            nxt = f"{SKEW_STEP}; {nxt}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -619,8 +669,10 @@ def assess(
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
     warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
+    skew_failed = skew and skew_age is not None and skew_age >= SKEW_FAIL_AFTER
     if skew:
-        warns.insert(0, SKEW_WARN)
+        why = f"; failing: skew for over {SKEW_FAIL_AFTER.total_seconds() / 3600:g} h" if skew_failed else ""
+        warns.insert(0, f"{SKEW_WARN} {_skew_for(skew_age)}{why}")
     if new:
         tally = collections.Counter()
         for kind, wings in new:
@@ -654,7 +706,7 @@ def assess(
             steps.append("palace lane: look at those drawers' metadata and its writer")
         if not_joined:
             steps.append("palace lane: look at the split drawers' chunk indices and sizes")
-        return line(NAME, "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
+        return line(NAME, "fail" if skew_failed else "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
     return line(
         NAME, "ok", f"0 new secrets, 0 raw in {window}; {unhashed} unhashed redactions"
     )
@@ -679,10 +731,14 @@ def _read_bounded(stream, deadline: float) -> bytes | None:
     """At most ``_HEALTH_MAX`` bytes of ``stream`` before ``deadline`` (``time.monotonic()``); None past either
     (Oracle r2 low and CodeRabbit on #458: a large or slow-dripping answer must not hold the check)."""
     buf = bytearray()
+    # read1: one recv per call. read(4096) blocks until 4096 bytes or EOF, so a server dripping 1 byte every 2 s
+    # (Content-Length 30) held the check 58 s past a 10 s deadline that is only looked at between calls (Oracle r3
+    # on #458, Flow d1090708); each recv is itself bounded by urlopen's timeout.
+    read = getattr(stream, "read1", None) or stream.read
     while True:
         if time.monotonic() > deadline:
             return None
-        chunk = stream.read(4096)
+        chunk = read(4096)
         if not chunk:
             return bytes(buf)
         buf += chunk
@@ -690,25 +746,56 @@ def _read_bounded(stream, deadline: float) -> bytes | None:
             return None
 
 
+def _fetch_health(base: str, deadline: float) -> bytes | None:
+    """The /health body (200, or a degraded 503's), at most ``_HEALTH_MAX`` bytes, or None. Runs on a worker
+    thread; the caller bounds the WHOLE exchange (daemon_redact_sha)."""
+    left = max(0.05, deadline - time.monotonic())
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=left) as r:
+            return _read_bounded(r, deadline)
+    except urllib.error.HTTPError as err:
+        if err.code != 503:
+            return None
+        return _read_bounded(err, deadline)
+
+
 def daemon_redact_sha() -> str | None:
     """The sha256 of the mempalace.redact source palace-daemon imported, from its /health (``redact_sha``,
     keyless); None for a daemon that does not say, or does not answer. A degraded daemon answers 503 with
     the same body, and its sha is read from it (Oracle r1 on #458); a truncated, oversized or slow answer is
-    unknown (``_read_bounded``)."""
+    unknown (``_read_bounded``).
+
+    The WHOLE exchange is bounded by one deadline (Oracle r1 on #466, M1): connect, status line, headers, the
+    chunked framing and the body each block on their own recv, and a server dripping in any of them held the
+    check past the deadline (every recv under the socket timeout, their total under nothing). The exchange runs
+    on a daemon thread that is joined with the time left; a thread still running at the deadline is abandoned
+    (against a drip it lives as long as the drip does: harmless, one call per run and process exit ends it), and nothing it later returns
+    is read: the result is taken only from a thread that has ended, and the thread writes no line."""
     base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
     deadline = time.monotonic() + _HEALTH_DEADLINE_S
-    try:
+    out: dict = {}
+
+    def work():
         try:
-            with urllib.request.urlopen(f"{base}/health", timeout=_HEALTH_DEADLINE_S) as r:
-                text = _read_bounded(r, deadline)
-        except urllib.error.HTTPError as err:
-            if err.code != 503:
-                return None
-            text = _read_bounded(err, deadline)
-        if text is None:
-            return None
+            out["text"] = _fetch_health(base, deadline)
+        except (OSError, ValueError, http.client.HTTPException):  # the wire: the answer is unknown
+            out["text"] = None
+        except BaseException as exc:  # noqa: BLE001 -- a real bug: handed to the caller, raised there
+            out["error"] = exc
+
+    worker = threading.Thread(target=work, name="secret-drawers-health", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        return None
+    if "error" in out:
+        raise out["error"]
+    text = out.get("text")
+    if text is None:
+        return None
+    try:
         value = json.loads(text.decode("utf-8", "replace")).get("redact_sha")
-    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+    except (ValueError, AttributeError):
         return None
     return value if isinstance(value, str) and _SHA_RE.fullmatch(value) else None
 
@@ -792,9 +879,9 @@ def body() -> None:
         return
     from mempalace import redact as _redact_mod
 
-    rules_since, skew = rules_since_for(
-        daemon_start(), daemon_redact_sha(), redact_source_sha(_redact_mod)
-    )
+    loaded_sha, disk_sha = daemon_redact_sha(), redact_source_sha(_redact_mod)
+    rules_since, skew = rules_since_for(daemon_start(), loaded_sha, disk_sha)
+    age = skew_age(checks_dir() / SKEW_STATE_FILE, loaded_sha, disk_sha, now)
     # filed_at is ISO text, "…Z" or naive local: fetch 14 h wide, then parse and cut exactly.
     stamp = (since - dt.timedelta(hours=14)).strftime("%Y-%m-%dT%H:%M")
     try:
@@ -882,6 +969,7 @@ def body() -> None:
             since.astimezone(),
             split,
             skew,
+            age,
         ),
     )
 
