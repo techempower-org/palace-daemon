@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed — *a wing with edge whitespace is stripped before it is slugged*
+
+- `normalize_wing_slug` turns every character outside `[a-z0-9_]` into `_`, so the body validators that slugged the
+  unstripped wing turned `"money "` into `"money_"`: POST `/silent-save` answered 500 ("name contains invalid
+  characters": the store rejects an edge underscore) and the hold gate saw `money_`, not `money`. `MineBody`,
+  `MemoryBody` and `SilentSaveBody` (write side) and every read filter (`_canon_wing`) now strip first, so `"money "`
+  is `money`: a hold on money refuses it with `held: true`. A whitespace-only filter is now no filter (it was `__`).
+  Tests: `tests/test_padded_wing.py`.
+
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
 On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mining while the Stop hook's diary checkpoints kept writing into the held wing: 9355 of the 11573 runs the secret check counted were diary drawers, filed through `mempalace_diary_write`, which no hold reached.
