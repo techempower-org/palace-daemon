@@ -283,7 +283,15 @@ class WingHeld(Exception):
         return f"wing {self.wing} is held ({names}): not written"
 
     def payload(self) -> dict:
-        return {"success": False, "held": True, "error_code": WING_HELD, "error": self.message}
+        # warnings + errors: every write response carries both lists (CodeRabbit 5062323992 on #464)
+        return {
+            "success": False,
+            "held": True,
+            "error_code": WING_HELD,
+            "error": self.message,
+            "warnings": [],
+            "errors": [self.message],
+        }
 
 
 def wing_spellings(name, *, agent: bool = False) -> list[str]:
