@@ -33,6 +33,18 @@
   the check's own, so a streak counter would need the very state that cannot be written.
 - Tests: `tests/test_secret_drawers_health_deadline.py`.
 
+### Fixed — *drain: no owed line is lost off the cancel path either (pd#462 Oracle r1, round 2)*
+
+- A boundary that failed outside a cancel, the end-of-pass write raising `OSError`, or any other error that ended the
+  pass, lost what only memory held (a partial mine's next piece, a failed line). The pass's `except` now writes it
+  through the cancel path's owed-write and `.processing`-append fallback (M1, M2).
+- `_defer_entries` swallowed an `OSError` and the pass then removed `.processing`, the only copy of the deferred
+  entries; it now raises, and the pass leaves the file for recovery (M2).
+- A failed `.processing` rewrite handed the arrivals back and also mined them in the same pass: they are taken out
+  of `keep` and `displaced` (L1). The cancel fallback appended the unfiltered failed lines: now the filtered list (L2).
+  The `_wait()` task is referenced until done (L3). Tests: `tests/test_drain_noncancel_loss.py`, including a real
+  `Task.cancel()` at the semaphore (L4). Unhashable queue fields stay Flow 0e0ce438.
+
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
 On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mining while the Stop hook's diary checkpoints kept writing into the held wing: 9355 of the 11573 runs the secret check counted were diary drawers, filed through `mempalace_diary_write`, which no hold reached.
@@ -135,6 +147,17 @@ On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` 
   - round 7: a lock freed after the deadline is not taken, and no try follows a sleep that woke past it; a zero wait still tries once; a FIFO put in a recorded file's place before the fingerprint is refused without blocking; a file grown before the fingerprint is read only to its recorded size; a file added before it is refused unread.
   - round 8: a lock acquired past the deadline on a later try is let go, and a first try that takes long still holds; the walk stops at the entry bound without listing the rest; no more than one byte past a recorded size is read.
   - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose read outlives its limit ends instead of keeping its patches.
+### Fixed — *a cancel or a failing boundary no longer loses what the drain owes*
+
+- If the write of what a cancelled pass owes fails (disk full), a partial mine's next piece, held only in memory, is
+  now appended to `.processing`, which recovery folds back into the queue (Flow 948194ae, palace-daemon#445 r6).
+- A boundary that fails after it merged the queue's arrivals (the rewrite of `.processing`, or any error after the
+  merge file was removed) hands their lines back to the live queue instead of losing them (Flow e6486a48).
+- A mine still running when its drain pass is cancelled stays in `active_mines` until it exits, so lifespan shutdown
+  terminates it instead of leaving it beside the requeued entry (Flow e556b9a8).
+- A junk `drain_deferrals` (`"x"`, a list, inf, a bool) is 0 everywhere the drain reads it (`_entry_deferrals`);
+  the plain `int()` raised in a boundary and lost that boundary's arrivals (Flow 88c2da65).
+- Tests: `tests/test_drain_cancel_hardening.py`. Flow ab227c3c (cancel mid-mine) was already fixed by #445 r4.
 
 ### Fixed — *the mine drain after a rebuild runs alone*
 
