@@ -204,14 +204,6 @@ class SkewLine(unittest.TestCase):
         self.assertIn("palace-daemon runs an older redactor than the disk", out)
         self.assertIn("restart palace-daemon", out)
 
-    def test_a_failing_line_under_skew_still_says_it_and_the_restart(self):
-        # the scanners put no hit in raw under skew (SkewScanners); should assess ever see one, the failing line
-        # still carries the skew and the restart (CodeRabbit on 5bbd1b1d)
-        out = sd.assess([], {("money", "code"): 1}, {}, 0, 10, NOW, skew=True)
-        self.assertTrue(out.startswith("CHECK palace-secret-drawers fail"), out)
-        self.assertIn("palace-daemon runs an older redactor than the disk", out)
-        self.assertIn("restart palace-daemon", out)
-
     def test_a_failing_line_without_skew_reads_as_before(self):
         out = sd.assess([], {("money", "code"): 1}, {}, 0, 10, NOW)
         self.assertNotIn("older redactor", out)

@@ -158,7 +158,9 @@ class SkewAge(unittest.TestCase):
     def test_an_unreadable_state_starts_over_and_a_state_that_cannot_be_written_is_unknown(self):
         self.state.write_text("not json")
         self.assertEqual(sd.skew_age(self.state, A, B, NOW), dt.timedelta(0))
-        self.assertIsNone(sd.skew_age(Path(self.tmp.name) / "no" / "dir" / "s.json", A, B, NOW))
+        blocker = Path(self.tmp.name) / "afile"
+        blocker.write_text("x")  # a directory cannot be made under a regular file
+        self.assertIsNone(sd.skew_age(blocker / "s.json", A, B, NOW))
 
     def test_the_state_holds_shas_and_a_time_never_a_value(self):
         sd.skew_age(self.state, A, B, NOW)
@@ -209,6 +211,31 @@ class BodyRecordsTheSkew(unittest.TestCase):
                 mock.patch.object(sd, "daemon_start", return_value=None):
             sd.body()
         self.assertTrue((Path(tmp.name) / sd.SKEW_STATE_FILE).exists())
+
+    def test_the_age_reaches_the_line(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / "env").write_text("MEMPALACE_POSTGRES_DSN=postgresql://x\n")
+        env = {"PALACE_CHECKS_DIR": tmp.name, "PALACE_CHECKS_DSN_FILE": str(Path(tmp.name) / "env")}
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        conn.execute.return_value.fetchall.return_value = []
+        fake_psycopg = mock.MagicMock()
+        fake_psycopg.connect.return_value = conn
+        seen = {}
+
+        def assess(*a, **k):
+            seen["args"] = a
+            return "CHECK palace-secret-drawers warn · x · y"
+
+        with mock.patch.dict(os.environ, env), mock.patch.dict(sys.modules, {"psycopg": fake_psycopg}), \
+                mock.patch.object(sd, "daemon_redact_sha", return_value=A), \
+                mock.patch.object(sd, "redact_source_sha", return_value=B), \
+                mock.patch.object(sd, "daemon_start", return_value=None), \
+                mock.patch.object(sd, "assess", side_effect=assess):
+            sd.body()
+        self.assertEqual(seen["args"][-2], True)  # skew
+        self.assertEqual(seen["args"][-1], dt.timedelta(0))  # its age: first sight
 
 
 if __name__ == "__main__":

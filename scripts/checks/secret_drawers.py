@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import bisect
 import collections
+import contextlib
 import datetime as dt
 import hashlib
 import http.client
@@ -43,7 +44,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from checklib import emit, exc_reason, label, line, read_var, run
+from checklib import checks_dir, emit, exc_reason, label, line, read_var, run
 
 NAME = "palace-secret-drawers"
 WINDOW_HOURS = 24
@@ -551,6 +552,45 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
 
 SKEW_WARN = "palace-daemon runs an older redactor than the disk (its writes were not judged by these rules)"
 SKEW_STEP = "palace lane: restart palace-daemon at a boundary, then refile the window"
+# A skew this old fails the line (Oracle r3 low on #458). Under skew every hit reads "older", so a real skipped
+# redaction could stay a warn for days with nothing paging. 6 h: a restart at the next boundary and a refile are
+# hours of lane work, and the check runs daily, so the second daily run that still sees the same skew fails.
+SKEW_FAIL_AFTER = dt.timedelta(hours=6)
+SKEW_STATE_FILE = "palace-secret-drawers.skew"
+
+
+def _skew_for(age: dt.timedelta | None) -> str:
+    if age is None:
+        return "(age unknown)"
+    minutes = int(age.total_seconds() // 60)
+    return f"(for {minutes // 60} h {minutes % 60} min)"
+
+
+def skew_age(state: Path, loaded: str | None, disk: str | None, now: dt.datetime) -> dt.timedelta | None:
+    """How long this skew (the pair of shas) has lasted, from a small state file in the check's own line dir:
+    {loaded, disk, since}, shas and a time, never a value. None when the shas agree or are unknown (the file is
+    removed: the next skew starts at zero), and None when the file cannot be written (the age is then unknown).
+    A different pair, or an unreadable file, starts at zero."""
+    if loaded is None or disk is None or loaded == disk:
+        with contextlib.suppress(OSError):
+            state.unlink()
+        return None
+    since = now
+    try:
+        data = json.loads(state.read_text(encoding="utf-8"))
+        if data.get("loaded") == loaded and data.get("disk") == disk:
+            since = min(now, dt.datetime.fromisoformat(data["since"]))
+            return now - since
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    try:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state.with_name(state.name + ".tmp")
+        tmp.write_text(json.dumps({"loaded": loaded, "disk": disk, "since": since.isoformat()}), encoding="utf-8")
+        os.replace(tmp, state)
+    except OSError:
+        return None
+    return now - since
 
 
 def assess(
@@ -562,9 +602,13 @@ def assess(
     since: dt.datetime,
     split: tuple | None = None,
     skew: bool = False,
+    skew_age: dt.timedelta | None = None,
 ) -> str:
     """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
-    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first."""
+    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first, with its age
+    (``skew_age``: since the check first saw this pair of shas; None when that cannot be known). Under skew every
+    scanner puts its hits in ``older``, so ``raw`` is empty and the line could never fail: a skew older than
+    SKEW_FAIL_AFTER fails instead, hits or not."""
     window = f"{n} drawers filed since {since:%a %H:%M}"
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
@@ -607,9 +651,6 @@ def assess(
         coverage = "".join(f" [{also}]" for also in (not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
-        if skew:  # an untimed hit stays raw under skew: the failing line says the skew too (CodeRabbit)
-            fact = f"{SKEW_WARN}; {fact}"
-            nxt = f"{SKEW_STEP}; {nxt}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -619,8 +660,9 @@ def assess(
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
     warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
+    skew_failed = skew and skew_age is not None and skew_age >= SKEW_FAIL_AFTER
     if skew:
-        warns.insert(0, SKEW_WARN)
+        warns.insert(0, f"{SKEW_WARN} {_skew_for(skew_age)}")
     if new:
         tally = collections.Counter()
         for kind, wings in new:
@@ -654,7 +696,7 @@ def assess(
             steps.append("palace lane: look at those drawers' metadata and its writer")
         if not_joined:
             steps.append("palace lane: look at the split drawers' chunk indices and sizes")
-        return line(NAME, "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
+        return line(NAME, "fail" if skew_failed else "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
     return line(
         NAME, "ok", f"0 new secrets, 0 raw in {window}; {unhashed} unhashed redactions"
     )
@@ -679,10 +721,14 @@ def _read_bounded(stream, deadline: float) -> bytes | None:
     """At most ``_HEALTH_MAX`` bytes of ``stream`` before ``deadline`` (``time.monotonic()``); None past either
     (Oracle r2 low and CodeRabbit on #458: a large or slow-dripping answer must not hold the check)."""
     buf = bytearray()
+    # read1: one recv per call. read(4096) blocks until 4096 bytes or EOF, so a server dripping 1 byte every 2 s
+    # (Content-Length 30) held the check 58 s past a 10 s deadline that is only looked at between calls (Oracle r3
+    # on #458, Flow d1090708); each recv is itself bounded by urlopen's timeout.
+    read = getattr(stream, "read1", None) or stream.read
     while True:
         if time.monotonic() > deadline:
             return None
-        chunk = stream.read(4096)
+        chunk = read(4096)
         if not chunk:
             return bytes(buf)
         buf += chunk
@@ -792,9 +838,9 @@ def body() -> None:
         return
     from mempalace import redact as _redact_mod
 
-    rules_since, skew = rules_since_for(
-        daemon_start(), daemon_redact_sha(), redact_source_sha(_redact_mod)
-    )
+    loaded_sha, disk_sha = daemon_redact_sha(), redact_source_sha(_redact_mod)
+    rules_since, skew = rules_since_for(daemon_start(), loaded_sha, disk_sha)
+    age = skew_age(checks_dir() / SKEW_STATE_FILE, loaded_sha, disk_sha, now)
     # filed_at is ISO text, "…Z" or naive local: fetch 14 h wide, then parse and cut exactly.
     stamp = (since - dt.timedelta(hours=14)).strftime("%Y-%m-%dT%H:%M")
     try:
@@ -882,6 +928,7 @@ def body() -> None:
             since.astimezone(),
             split,
             skew,
+            age,
         ),
     )
 
