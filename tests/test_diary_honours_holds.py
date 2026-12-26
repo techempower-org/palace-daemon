@@ -300,3 +300,18 @@ class AnUnreadableHoldIsLogged(_LockDir):
             bench_lock.held_wings()
             bench_lock._log.warning("sentinel")  # assertLogs needs one record even when the hold logs none
         self.assertEqual(sum("y-why.hold" in line for line in cm.output), 1)
+
+    def test_a_hold_unreadable_again_after_a_good_read_is_logged_again(self):
+        # Oracle on #461 (8099629926): the once-per-name set never cleared, so a hold that went unreadable a
+        # second time, after a good read, was silent. A good read forgets the name.
+        hold = self.dir / "z-why.hold"
+        hold.mkdir()
+        with self.assertLogs("bench_lock", level="WARNING") as cm:
+            bench_lock.held_wings()  # unreadable: warns
+            hold.rmdir()
+            hold.write_text("why\nwings: money\n", encoding="utf-8")
+            self.assertEqual(bench_lock.held_wings(), {"money": ["z-why"]})  # readable
+            hold.unlink()
+            hold.mkdir()
+            bench_lock.held_wings()  # unreadable again: warns again
+        self.assertEqual(sum("z-why.hold" in line for line in cm.output), 2)
