@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -252,3 +253,157 @@ class RealRedactor(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _TableConn:
+    """A fake connection holding rows per table: the window query returns the table's rows, the sibling query
+    the table's rows whose parent key is asked for. ``params`` records every query's parameters."""
+
+    def __init__(self, tables):
+        self.tables, self.sql, self.params = tables, [], []
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+        self.params.append(params)
+        table = next(t for t in self.tables if f"FROM {t} " in sql or sql.endswith(f"FROM {t}"))
+        rows = self.tables[table]
+        res = mock.MagicMock()
+        if "parent_drawer_id' = ANY" in sql:
+            asked = set(params[0]) | set(params[1] if len(params) > 1 else ())
+            rows = [r for r in rows if (r[3].get("parent_drawer_id") or r[3].get("parent_entry_id")) in asked]
+        res.fetchall.return_value = rows
+        return res
+
+
+def _m(**kw):
+    return {"filed_at": "2026-12-26T01:00:00-08:00", **kw}
+
+
+class RefileCodeRabbit457(unittest.TestCase):
+    """CodeRabbit on pd#457 (4590d41e): split format, splits across tables, link keys, the SQL cutoff, wing
+    labels, ambiguous placement and an exception's text."""
+
+    def _scope(self, tables, **kw):
+        args = mock.MagicMock(since="2026-12-25T20:44:00-08:00", until=None, wing=None, room=None)
+        for k, v in kw.items():
+            setattr(args, k, v)
+        refused = collections.Counter()
+        conn = _TableConn(tables)
+        with mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
+            psec, "TABLES", tuple(tables)
+        ):
+            found, read = psec.refile_scope(conn, args, refused, {})
+        return found, read, refused, conn
+
+    def test_a_split_without_split_total_is_refused_by_its_own_count(self):
+        refused = collections.Counter()
+        rows = [
+            _row("p_c0", "w", "head SECRET", {"parent_drawer_id": "p", "chunk_index": 0}),
+            _row("p_c1", "w", "VALUE12 tail", {"parent_drawer_id": "p", "chunk_index": 1}),
+        ]
+        self.assertEqual(psec.judge_refile("mempalace_drawers", rows, fake_redact, refused), [])
+        self.assertEqual(refused, collections.Counter({"no split_total": 1}))
+
+    def test_parent_entry_id_chunks_are_judged_as_one_split(self):
+        rows = [
+            _row("e_c0", "w", "head SECRET", {"parent_entry_id": "e", "chunk_index": 0, "split_total": 2}),
+            _row("e_c1", "w", "VALUE12 tail", {"parent_entry_id": "e", "chunk_index": 1, "split_total": 2}),
+        ]
+        found = psec.judge_refile("mempalace_drawers", rows, fake_redact)
+        self.assertEqual({f[1]: f[3] for f in found}, {"e_c0": "head [redacted fake]", "e_c1": " tail"})
+
+    def test_a_split_across_two_tables_is_judged_whole_and_each_row_keeps_its_table(self):
+        meta = {"parent_drawer_id": "p", "split_total": 2}
+        found, read, refused, _conn = self._scope(
+            {
+                "mempalace_drawers": [_row("p_c0", "w", "head SECRET", _m(**meta, chunk_index=0))],
+                "mempalace_private_drawers": [_row("p_c1", "w", "VALUE12 tail", _m(**meta, chunk_index=1))],
+            }
+        )
+        self.assertEqual(refused, collections.Counter())
+        self.assertEqual(
+            {(f[0], f[1]): f[3] for f in found},
+            {("mempalace_drawers", "p_c0"): "head [redacted fake]", ("mempalace_private_drawers", "p_c1"): " tail"},
+        )
+        self.assertEqual(read, 2)
+
+    def test_a_sibling_in_the_other_table_is_fetched_whatever_its_date(self):
+        meta = {"parent_drawer_id": "p", "split_total": 2}
+        old = {**meta, "chunk_index": 1, "filed_at": "2026-12-01T01:00:00-08:00"}
+        found, _read, refused, _conn = self._scope(
+            {
+                "mempalace_drawers": [_row("p_c0", "w", "head SECRET", _m(**meta, chunk_index=0))],
+                "mempalace_private_drawers": [_row("p_c1", "w", "VALUE12 tail", old)],
+            }
+        )
+        self.assertEqual(refused, collections.Counter())
+        self.assertEqual({f[1] for f in found}, {"p_c0", "p_c1"})
+
+    def test_a_row_whose_source_file_would_change_is_refused_never_written(self):
+        refused = collections.Counter()
+        rows = [_row("d1", "w", f"has {NEEDLE}", {"source_file": f"/a dir/{NEEDLE}.md"})]
+        self.assertEqual(psec.judge_refile("mempalace_drawers", rows, fake_redact, refused), [])
+        self.assertEqual(refused, collections.Counter({"link": 1}))
+
+    def test_a_split_with_a_chunk_whose_source_file_would_change_is_refused_whole(self):
+        refused = collections.Counter()
+        meta = {"parent_drawer_id": "p", "split_total": 2, "source_file": f"/x y/{NEEDLE}"}
+        rows = [
+            _row("p_c0", "w", "head SECRET", {**meta, "chunk_index": 0}),
+            _row("p_c1", "w", "VALUE12 tail", {**meta, "chunk_index": 1}),
+        ]
+        self.assertEqual(psec.judge_refile("mempalace_drawers", rows, fake_redact, refused), [])
+        self.assertEqual(refused, collections.Counter({"link": 1}))
+
+    def test_the_sql_cutoff_admits_every_naive_local_stamp_the_exact_compare_admits(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "America/Los_Angeles"
+        time.tzset()
+        try:
+            since = "2026-12-26T00:00:00+14:00"  # 2026-12-25T02:00 in Los Angeles
+            _found, _read, _refused, conn = self._scope({"mempalace_drawers": []}, since=since)
+            local = psec._when(since).astimezone().strftime("%Y-%m-%dT%H:%M")
+            self.assertLessEqual(conn.params[0][0], local)
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+    def test_an_ambiguous_placement_is_refused_never_widened(self):
+        # periodic text: "aaaab" redacted to "a[P]a[P]" places each placeholder at one of two spots
+        # (secret_drawers._place: certain (1, 2) / possible (1, 3), certain (4, 5) / possible (3, 5)), so a widened
+        # deletion could take an "a" no redaction matched
+        def r(text):
+            return "a[redacted fake]a[redacted fake]" if text == "aaaab" else text
+
+        self.assertIsNone(psec.refile_split(["aaa", "ab"], r))
+
+    def test_a_credential_shaped_wing_is_masked_in_the_output(self):
+        wing = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        found = [("mempalace_drawers", "d1", wing, "x", {}, collections.Counter({"code": 1}), ("a", "b", "c"))]
+        buf = io.StringIO()
+        with mock.patch.dict(sys.modules, {"psycopg": mock.MagicMock()}), mock.patch.object(
+            psec, "read_var", lambda *a: "x"
+        ), mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
+            psec, "refile_scope", lambda conn, args, refused, progress: (found, 1)
+        ), redirect_stdout(buf):
+            psec.main(["--refile", "--since", "2026-12-25T20:44"])
+        self.assertNotIn(wing, buf.getvalue())
+        self.assertIn("<wing name holds a secret shape>", buf.getvalue())
+
+    def test_an_exception_prints_its_class_name_only(self):
+        def boom(conn, args, refused, progress):
+            raise RuntimeError(f"text {NEEDLE} in a message")
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(sys.modules, {"psycopg": mock.MagicMock()}), mock.patch.object(
+            psec, "read_var", lambda *a: "x"
+        ), mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
+            psec, "refile_scope", boom
+        ), redirect_stdout(out), mock.patch.object(sys, "stderr", err):
+            rc = psec.main(["--refile", "--since", "2026-12-25T20:44"])
+        self.assertEqual(rc, 2)
+        self.assertIn("RuntimeError", out.getvalue())
+        self.assertNotIn(NEEDLE, out.getvalue() + err.getvalue())
