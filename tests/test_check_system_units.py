@@ -25,7 +25,7 @@ SYS = _ROOT / "scripts" / "systemd"
 CHECKS = _ROOT / "scripts" / "checks"
 INSTALLER = SYS / "install-system-checks.sh"
 
-MIGRATED = ("palace-backup", "palace-backup-integrity", "palace-secrets", "secret-drawers", "unit-drift")
+MIGRATED = ("palace-backup", "palace-backup-integrity", "palace-secrets", "refile-zero", "secret-drawers", "unit-drift")
 PY = "@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/"
 VAULT_RW = '"-@HOME@/.config/Bitwarden CLI" -/run/user/@UID@/vault-cli.lock -/run/user/@UID@/vault-calls.log'
 # /run/user is a tmpfs: the two allowlisted runtime files are made before every run by palace-vault-files.service, as
@@ -78,6 +78,10 @@ PER_UNIT = {
                        "ExecStopPost": [PY + "palace_secrets.py --stopped"],
                        "Nice": ["10"], "TimeoutStartSec": ["120min"],
                        "ReadWritePaths": ["@HOME@/.local/state/checks @HOME@/.local/state/palace-secrets " + VAULT_RW]},
+    "refile-zero": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ReadOnlyPaths": TOKEN_RO, "ExecStart": [PY + "refile_zero.py"],
+                    "ExecStopPost": [PY + "refile_zero.py --stopped"], "Nice": ["10"],
+                    "TimeoutStartSec": ["120min"],
+                    "ReadWritePaths": ["@HOME@/.local/state/checks " + VAULT_RW]},
     "secret-drawers": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ReadOnlyPaths": TOKEN_RO, "ExecStart": [PY + "secret_drawers.py"], "Nice": ["10"],
                        "TimeoutStartSec": ["15min"],
                        "ReadWritePaths": ["@HOME@/.local/state/checks " + VAULT_RW]},
@@ -89,6 +93,7 @@ TIMERS = {
     "palace-backup": ("*-*-* 03:10", "5min"),
     "palace-backup-integrity": ("Sun *-*-* 03:40", "10min"),
     "palace-secrets": ("*-*-* 06:55:00", "60"),
+    "refile-zero": ("*-*-* 05:10:00", "60"),
     "secret-drawers": ("*-*-* 04:35:00", "60"),
     "unit-drift": ("*-*-* 07:05", "5min"),
 }
@@ -144,7 +149,7 @@ class SystemUnits(unittest.TestCase):
     def test_the_five_ask_only_the_system_manager(self):
         # a system unit cannot reach the user manager: a `systemctl --user` call here would read "not loaded"
         scripts = {"palace-backup": "palace_backup.py", "palace-backup-integrity": "palace_backup.py",
-                   "palace-secrets": "palace_secrets.py", "secret-drawers": "secret_drawers.py",
+                   "palace-secrets": "palace_secrets.py", "refile-zero": "refile_zero.py", "secret-drawers": "secret_drawers.py",
                    "unit-drift": "unit_drift.py"}
         for n, s in scripts.items():
             with self.subTest(check=n):
@@ -155,7 +160,7 @@ class SystemUnits(unittest.TestCase):
         # mempalace.redact loads the needles through the vault CLI: only the checks that import it get its paths
         for n in MIGRATED:
             rw = PER_UNIT[n]["ReadWritePaths"][0]
-            uses_redact = n in ("palace-secrets", "secret-drawers")
+            uses_redact = n in ("palace-secrets", "refile-zero", "secret-drawers")
             with self.subTest(check=n):
                 self.assertEqual("Bitwarden CLI" in rw, uses_redact)
                 self.assertEqual("/run/user/@UID@/vault-cli.lock -/run/user/@UID@/vault-calls.log" in rw, uses_redact)
@@ -669,7 +674,7 @@ class InstallerRun(unittest.TestCase):
         log = self.lines()
         first_install = next(i for i, x in enumerate(log) if x.startswith("install -o root"))
         probes = [i for i, x in enumerate(log) if x.startswith("systemd-run")]
-        self.assertEqual(len(probes), len(MIGRATED) + 2)  # one write probe each, and a needle probe for the two
+        self.assertEqual(len(probes), len(MIGRATED) + 3)  # one write probe each, and a needle probe for the three
         self.assertLess(max(probes), first_install)  # every probe before any file is installed
         vfiles = next(i for i, x in enumerate(log) if x.startswith("runuser") and "palace-vault-files.sh" in x)
         self.assertLess(vfiles, min(probes))  # the runtime files are checked and made before the probes
@@ -683,7 +688,7 @@ class InstallerRun(unittest.TestCase):
                                              "_SYSTEMD_INVOCATION_ID=") for x in log), n)
         self.assertEqual(sorted(p.name for p in (self.home / ".local/state/checks").iterdir()),
                          sorted({"palace-backup.line", "palace-secrets.line", "palace-secret-drawers.line",
-                                 "palace-unit-drift.line"}))
+                                 "palace-refile-zero.line", "palace-unit-drift.line"}))
         reload_ = log.index("systemctl daemon-reload")
         shows = [i for i, x in enumerate(log) if x.startswith("systemctl show palace-") and "FragmentPath" in x]
         self.assertEqual(len(shows), 2 * len(MIGRATED) + 1)  # the service and timer of each, and palace-vault-files
@@ -732,7 +737,7 @@ class InstallerRun(unittest.TestCase):
         a = src.index("line_of() {")
         fn = src[a: src.index("\n}\n", a) + 3]
         scripts = {"palace-backup": "palace_backup.py", "palace-backup-integrity": "palace_backup.py",
-                   "palace-secrets": "palace_secrets.py", "secret-drawers": "secret_drawers.py",
+                   "palace-secrets": "palace_secrets.py", "refile-zero": "refile_zero.py", "secret-drawers": "secret_drawers.py",
                    "unit-drift": "unit_drift.py", "nvme-endurance": "nvme_endurance.py",
                    "roadmap-sync": "roadmap_sync.py"}
         for n, s in scripts.items():

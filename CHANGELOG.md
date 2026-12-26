@@ -33,6 +33,35 @@
   the check's own, so a streak counter would need the very state that cannot be written.
 - Tests: `tests/test_secret_drawers_health_deadline.py`.
 
+### Fixed — *refile-zero round 2 (pd#463 Oracle r1)*
+
+- A zero now means something: each run builds a fake secret and fails ("blind") unless the redactor changes it (M1); a
+  window that reads 0 rows warns "blind (window read 0 rows)". `body()` is tested (unreachable DB, no DSN, class name
+  only, read-only session proven by running it) (M2).
+- Slice hits with no parsable `filed_at` are counted apart ("no filed_at: refile by id"): `--since` can never reach them (L1).
+  ExecStopPost `--stopped` writes a fail line after a kill; the reads stay budgeted by `statement_timeout` and
+  `PALACE_REFILE_BUDGET_S` (L2). When `palace-secret-drawers.skew` exists the next step says restart the daemon first (L4).
+  The suggested `--wing` flag is dropped for a wing name that is not plain (L5), and the installer names this check.
+- Round 2 (Oracle r2): the suggested `--wing` flag is offered only for a wing whose printed label is its name, so a
+  secret-shaped wing name is never printed raw (N1); a redactor that cannot load (a locked vault) reports its class and
+  vault hint, not "stopped matching" (N2); `main()` is tested with and without `--stopped` (N4); undated drawers say they
+  need a manual look, since `--refile` has no flag that reaches them (N5); import order fixed (N6). The skew step
+  ("restart palace-daemon first") takes effect with #466, which writes the state file it reads (N3).
+- Not changed, by choice: L3 (a refused split counted again on each page where one of its chunks appears): a count on a
+  line that already says "not a failure", and not worth the weight of de-duplicating it now.
+
+### Added — *CHECK palace-refile-zero: a nightly refile dry run that must read zero*
+
+- `scripts/checks/refile_zero.py` (system unit + timer, daily 05:10): `palace_secrets.py --refile` as a dry run, judged by the same
+  functions (`refile_scope`, the new `refile_slice`, `judge_refile`, `full_redactor`), in a read-only session. Every drawer filed in the
+  trailing 26 h must read zero (**fail** otherwise); a rotating slice (md5(id) first byte mod 7 = the UTC day mod 7, the whole palace
+  weekly, read in pages until a 2400 s budget) that does not is a **warn** with the `--refile` command to run, as is a slice
+  not read to its end. Counts per wing and per kind only; refused splits are counted apart and are not a failure. Settings:
+  `PALACE_REFILE_WINDOW_H`, `_SLICES`, `_BUDGET_S`. Why: 2026-12-26, a lane refiled 418 of 138,447 drawers that an older redactor had
+  written, and nothing noticed when the rules grew (Flow 0346b107).
+- `palace_secrets.py`: `refile_add_split_chunks` (taken out of `refile_scope`, unchanged), `slice_of`, `refile_slice`.
+- Tests: `tests/test_refile_zero.py`; `tests/test_check_system_units.py` counts the new unit.
+
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
 On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mining while the Stop hook's diary checkpoints kept writing into the held wing: 9355 of the 11573 runs the secret check counted were diary drawers, filed through `mempalace_diary_write`, which no hold reached.

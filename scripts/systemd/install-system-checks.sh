@@ -86,8 +86,10 @@ for n in "${names[@]}"; do
 done
 # Said up front: each check's first real run is waited for (step 5c), and palace-secrets' is long.
 for n in "${names[@]}"; do
-  [ "$n" = palace-secrets ] || continue
-  echo "install-system-checks: this install waits for each check's first real run; palace-secrets' takes about 45-50 min (cap ${run_cap}s)"
+  case "$n" in
+    palace-secrets) echo "install-system-checks: this install waits for each check's first real run; palace-secrets' takes about 45-50 min (cap ${run_cap}s)" ;;
+    refile-zero) echo "install-system-checks: refile-zero's first run is a read-only dry run of the refile: up to PALACE_REFILE_BUDGET_S (40 min) for its slice, plus the window (cap ${run_cap}s)" ;;
+  esac
 done
 # The line each check writes in the line dir (its NAME in scripts/checks; the integrity run writes the backup's).
 line_of() {
