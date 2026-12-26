@@ -26,6 +26,8 @@
 - **The flagged exception**: `scripts/checks/palace_secrets.py --refile` writes through its own database connection (`redact_rows`) to take secrets out of drawers already filed, which are in the held wing; it never goes through the daemon or the helper, and a test holds it to that.
 - A hold with no wings line still pauses mining only and blocks no writer; with no wing held, the gate reads nothing beyond the hold files.
 - `scripts/bench-lock.sh status` shows a hold's wings as `writes held: …` (was `diary held: …`).
+- A diary with no wing is checked under the wing the tool files it in, prefix included: agent `Wing Ops` is filed in `wing_wing_ops` (normalized `wing_ops`), and the gate checked `ops` (since #459).
+- An unreadable hold is warned about again after a good read: the once-per-name set (#461) never cleared, so a hold that went unreadable a second time was silent (Oracle on #461).
 
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
