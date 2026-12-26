@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed — *normalize_wing_slug is idempotent (Flow 31a3cd82, pd#464 Oracle r1 M1)*
+
+- It stripped one leading `wing_` before turning other characters into `_`, so "Wing Wing Money" became
+  `wing_wing_money` and a second pass made it `wing_money`: a hold on `money` and a write into it could disagree.
+  It now slugs first and strips every leading `wing_`; "Wing Wing Money" is `money` on every pass. Every caller (write
+  bodies, read filters, the hold gates) uses this one function. Behaviour change: a name with a space or other separator, such as
+  "wing money" or "Wing Wing Money", now reads as `money` (it was `wing_money`). Stacked on #465. Tests: `tests/test_wing_slug_idempotent.py`.
+
 ### Fixed — *a wing with edge whitespace is stripped before it is slugged*
 
 - `normalize_wing_slug` turns every character outside `[a-z0-9_]` into `_`, so a wing with edge whitespace slugged to

@@ -63,9 +63,14 @@ class WingSlugIdempotent(unittest.TestCase):
                 self.assertEqual(rooms.normalize_wing_slug(" ".join(["Wing"] * n) + " Money"), "money")
 
     def test_a_prefix_only_name_is_unknown(self):
-        for name in ("wing_", "wing_wing_", "Wing Wing"):
+        for name in ("wing_", "wing_wing_", "WING_WING_"):
             with self.subTest(name=name):
                 self.assertEqual(rooms.normalize_wing_slug(name), "unknown")
+
+    def test_a_bare_wing_word_is_a_name_not_a_prefix(self):
+        # "Wing Wing" is wing_wing: one prefix, then the name "wing" (no trailing underscore to strip)
+        self.assertEqual(rooms.normalize_wing_slug("Wing Wing"), "wing")
+        self.assertEqual(rooms.normalize_wing_slug("wing"), "wing")
 
     def test_names_without_a_leading_prefix_are_untouched(self):
         self.assertEqual(rooms.normalize_wing_slug("Money Pit"), "money_pit")
