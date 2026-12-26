@@ -2903,19 +2903,22 @@ def _diary_wing_names(arguments) -> list[str]:
     default), which normalizes to the agent's name. [] when neither is given."""
     if not isinstance(arguments, dict):
         return []
-    raw = str(arguments.get("wing") or "").strip()
-    if not raw:
-        agent = str(arguments.get("agent_name") or "").strip()
-        raw = agent.replace(" ", "_") if agent else ""
+    # unstripped: the tool cuts a name at its length cap before it strips (Oracle r2 on #459), so the gate does too
+    given = str(arguments.get("wing") or "")
+    is_agent = not given.strip()
+    if is_agent:
+        given = str(arguments.get("agent_name") or "")
+    raw = given.strip().replace(" ", "_") if is_agent else given.strip()
     if not raw:
         return []
     names: list[str] = []
     try:
         from mempalace.write_sanitizer import sanitize_write_name
 
-        clean = sanitize_write_name(raw, "wing")
+        clean = sanitize_write_name(given, "wing")
         if not clean["error"]:
-            names.append(_normalize_wing_slug(clean["cleaned"].strip().replace(" ", "_")))
+            cut = clean["cleaned"].strip()
+            names.append(_normalize_wing_slug(cut.replace(" ", "_") if is_agent else cut))
     except Exception as exc:  # noqa: BLE001
         _log.warning("diary wing sanitize failed (%s): the raw name alone is checked", type(exc).__name__)
     raw_slug = _normalize_wing_slug(raw)

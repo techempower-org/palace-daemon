@@ -223,6 +223,15 @@ class ControlBytesInTheName(_LockDir):
         self.assertNotEqual(main._diary_wing({"wing": write.call_args.args[0]["wing"]}), "money")
 
 
+    def test_the_gate_truncates_before_it_strips_as_the_store_does(self):
+        # Oracle r2 on #459: the tool cuts the unstripped name at 256 characters, then strips; a name padded so the
+        # cut drops its tail is filed in money, so the gate must cut first too
+        name = " " * 10 + "money" + " " * 241 + "tail"
+        self.assertEqual(main._diary_wing({"wing": name}), "money")
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        self.assertEqual(main._diary_holds({"wing": name}), ["morpheus-palace-money-pin-hold"])
+        self.assertEqual(main._diary_holds({"agent_name": name}), ["morpheus-palace-money-pin-hold"])
+
     def test_a_sanitizer_failure_still_checks_the_raw_name(self):
         self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
         with mock.patch("mempalace.write_sanitizer.sanitize_write_name", side_effect=RuntimeError("broken")):
@@ -276,3 +285,11 @@ class AnUnreadableHoldIsLogged(_LockDir):
         with self.assertLogs("bench_lock", level="WARNING") as cm:
             self.assertEqual(bench_lock.held_wings(), {})
         self.assertIn("x-why.hold", " ".join(cm.output))
+
+    def test_the_skip_is_logged_once_per_name(self):
+        (self.dir / "y-why.hold").mkdir()
+        with self.assertLogs("bench_lock", level="WARNING") as cm:
+            bench_lock.held_wings()
+            bench_lock.held_wings()
+            bench_lock._log.warning("sentinel")  # assertLogs needs one record even when the hold logs none
+        self.assertEqual(sum("y-why.hold" in line for line in cm.output), 1)
