@@ -135,11 +135,46 @@ class TestSessionRoute(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertEqual(conn.executed, [])
 
-    def test_overlong_session_id_is_400(self):
-        conn = _FakeConn()
-        r = self.client(conn).get("/session", params={"session_id": "x" * (wq.SESSION_ID_MAX_LEN + 1)})
-        self.assertEqual(r.status_code, 400)
-        self.assertEqual(conn.executed, [])
+    # The Oracle REVISE at db87ba9: reads must normalise a session id the way the writers stored it
+    # (mempalace.config.sanitize_session_id: [A-Za-z0-9_-] only, cut at 128, "unknown" stores no key).
+
+    def _looked_up(self, raw):
+        conn = _FakeConn(rows=[_row("d1", "2026-12-19T10:00:00")])
+        r = self.client(conn).get("/session", params={"session_id": raw})
+        self.assertEqual(r.status_code, 200, r.text)
+        [(_sql, params)] = conn.drawer_queries()
+        return params[0], r.json()["session_id"]
+
+    def test_a_dotted_id_finds_what_the_writer_stored(self):
+        self.assertEqual(self._looked_up("abc.def"), ("abcdef", "abcdef"))
+
+    def test_an_overlong_id_is_cut_as_the_writer_cut_it(self):
+        self.assertEqual(wq.SESSION_ID_MAX_LEN, 128)
+        self.assertEqual(self._looked_up("x" * 200), ("x" * 128, "x" * 128))
+
+    def test_the_unknown_placeholder_and_an_id_with_nothing_usable_are_400_before_the_database(self):
+        for raw in ("unknown", "unknown!!", "...", "  unknown  "):
+            with self.subTest(raw=raw):
+                conn = _FakeConn()
+                r = self.client(conn).get("/session", params={"session_id": raw})
+                self.assertEqual(r.status_code, 400)
+                self.assertEqual(conn.executed, [])
+
+    def test_without_mempalace_the_fallback_normalises_the_same_way(self):
+        with patch.dict(sys.modules, {"mempalace.config": None}):
+            self.assertEqual(self._looked_up("abc.def"), ("abcdef", "abcdef"))
+            self.assertEqual(self._looked_up("y" * 200)[0], "y" * 128)
+            conn = _FakeConn()
+            self.assertEqual(self.client(conn).get("/session", params={"session_id": "unknown"}).status_code, 400)
+
+    def test_the_fallback_agrees_with_mempalace(self):
+        try:
+            from mempalace.config import sanitize_session_id
+        except Exception:
+            self.skipTest("mempalace not importable")
+        for raw in ("abc.def", "x" * 200, "unknown", "unknown!!", "UNKNOWN", " a b ", "a\u00e9b", "s_1-2"):
+            with self.subTest(raw=raw):
+                self.assertEqual(wq._fallback_sanitize_session_id(raw), sanitize_session_id(raw))
 
     def test_page_full_and_cap(self):
         conn = _FakeConn(rows=[_row(f"d{i}", f"2026-12-19T10:00:0{i}") for i in range(2)])
