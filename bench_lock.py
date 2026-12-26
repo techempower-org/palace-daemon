@@ -284,7 +284,7 @@ class WingHeld(Exception):
 
     def payload(self) -> dict:
         # warnings + errors: every write response carries both lists (CodeRabbit 5062323992 on #464)
-        return {
+        out = {
             "success": False,
             "held": True,
             "error_code": WING_HELD,
@@ -292,6 +292,11 @@ class WingHeld(Exception):
             "warnings": [],
             "errors": [self.message],
         }
+        if self.unreadable:
+            # the refusal is not about this wing: a hold file nobody could read refuses every wing, so a queued
+            # save it refused is still owed (CodeRabbit 5062884878 on #464)
+            out["unreadable"] = True
+        return out
 
 
 def wing_spellings(name, *, agent: bool = False) -> list[str]:

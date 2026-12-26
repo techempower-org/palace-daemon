@@ -2654,6 +2654,7 @@ async def _drain_pending_writes() -> int:
         return 0
     count = 0
     failed_lines: list[str] = []
+    requeue_lines: list[str] = []
     try:
         with open(proc_path, encoding="utf-8") as f:
             lines = [ln for ln in f.readlines() if ln.strip()]
@@ -2664,6 +2665,12 @@ async def _drain_pending_writes() -> int:
                     result = await _do_silent_save_write(entry["payload"])
                 if result.get("success"):
                     count += 1
+                elif result.get("held") and result.get("unreadable"):
+                    # a hold nobody could read refuses every wing, this one included: the save was accepted
+                    # (queued: true) and is still owed, so it goes back to the pending file, not to the
+                    # quarantine (never replayed) and not away (CodeRabbit 5062884878 on #464)
+                    _log.warning("drain: queued save kept for the next drain: %s", result.get("error"))
+                    requeue_lines.append(line)
                 elif result.get("held"):
                     # dropped, not quarantined: a quarantine is one more copy of the text the hold keeps out;
                     # the transcript stays the source to re-mine once the hold is lifted
@@ -2674,6 +2681,14 @@ async def _drain_pending_writes() -> int:
             except Exception:
                 _log.exception("drain: entry replay raised")
                 failed_lines.append(line)
+        if requeue_lines:
+            try:
+                # append: a /silent-save that queued during this drain already wrote to a fresh pending file
+                with open(path, "a", encoding="utf-8") as f:
+                    f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in requeue_lines)
+            except OSError as e:
+                _log.warning("drain: requeue of %d entries failed (%s); quarantining them instead", len(requeue_lines), e)
+                failed_lines.extend(requeue_lines)
         if failed_lines:
             qpath = _quarantine_path(proc_path)
             _atomic_write_lines(qpath, failed_lines)
@@ -6091,6 +6106,13 @@ async def silent_save(
             _repair_state["in_progress"]
             and _repair_state.get("mode") == "rebuild"
         ):
+            # a hold written while this save waited for its slot: no queue copy once a hold is effective
+            # (CodeRabbit review 6517164726 on #464)
+            held = await _write_hold(
+                "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
+            )
+            if held is not None:
+                return _held_answer(held.message)
             await _enqueue_pending_write(payload)
             return _ensure_warnings_fields({
                 "count": msg_count,

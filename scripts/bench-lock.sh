@@ -115,7 +115,8 @@ _reap_and_count() {
         live=$(( live + 1 ))
     done
     for m in "$LOCK_PATH"/*.hold; do
-        [ -e "$m" ] && live=$(( live + 1 ))
+        # a broken symlink is an entry too: the daemon cannot read it and refuses every wing write
+        if [ -e "$m" ] || [ -L "$m" ]; then live=$(( live + 1 )); fi
     done
     echo "$live"
 }
@@ -237,8 +238,10 @@ status() {
             age=$(( now - mtime ))
             printf '  - %s (age %ds)\n' "${base%.marker}" "$age"
         done
+        local holds_shown=0
         for m in "$LOCK_PATH"/*.hold; do
-            [ -e "$m" ] || continue
+            [ -e "$m" ] || [ -L "$m" ] || continue
+            holds_shown=1
             local wings
             if ! { [ -f "$m" ] && [ -r "$m" ]; }; then
                 # A hold that cannot be read: its wings cannot be known, so a daemon that cannot read it refuses
@@ -253,6 +256,11 @@ status() {
             printf '  - hold %s (never ages; remove the file to lift it)%s\n' "$(basename "${m%.hold}")" \
                 "${wings:+; writes held: $wings}"
         done
+        if [ "$holds_shown" -eq 1 ]; then
+            # the daemon decides for itself: as its service user, and from the first 65536 characters of a hold
+            printf '  (hold lines are a local file check as %s; palace-daemon reads each hold as its service user, first 65536 characters only)\n' \
+                "$(id -un)"
+        fi
     else
         age=$(($(date +%s) - $(stat -c %Y "$LOCK_PATH" 2>/dev/null || stat -f %m "$LOCK_PATH")))
         printf 'bench-lock: legacy file lock at %s (age %ds)\n' "$LOCK_PATH" "$age"

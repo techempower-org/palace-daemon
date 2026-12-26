@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
+
+- **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the
+  fail-closed refusal (an unreadable hold refuses every wing). `_drain_pending_writes` appends such an entry back to
+  the pending file (not the quarantine, which is never replayed), so the next drain files it once the hold is
+  readable; a named-wing hold still drops its entry, as before (the transcript is the source to re-mine). The drain
+  runs only after a rebuild, so a requeued entry waits for the next one (no other retry trigger yet).
+- **/silent-save checks the hold again before the durable enqueue**, inside the write slot: a hold written while the
+  save waited no longer leaves a queue copy.
+- **`bench-lock.sh status`** counts a broken symlink as a hold entry (the daemon cannot read it and refuses every wing
+  write) in both hold loops, and labels its hold lines a local file check as the shell user (the daemon reads as its
+  service user, the first 65536 characters).
+
 ### Security — *the exception-class name table closes once the daemon has started* (pd#428 WARN; Flow 0a796ee3)
 
 `class_only_errors` tables the exception classes of the modules it trusts, so an exception's class name shown in a 500 body or log line comes from the table, never from the class. A module made at run time whose `__file__` named a real trusted file passed the file test, and could plant a class name before its first scan.
