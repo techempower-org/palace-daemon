@@ -27,6 +27,10 @@ SHAPE = r"^CHECK palace-mine-lag (ok|warn|fail) · .+ · .+$"
 UTC = dt.timezone.utc
 NOW = dt.datetime(2026, 12, 14, 21, 0, tzinfo=UTC)
 HOME = str(Path.home()).replace("/", "-")
+# the fake driver's cancel class: the check recognises a cancel by isinstance of psycopg.errors.QueryCanceled
+QC = type("QueryCanceled", (Exception,), {})
+TIMEOUT_MSG = "canceling statement due to statement timeout"
+USER_MSG = "canceling statement due to user request"
 
 
 def _write(path: Path, first_ts: str | None = "2026-12-14T08:00:00Z", size: int = 200, age_h: float = 1.0):
@@ -344,6 +348,14 @@ class Assess(unittest.TestCase):
         self.assertEqual(state, "warn")
         self.assertIn("blind?", fact)
 
+    def test_nothing_judged_but_some_not_judged_is_incomplete_and_counts_them(self):
+        """pd#446 r2 #4 (Flow d088772d): assess({}, ..., not_judged=N) is not blind and not ok."""
+        state, fact = ml.assess({}, {}, {}, NOW, 24, 2, not_judged=3)
+        self.assertEqual(state, "warn")
+        self.assertEqual(fact, "3 session transcripts written in the last 24 h: 0 mined within 2 d, 0 new and not mined"
+                               " yet, 3 not judged (lookup cancelled or not run)")
+        self.assertNotIn("blind", fact)
+
     def test_names_are_capped_and_the_rest_counted(self):
         recent = {f"/r/-p{i}/s{i:08d}.jsonl": 1 for i in range(9)}
         newest = {p: NOW - dt.timedelta(days=5) for p in recent}
@@ -417,7 +429,7 @@ class Body(unittest.TestCase):
                 raise raise_exc
             return Conn()
 
-        fake = types.SimpleNamespace(connect=connect)
+        fake = types.SimpleNamespace(connect=connect, errors=types.SimpleNamespace(QueryCanceled=QC))
         buf = io.StringIO()
         clock = [0.0]
         with mock.patch.dict(sys.modules, {"psycopg": fake}), contextlib.redirect_stdout(buf), \
@@ -482,7 +494,7 @@ class Body(unittest.TestCase):
 
     def test_a_cancelled_lookup_names_the_timeout(self):
         _write(self.root / "-p" / "s.jsonl")
-        QueryCanceled = type("QueryCanceled", (Exception,), {})
+        QueryCanceled = QC
         text, _ = self._run(query_exc=QueryCanceled("canceling statement due to statement timeout"))
         self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
                       f" (5.00 s): 1 of 1 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried)", text)
@@ -500,7 +512,7 @@ class Body(unittest.TestCase):
         """Sen 2026-12-24 06:33 (Flow 8846ed23): a cancel is counted, not retried; the line says N of M; the cancelled
         transcript is not judged (here it would have read 16 d lagging), the others are."""
         a, b, c, rows = self._three()
-        QueryCanceled = type("QueryCanceled", (Exception,), {})
+        QueryCanceled = QC
         text, cap = self._run(rows=rows, query_exc={a: QueryCanceled("canceling statement due to statement timeout")})
         # the head counts all 3 found (xreview r1 #2 on #446) and names the one not judged
         self.assertIn("CHECK palace-mine-lag warn · 3 session transcripts written in the last 24 h: 2 mined within 2 d,"
@@ -512,8 +524,8 @@ class Body(unittest.TestCase):
 
     def test_a_lagging_transcript_still_names_itself_beside_a_cancelled_one(self):
         a, b, c, rows = self._three()
-        QueryCanceled = type("QueryCanceled", (Exception,), {})
-        text, _ = self._run(rows=rows, query_exc={b: QueryCanceled()})
+        QueryCanceled = QC
+        text, _ = self._run(rows=rows, query_exc={b: QueryCanceled(TIMEOUT_MSG)})
         self.assertIn("CHECK palace-mine-lag warn · 1 lagging over 2 d: raven/135bb02c (16.0 d", text)
         self.assertIn("3 session transcripts written in the last 24 h: 1 mined within 2 d, 0 new and not mined yet,"
                       " 1 not judged", text)
@@ -521,8 +533,8 @@ class Body(unittest.TestCase):
 
     def test_two_of_three_cancelled_fails_on_the_median(self):
         a, b, c, rows = self._three()
-        QueryCanceled = type("QueryCanceled", (Exception,), {})
-        text, cap = self._run(rows=rows, query_exc={a: QueryCanceled(), b: QueryCanceled()})
+        QueryCanceled = QC
+        text, cap = self._run(rows=rows, query_exc={a: QueryCanceled(TIMEOUT_MSG), b: QueryCanceled(TIMEOUT_MSG)})
         self.assertIn(f"CHECK palace-mine-lag fail · the median drawer lookup reached its {ml.QUERY_TIMEOUT_S} s bound"
                       f" (5.00 s): 2 of 3 lookups cancelled at {ml.QUERY_TIMEOUT_S} s (not retried)", text)
         self.assertEqual(len(cap["lookups"]), 3)
@@ -545,8 +557,8 @@ class Body(unittest.TestCase):
         a, b, c, rows = self._three()
         d = _write(self.root / f"{HOME}-Projects-x" / "dddddddd-dddd.jsonl")
         rows.append((d, dt.datetime.now().isoformat(), None, 0))
-        QueryCanceled = type("QueryCanceled", (Exception,), {})
-        text, _ = self._run(rows=rows, query_exc={a: QueryCanceled(), b: QueryCanceled()})
+        QueryCanceled = QC
+        text, _ = self._run(rows=rows, query_exc={a: QueryCanceled(TIMEOUT_MSG), b: QueryCanceled(TIMEOUT_MSG)})
         self.assertIn("CHECK palace-mine-lag warn · 4 session transcripts", text)
         self.assertIn("; 2 of 4 lookups cancelled at 5 s (not retried); median lookup 2.50 s", text)
 
@@ -564,6 +576,52 @@ class Body(unittest.TestCase):
         a, b, c, rows = self._three()
         text, _ = self._run(rows=rows, query_exc={b: ConnectionError("gone")})
         self.assertIn("CHECK palace-mine-lag fail · the palace database could not be read (ConnectionError)", text)
+
+    # --- pd#446 r1 #3 (Flow 386683a3): a cancel is the driver's class, and the line says what cancelled it ---
+
+    def test_a_class_named_query_canceled_that_is_not_the_drivers_is_a_database_fail(self):
+        _write(self.root / "-p" / "s.jsonl")
+        Impostor = type("QueryCanceled", (Exception,), {})
+        text, _ = self._run(query_exc=Impostor(TIMEOUT_MSG))
+        self.assertIn("CHECK palace-mine-lag fail · the palace database could not be read (QueryCanceled)", text)
+        self.assertNotIn("cancelled", text)
+
+    def test_a_cancel_that_is_not_the_statement_timeout_is_not_said_to_be_at_5_s(self):
+        a, b, c, rows = self._three()
+        text, _ = self._run(rows=rows, query_exc={b: QC(USER_MSG)})
+        self.assertIn("1 of 3 lookups cancelled (1 other than the statement timeout, not retried)", text)
+        self.assertNotIn("cancelled at 5 s", text)
+
+    def test_a_timeout_cancel_among_other_cancels_is_counted_apart(self):
+        a, b, c, rows = self._three()
+        d = _write(self.root / f"{HOME}-Projects-x" / "dddddddd-dddd.jsonl")
+        e = _write(self.root / f"{HOME}-Projects-y" / "eeeeeeee-eeee.jsonl")
+        rows += [(d, dt.datetime.now().isoformat(), None, 0), (e, dt.datetime.now().isoformat(), None, 0)]
+        text, _ = self._run(rows=rows, query_exc={b: QC(TIMEOUT_MSG), c: QC(USER_MSG)})
+        self.assertIn("2 of 5 lookups cancelled (1 at the 5 s statement timeout, 1 other than the statement timeout, not retried)", text)
+
+    def test_a_connection_level_cancel_names_its_cause(self):
+        _write(self.root / "-p" / "s.jsonl")
+        text, _ = self._run(raise_exc=QC(TIMEOUT_MSG))
+        self.assertIn("CHECK palace-mine-lag fail · a palace database statement ran past its statement timeout (QueryCanceled)", text)
+        text, _ = self._run(raise_exc=QC(USER_MSG))
+        self.assertIn("CHECK palace-mine-lag fail · the palace database lookup was cancelled (QueryCanceled)", text)
+
+    # --- pd#446 r2 #4 (Flow d088772d): a minority of unrun lookups, and assess() with nothing judged ---
+
+    def test_a_minority_of_unrun_lookups_with_a_fast_median_is_a_warn_that_counts_every_transcript(self):
+        a, b, c, rows = self._three()
+        for proj, sid in (("x", "dddddddd-dddd"), ("y", "eeeeeeee-eeee")):
+            p = _write(self.root / f"{HOME}-Projects-{proj}" / f"{sid}.jsonl")
+            rows.append((p, dt.datetime.now().isoformat(), None, 0))
+        with mock.patch.object(ml, "RUN_BUDGET_S", 0.07):
+            text, cap = self._run(rows=rows, slow=0.02)  # four lookups fit; the fifth starts past the budget
+        self.assertEqual(len(cap["lookups"]), 4)
+        self.assertRegex(text, r"^CHECK palace-mine-lag warn · ")
+        self.assertIn("5 session transcripts written in the last 24 h:", text)
+        self.assertIn(", 1 not judged (lookup cancelled or not run)", text)
+        self.assertIn("; 0 of 5 lookups cancelled at 5 s (not retried), 1 not run (the 0.07 s budget);"
+                      " median lookup 0.02 s", text)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads anything")
     def test_an_unreadable_transcript_with_a_fresh_drawer_is_never_ok(self):
@@ -604,17 +662,26 @@ class Body(unittest.TestCase):
 class LookupEach(unittest.TestCase):
     """The per-transcript lookups (Sen 2026-12-24 06:33, Flow 8846ed23): counted cancels, a run budget, no retry."""
 
+    def setUp(self):
+        fake = types.SimpleNamespace(errors=types.SimpleNamespace(QueryCanceled=QC))
+        patch = mock.patch.dict(sys.modules, {"psycopg": fake})
+        patch.start()
+        self.addCleanup(patch.stop)
+
     class Conn:
         def __init__(self, cancel=(), error=None, rows=None):
-            self.calls, self.cancel, self.error, self.rows = [], set(cancel), error, rows or {}
+            self.calls, self.sets, self.cancel, self.error, self.rows = [], [], set(cancel), error, rows or {}
 
         def execute(self, sql, params=None):
             if sql == ml.INDEX_SQL:
                 return types.SimpleNamespace(fetchall=lambda: [(n,) for n in ml.INDEXES])
+            if sql.startswith("SET "):
+                self.sets.append(sql)
+                return types.SimpleNamespace(fetchall=lambda: [])
             (path,) = params["paths"]
             self.calls.append(path)
             if path in self.cancel:
-                raise type("QueryCanceled", (Exception,), {})("canceling statement due to statement timeout")
+                raise QC("canceling statement due to statement timeout")
             if self.error and path == self.error[0]:
                 raise self.error[1]
             return types.SimpleNamespace(fetchall=lambda: [self.rows.get(path, (path, None, None, 0))])
@@ -622,7 +689,7 @@ class LookupEach(unittest.TestCase):
     def test_each_path_is_its_own_lookup_and_the_results_merge(self):
         rows = {"/a": ("/a", "2026-12-14T12:00:00", None, 1), "/b": ("/b", None, NOW, 2)}
         conn = self.Conn(rows=rows)
-        clock = iter([0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.25]).__next__
+        clock = iter([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.25]).__next__
         with _tz("UTC"):
             got = ml.lookup_each(conn, ["/a", "/b"], clock=clock)
         self.assertEqual(conn.calls, ["/a", "/b"])
@@ -639,6 +706,87 @@ class LookupEach(unittest.TestCase):
         self.assertEqual(got.seconds[1], float(ml.QUERY_TIMEOUT_S))
         self.assertNotIn("/b", got.newest)
 
+    def test_each_lookup_gets_the_time_left_when_that_is_under_the_bound(self):
+        """pd#446 r1 #4 (Flow f352d13a): statement_timeout = min(5 s, budget left), so no lookup passes the budget."""
+        t = [0.0]
+
+        class Slow(self.Conn):
+            def execute(inner, sql, params=None):
+                if sql != ml.INDEX_SQL and not sql.startswith("SET "):
+                    t[0] += 6.0
+                return super().execute(sql, params)
+
+        conn = Slow()
+        with mock.patch.object(ml, "RUN_BUDGET_S", 8):
+            got = ml.lookup_each(conn, ["/a", "/b", "/c"], clock=lambda: t[0])
+        self.assertEqual(conn.calls, ["/a", "/b"])  # the third starts past the budget
+        self.assertEqual(conn.sets, ["SET statement_timeout = '5000ms'", "SET statement_timeout = '2000ms'"])
+        self.assertEqual(got.not_run, ["/c"])
+
+    def test_a_cancel_that_is_not_the_statement_timeout_is_counted_apart(self):
+        class User(self.Conn):
+            def execute(inner, sql, params=None):
+                if params and params.get("paths") == ["/b"]:
+                    inner.calls.append("/b")
+                    raise QC(USER_MSG)
+                return super().execute(sql, params)
+
+        got = ml.lookup_each(User(cancel={"/c"}), ["/a", "/b", "/c"], clock=lambda: 0.0)
+        self.assertEqual(got.cancelled, ["/b", "/c"])
+        self.assertEqual(got.timed_out, 1)
+
+    def test_a_set_that_spends_the_budget_starts_no_lookup(self):
+        """xreview r1 on #452: the time left is read again after the SET round trip; a lookup is not started on a
+        budget the SET itself used up."""
+        t = [0.0]
+
+        class SlowSet(self.Conn):
+            def execute(inner, sql, params=None):
+                if sql.startswith("SET "):
+                    t[0] += ml.RUN_BUDGET_S + 1
+                return super().execute(sql, params)
+
+        conn = SlowSet()
+        got = ml.lookup_each(conn, ["/a", "/b"], clock=lambda: t[0])
+        self.assertEqual(conn.calls, [])
+        self.assertEqual(got.not_run, ["/a", "/b"])
+
+    def test_a_cancel_the_run_budget_cut_short_says_so(self):
+        """xreview r1 on #452: a lookup given 2 s of budget is cancelled at 2 s, and the line does not call it 5 s."""
+        t = [0.0]
+
+        class Cut(self.Conn):
+            def execute(inner, sql, params=None):
+                if params and "paths" in params:
+                    t[0] += 6.0 if params["paths"] == ["/a"] else 0.0
+                    if params["paths"] == ["/b"]:
+                        inner.calls.append("/b")
+                        raise QC(TIMEOUT_MSG)
+                return super().execute(sql, params)
+
+        with mock.patch.object(ml, "RUN_BUDGET_S", 8):
+            got = ml.lookup_each(Cut(), ["/a", "/b"], clock=lambda: t[0])
+        self.assertEqual((got.cancelled, got.timed_out, list(got.cut)), (["/b"], 1, [2.0]))
+        self.assertEqual(ml._lookups_counted(got, 2),
+                         "1 of 2 lookups cancelled (1 cut by the run budget to as little as 2 s, not retried)")
+        self.assertNotIn("5 s", ml._lookups_counted(got, 2))
+
+    def test_the_counts_name_full_cut_and_other_cancels_apart(self):
+        """xreview r2 on #452: three kinds of cancel, each counted once and under its own name."""
+        got = ml.Lookups({}, 0, [], ["/a", "/b", "/c", "/d"], [], 3, (2.0,))
+        self.assertEqual(ml._lookups_counted(got, 6),
+                         "4 of 6 lookups cancelled (2 at the 5 s statement timeout, 1 cut by the run budget to as little"
+                         " as 2 s, 1 other than the statement timeout, not retried)")
+
+    def test_the_servers_message_decides_not_the_exceptions_text(self):
+        """When the diagnostic and the exception's own text disagree, the diagnostic (what the server said) wins."""
+        exc = QC(TIMEOUT_MSG)
+        exc.diag = types.SimpleNamespace(message_primary=USER_MSG)
+        self.assertFalse(ml.cancel_is_timeout(exc))
+        other = QC(USER_MSG)
+        other.diag = types.SimpleNamespace(message_primary=TIMEOUT_MSG)
+        self.assertTrue(ml.cancel_is_timeout(other))  # the diagnostic says timeout; the exception's own text does not
+
     def test_another_error_raises(self):
         conn = self.Conn(error=("/b", ConnectionError("gone")))
         with self.assertRaises(ConnectionError):
@@ -652,7 +800,7 @@ class LookupEach(unittest.TestCase):
 
         class Slow(self.Conn):
             def execute(inner, sql, params=None):
-                if sql != ml.INDEX_SQL:
+                if sql != ml.INDEX_SQL and not sql.startswith("SET "):
                     t[0] += ml.RUN_BUDGET_S / 2  # each lookup takes half the budget
                 return super().execute(sql, params)
 
