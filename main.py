@@ -1377,7 +1377,10 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
 
     A dropped line's earned priority is not lost (CodeRabbit on #447): when its ``drain_deferrals`` is higher than
     the newer request's, a copy of the NEWER request carrying that count is appended in its place. The next pass's
-    dedup keeps the last line's payload and the group's highest count, so the newer request runs, with the count."""
+    dedup keeps the last line's payload and the group's highest count, so the newer request runs, with the count.
+
+    A re-mine pass line (``origin`` ``"remine"``, pd#403) on disk never supersedes an owed line someone requested:
+    the owed line is kept, so the hook's extract and limit run (Oracle r1 L3 on #447)."""
     queued: dict = {}  # key -> the newer request on disk (the last one seen)
     for name in files:
         try:
@@ -1397,12 +1400,28 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
             kept.append(ln)
             continue
         newer = json.loads(queued[key])
+        if newer.get("origin") == _INFERRED_ORIGIN and _line_origin(ln) != _INFERRED_ORIGIN:
+            kept.append(ln)  # appended after the re-mine line, and #403's dedup prefers it either way round
+            continue
         earned = max(_line_deferrals(ln), _line_deferrals(queued[key]), carried.get(key, (0,))[0])
         if earned > _line_deferrals(queued[key]):
             newer["drain_deferrals"] = earned
             carried[key] = (earned, json.dumps(newer))
     kept.extend(line for _earned, line in carried.values())
     return kept
+
+
+# The ``origin`` of a line the re-mine tail pass queued (pd#403's ``_REMINE_ORIGIN``): an inferred request.
+_INFERRED_ORIGIN = "remine"
+
+
+def _line_origin(line: str):
+    """A queue line's ``origin``, or None."""
+    try:
+        entry = json.loads(line)
+        return entry.get("origin") if isinstance(entry, dict) else None
+    except Exception:  # noqa: BLE001 - an origin it cannot read is none
+        return None
 
 
 def _line_deferrals(line: str) -> int:
@@ -1438,20 +1457,26 @@ def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, r
 
     The filter and the append run under the appenders' lock (CodeRabbit on #447): a /mine POST for the same target
     that landed between them would sit before the older owed line, which would then win. A lock that cannot be
-    taken is logged and the write goes on without it: an unlocked write risks that order, a skipped one loses work."""
-    with contextlib.ExitStack() as stack:
-        try:
-            stack.enter_context(_pending_mines_lock(path))
-        except Exception:  # noqa: BLE001
-            _log.exception("drain-mine: pending-mines lock unavailable on cancel; writing without it")
-        try:
-            requeue_lines[:] = _drain_lines_not_superseded((path, proc_path), requeue_lines)
-        except Exception:  # noqa: BLE001 -- the filter only drops doubles: on any error write them all
-            _log.exception("drain-mine: superseded filter failed on cancel; every owed line is written")
-        try:
-            _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
-        except Exception:  # noqa: BLE001
-            _log.exception("drain-mine: owed entries not written on cancel")
+    taken is logged and the write goes on without it: an unlocked write risks that order, a skipped one loses work.
+    An error raised as the lock is released (flock LOCK_UN, the close) is logged too (Oracle r1 on #447)."""
+    try:
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(_pending_mines_lock(path))
+            except Exception:  # noqa: BLE001
+                _log.exception("drain-mine: pending-mines lock unavailable on cancel; writing without it")
+            try:
+                requeue_lines[:] = _drain_lines_not_superseded((path, proc_path), requeue_lines)
+            except Exception:  # noqa: BLE001 -- the filter only drops doubles: on any error write them all
+                _log.exception("drain-mine: superseded filter failed on cancel; every owed line is written")
+            try:
+                _drain_write_pass_lines(
+                    path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines
+                )
+            except Exception:  # noqa: BLE001
+                _log.exception("drain-mine: owed entries not written on cancel")
+    except Exception:  # noqa: BLE001 -- only the lock's release can raise here
+        _log.exception("drain-mine: pending-mines lock release failed on cancel")
 
 
 def _drain_blks_read_sync():
