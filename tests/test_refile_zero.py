@@ -246,5 +246,173 @@ class Budget(unittest.TestCase):
             self.assertEqual(rz.budget_s(), 900)
 
 
+
+# ---- #463 Oracle r1 (comment 8101086528), round 2 ----
+import os
+import tempfile
+
+
+def noop_redact(text):
+    return text
+
+
+class PositiveControl(unittest.TestCase):
+    """M1: a zero from a redactor nobody has proven can see is not evidence."""
+
+    def test_a_redactor_that_changes_a_fake_secret_passes_the_control(self):
+        import mempalace.redact as real
+
+        self.assertTrue(rz.positive_control(real.redact))
+
+    def test_a_no_op_redactor_fails_the_control(self):
+        self.assertFalse(rz.positive_control(noop_redact))
+
+    def test_the_fake_secret_is_built_at_run_time_and_differs_each_run(self):
+        a, b = rz.fake_secret(), rz.fake_secret()
+        self.assertNotEqual(a, b)
+        self.assertNotIn(a, (CHECKS / "refile_zero.py").read_text())
+
+    def test_an_empty_window_warns_blind(self):
+        for p in patched():
+            p.start()
+            self.addCleanup(p.stop)
+        m = rz.measure(Conn([]), NOW)
+        text = rz.render(m)
+        self.assertTrue(text.startswith("CHECK palace-refile-zero warn"), text)
+        self.assertIn("blind (window read 0 rows)", text)
+
+
+class Body(unittest.TestCase):
+    """M2: body() itself, with a recording emit and a fake psycopg where a real connection is not the point."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env_file = Path(self.tmp.name) / "env"
+        self.lines = []
+        env = mock.patch.dict(os.environ, {"PALACE_CHECKS_DSN_FILE": str(self.env_file),
+                                           "PALACE_CHECKS_DIR": self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        em = mock.patch.object(rz, "emit", lambda _n, t: self.lines.append(t))
+        em.start()
+        self.addCleanup(em.stop)
+
+    def dsn(self, text):
+        self.env_file.write_text(f"MEMPALACE_POSTGRES_DSN={text}\n")
+
+    def test_an_unreachable_database_fails_without_the_host_or_the_password(self):
+        self.dsn("postgresql://fakeuser:FAKEPASSWORD77@127.0.0.1:1/fakedb")
+        rz.body()
+        (text,) = self.lines
+        self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
+        self.assertIn("OperationalError", text)
+        for leak in ("FAKEPASSWORD77", "127.0.0.1", "fakeuser", "fakedb"):
+            self.assertNotIn(leak, text)
+
+    def test_no_dsn_is_a_fail(self):
+        self.env_file.write_text("OTHER=1\n")
+        rz.body()
+        self.assertTrue(self.lines[0].startswith("CHECK palace-refile-zero fail"), self.lines)
+        self.assertIn("no DSN", self.lines[0])
+
+    def test_an_exception_prints_its_class_name_only(self):
+        self.dsn("postgresql://x")
+        fake = mock.MagicMock()
+        fake.connect.side_effect = RuntimeError("drawer text SECRETDRAWER here")
+        with mock.patch.dict(sys.modules, {"psycopg": fake}):
+            rz.body()
+        self.assertIn("RuntimeError", self.lines[0])
+        self.assertNotIn("SECRETDRAWER", self.lines[0])
+
+    def test_the_session_is_read_only_proven_by_running_it(self):
+        self.dsn("postgresql://x")
+        executed = []
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        conn.execute.side_effect = lambda sql, *a: executed.append(sql) or mock.MagicMock()
+        fake = mock.MagicMock()
+        fake.connect.return_value = conn
+        with mock.patch.dict(sys.modules, {"psycopg": fake}), mock.patch.object(rz, "measure") as measure:
+            measure.side_effect = lambda c, now: executed.append("MEASURE") or {
+                "slice": 0, "slices": 7, "window_h": 26,
+                "a": {"read": 5, "found": 0, "refused": collections.Counter(), "wings": collections.Counter(),
+                      "kinds": collections.Counter(), "undated": 0},
+                "b": {"read": 5, "found": 0, "refused": collections.Counter(), "stopped": False, "complete": True,
+                      "wings": collections.Counter(), "kinds": collections.Counter(), "undated": 0},
+            }
+            rz.body()
+        self.assertLess(executed.index("SET default_transaction_read_only = on"), executed.index("MEASURE"))
+        self.assertTrue(fake.connect.call_args.kwargs.get("autocommit"))
+
+    def test_a_blind_redactor_fails_the_whole_check(self):
+        self.dsn("postgresql://x")
+        fake = mock.MagicMock()
+        fake.connect.side_effect = RuntimeError("the control must fail before any connection")
+        with mock.patch.object(psec, "full_redactor", lambda: noop_redact), \
+                mock.patch.dict(sys.modules, {"psycopg": fake}):
+            rz.body()
+        fake.connect.assert_not_called()
+        self.assertTrue(self.lines[0].startswith("CHECK palace-refile-zero fail"), self.lines)
+        self.assertIn("blind", self.lines[0])
+
+
+class UndatedAndNextStep(unittest.TestCase):
+    def setUp(self):
+        for p in patched():
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_l1_an_undated_hit_is_counted_apart_and_says_refile_by_id(self):
+        undated = ("d1", "money", NEEDLE, {}, "a", "b", "c")  # no filed_at at all
+        garbled = row("d2", wing="money", doc=NEEDLE, filed="not a date")
+        m = rz.measure(Conn([undated, garbled]), NOW)
+        self.assertEqual(m["b"]["undated"] + m["a"]["undated"], 2)
+        text = rz.render(m)
+        self.assertIn("no filed_at: refile by id", text)
+
+    def test_l4_a_skewed_daemon_says_restart_first(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: [p.unlink() for p in d.iterdir()] or d.rmdir())
+        (d / "palace-secret-drawers.skew").write_text("{}")
+        m = rz.measure(Conn([row("d1", doc=NEEDLE, filed="2026-12-26T08:00:00+00:00")]), NOW)
+        with mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(d)}):
+            text = rz.render(m)
+        self.assertIn("restart palace-daemon", text)
+        self.assertLess(text.index("restart palace-daemon"), text.index("--refile"))
+
+    def test_l4_no_skew_state_keeps_the_refile_step(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(d.rmdir)
+        m = rz.measure(Conn([row("d1", doc=NEEDLE)]), NOW)
+        with mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(d)}):
+            self.assertNotIn("restart palace-daemon", rz.render(m))
+
+    def test_l5_an_altered_or_unsafe_wing_drops_the_wing_flag(self):
+        m = rz.measure(Conn([row("d1", wing="wing with spaces;rm", doc=NEEDLE, filed="2026-12-26T08:00:00+00:00")]), NOW)
+        text = rz.render(m)
+        self.assertNotIn("--wing wing", text)
+        self.assertIn("--refile", text)
+
+    def test_l5_a_plain_wing_keeps_its_flag(self):
+        m = rz.measure(Conn([row("d1", wing="money", doc=NEEDLE, filed="2026-12-26T08:00:00+00:00")]), NOW)
+        self.assertIn("--wing money", rz.render(m))
+
+
+class StoppedLine(unittest.TestCase):
+    """L2: after a kill, yesterday's line must not stay current."""
+
+    def test_stopped_writes_a_fail_line_when_this_invocation_wrote_none(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": tmp}):
+            text = rz.stopped_line("inv-1", "timeout", "killed", "TERM")
+        self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
+        self.assertIn("no line from this run", text)
+
+    def test_stopped_is_silent_when_the_receipt_matches(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": tmp}):
+            rz.write_receipt("inv-2")
+            self.assertIsNone(rz.stopped_line("inv-2", "success", "exited", "0"))
+
+
 if __name__ == "__main__":
     unittest.main()
