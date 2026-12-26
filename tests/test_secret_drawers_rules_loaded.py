@@ -42,17 +42,28 @@ NOW = dt.datetime(2026, 12, 26, 12, 46, tzinfo=dt.timezone.utc)
 
 class RulesSince(unittest.TestCase):
     def test_the_same_rules_keep_the_daemon_start(self):
-        self.assertEqual(sd.rules_since_for(START, "a" * 64, "a" * 64, NOW), (START, False))
+        self.assertEqual(sd.rules_since_for(START, "a" * 64, "a" * 64), (START, False))
 
     def test_other_rules_on_disk_make_every_hit_older_and_say_skew(self):
-        self.assertEqual(sd.rules_since_for(START, "a" * 64, "b" * 64, NOW), (NOW, True))
+        since, skew = sd.rules_since_for(START, "a" * 64, "b" * 64)
+        self.assertTrue(skew)
+        # every timed hit is older, a drawer filed while the check scans included (CodeRabbit on 5bbd1b1d)
+        during = (NOW + dt.timedelta(minutes=3)).astimezone(dt.timezone(dt.timedelta(hours=-8)))
+        self.assertLess(during, since)
 
     def test_unknown_loaded_rules_keep_the_daemon_start(self):
-        self.assertEqual(sd.rules_since_for(START, None, "b" * 64, NOW), (START, False))
-        self.assertEqual(sd.rules_since_for(START, "a" * 64, None, NOW), (START, False))
+        self.assertEqual(sd.rules_since_for(START, None, "b" * 64), (START, False))
+        self.assertEqual(sd.rules_since_for(START, "a" * 64, None), (START, False))
 
-    def test_an_unknown_start_stays_unknown(self):
-        self.assertEqual(sd.rules_since_for(None, "a" * 64, "b" * 64, NOW), (None, False))
+    def test_an_unknown_start_stays_unknown_when_the_rules_agree(self):
+        self.assertEqual(sd.rules_since_for(None, "a" * 64, "a" * 64), (None, False))
+        self.assertEqual(sd.rules_since_for(None, None, "b" * 64), (None, False))
+
+    def test_a_known_skew_survives_an_unknown_start(self):
+        # systemctl failing must not discard a known mismatch (CodeRabbit on 5bbd1b1d)
+        since, skew = sd.rules_since_for(None, "a" * 64, "b" * 64)
+        self.assertTrue(skew)
+        self.assertLess(NOW, since)
 
     def test_the_disk_sha_is_the_source_the_check_imported(self):
         mod = mock.MagicMock(__file__=__file__)
@@ -102,6 +113,18 @@ class SkewLine(unittest.TestCase):
         self.assertTrue(out.startswith("CHECK palace-secret-drawers warn"), out)
         self.assertIn("palace-daemon runs an older redactor than the disk", out)
         self.assertIn("restart palace-daemon", out)
+
+    def test_a_failing_line_under_skew_still_says_it_and_the_restart(self):
+        # an untimed hit stays raw under skew; the fail line must carry the skew and the restart (CodeRabbit)
+        out = sd.assess([], {("money", "code"): 1}, {}, 0, 10, NOW, skew=True)
+        self.assertTrue(out.startswith("CHECK palace-secret-drawers fail"), out)
+        self.assertIn("palace-daemon runs an older redactor than the disk", out)
+        self.assertIn("restart palace-daemon", out)
+
+    def test_a_failing_line_without_skew_reads_as_before(self):
+        out = sd.assess([], {("money", "code"): 1}, {}, 0, 10, NOW)
+        self.assertNotIn("older redactor", out)
+        self.assertNotIn("restart palace-daemon", out)
 
     def test_skew_alone_is_a_warn(self):
         out = sd.assess([], {}, {}, 0, 10, NOW, skew=True)

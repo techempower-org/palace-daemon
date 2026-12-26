@@ -546,6 +546,10 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
     )
 
 
+SKEW_WARN = "palace-daemon runs an older redactor than the disk (its writes were not judged by these rules)"
+SKEW_STEP = "palace lane: restart palace-daemon at a boundary, then refile the window"
+
+
 def assess(
     new,
     raw,
@@ -600,6 +604,9 @@ def assess(
         coverage = "".join(f" [{also}]" for also in (not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
+        if skew:  # an untimed hit stays raw under skew: the failing line says the skew too (CodeRabbit)
+            fact = f"{SKEW_WARN}; {fact}"
+            nxt = f"{SKEW_STEP}; {nxt}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -610,7 +617,7 @@ def assess(
         return line(NAME, "fail", fact, nxt)
     warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
     if skew:
-        warns.insert(0, "palace-daemon runs an older redactor than the disk (its writes were not judged by these rules)")
+        warns.insert(0, SKEW_WARN)
     if new:
         tally = collections.Counter()
         for kind, wings in new:
@@ -629,7 +636,7 @@ def assess(
             f"the rules loaded: {_by_wing(older_split)}"
         )
     if warns:
-        steps = ["palace lane: restart palace-daemon at a boundary, then refile the window"] if skew else []
+        steps = [SKEW_STEP] if skew else []
         if (
             new or older or older_split
         ):  # the wording the line had before unscanned drawers were reported
@@ -680,17 +687,19 @@ def daemon_redact_sha() -> str | None:
     return value if isinstance(value, str) and _SHA_RE.fullmatch(value) else None
 
 
-def rules_since_for(start, loaded: str | None, disk: str | None, now: dt.datetime) -> tuple:
+# Under skew every timed hit is older, a drawer filed while the check scans included (CodeRabbit on #458).
+_SKEW_SINCE = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+
+
+def rules_since_for(start, loaded: str | None, disk: str | None) -> tuple:
     """(rules_since, skew). The check judges with the redactor on disk (``disk``); the daemon's writes were
     redacted with the one it imported (``loaded``). The same rules: since the daemon started, as before.
     Other rules: the daemon has not loaded the disk's, so nothing it filed was judged by them: every hit is
-    older (``now``) and the line says so (row fee2d43c, 2026-12-26: 11573 runs read raw for that reason).
-    Either unknown: the daemon's start, as before."""
-    if start is None:
-        return None, False
-    if loaded is None or disk is None or loaded == disk:
-        return start, False
-    return now, True
+    older (``_SKEW_SINCE``) and the line says so (row fee2d43c, 2026-12-26: 11573 runs read raw for that reason),
+    an unknown start included. Either sha unknown: the daemon's start, as before."""
+    if loaded is not None and disk is not None and loaded != disk:
+        return _SKEW_SINCE, True
+    return start, False
 
 
 def daemon_start() -> dt.datetime | None:
@@ -758,7 +767,7 @@ def body() -> None:
     from mempalace import redact as _redact_mod
 
     rules_since, skew = rules_since_for(
-        daemon_start(), daemon_redact_sha(), redact_source_sha(_redact_mod), now
+        daemon_start(), daemon_redact_sha(), redact_source_sha(_redact_mod)
     )
     # filed_at is ISO text, "…Z" or naive local: fetch 14 h wide, then parse and cut exactly.
     stamp = (since - dt.timedelta(hours=14)).strftime("%Y-%m-%dT%H:%M")
