@@ -297,6 +297,7 @@ class McpWriteToolsControls(_LockDir):
         ("mempalace_rename_wing", {"from_wing": "a", "to_wing": "b"}),
         ("mempalace_mine", {"source": "/x", "wing": "palace_nemotron"}),
         ("mempalace_diary_write", {"agent_name": "claude", "entry": "x", "wing": "palace_nemotron"}),
+        ("mempalace_create_tunnel", {"source_wing": "a", "source_room": "r", "target_wing": "b", "target_room": "r", "label": "x"}),
     ]
 
     def test_an_unheld_wing_reaches_every_tool(self):
@@ -326,6 +327,127 @@ class McpWriteToolsControls(_LockDir):
         ):
             asyncio.run(main._call(req))
         read.assert_not_called()
+
+
+# ── Oracle r1 on #464 (comment 8100645012) ─────────────────────────────────
+
+
+class _AsyncCM:
+    def __init__(self, on_enter=None):
+        self.on_enter = on_enter
+
+    async def __aenter__(self):
+        if self.on_enter:
+            self.on_enter()
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class OracleR1(_LockDir):
+    def unreadable_hold(self, name="x-why"):
+        (self.dir / f"{name}.hold").mkdir()  # a directory named like a hold: open() fails, the refcount counts it
+
+    # M1: the wing gated is the wing handed to tool_diary_write, after the last normalization
+    def test_silent_save_gates_the_wing_as_finally_stored(self):
+        self.hold()
+        for raw in ("Wing Wing Money", "wing-wing-money"):
+            body = SilentSaveBody(session_id="s-1", wing=raw, entry="AUTO-SAVE:s-1|c", agent_name="c")
+            write = mock.AsyncMock(return_value={"success": True})
+            with self.subTest(raw=raw), mock.patch.object(main, "_do_silent_save_write", write):
+                out = asyncio.run(main.silent_save(body, x_api_key="k"))
+                write.assert_not_called()
+                self.assertTrue(out.get("held"), out)
+                self.assertEqual(out["error_code"], "wing_held")
+
+    def test_the_drain_write_gates_the_wing_as_finally_stored(self):
+        self.hold()
+        tool = mock.Mock(return_value={"success": True})
+        with mock.patch("mempalace.mcp_server.tool_diary_write", tool):
+            out = asyncio.run(main._do_silent_save_write({"wing": "wing_wing_money", "entry": "x", "agent_name": "c"}))
+        tool.assert_not_called()
+        self.assertTrue(out.get("held"), out)
+
+    # M2: fail closed (Sen 12-26 10:51): an unreadable hold refuses every wing write, held or not
+    def test_an_unreadable_hold_refuses_a_held_and_an_unheld_wing(self):
+        self.unreadable_hold()
+        for wing in ("money", "palace_nemotron"):
+            with self.subTest(wing=wing):
+                payload = self.call("mempalace_add_drawer", {"wing": wing, "room": "r", "content": "x"})
+                self.assertTrue(payload["held"])
+                self.assertEqual(payload["error_code"], "wing_held")
+                self.assertIn("x-why", payload["error"])
+                self.assertIn("unreadable", payload["error"])
+
+    def test_an_unreadable_hold_refuses_post_memory_with_409(self):
+        self.unreadable_hold()
+        client = TestClient(main.app)
+        with mock.patch.object(main, "_sem_for", side_effect=_Reached("/memory")):
+            resp = client.post("/memory", json={"content": "x", "wing": "palace_nemotron", "room": "discoveries"})
+        self.assertEqual(resp.status_code, 409, resp.text)
+        self.assertEqual(resp.json()["detail"]["error_code"], "wing_held")
+
+    # L3: a hold that is gone leaves the warned set, so a new unreadable hold of the same name is warned
+    def test_a_removed_unreadable_hold_is_warned_again_when_it_returns(self):
+        hold = self.dir / "l3-why.hold"
+        with self.assertLogs("bench_lock", level="WARNING") as cm:
+            hold.mkdir()
+            bench_lock.held_wings()
+            hold.rmdir()
+            bench_lock.held_wings()  # gone
+            hold.mkdir()
+            bench_lock.held_wings()  # unreadable again, never read in between
+        self.assertEqual(sum("l3-why.hold" in line for line in cm.output), 2)
+
+    # L4: create_tunnel stores a free-text label on both endpoints
+    def test_create_tunnel_into_or_out_of_a_held_wing(self):
+        self.hold()
+        for src, dst in (("money", "palace_nemotron"), ("palace_nemotron", "Money")):
+            with self.subTest(src=src, dst=dst):
+                self.assert_held(
+                    self.call(
+                        "mempalace_create_tunnel",
+                        {"source_wing": src, "source_room": "r", "target_wing": dst, "target_room": "r", "label": "x"},
+                    )
+                )
+
+    # L5: rooms_rename (daemon-native, /mcp outside _call) cascades to drawers in every wing: refused while a wing is held
+    def _rooms_rename(self):
+        native = mock.Mock(return_value={"old": "a", "new": "b", "affected_drawers": 1})
+        client = TestClient(main.app)
+        body = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "mempalace_rooms_rename", "arguments": {"old": "a", "new": "b"}}}
+        with mock.patch.dict(main._DAEMON_NATIVE_TOOLS, {"mempalace_rooms_rename": native}):
+            resp = client.post("/mcp", json=body)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return native, resp.json()
+
+    def test_rooms_rename_is_refused_while_a_wing_is_held(self):
+        self.hold()
+        native, out = self._rooms_rename()
+        native.assert_not_called()
+        payload = json.loads(out["result"]["content"][0]["text"])
+        self.assertTrue(payload["held"])
+        self.assertEqual(payload["error_code"], "wing_held")
+
+    def test_rooms_rename_runs_under_a_mining_only_hold(self):
+        self.mining_only_hold()
+        native, _out = self._rooms_rename()
+        native.assert_called_once()
+
+    # L6: a hold written while the call waits for its slot still refuses it (checked again inside the slot)
+    def test_a_hold_written_while_the_call_waits_for_its_slot(self):
+        req = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+               "params": {"name": "mempalace_add_drawer", "arguments": {"wing": "money", "room": "r", "content": "x"}}}
+        # past the slot, the call meets the in-flight bound (forced full): that answer means the write went on
+        with (
+            mock.patch.object(main, "_sem_for", return_value=_AsyncCM(on_enter=self.hold)),
+            mock.patch.object(main, "_tool_inflight", 10**6),
+        ):
+            out = asyncio.run(main._call(req))
+        self.assertNotIn("error", out, "the call went past its slot into a held wing")
+        self.assert_held(json.loads(out["result"]["content"][0]["text"]))
 
 
 # ── the diary paths answer with the same named error ───────────────────────
