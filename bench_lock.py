@@ -208,6 +208,7 @@ _HOLD_READ_MAX = 65536
 
 
 _log = logging.getLogger("bench_lock")
+_WARNED_UNREADABLE: set[str] = set()
 
 
 def held_wings(_config_provider=None) -> dict[str, list[str]]:
@@ -230,7 +231,9 @@ def held_wings(_config_provider=None) -> dict[str, list[str]]:
             with open(os.path.join(path, name), encoding="utf-8", errors="replace") as f:
                 text = f.read(_HOLD_READ_MAX)
         except OSError as exc:
-            _log.warning("hold %s unreadable (%s): its wings line, if any, is not read", name, type(exc).__name__)
+            if name not in _WARNED_UNREADABLE:  # once per name: this runs on every diary write
+                _WARNED_UNREADABLE.add(name)
+                _log.warning("hold %s unreadable (%s): its wings line, if any, is not read", name, type(exc).__name__)
             continue
         hold = name[: -len(".hold")]
         for m in _HOLD_WINGS.finditer(text):

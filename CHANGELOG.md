@@ -14,6 +14,7 @@ On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mini
 - The gate sees every spelling the write can be filed under: the name with control characters stripped as `sanitize_write_name` strips them before the store's shape check, and the raw name's slug. Before, "mo\x01ney" sent through MCP was filed in money while the gate saw mo_ney. Oracle r1 (1).
 - An unreadable hold is logged by name (`bench_lock` logger) instead of skipped silently.
 - Only the diary path: other writers (`/memory`, add_drawer) are not gated by wing.
+- The gate sanitizes the unstripped name, as the tool does (cut at 256 characters, then strip), so a padded name (spaces, the wing, more spaces) cannot pass the gate and still be filed in the held wing; an unreadable hold is warned about once per name, not once per write. Oracle r2 on #459.
 
 ### Fixed — *CHECK palace-secret-drawers judges by the rules palace-daemon loaded* (row fee2d43c)
 
