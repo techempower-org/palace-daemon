@@ -155,6 +155,35 @@ class TestRerankModelStatus(unittest.TestCase):
             self.skipTest("flashrank not installed")
         self.assertIn(model_file_map[_MODEL], names, "the weights file must be required")
 
+    def test_listwise_requires_only_the_weights(self):
+        """daemon#280 item 1: a listwise ranker never opens the tokenizer json set.
+
+        `Ranker.__init__` branches on `listwise_rankers`: those models load a
+        GGUF through llama_cpp and skip `_get_tokenizer` entirely, so asking
+        for the four loader json files reported a complete cache as incomplete.
+        """
+        try:
+            from flashrank.Config import listwise_rankers, model_file_map
+        except Exception:
+            self.skipTest("flashrank not installed")
+        listwise = "rank_zephyr_7b_v1_full"
+        if listwise not in listwise_rankers:
+            self.skipTest("flashrank no longer lists this model as listwise")
+        weights = model_file_map[listwise]
+        self.assertEqual(_required_files(listwise), [weights])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = root / listwise
+            d.mkdir()
+            _record(root, listwise)  # recorded without the weights: the probe still says which file is missing
+            ok, why = rerank_model_status(cache_dir=tmp, model=listwise)
+            self.assertFalse(ok)
+            self.assertIn(weights, why)
+            (d / weights).write_text("gguf")
+            _record(root, listwise)  # the daemon's own download: weights only, no tokenizer json
+            ok, why = rerank_model_status(cache_dir=tmp, model=listwise)
+        self.assertTrue(ok, why)
+
     def test_the_real_cache_agrees_with_a_copy_of_itself(self):
         """A true positive against the model actually on this machine."""
         ok, _why = rerank_model_status()
