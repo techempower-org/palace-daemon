@@ -436,6 +436,30 @@ class OracleR1(_LockDir):
         native, _out = self._rooms_rename()
         native.assert_called_once()
 
+    # CodeRabbit 5062323992: the shared refusal keeps the write-response contract (warnings + errors lists)
+    def test_the_refusal_carries_warnings_and_errors(self):
+        self.hold()
+        got = bench_lock.refuse_if_held([bench_lock.wing_spellings("money")]).payload()
+        self.assertEqual(got["warnings"], [])
+        self.assertEqual(got["errors"], [got["error"]])
+        payload = self.call("mempalace_add_drawer", {"wing": "money", "room": "r", "content": "x"})
+        self.assertEqual(payload["errors"], [payload["error"]])
+
+    # CodeRabbit 5062324003: a hold written while /silent-save waits for its write slot answers held, not 500
+    def test_silent_save_held_inside_its_slot_answers_held(self):
+        body = SilentSaveBody(session_id="s-1", wing="money", entry="AUTO-SAVE:s-1|c", agent_name="c")
+        tool = mock.Mock(return_value={"success": True})
+        with (
+            mock.patch.object(main, "_write_sem", _AsyncCM(on_enter=self.hold)),
+            mock.patch("mempalace.mcp_server.tool_diary_write", tool),
+        ):
+            out = asyncio.run(main.silent_save(body, x_api_key="k"))
+        tool.assert_not_called()
+        self.assertTrue(out["held"])
+        self.assertEqual(out["error_code"], "wing_held")
+        self.assertFalse(out["queued"])
+        self.assertIn(out["error"], out["warnings"])
+
     # L6: a hold written while the call waits for its slot still refuses it (checked again inside the slot)
     def test_a_hold_written_while_the_call_waits_for_its_slot(self):
         req = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
