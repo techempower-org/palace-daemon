@@ -10,6 +10,9 @@ On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mini
 - **Both diary paths refuse a held wing before anything is written**: POST `/silent-save` answers 200 with `held: true`, `queued: false` and the reason in `warnings` and `systemMessage`; the MCP save tool (`mempalace_diary_write`, through `/mcp` or any internal `_call`) answers `success: false, held: true` before the save semaphore and the tool executor. The wing is the one the write names, else `wing_<agent>` (tool_diary_write's default); both sides are normalized (`wing_money`, `Money` and `money` meet).
 - **Nothing is queued**: a queue would be one more copy of text the hold keeps out; the transcript stays the source to re-mine once the hold is lifted. A failure to read the holds lets the write through and is logged, as an unreadable lock lets mining through.
 - `scripts/bench-lock.sh status` shows a hold's wings as `diary held: …`.
+- The write itself checks too: `_do_silent_save_write` refuses a held wing, so the rebuild drain's replay of a save queued before the hold was written is dropped (logged, not quarantined: a quarantine would be one more copy of the text). Oracle r1 (2).
+- The gate sees every spelling the write can be filed under: the name with control characters stripped as `sanitize_write_name` strips them before the store's shape check, and the raw name's slug. Before, "mo\x01ney" sent through MCP was filed in money while the gate saw mo_ney. Oracle r1 (1).
+- An unreadable hold is logged by name (`bench_lock` logger) instead of skipped silently.
 - Only the diary path: other writers (`/memory`, add_drawer) are not gated by wing.
 
 ### Fixed — *CHECK palace-secret-drawers judges by the rules palace-daemon loaded* (row fee2d43c)

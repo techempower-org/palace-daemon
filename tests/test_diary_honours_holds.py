@@ -177,3 +177,102 @@ class McpDiaryWrite(_LockDir):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ControlBytesInTheName(_LockDir):
+    """Oracle r1 on #459 (1): the store strips control characters from a wing or agent name before it files the
+    write (sanitize_write_name), so "mo<0x01>ney" lands in money; the gate must see money too, not mo_ney."""
+
+    def test_the_gate_sees_the_wing_the_store_files_to(self):
+        self.assertEqual(main._diary_wing({"wing": "mo\x01ney"}), "money")
+        self.assertEqual(main._diary_wing({"agent_name": "Mo\x00Ney"}), "money")
+        self.assertEqual(main._diary_wing({"wing": "wing_mo\x7fney"}), "money")
+
+    def test_an_mcp_write_with_a_control_byte_is_held(self):
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        req = {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "mempalace_diary_write", "arguments": {"agent_name": "c", "entry": "x", "wing": "mo\x01ney"}},
+        }
+        with mock.patch.object(main, "_sem_for", side_effect=AssertionError("the diary tool was reached")):
+            out = asyncio.run(main._call(req))
+        self.assertTrue(json.loads(out["result"]["content"][0]["text"])["held"])
+
+    def test_an_agent_name_with_a_control_byte_is_held(self):
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        self.assertEqual(main._diary_holds({"agent_name": "mo\x1bney"}), ["morpheus-palace-money-pin-hold"])
+
+    def test_a_silent_save_with_a_control_byte_never_reaches_the_held_wing(self):
+        # SilentSaveBody slugs the wing on the way in, so this path files "mo<0x01>ney" in mo_ney: a hold on that
+        # spelling holds it, and with a hold on money the write goes to mo_ney, never into money
+        def save():
+            body = SilentSaveBody(session_id="s-1", wing="mo\x01ney", entry="AUTO-SAVE:s-1|c", agent_name="c")
+            write = mock.AsyncMock(return_value={"success": True})
+            with mock.patch.object(main, "_check_auth"), mock.patch.object(main, "_do_silent_save_write", write):
+                return asyncio.run(main.silent_save(body, x_api_key="k")), write
+
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: mo_ney\n")
+        out, write = save()
+        write.assert_not_called()
+        self.assertTrue(out["held"])
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        out, write = save()
+        self.assertNotEqual(write.call_args.args[0]["wing"], "money")
+        self.assertNotEqual(main._diary_wing({"wing": write.call_args.args[0]["wing"]}), "money")
+
+
+    def test_a_sanitizer_failure_still_checks_the_raw_name(self):
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        with mock.patch("mempalace.write_sanitizer.sanitize_write_name", side_effect=RuntimeError("broken")):
+            self.assertEqual(main._diary_holds({"wing": "Money"}), ["morpheus-palace-money-pin-hold"])
+
+
+class TheWriteItselfHonoursTheHold(_LockDir):
+    """Oracle r1 on #459 (2): the rebuild drain replays queued silent-saves through _do_silent_save_write, so the
+    check lives there too: a save queued before the hold was written is not filed into the held wing on replay."""
+
+    def setUp(self):
+        super().setUp()
+        self.tool = mock.Mock(return_value={"success": True, "entry_id": "d1"})
+        patcher = mock.patch("mempalace.mcp_server.tool_diary_write", self.tool)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_held_write_never_reaches_the_tool(self):
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        out = asyncio.run(main._do_silent_save_write({"wing": "Money", "entry": "x", "agent_name": "c"}))
+        self.assertFalse(out["success"])
+        self.assertTrue(out["held"])
+        self.tool.assert_not_called()
+
+    def test_another_wing_is_written(self):
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        out = asyncio.run(main._do_silent_save_write({"wing": "palace_nemotron", "entry": "x", "agent_name": "c"}))
+        self.assertTrue(out["success"])
+        self.tool.assert_called_once()
+
+    def test_the_drain_drops_a_held_entry_and_quarantines_nothing(self):
+        self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
+        pending = Path(self.tmp.name) / "pending_writes.jsonl"
+        lines = [
+            json.dumps({"payload": {"wing": "money", "entry": "held text", "agent_name": "c"}}),
+            json.dumps({"payload": {"wing": "palace_nemotron", "entry": "free text", "agent_name": "c"}}),
+        ]
+        pending.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with mock.patch.object(main, "_pending_writes_path", return_value=str(pending)):
+            n = asyncio.run(main._drain_pending_writes())
+        self.assertEqual(n, 1)
+        self.tool.assert_called_once()
+        self.assertEqual(self.tool.call_args.kwargs["wing"], "palace_nemotron")
+        left = sorted(q.name for q in Path(self.tmp.name).iterdir() if q.name != ".bench-active.lock")
+        self.assertEqual(left, [], "a held entry is dropped, not quarantined (a quarantine is one more copy)")
+
+
+class AnUnreadableHoldIsLogged(_LockDir):
+    def test_the_skip_is_logged(self):
+        (self.dir / "x-why.hold").mkdir()  # a directory named like a hold: open() fails
+        with self.assertLogs("bench_lock", level="WARNING") as cm:
+            self.assertEqual(bench_lock.held_wings(), {})
+        self.assertIn("x-why.hold", " ".join(cm.output))

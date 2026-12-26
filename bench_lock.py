@@ -36,6 +36,7 @@ This module is the daemon-side half. The operator/bench-runner CLI is
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 
@@ -206,11 +207,14 @@ _HOLD_WINGS = re.compile(r"(?im)^[ \t]*wings[ \t]*[:=][ \t]*(.*)$")
 _HOLD_READ_MAX = 65536
 
 
+_log = logging.getLogger("bench_lock")
+
+
 def held_wings(_config_provider=None) -> dict[str, list[str]]:
     """``{wing: [hold names]}`` for every hold in the refcount directory that names wings, the wing in lower case
     as written (the daemon normalizes both sides). A hold with no wings line pauses mining only and is not here;
-    a ``.marker`` never is; a plain-file lock names no wings. An unreadable hold is skipped (it still pauses
-    mining through ``bench_lock_active``), and no directory at all holds nothing."""
+    a ``.marker`` never is; a plain-file lock names no wings. An unreadable hold is skipped and logged (it still
+    pauses mining through ``bench_lock_active``), and no directory at all holds nothing."""
     path = bench_lock_path(_config_provider=_config_provider)
     if not os.path.isdir(path):
         return {}
@@ -225,7 +229,8 @@ def held_wings(_config_provider=None) -> dict[str, list[str]]:
         try:
             with open(os.path.join(path, name), encoding="utf-8", errors="replace") as f:
                 text = f.read(_HOLD_READ_MAX)
-        except OSError:
+        except OSError as exc:
+            _log.warning("hold %s unreadable (%s): its wings line, if any, is not read", name, type(exc).__name__)
             continue
         hold = name[: -len(".hold")]
         for m in _HOLD_WINGS.finditer(text):
