@@ -297,7 +297,14 @@ async def session(
 
     _main._check_auth(x_api_key)
 
-    sid = (session_id or "").strip()
+    # Normalised as the writers store it (the Oracle REVISE on #422); nothing usable, or the "unknown"
+    # placeholder, is a 400 before the database: no drawer carries such a key.
+    sid = wq.normalize_session_id(session_id or "")
+    if not sid:
+        raise HTTPException(
+            status_code=400,
+            detail="session_id has no characters a writer stores ([A-Za-z0-9_-]), or is the 'unknown' placeholder",
+        )
     try:
         sql, params = wq.build_session_sql(session_id=sid, limit=limit)
     except ValueError as exc:
