@@ -2718,6 +2718,15 @@ def _session_id_or_empty(value) -> str:
     return "" if value == "unknown" else value
 
 
+def _silent_save_wing(raw) -> str:
+    """The wing a /silent-save write hands tool_diary_write: normalized the same way /memory POST does, so its
+    diary entries are reachable by the same wing filter post-#175 (pre-fix: wing="Palace_Daemon" was stored as
+    "Palace_Daemon" and /search?wing=Palace_Daemon missed it). An empty wing stays empty: /silent-save's handler
+    warns on empty rather than coercing to "unknown". The hold gate checks this value, never an earlier one."""
+    raw = raw if isinstance(raw, str) else ""
+    return _normalize_wing_slug(raw) if raw else ""
+
+
 async def _do_silent_save_write(payload: dict) -> dict:
     """Write a diary checkpoint via tool_diary_write in an executor.
 
@@ -2727,21 +2736,16 @@ async def _do_silent_save_write(payload: dict) -> dict:
     # A hold naming this wing (ruling (a) on da26f153): checked here as well as in /silent-save, because the
     # rebuild drain replays queued saves through this function (Oracle r1 on #459) and a save queued before the
     # hold was written must not be filed into the held wing on replay.
-    hold_args = {"wing": payload.get("wing"), "agent_name": payload.get("agent_name")}
-    holds = _diary_holds(hold_args)
-    if holds:
-        return {"success": False, "held": True, "error": _diary_held_reason(hold_args, holds)}
-    raw_wing = payload.get("wing", "") or ""
-    # Normalize wing the same way /memory POST does so /silent-save's
-    # diary entries are reachable by the same wing filter post-#175.
-    # Pre-fix: hook sends wing="Palace_Daemon" → stored as "Palace_Daemon";
-    # /search?wing=Palace_Daemon normalizes to "palace_daemon" → misses.
-    # Empty wing stays empty — /silent-save's handler warns on empty
-    # rather than coercing to "unknown", so preserve that contract here.
-    wing = _normalize_wing_slug(raw_wing) if raw_wing else ""
+    wing = _silent_save_wing(payload.get("wing"))
+    agent_name = payload.get("agent_name", "session-hook")
+    # The gate sees the wing exactly as it is handed to tool_diary_write, after the last normalization (Oracle r1
+    # M1 on #464: SilentSaveBody slugs once and this function again, and the slug strips one wing_ per pass, so
+    # "Wing Wing Money" passed a gate on the once-slugged wing_wing_money and was filed in wing_money).
+    held = await _write_hold("mempalace_diary_write", {"wing": wing, "agent_name": agent_name})
+    if held is not None:
+        return held.payload()
     entry = payload.get("entry", "")
     topic = _canonical_topic(payload.get("topic", CHECKPOINT_TOPIC))
-    agent_name = payload.get("agent_name", "session-hook")
     loop = asyncio.get_running_loop()
 
     def _work():
@@ -2895,64 +2899,125 @@ def _fast_result_envelope(request_id, payload: dict) -> dict:
     }
 
 
-def _diary_wing_names(arguments) -> list[str]:
-    """Every spelling a diary write's wing can be filed under, normalized, first the one the tool files to: the
-    name with control characters stripped as ``sanitize_write_name`` strips them before the store's shape check
-    (Oracle r1 on #459: "mo<0x01>ney" is filed in money), then the raw name's slug, which /silent-save files to
-    since it slugs before the tool runs. The name is the wing given, else ``wing_<agent>`` (tool_diary_write's
+# Every tool that files text into a wing or upserts a drawer in one (Sen 2026-12-26 09:04, ruling on row b67aa239:
+# "a wing hold binds EVERY writer"). _write_hold names the wings each one touches; bench_lock.refuse_if_held decides.
+# Not here: the delete tools and mempalace_sync (they remove drawers, never file text), the KG tools (no wing), the
+# coordination tools (event/task/patch/artifact: the logstream, no wing), mempalace_rooms_remove (it refuses while
+# any drawer uses the room, so no drawer changes), and the lead-run refile (scripts/checks/palace_secrets.py --refile: its own database
+# connection, the one flagged exception, which removes secrets from a held wing and so must keep working on one).
+_HOLD_GATED_TOOLS = frozenset({
+    "mempalace_add_drawer",
+    "mempalace_diary_write",
+    "mempalace_update_drawer",
+    "mempalace_rate_memory",
+    "mempalace_checkpoint",
+    "mempalace_rename_wing",
+    "mempalace_mine",
+    "mempalace_create_tunnel",
+    "mempalace_rooms_rename",
+})
+# tool_checkpoint's diary default agent (tools_diary.tool_checkpoint): its diary is filed in wing_cursor-ide
+_CHECKPOINT_DIARY_AGENT = "cursor-ide"
+
+
+def _diary_spellings(arguments) -> list[str]:
+    """The spellings a diary write is filed under: the wing given, else ``wing_<agent>`` (tool_diary_write's
     default), which normalizes to the agent's name. [] when neither is given."""
     if not isinstance(arguments, dict):
         return []
-    # unstripped: the tool cuts a name at its length cap before it strips (Oracle r2 on #459), so the gate does too
+    # unstripped: the tool cuts a name at its length cap before it strips (Oracle r2 on #459)
     given = str(arguments.get("wing") or "")
-    is_agent = not given.strip()
-    if is_agent:
-        given = str(arguments.get("agent_name") or "")
-    raw = given.strip().replace(" ", "_") if is_agent else given.strip()
-    if not raw:
-        return []
-    names: list[str] = []
-    try:
-        from mempalace.write_sanitizer import sanitize_write_name
-
-        clean = sanitize_write_name(given, "wing")
-        if not clean["error"]:
-            cut = clean["cleaned"].strip()
-            names.append(_normalize_wing_slug(cut.replace(" ", "_") if is_agent else cut))
-    except Exception as exc:  # noqa: BLE001
-        _log.warning("diary wing sanitize failed (%s): the raw name alone is checked", type(exc).__name__)
-    raw_slug = _normalize_wing_slug(raw)
-    if raw_slug not in names:
-        names.append(raw_slug)
-    return [n for n in names if n]
+    if given.strip():
+        return _wing_spellings(given)
+    return _wing_spellings(str(arguments.get("agent_name") or ""), agent=True)
 
 
 def _diary_wing(arguments) -> str:
-    """The wing a diary write is filed in, normalized (the first of ``_diary_wing_names``); "" when none."""
-    names = _diary_wing_names(arguments)
+    """The wing a diary write is filed in, normalized; "" when none."""
+    names = _diary_spellings(arguments)
     return names[0] if names else ""
 
 
-def _diary_holds(arguments) -> list[str]:
-    """The holds that keep this diary write out of its wing (bench_lock.held_wings), sorted; [] when none. A hold
-    on any spelling the write can be filed under holds it. A failure to read the holds lets the write through, as
-    an unreadable lock lets mining through, and is logged."""
-    names = set(_diary_wing_names(arguments))
-    if not names:
-        return []
+def _wing_target(value) -> list[str]:
+    return _wing_spellings(value) if isinstance(value, str) and value.strip() else []
+
+
+def _drawer_wing_of(drawer_id: str) -> "str | None":
+    """The wing a drawer is filed in, read as the update tool reads the drawer (a logical drawer's chunk group
+    included); None when it is not found or has no wing. Runs in an executor: it reads the collection, which the
+    write that follows opens anyway. Only called while a hold names a wing."""
+    col = _mp._get_collection()
+    # the update tool's own resolver first (tools_write._logical_drawer_record), else the collection's
+    resolve = getattr(_mp, "_logical_drawer_record", None) or getattr(_mp, "_collection_logical_drawer_record", None)
+    if callable(resolve):
+        record = resolve(col, drawer_id)
+        meta = (record or {}).get("metadata") if isinstance(record, dict) else None
+    else:
+        got = col.get(ids=[drawer_id], include=["metadatas"])
+        metas = got.get("metadatas") if isinstance(got, dict) else getattr(got, "metadatas", None)
+        meta = metas[0] if metas else None
+    wing = meta.get("wing") if isinstance(meta, dict) else None
+    return wing if isinstance(wing, str) and wing.strip() else None
+
+
+async def _write_hold(tool, arguments) -> "WingHeld | None":
+    """The refusal for one write tool call, or None: the one gate every writer goes through (``_call`` for the MCP
+    door, POST and PATCH /memory and every internal caller; /silent-save and the drain replay through
+    ``_do_silent_save_write``). It names the wings the call files into or upserts in and asks
+    ``bench_lock.refuse_if_held``. Nothing is read beyond the hold files unless a hold names a wing."""
+    if tool not in _HOLD_GATED_TOOLS:
+        return None
+    args = arguments if isinstance(arguments, dict) else {}
     try:
         held = _held_wings()
     except Exception as exc:  # noqa: BLE001
-        _log.warning("diary hold check failed (%s): the write goes ahead", type(exc).__name__)
-        return []
-    return sorted({h for named, holds in held.items() if _normalize_wing_slug(named) in names for h in holds})
-
-
-def _diary_held_reason(arguments, holds: list[str]) -> str:
-    return (
-        f"wing {_diary_wing(arguments)} is held ({', '.join(holds)}): diary not written; "
-        "the transcript stays the source"
-    )
+        _log.warning("hold check failed (%s): the write goes ahead", type(exc).__name__)
+        return None
+    if not held:
+        return None
+    targets: list[list[str]] = []
+    if tool == "mempalace_diary_write":
+        targets.append(_diary_spellings(args))
+    elif tool == "mempalace_add_drawer":
+        targets.append(_wing_target(args.get("wing")))
+    elif tool in ("mempalace_update_drawer", "mempalace_rate_memory"):
+        if tool == "mempalace_update_drawer":
+            targets.append(_wing_target(args.get("wing")))  # a move into a held wing
+        drawer_id = args.get("drawer_id")
+        if isinstance(drawer_id, str) and drawer_id:
+            # an upsert of a drawer already in a held wing; a wing that cannot be read is any wing
+            try:
+                wing = await asyncio.get_running_loop().run_in_executor(None, _drawer_wing_of, drawer_id)
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("%s: the drawer's wing could not be read (%s)", tool, type(exc).__name__)
+                wing = None
+            targets.append(_wing_target(wing) if wing else [_ANY_WING])
+    elif tool == "mempalace_checkpoint":
+        items = args.get("items")
+        for item in items if isinstance(items, list) else ():
+            if isinstance(item, dict):
+                targets.append(_wing_target(item.get("wing")))
+        diary = args.get("diary")
+        if isinstance(diary, dict):
+            agent = diary.get("agent_name", _CHECKPOINT_DIARY_AGENT)
+            targets.append(_diary_spellings({"wing": diary.get("wing", ""), "agent_name": agent}))
+    elif tool == "mempalace_rename_wing":
+        # both sides: the move rewrites every drawer of the old wing into the new one
+        targets.append(_wing_target(args.get("from_wing")))
+        targets.append(_wing_target(args.get("to_wing")))
+    elif tool == "mempalace_create_tunnel":
+        # a free-text label stored on both endpoints (Oracle r1 L4 on #464)
+        targets.append(_wing_target(args.get("source_wing")))
+        targets.append(_wing_target(args.get("target_wing")))
+    elif tool == "mempalace_rooms_rename":
+        # daemon-native: the rename cascades to every drawer in the room, in any wing, so the wings it touches
+        # cannot be known up front: refused while any wing is held (Oracle r1 L5 on #464)
+        targets.append([_ANY_WING])
+    elif tool == "mempalace_mine":
+        # with no wing the mine takes its wings from the mining config: it may file into a held one
+        wing = args.get("wing")
+        targets.append(_wing_target(wing) if isinstance(wing, str) and wing.strip() else [_ANY_WING])
+    return _refuse_if_held(targets, held=held)
 
 
 async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None) -> dict:
@@ -2978,20 +3043,23 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
             if isinstance(_payload, BaseException):
                 return _fast_failure_envelope(request_dict.get("id"), _tool, _payload)
             return _fast_result_envelope(request_dict.get("id"), _payload)
-        # A hold that names the diary's wing refuses the save before the semaphore and the tool executor:
-        # nothing is written and nothing is queued (ruling (a) on da26f153).
-        if _tool in _SAVE_TOOLS:
-            _holds = _diary_holds(_params.get("arguments"))
-            if _holds:
-                _why = _diary_held_reason(_params.get("arguments"), _holds)
-                _log.warning("/mcp %s refused: %s", _tool, _why)
-                return _fast_result_envelope(
-                    request_dict.get("id"), {"success": False, "held": True, "error": _why}
-                )
+        # A hold that names a wing this write files into refuses it before the semaphore and the tool executor:
+        # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239).
+        _held = await _write_hold(_tool, _params.get("arguments"))
+        if _held is not None:
+            _log.warning("%s refused: %s", _tool, _held.message)
+            return _fast_result_envelope(request_dict.get("id"), _held.payload())
     if box is None:
         box = {}
     box["entered"] = _time.monotonic()
     async with _sem_for(request_dict):
+        # again inside the slot: a hold written while this call waited for it still refuses the write, as
+        # /silent-save re-checks in _do_silent_save_write under its slot (Oracle r1 L6 on #464)
+        if request_dict.get("method") == "tools/call" and isinstance(_params, dict):
+            _held = await _write_hold(_params.get("name"), _params.get("arguments"))
+            if _held is not None:
+                _log.warning("%s refused in its slot: %s", _params.get("name"), _held.message)
+                return _fast_result_envelope(request_dict.get("id"), _held.payload())
         loop = asyncio.get_running_loop()
         # JSON-RPC params can be a dict, an array, or null; only the dict
         # form has a tool name. Be defensive so malformed requests turn
@@ -3677,6 +3745,11 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
     # let the CLI consumer branch on failure mode rather than guessing.
     native_fn = _DAEMON_NATIVE_TOOLS.get(tool)
     if native_fn is not None:
+        # a daemon-native write never goes through _call: the hold gate is asked here (rooms_rename, Oracle r1 L5)
+        held = await _write_hold(tool, arguments)
+        if held is not None:
+            _log.warning("%s refused: %s", tool, held.message)
+            return JSONResponse(content=_fast_result_envelope(body.get("id"), held.payload()))
         loop = asyncio.get_running_loop()
         try:
             payload = await loop.run_in_executor(None, native_fn, arguments)
@@ -4209,7 +4282,9 @@ async def update_memory(drawer_id: str, request: Request, x_api_key: str | None 
         "method": "tools/call",
         "params": {"name": "mempalace_update_drawer", "arguments": args},
     })
-    return _unwrap(result)
+    unwrapped = _unwrap(result)
+    _raise_if_held(unwrapped)
+    return unwrapped
 
 
 # ── Wing-slug + canonical-rooms validation (#101 twelfth slice) ────────────
@@ -4231,6 +4306,15 @@ from rooms import (  # noqa: E402
 
 
 from search_models import MemoryBody  # noqa: E402
+
+
+def _raise_if_held(unwrapped) -> None:
+    """POST and PATCH /memory answer a write a hold refused (``_write_hold``) with 409 and the shared error as the
+    detail: the status the daemon already gives a request refused because of the bench lock
+    (/graph/structural-stats) or a conflicting state (/repair in progress), and not a 400, which here means the
+    request itself is malformed (a bad room, an empty PATCH)."""
+    if isinstance(unwrapped, dict) and unwrapped.get("held") and unwrapped.get("error_code") == _WING_HELD:
+        raise HTTPException(status_code=409, detail=unwrapped)
 
 
 @app.post("/memory")
@@ -4262,6 +4346,7 @@ async def store_memory(body: MemoryBody, x_api_key: str | None = Header(default=
     result, novelty_info = await asyncio.gather(write_coro, novelty_coro)
 
     unwrapped = _unwrap(result)
+    _raise_if_held(unwrapped)
     if isinstance(unwrapped, dict) and unwrapped.get('success'):
         unwrapped['toast'] = f'Filed to {wing}/{room}'
     if isinstance(unwrapped, dict):
@@ -4331,6 +4416,11 @@ from bench_lock import bench_lock_path as _bench_lock_path  # noqa: E402
 from bench_lock import bench_lock_active as _bench_lock_active  # noqa: E402
 from bench_lock import automine_disabled as _automine_disabled  # noqa: E402 (#190)
 from bench_lock import held_wings as _held_wings  # noqa: E402 (ruling (a) on da26f153)
+from bench_lock import ANY_WING as _ANY_WING  # noqa: E402 (row b67aa239)
+from bench_lock import WING_HELD as _WING_HELD  # noqa: E402
+from bench_lock import WingHeld  # noqa: E402
+from bench_lock import refuse_if_held as _refuse_if_held  # noqa: E402
+from bench_lock import wing_spellings as _wing_spellings  # noqa: E402
 
 
 # Postgres helpers (#93/#96/#108) — extracted to postgres.py per #101 (fourth slice).
@@ -5974,18 +6064,24 @@ async def silent_save(
 
     # A hold naming this wing: not written and not queued (a queue is one more copy of the text the hold keeps
     # out); the transcript stays the source to re-mine once the hold is lifted (ruling (a) on da26f153).
-    holds = _diary_holds({"wing": body.wing, "agent_name": body.agent_name})
-    if holds:
-        why = _diary_held_reason({"wing": body.wing, "agent_name": body.agent_name}, holds)
-        _log.warning("/silent-save refused: %s", why)
+    def _held_answer(message: str) -> dict:
+        _log.warning("/silent-save refused: %s", message)
         return _ensure_warnings_fields({
             "count": msg_count,
             "themes": themes,
             "queued": False,
             "held": True,
-            "warnings": daemon_warnings + [why],
-            "systemMessage": f"Palace: {why}",
+            "error_code": _WING_HELD,
+            "error": message,
+            "warnings": daemon_warnings + [message],
+            "systemMessage": f"Palace: {message}",
         })
+
+    held = await _write_hold(
+        "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
+    )
+    if held is not None:
+        return _held_answer(held.message)
 
     # Acquire write slot, check rebuild flag under lock, then write or queue.
     # Queue only when /repair is doing a rebuild — other modes (light/scan/
@@ -6004,6 +6100,10 @@ async def silent_save(
                 "systemMessage": messages.save_queued(msg_count, themes),
             })
         result = await _do_silent_save_write(payload)
+    # a hold written while this save waited for its slot: the write refused it, and the answer is the same held
+    # answer, never a 500 (CodeRabbit 5062324003 on #464)
+    if isinstance(result, dict) and result.get("held"):
+        return _held_answer(str(result.get("error") or "a hold refused the write"))
 
     # mempalace#86: tool_diary_write may return warnings/errors lists.
     # Forward them unchanged so clients/hook.py can surface them in the
