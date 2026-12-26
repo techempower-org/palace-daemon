@@ -1758,13 +1758,15 @@ def _drain_should_skip_unchanged(directory: str, mode: str, state: dict) -> bool
     recorded = state.get(_mined_state_key(directory, mode))
     if not isinstance(recorded, dict):
         return False
-    # A witness written before ``ino`` was recorded matches on size and mtime alone, as before.
+    if recorded.get("size") != witness["size"] or recorded.get("mtime") != witness["mtime"]:
+        return False
+    # The inode is compared only while the re-mine tail pass is on (Oracle r1 on pd#403): off, the check is
+    # main's, so an identical copy re-delivered under a new inode is skipped as before. A witness written
+    # before ``ino`` was recorded matches on size and mtime alone.
+    if not _remine_tail.config_from_env().enabled:
+        return True
     recorded_ino = recorded.get("ino")
-    return (
-        recorded.get("size") == witness["size"]
-        and recorded.get("mtime") == witness["mtime"]
-        and (not isinstance(recorded_ino, int) or recorded_ino == witness["ino"])
-    )
+    return not isinstance(recorded_ino, int) or recorded_ino == witness["ino"]
 
 
 # ── #293: the claim is a bounded ROLLING priority queue, not a frozen batch ──
@@ -2048,23 +2050,29 @@ def _rebalance_claim(
         by_key[_dedup_key(e)] = e
         owned_at[_dedup_key(e)] = i
     unique_arrivals: list = []
+    arrival_at: dict = {}
     for ln, e in reversed(arrivals):
         k = _dedup_key(e)
         prior = by_key.get(k)
         if prior is not None:
             d = max(int(e.get("drain_deferrals", 0) or 0), int(prior.get("drain_deferrals", 0) or 0))
-            if k in owned_at and prior.get("origin") == _REMINE_ORIGIN and e.get("origin") != _REMINE_ORIGIN:
+            if prior.get("origin") == _REMINE_ORIGIN and e.get("origin") != _REMINE_ORIGIN:
                 # A request someone made replaces the re-mine pass's inferred one: its extract, tunnels and
-                # limit are what run (CodeRabbit on pd#403). The highest deferral count still survives.
+                # limit are what run (CodeRabbit on pd#403), whether the re-mine line is owned or a newer
+                # arrival in the same boundary (Oracle r1 L1). The highest deferral count still survives.
                 if d:
                     e["drain_deferrals"] = d
-                owned[owned_at[k]] = (ln, e)
+                if k in owned_at:
+                    owned[owned_at[k]] = (ln, e)
+                else:
+                    unique_arrivals[arrival_at[k]] = (ln, e)
                 by_key[k] = e
                 continue
             if d > int(prior.get("drain_deferrals", 0) or 0):
                 prior["drain_deferrals"] = d
             continue
         by_key[k] = e
+        arrival_at[k] = len(unique_arrivals)
         unique_arrivals.append((ln, e))
     unique_arrivals.reverse()
 

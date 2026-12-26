@@ -440,6 +440,10 @@ class TestThroughTheDrain(_DrainFixture):
         self.assertEqual(len(self._mined(self.src)), 2)
 
     async def test_a_replaced_file_is_not_skipped_as_unchanged(self):
+        # The inode is part of the unchanged check only while the pass is on (Oracle r1 M1 on pd#403).
+        env = patch.dict(os.environ, {"PALACE_REMINE_TAIL": "1"})
+        env.start()
+        self.addCleanup(env.stop)
         await self._hook_mine()
         st = os.stat(self.src)
         tmp = self.src + ".new"
