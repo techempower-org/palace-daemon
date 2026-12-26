@@ -75,6 +75,13 @@ class TestL2RawAndSanitised(unittest.TestCase):
         self.assertEqual(conn.executed, [])
 
 
+class TestL2TheBuilderGuardsTheRawId(unittest.TestCase):
+    def test_a_blank_or_overlong_raw_id_is_refused_by_the_builder_too(self):
+        for raw in ("   ", "q" * (wq.RAW_SESSION_ID_MAX_LEN + 1)):
+            with self.subTest(n=len(raw)), self.assertRaises(ValueError):
+                wq.build_session_sql(session_id="s-1", raw_session_id=raw)
+
+
 @unittest.skipUnless(HAVE_FASTAPI, "fastapi not installed")
 class TestL4TheIndexCheckSql(unittest.TestCase):
     def test_the_state_query_reads_indisready_and_ties_the_index_to_the_table(self):

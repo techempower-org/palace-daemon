@@ -298,11 +298,9 @@ async def session(
     _main._check_auth(x_api_key)
 
     # Asked for both as the sanitising writers store it (the Oracle REVISE on #422) and raw, as the session miner,
-    # the sweeper and the adapters store it (Oracle r1 L2). Nothing usable, or the "unknown" placeholder, is a 400
-    # before the database; so is a raw id past its bound.
-    raw = (session_id or "").strip()
-    if len(raw) > wq.RAW_SESSION_ID_MAX_LEN:
-        raise HTTPException(status_code=400, detail=f"session_id is longer than {wq.RAW_SESSION_ID_MAX_LEN} characters")
+    # the sweeper and the adapters store it (Oracle r1 L2; build_session_sql strips and bounds the raw id). Nothing
+    # usable, or the "unknown" placeholder, is a 400 before the database; so is a raw id past its bound.
+    raw = session_id or ""
     sid = wq.normalize_session_id(raw)
     if not sid:
         raise HTTPException(
