@@ -988,5 +988,15 @@ class TestAFailureNobodyWaitsForIsConsumedAndRedacted(_Fixture):
         self.assertTrue(failures, "the failed read was never reported by the daemon")
 
 
+class TestAFailureAfterASlowReadIsStillReported(TestAFailureNobodyWaitsForIsConsumedAndRedacted):
+    """The same, with a read slower than the old fixed 1.0 s wait (Flow 10c83b5c).
+
+    A loaded full suite on gpu1 made the read finish after the test had stopped listening, twice at
+    pd#463's head; the test must wait for the daemon's report, not for a fixed time.
+    """
+
+    delay = 1.3
+
+
 if __name__ == "__main__":
     unittest.main()
