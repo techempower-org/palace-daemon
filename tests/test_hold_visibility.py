@@ -108,6 +108,13 @@ class StatusSeesADanglingHold(_LockDir):
                    PALACE_BENCH_MANAGE_EXTRACTOR="0", PALACE_BENCH_PID="4242")
         return subprocess.run(["bash", SCRIPT, "status"], env=env, capture_output=True, text=True, timeout=30)
 
+    def test_a_broken_symlink_hold_is_counted(self):
+        # the daemon's refcount counts it by name (mining stays paused); the script's count agrees
+        self.dangling()
+        out = self.run_status()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("1 live bench(es)", out.stdout)
+
     def test_a_broken_symlink_hold_is_listed_as_unreadable(self):
         self.dangling()
         out = self.run_status()
@@ -130,6 +137,18 @@ class GoneIsNotUnreadable(_LockDir):
         with mock.patch.object(bench_lock.os, "listdir", side_effect=listdir):
             self.assertEqual(bench_lock.held_wings(), {})
             self.assertIsNone(bench_lock.refuse_if_held([bench_lock.wing_spellings("palace_nemotron")]))
+
+    def test_a_removed_hold_is_not_reported_unreadable(self):
+        real_listdir = os.listdir
+
+        def listdir(path):
+            names = real_listdir(path)
+            return names + [f"{HOLD}.hold"] if str(path) == str(self.dir) else names
+
+        with mock.patch.object(bench_lock.os, "listdir", side_effect=listdir):
+            self.assertEqual(bench_lock.unreadable_holds(), [])
+            _active, why = bench_lock.bench_lock_active()
+        self.assertNotIn("unreadable", why)
 
     def test_a_dangling_symlink_hold_stays_unreadable(self):
         self.dangling()
