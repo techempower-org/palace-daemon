@@ -51,6 +51,7 @@ Neither mode ranks, and neither touches the embedding column.
 
 from __future__ import annotations
 
+import re
 import base64
 import binascii
 from typing import Optional
@@ -324,3 +325,77 @@ def count_missing_filed_at_sql(*, wing: Optional[str] = None) -> tuple[str, list
         sql += " AND d.wing = %s"
         params.append(wing)
     return sql, params
+
+
+# ── by session (#240) ────────────────────────────────────────────────────────
+#
+# ``session_id`` is a drawer metadata key (mempalace ``tool_diary_write``
+# stores it; ``/silent-save`` passes it through). The lookup is
+# ``metadata->>'session_id' = %s``, which the metadata GIN index cannot serve
+# (it serves ``@>``), so without its own expression index it is a sequential
+# scan of every drawer: at production size that is the 30 s statement
+# timeout. The route therefore refuses unless this index is present and
+# valid, rather than scanning. The name follows mempalace's lookup-index
+# convention (``backends/postgres.py lookup_index_name``: ``<table>_meta_<key>_idx``)
+# so a later ``LOOKUP_INDEX_KEYS`` entry upstream finds it under the same
+# name. Run-book: docs/ops/mempalace-drawers-session-id-index.md.
+
+SESSION_INDEX = f"{TABLE}_meta_session_id_idx"
+SESSION_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY {SESSION_INDEX} ON {TABLE} ((metadata->>'session_id'))"
+)
+#: The longest id a writer stores: mempalace's ``MAX_NAME_LENGTH`` (the
+#: Oracle REVISE on #422: a longer read limit only admitted ids that can
+#: never match).
+SESSION_ID_MAX_LEN = 128
+_SESSION_ID_STRIP_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _fallback_sanitize_session_id(value) -> str:
+    """``mempalace.config.sanitize_session_id``, for when mempalace cannot be imported: the same charset, the same
+    cut, and the bare ``unknown`` placeholder (any case) stored as no key. A test keeps the two in step."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = _SESSION_ID_STRIP_RE.sub("", value)[:SESSION_ID_MAX_LEN]
+    return "" if cleaned.casefold() == "unknown" else cleaned
+
+
+def normalize_session_id(value) -> str:
+    """The id a writer would have stored for ``value``; ``""`` when it stores none (the Oracle REVISE on #422:
+    reads and writes must normalise alike, or ``abc.def`` misses the stored ``abcdef``)."""
+    try:
+        from mempalace.config import sanitize_session_id
+    except Exception:  # noqa: BLE001 - the daemon still answers without mempalace's helper
+        return _fallback_sanitize_session_id(value)
+    return sanitize_session_id(value)
+
+#: One row (valid and ready) when the index exists on the table; no row when
+#: it is absent. Both names resolve through search_path, as the page query does.
+SESSION_INDEX_STATE_SQL = (
+    "SELECT i.indisvalid AND i.indisready FROM pg_index i "
+    "WHERE i.indexrelid = to_regclass(%s) AND i.indrelid = to_regclass(%s)"
+)
+
+
+def session_index_state_params() -> list:
+    return [SESSION_INDEX, TABLE]
+
+
+def build_session_sql(*, session_id: str, limit: int = MAX_PAGE) -> tuple[str, list]:
+    """Every drawer (diary entries included) carrying ``session_id``, in filed order.
+
+    Ordered by ``filed_at`` then id, never by id alone: an ``ORDER BY id
+    LIMIT n`` invites the planner to walk the primary key and filter, which
+    is the scan the index exists to avoid (mempalace's 2026-11-24
+    source_file lesson). With this order the matches come from the index and
+    are sorted, and one session's drawers are few.
+    """
+    if not session_id or not session_id.strip():
+        raise ValueError("session_id must not be blank")
+    if len(session_id) > SESSION_ID_MAX_LEN:
+        raise ValueError(f"session_id is longer than {SESSION_ID_MAX_LEN} characters")
+    sql = (
+        f"{_SELECT} FROM {TABLE} d WHERE d.metadata->>'session_id' = %s"
+        f" ORDER BY {_FILED_AT} ASC NULLS LAST, d.id ASC LIMIT %s"
+    )
+    return sql, [session_id, max(1, min(int(limit), MAX_PAGE))]

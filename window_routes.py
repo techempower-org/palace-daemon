@@ -277,3 +277,57 @@ async def source(
         "source_file": source_file.strip(),
         "wing": wing,
     }
+
+
+@router.get("/session")
+async def session(
+    session_id: str = Query(...),
+    limit: int = wq.MAX_PAGE,
+    x_api_key: str | None = Header(default=None),
+):
+    """Every drawer and diary entry carrying one ``session_id``, in filed order (#240).
+
+    Indexed, never scanned: the lookup is answered only when
+    ``mempalace_drawers_meta_session_id_idx`` exists and is valid. Without
+    it the same query would read every drawer into the statement timeout,
+    so the route answers 503 naming the index instead
+    (docs/ops/mempalace-drawers-session-id-index.md).
+    """
+    import main as _main
+
+    _main._check_auth(x_api_key)
+
+    # Normalised as the writers store it (the Oracle REVISE on #422); nothing usable, or the "unknown"
+    # placeholder, is a 400 before the database: no drawer carries such a key.
+    sid = wq.normalize_session_id(session_id or "")
+    if not sid:
+        raise HTTPException(
+            status_code=400,
+            detail="session_id has no characters a writer stores ([A-Za-z0-9_-]), or is the 'unknown' placeholder",
+        )
+    try:
+        sql, params = wq.build_session_sql(session_id=sid, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    state = await _query(wq.SESSION_INDEX_STATE_SQL, wq.session_index_state_params())
+    if not state or not state[0][0]:
+        why = "absent" if not state else "present but not valid"
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"session lookup needs the index {wq.SESSION_INDEX} ({why}); without it the "
+                "lookup is a scan of every drawer. Build it per "
+                "docs/ops/mempalace-drawers-session-id-index.md"
+            ),
+        )
+
+    rows = await _query(sql, params)
+    return {
+        "drawers": [_envelope(r) for r in rows],
+        "count": len(rows),
+        "session_id": sid,
+        "limit": params[-1],
+        # True when the page is full: there may be more than `limit`.
+        "page_full": len(rows) == params[-1],
+    }
