@@ -114,7 +114,8 @@ class PassState:
 
     resume_at: Optional[str] = None  # the key a budget-stopped pass reached; the next pass starts there
     backoff: dict = field(default_factory=dict)  # key -> (file signature when queued, monotonic deadline)
-    wing_cache: dict = field(default_factory=dict)  # path -> (wing | None, reason | None) for legacy witnesses
+    # No wing-lookup cache (CodeRabbit on pd#403): a cached failure kept a tail out until a restart, and a cached
+    # wing could outlive a move of the file's drawers. The lookup runs for at most the files a pass can queue.
 
 
 def _ordered_keys(state: dict, resume_at: Optional[str]) -> list:
@@ -165,7 +166,7 @@ def select(
         if not witness_differs(rec, st):
             continue
         counters["stale"] += 1
-        if _stat.S_ISLNK(st.st_mode):  # never a target, whatever its age: the miner skips symlinks
+        if not _stat.S_ISREG(st.st_mode):  # a symlink, a directory, anything but one regular file: never a target
             counters["skipped"]["excluded"] += 1
             continue
         if now - st.st_mtime < cfg.quiet_s:
@@ -189,16 +190,14 @@ def select(
             break
         wing = rec.get("wing")
         if not isinstance(wing, str) or not wing:
-            if path not in ps.wing_cache:
-                ps.wing_cache[path] = wing_lookup(path)
-            wing, reason = ps.wing_cache[path]
+            wing, reason = wing_lookup(path)  # asked each time: the drawers as they are now
             if wing is None:
                 counters["skipped"][reason if reason in SKIP_REASONS else "no_wing"] += 1
                 continue
         targets.append(Target(path, mode, wing, rec, st.st_size, sig))
         total_bytes += st.st_size
-        if total_bytes > cfg.max_bytes:  # a single file over the budget goes alone
-            stopped_at = None
+        if total_bytes > cfg.max_bytes:  # a single file over the budget goes alone (it can exceed the budget)
+            stopped_at = key  # and the next pass goes on from here: its backoff skips it (CodeRabbit on pd#403)
             break
     ps.resume_at = stopped_at
     counters["queued"] = len(targets)
@@ -211,3 +210,16 @@ def hold(ps: PassState, targets: list, cfg: Config, clock: Callable[[], float] =
     deadline = clock() + cfg.backoff_s
     for t in targets:
         ps.backoff[f"{t.path}::{t.mode}"] = (t.signature, deadline)
+
+
+def hold_failed(
+    ps: PassState, path: str, mode: str, cfg: Config, clock: Callable[[], float] = time.monotonic
+) -> None:
+    """A queued mine of ``path`` failed: back it off for ``cfg.backoff_s`` from NOW, the failure, not from when
+    it was queued (a long queue wait could spend the whole backoff first: CodeRabbit on pd#403). The file's current
+    signature is held, so a change to it still releases the hold at once."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    ps.backoff[f"{path}::{mode}"] = (file_signature(st), clock() + cfg.backoff_s)

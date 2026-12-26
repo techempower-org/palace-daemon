@@ -252,7 +252,7 @@ class TestSelect(unittest.TestCase):
         targets, _ = self._select(state, clock=lambda: float(next(ticks)))
         self.assertTrue(set(os.path.basename(t.path) for t in targets).isdisjoint(first))
 
-    def test_a_legacy_witness_takes_its_wing_from_its_drawers_once(self):
+    def test_a_legacy_witness_takes_its_wing_from_its_drawers_each_pass(self):
         path = self._tx("legacy.jsonl")
         rec = _witness(path)  # no wing: written before the drain recorded one
         state = {f"{path}::convos": rec}
@@ -260,7 +260,7 @@ class TestSelect(unittest.TestCase):
         targets, _ = self._select(state, lookup_result=("from_drawers", None))
         self.assertEqual([t.wing for t in targets], ["from_drawers"])
         self._select(state)
-        self.assertEqual(len(self.lookups), 1)  # cached
+        self.assertEqual(len(self.lookups), 2)  # never cached (CodeRabbit on pd#403: a cached answer goes stale)
 
     def test_an_ambiguous_or_missing_wing_is_counted_never_guessed(self):
         for result, reason in ((None, "wing_ambiguous"), (None, "no_wing")):

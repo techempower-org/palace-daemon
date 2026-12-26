@@ -509,7 +509,16 @@ At parent nice 19 the CPU check could not fail: `min(19, nice + 10)` is 19, whic
 - **The witness records more.** The drain now stores the request's `wing`, `extract` and `tunnels`, and the file's inode, in each witness. The unchanged check compares the inode when one is recorded, so a file renamed into place with the same size and mtime is mined, not skipped. A witness written before this change takes its wing from its drawers, but only when every drawer of that file is in one wing. Otherwise it is skipped and counted as `no_wing` or `wing_ambiguous`.
 - **A shrunk or replaced file** is queued once. The miner's reconcile deletes the drawers the new read no longer produces. The witness then matches, and a 1 h backoff keeps a failing file from being queued every pass.
 - **`GET /mine/status` gains `remine`:** the last pass's counts and its skip reasons, with no paths.
-- Tests: `tests/test_remine_tail.py`.
+- **The byte budget is not a hard cap.** When the first eligible file alone is larger than `PALACE_REMINE_MAX_BYTES`, it goes in a pass of its own: one oversized file can exceed the pass budget (the miner's own size cap still applies to it). The pass after it goes on from that file, so the files behind it are not starved.
+- **After the CodeRabbit review (pd#403, review 6428723961):**
+  - only one regular file is a target; a witnessed transcript that became a directory, or anything other than a file, is counted `excluded`. The drain refuses a re-mine entry that is no longer one regular file, so a re-mine never becomes a directory mine;
+  - a request someone made always beats the pass's inferred one for the same target: a hook line replaces a re-mine entry the drain already holds, and a newer re-mine line never supersedes a queued hook line. The witness also keeps the request's `limit`, and the re-mine entry carries it;
+  - the legacy-wing lookup is asked on every pass, never cached (a cached failure kept a tail out until a restart; a cached wing could outlive a move of its drawers). The selection holds one read slot, so `_exclusive_palace` never runs while a lookup does;
+  - a failed mine starts its 1 h backoff at the failure, not at queue time;
+  - entries written before an append failure are still held and drained;
+  - `remine.skipped_reason` is a fixed code (`paused: disk_floor`, `paused: mining_paused`, `paused: rebuild`, `queue busy`), never a reason's text, which can name a path.
+- **Rollback condition.** A daemon from before this change reads a re-mine entry as an ordinary one: it translates the daemon-side path a second time and runs it at hook priority. Before downgrading, set `PALACE_REMINE_TAIL=0` and let the drain empty the queue (`palace-daemon-pending-mines.jsonl` and its `.processing` hold no line with `"origin": "remine"`), or remove those lines from `palace-daemon-pending-mines.jsonl` with the daemon stopped. Where the client path mapping is the identity, a second translation changes nothing.
+- Tests: `tests/test_remine_tail.py`, `tests/test_remine_tail_review.py`.
 
 ### Fixed — *a fresh install resolves `tokenizers` below 1.0*
 
