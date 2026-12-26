@@ -23,6 +23,7 @@ Environment=HOME=@HOME@
 # Paths and hosts only. Never a secrets file: systemd logs a line it cannot parse in full.
 EnvironmentFile=@HOME@/.config/palace-checks/env
 ExecStart=@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/refile_zero.py
+ExecStopPost=@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/refile_zero.py --stopped
 Nice=10
 IOSchedulingClass=idle
 # The slice's budget (PALACE_REFILE_BUDGET_S, 40 min by default, 90 at most) plus the window and the line.

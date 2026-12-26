@@ -33,6 +33,18 @@
   the check's own, so a streak counter would need the very state that cannot be written.
 - Tests: `tests/test_secret_drawers_health_deadline.py`.
 
+### Fixed — *refile-zero round 2 (pd#463 Oracle r1)*
+
+- A zero now means something: each run builds a fake secret and fails ("blind") unless the redactor changes it (M1); a
+  window that reads 0 rows warns "blind (window read 0 rows)". `body()` is tested (unreachable DB, no DSN, class name
+  only, read-only session proven by running it) (M2).
+- Slice hits with no parsable `filed_at` are counted apart ("no filed_at: refile by id"): `--since` can never reach them (L1).
+  ExecStopPost `--stopped` writes a fail line after a kill; the reads stay budgeted by `statement_timeout` and
+  `PALACE_REFILE_BUDGET_S` (L2). When `palace-secret-drawers.skew` exists the next step says restart the daemon first (L4).
+  The suggested `--wing` flag is dropped for a wing name that is not plain (L5), and the installer names this check.
+- Not changed, by choice: L3 (a refused split counted again on each page where one of its chunks appears) is a count on a
+  line that already says "not a failure"; a per-page de-duplication needs the split's parent id, which the refile does not return.
+
 ### Added — *CHECK palace-refile-zero: a nightly refile dry run that must read zero*
 
 - `scripts/checks/refile_zero.py` (system unit + timer, daily 05:10): `palace_secrets.py --refile` as a dry run, judged by the same
