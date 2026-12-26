@@ -111,6 +111,15 @@ class TheHelper(_LockDir):
         self.assertEqual(bench_lock.wing_spellings("Mo Ney", agent=True), ["mo_ney"])
         self.assertEqual(bench_lock.wing_spellings("   "), [])
 
+    def test_an_agent_whose_name_starts_with_wing(self):
+        # tool_diary_write files agent "Wing Ops" in wing_wing_ops, which normalizes to wing_ops (one prefix off),
+        # not ops: the agent's name is slugged with the prefix the tool gives it, never on its own
+        self.assertEqual(bench_lock.wing_spellings("Wing Ops", agent=True), ["wing_ops"])
+        self.hold(text="why\nwings: wing_wing_ops\n")
+        got = bench_lock.refuse_if_held([bench_lock.wing_spellings("Wing Ops", agent=True)])
+        self.assertIsInstance(got, bench_lock.WingHeld)
+        self.assertIsNone(bench_lock.refuse_if_held([bench_lock.wing_spellings("Ops", agent=True)]))
+
     def test_main_keeps_no_copy_of_the_spelling_rule(self):
         self.assertFalse(hasattr(main, "_diary_wing_names"))
         self.assertFalse(hasattr(main, "_diary_held_reason"))
