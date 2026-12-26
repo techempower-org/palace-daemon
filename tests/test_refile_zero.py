@@ -371,7 +371,8 @@ class UndatedAndNextStep(unittest.TestCase):
         m = rz.measure(Conn([undated, garbled]), NOW)
         self.assertEqual(m["b"]["undated"] + m["a"]["undated"], 2)
         text = rz.render(m)
-        self.assertIn("no filed_at: refile by id", text)
+        self.assertIn("no filed_at: needs a manual look", text)
+        self.assertNotIn("refile by id", text)  # --refile has no such flag (Oracle r2 N5)
 
     def test_l4_a_skewed_daemon_says_restart_first(self):
         d = Path(tempfile.mkdtemp())
@@ -399,6 +400,88 @@ class UndatedAndNextStep(unittest.TestCase):
     def test_l5_a_plain_wing_keeps_its_flag(self):
         m = rz.measure(Conn([row("d1", wing="money", doc=NEEDLE, filed="2026-12-26T08:00:00+00:00")]), NOW)
         self.assertIn("--wing money", rz.render(m))
+
+
+class SecretShapedWing(unittest.TestCase):
+    """Oracle r2 N1: a wing that safe_label masked was still printed raw after --wing."""
+
+    def test_a_secret_shaped_wing_is_masked_and_never_offered_as_a_flag(self):
+        import random
+        import re
+        import string
+
+        key = "AKIA" + "".join(random.choice(string.ascii_uppercase + string.digits) for _ in range(16))
+        aws = re.compile(r"AKIA[A-Z0-9]{16}")
+        patches = [
+            mock.patch.object(psec, "full_redactor", lambda: fake_redact),
+            mock.patch.object(psec, "TABLES", ("mempalace_drawers",)),
+            mock.patch.object(psec, "strong_passes", lambda: ("aws-only", "placeholder")),
+            mock.patch.object(psec, "strong_redact", lambda text, _p, _ph: (text, 1 if aws.search(text) else 0)),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        m = rz.measure(Conn([row("d1", wing=key, doc=NEEDLE, filed="2026-12-26T08:00:00+00:00")]), NOW)
+        text = rz.render(m)
+        self.assertNotIn(key, text)
+        self.assertIn("<wing name holds a secret shape>", text)
+        self.assertNotIn("--wing", text)
+        self.assertIn("--refile", text)
+
+
+class ControlErrors(unittest.TestCase):
+    """Oracle r2 N2: a redactor that cannot load is not "stopped matching"."""
+
+    def test_a_locked_vault_reaches_the_line_by_its_class(self):
+        class SecretPatternsUnavailable(Exception):
+            pass
+
+        def locked(_text):
+            raise SecretPatternsUnavailable("vault-locked-or-empty")
+
+        lines = []
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"PALACE_CHECKS_DSN_FILE": str(Path(tmp) / "env")}
+        ), mock.patch.object(rz, "emit", lambda _n, t: lines.append(t)), mock.patch.object(
+            psec, "full_redactor", lambda: locked
+        ):
+            (Path(tmp) / "env").write_text("MEMPALACE_POSTGRES_DSN=postgresql://x\n")
+            rz.body()
+        self.assertTrue(lines[0].startswith("CHECK palace-refile-zero fail"), lines)
+        self.assertIn("SecretPatternsUnavailable", lines[0])
+        self.assertNotIn("stopped matching", lines[0])
+
+
+class MainEntry(unittest.TestCase):
+    """Oracle r2 N4: main() with and without --stopped."""
+
+    def test_stopped_runs_no_dry_run_and_is_silent_when_the_receipt_matches(self):
+        lines = []
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"PALACE_CHECKS_DIR": tmp, "INVOCATION_ID": "inv-9"}
+        ), mock.patch.object(sys, "argv", ["refile_zero.py", "--stopped"]), mock.patch.object(
+            rz, "emit", lambda _n, t: lines.append(t)
+        ), mock.patch.object(rz, "run", side_effect=AssertionError("a second dry run")):
+            rz.write_receipt("inv-9")
+            self.assertEqual(rz.main(), 0)
+        self.assertEqual(lines, [])
+
+    def test_stopped_writes_the_fail_line_when_no_line_was_written(self):
+        lines = []
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"PALACE_CHECKS_DIR": tmp, "INVOCATION_ID": "inv-10", "SERVICE_RESULT": "timeout"}
+        ), mock.patch.object(sys, "argv", ["refile_zero.py", "--stopped"]), mock.patch.object(
+            rz, "emit", lambda _n, t: lines.append(t)
+        ), mock.patch.object(rz, "run", side_effect=AssertionError("a second dry run")):
+            self.assertEqual(rz.main(), 0)
+        self.assertTrue(lines[0].startswith("CHECK palace-refile-zero fail"), lines)
+
+    def test_a_plain_run_writes_the_receipt_after_its_line(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"PALACE_CHECKS_DIR": tmp, "INVOCATION_ID": "inv-11"}
+        ), mock.patch.object(sys, "argv", ["refile_zero.py"]), mock.patch.object(rz, "run", return_value=0):
+            self.assertEqual(rz.main(), 0)
+            self.assertEqual((Path(tmp) / "palace-refile-zero.receipt").read_text(), "inv-11")
 
 
 class StoppedLine(unittest.TestCase):
