@@ -2884,6 +2884,39 @@ def _fast_result_envelope(request_id, payload: dict) -> dict:
     }
 
 
+def _diary_wing(arguments) -> str:
+    """The wing a diary write lands in, normalized: the one it names, else ``wing_<agent>`` (tool_diary_write's
+    default), which normalizes to the agent's name. "" when neither is given."""
+    if not isinstance(arguments, dict):
+        return ""
+    wing = str(arguments.get("wing") or "").strip()
+    if wing:
+        return _normalize_wing_slug(wing)
+    agent = str(arguments.get("agent_name") or "").strip()
+    return _normalize_wing_slug(agent.replace(" ", "_")) if agent else ""
+
+
+def _diary_holds(arguments) -> list[str]:
+    """The holds that keep this diary write out of its wing (bench_lock.held_wings), sorted; [] when none. A
+    failure to read the holds lets the write through, as an unreadable lock lets mining through, and is logged."""
+    wing = _diary_wing(arguments)
+    if not wing:
+        return []
+    try:
+        held = _held_wings()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("diary hold check failed (%s): the write goes ahead", type(exc).__name__)
+        return []
+    return sorted({h for named, holds in held.items() if _normalize_wing_slug(named) == wing for h in holds})
+
+
+def _diary_held_reason(arguments, holds: list[str]) -> str:
+    return (
+        f"wing {_diary_wing(arguments)} is held ({', '.join(holds)}): diary not written; "
+        "the transcript stays the source"
+    )
+
+
 async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None) -> dict:
     """Run one JSON-RPC request through the fast intercept or the bounded slow path.
 
@@ -2907,6 +2940,16 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
             if isinstance(_payload, BaseException):
                 return _fast_failure_envelope(request_dict.get("id"), _tool, _payload)
             return _fast_result_envelope(request_dict.get("id"), _payload)
+        # A hold that names the diary's wing refuses the save before the semaphore and the tool executor:
+        # nothing is written and nothing is queued (ruling (a) on da26f153).
+        if _tool in _SAVE_TOOLS:
+            _holds = _diary_holds(_params.get("arguments"))
+            if _holds:
+                _why = _diary_held_reason(_params.get("arguments"), _holds)
+                _log.warning("/mcp %s refused: %s", _tool, _why)
+                return _fast_result_envelope(
+                    request_dict.get("id"), {"success": False, "held": True, "error": _why}
+                )
     if box is None:
         box = {}
     box["entered"] = _time.monotonic()
@@ -4246,6 +4289,7 @@ async def stats(x_api_key: str | None = Header(default=None)):
 from bench_lock import bench_lock_path as _bench_lock_path  # noqa: E402
 from bench_lock import bench_lock_active as _bench_lock_active  # noqa: E402
 from bench_lock import automine_disabled as _automine_disabled  # noqa: E402 (#190)
+from bench_lock import held_wings as _held_wings  # noqa: E402 (ruling (a) on da26f153)
 
 
 # Postgres helpers (#93/#96/#108) — extracted to postgres.py per #101 (fourth slice).
@@ -5886,6 +5930,21 @@ async def silent_save(
     # _do_silent_save_write) — they predate the model and serialize via
     # json for the rebuild queue. body.model_dump() round-trips cleanly.
     payload = body.model_dump()
+
+    # A hold naming this wing: not written and not queued (a queue is one more copy of the text the hold keeps
+    # out); the transcript stays the source to re-mine once the hold is lifted (ruling (a) on da26f153).
+    holds = _diary_holds({"wing": body.wing, "agent_name": body.agent_name})
+    if holds:
+        why = _diary_held_reason({"wing": body.wing, "agent_name": body.agent_name}, holds)
+        _log.warning("/silent-save refused: %s", why)
+        return _ensure_warnings_fields({
+            "count": msg_count,
+            "themes": themes,
+            "queued": False,
+            "held": True,
+            "warnings": daemon_warnings + [why],
+            "systemMessage": f"Palace: {why}",
+        })
 
     # Acquire write slot, check rebuild flag under lock, then write or queue.
     # Queue only when /repair is doing a rebuild — other modes (light/scan/

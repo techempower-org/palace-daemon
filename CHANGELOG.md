@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
+
+On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mining while the Stop hook's diary checkpoints kept writing into the held wing: 9355 of the 11573 runs the secret check counted were diary drawers, filed through `mempalace_diary_write`, which no hold reached.
+
+- **A hold names its wings** with one line, `wings: money, sdp_spending` (`=` too, any case, comma or space separated). `bench_lock.held_wings()` reads every `.hold` in the lock directory; a hold with no wings line still pauses mining only, as before, and a `.marker` never names wings.
+- **Both diary paths refuse a held wing before anything is written**: POST `/silent-save` answers 200 with `held: true`, `queued: false` and the reason in `warnings` and `systemMessage`; the MCP save tool (`mempalace_diary_write`, through `/mcp` or any internal `_call`) answers `success: false, held: true` before the save semaphore and the tool executor. The wing is the one the write names, else `wing_<agent>` (tool_diary_write's default); both sides are normalized (`wing_money`, `Money` and `money` meet).
+- **Nothing is queued**: a queue would be one more copy of text the hold keeps out; the transcript stays the source to re-mine once the hold is lifted. A failure to read the holds lets the write through and is logged, as an unreadable lock lets mining through.
+- `scripts/bench-lock.sh status` shows a hold's wings as `diary held: …`.
+- Only the diary path: other writers (`/memory`, add_drawer) are not gated by wing.
+
 ### Fixed — *CHECK palace-secret-drawers judges by the rules palace-daemon loaded* (row fee2d43c)
 
 On 2026-12-26 the check failed with 11573 raw runs: it judges with the redactor on disk and took "since the rules loaded" from the daemon's start, but the daemon had run a pre-#812 redactor since 12-24 10:13 while the disk held #812 from 12-25 20:44, so every drawer the daemon filed under its older rules read as a writer that skipped redaction.

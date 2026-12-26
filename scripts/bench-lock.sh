@@ -93,6 +93,8 @@ _migrate_legacy_file() {
 # A hold (`<lane>-<why>.hold`) is not a bench: it is never aged or reaped, and it
 # keeps the count above 0 (so the last bench out leaves mining paused) until its
 # owner removes it (2026-12-24: a hold written as a .marker was reaped at 6 h).
+# A hold with a `wings: money, other` line also keeps diary writes out of those
+# wings (bench_lock.held_wings; `status` shows them as "diary held").
 # We do NOT reap on PID-liveness: SME benches SSH in from katana and record
 # their katana PID, which isn't in this host's process table — a `kill -0`
 # here would wrongly reap a live remote bench. The age guard (default 6 h,
@@ -237,7 +239,12 @@ status() {
         done
         for m in "$LOCK_PATH"/*.hold; do
             [ -e "$m" ] || continue
-            printf '  - hold %s (never ages; remove the file to lift it)\n' "$(basename "${m%.hold}")"
+            local wings
+            # A "wings: a, b" line keeps diary writes out of those wings too (bench_lock.held_wings).
+            wings=$(sed -nE 's/^[[:space:]]*[Ww][Ii][Nn][Gg][Ss][[:space:]]*[:=][[:space:]]*(.*)$/\1/p' "$m" 2>/dev/null \
+                | tr -s ' \t,' '\n' | sed '/^$/d' | tr 'A-Z' 'a-z' | paste -sd, - | sed 's/,/, /g')
+            printf '  - hold %s (never ages; remove the file to lift it)%s\n' "$(basename "${m%.hold}")" \
+                "${wings:+; diary held: $wings}"
         done
     else
         age=$(($(date +%s) - $(stat -c %Y "$LOCK_PATH" 2>/dev/null || stat -f %m "$LOCK_PATH")))
