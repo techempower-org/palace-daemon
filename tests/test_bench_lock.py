@@ -304,6 +304,16 @@ class TestTheCliKeepsAHold(unittest.TestCase):
         out = self.run_cli("status")
         self.assertNotIn("writes held", out.stdout)
 
+    def test_status_says_an_unreadable_hold_refuses_every_wing_write(self):
+        # fail closed (Sen 2026-12-26 10:51, Oracle r1 M2 on #464): a daemon that cannot read a hold refuses every
+        # wing write; status says so where an operator looks
+        os.mkdir(os.path.join(self.dir_path, "lane-dir.hold"))  # a directory named like a hold: never readable
+        out = self.run_cli("status")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        line = next(ln for ln in out.stdout.splitlines() if "lane-dir" in ln)
+        self.assertIn("unreadable: every wing write refused", line)
+        self.assertNotIn("unreadable", next(ln for ln in out.stdout.splitlines() if "lane-money-pin" in ln))
+
     def test_the_last_bench_out_leaves_mining_paused_while_a_hold_stands(self):
         self.assertEqual(self.run_cli("acquire").returncode, 0)
         out = self.run_cli("release")
