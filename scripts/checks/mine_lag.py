@@ -468,7 +468,8 @@ def body() -> None:
         if not is_cancel(exc):
             why = "the palace database could not be read"
         elif cancel_is_timeout(exc):
-            why = f"the drawer lookup ran past {QUERY_TIMEOUT_S} s"
+            # not only a lookup: the catalog check and a SET run outside the per-lookup handler, possibly under a cut limit
+            why = "a palace database statement ran past its statement timeout"
         else:
             why = "the palace database lookup was cancelled"
         emit(NAME, line(NAME, "fail", f"{why} ({type(exc).__name__})", NEXT))

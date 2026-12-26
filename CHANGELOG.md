@@ -16,7 +16,7 @@ On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mini
 - Only the diary path: other writers (`/memory`, add_drawer) are not gated by wing.
 - The gate sanitizes the unstripped name, as the tool does (cut at 256 characters, then strip), so a padded name (spaces, the wing, more spaces) cannot pass the gate and still be filed in the held wing; an unreadable hold is warned about once per name, not once per write. Oracle r2 on #459.
 
-### Fixed — *CHECK palace-mine-lag: a cancel is the driver's class, the budget is hard, the line says what cancelled* (pd#446 follow-ups; Flow 386683a3, f352d13a, f4619207, d088772d)
+### Fixed — *CHECK palace-mine-lag: a cancel is the driver's class, the budget bounds each lookup, the line says what cancelled* (pd#446 follow-ups; Flow 386683a3, f352d13a, f4619207, d088772d)
 
 - A cancelled lookup is recognised by `isinstance(exc, psycopg.errors.QueryCanceled)`, not by a class named `QueryCanceled`: a look-alike from anywhere else is a database failure. A cancel that is not the statement timeout (SQLSTATE 57014 also covers a user cancel) is not said to be "at 5 s": the line reads "N of M lookups cancelled (T at the 5 s statement timeout, not retried)".
 - Each lookup runs under `statement_timeout = min(5 s, run budget left)`, so the last lookup cannot run its own 5 s past the 60 s budget, and none is started on a budget the SET used up. The budget stays soft (the SET round trip and result processing are outside the server's timeout), the line counts cancels by kind: at the 5 s timeout, cut by the run budget (to as little as X s), and other than the statement timeout (xreview r1/r2 on #452).

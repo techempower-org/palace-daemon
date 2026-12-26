@@ -603,7 +603,7 @@ class Body(unittest.TestCase):
     def test_a_connection_level_cancel_names_its_cause(self):
         _write(self.root / "-p" / "s.jsonl")
         text, _ = self._run(raise_exc=QC(TIMEOUT_MSG))
-        self.assertIn("CHECK palace-mine-lag fail · the drawer lookup ran past 5 s (QueryCanceled)", text)
+        self.assertIn("CHECK palace-mine-lag fail · a palace database statement ran past its statement timeout (QueryCanceled)", text)
         text, _ = self._run(raise_exc=QC(USER_MSG))
         self.assertIn("CHECK palace-mine-lag fail · the palace database lookup was cancelled (QueryCanceled)", text)
 
