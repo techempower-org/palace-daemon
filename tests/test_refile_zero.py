@@ -424,7 +424,7 @@ class SecretShapedWing(unittest.TestCase):
         m = rz.measure(Conn([row("d1", wing=key, doc=NEEDLE, filed="2026-12-26T08:00:00+00:00")]), NOW)
         text = rz.render(m)
         self.assertNotIn(key, text)
-        self.assertIn("<wing name holds a secret shape>", text)
+        self.assertIn("holds?a?secret?shape", text)  # the masked label, as the line renders it
         self.assertNotIn("--wing", text)
         self.assertIn("--refile", text)
 

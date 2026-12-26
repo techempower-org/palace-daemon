@@ -23,10 +23,9 @@ never writes, never calls ``--commit``, and runs its session read-only.
 from __future__ import annotations
 
 import collections
-import datetime as dt
 import contextlib
+import datetime as dt
 import os
-import re
 import secrets
 import string
 import sys
@@ -61,7 +60,6 @@ def today_slice(now: dt.datetime, n: int) -> int:
     return now.astimezone(dt.timezone.utc).date().toordinal() % n
 
 
-SAFE_WING = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 SKEW_STATE = "palace-secret-drawers.skew"  # secret_drawers' state file: the daemon runs an older redactor (#466)
 
 
@@ -74,10 +72,7 @@ def positive_control(redact) -> bool:
     """True when ``redact`` changes a fake secret: a zero from a redactor that cannot see is not evidence."""
     key = fake_secret()
     text = f"aws_access_key_id = {key}"
-    try:
-        return redact(text) != text
-    except Exception:  # noqa: BLE001 -- a redactor that raises is not proven
-        return False
+    return redact(text) != text  # a redactor that raises is the caller's: body() reports it by class (exc_reason)
 
 
 def _undated(r) -> bool:
@@ -168,7 +163,7 @@ def render(m: dict) -> str:
         state = "warn"
     undated = a.get("undated", 0) + b.get("undated", 0)
     if undated:
-        parts.append(f"{undated} of them have no filed_at: refile by id (--since cannot reach them)")
+        parts.append(f"{undated} of them have no filed_at: needs a manual look (--refile has no flag that reaches them)")
     if a["read"] == 0:
         state = "warn" if state == "ok" else state
         parts.append("blind (window read 0 rows)")
@@ -179,8 +174,10 @@ def render(m: dict) -> str:
     dated = a["found"] + b["found"] - undated
     if a["found"] or b["found"]:
         raw = {**a.get("raw", {}), **b.get("raw", {})}
-        wings = [raw.get(w, "") for w, _n in (a["wings"] + b["wings"]).most_common(3)]
-        flags = " ".join(f"--wing {w}" for w in wings if SAFE_WING.fullmatch(w))
+        named = [(lab, raw.get(lab, "")) for lab, _n in (a["wings"] + b["wings"]).most_common(3)]
+        # the flag only for a wing whose printed label IS its name: a masked or altered label would put the
+        # raw (maybe secret-shaped) name on the line (Oracle r2 N1)
+        flags = " ".join(f"--wing {w}" for lab, w in named if lab == w and w)
         step = (
             "dry run `palace_secrets.py --refile --since 2000-01-01 " + (flags + " " if flags else "")
         ).rstrip() + "`, then the same with `--commit`"
@@ -204,8 +201,13 @@ def body() -> None:
     if not dsn:
         emit(NAME, line(NAME, "fail", "no DSN in the daemon env file", "owner palace lane: set PALACE_CHECKS_DSN_FILE"))
         return
-    redact = psec.full_redactor()  # mempalace importable before any connection
-    if not positive_control(redact):
+    try:
+        redact = psec.full_redactor()  # mempalace importable before any connection
+        proven = positive_control(redact)
+    except Exception as exc:  # noqa: BLE001 -- the class (and a vault-locked hint) only
+        emit(NAME, line(NAME, "fail", f"the redactor could not run ({exc_reason(exc)})", "owner palace lane"))
+        return
+    if not proven:
         emit(NAME, line(NAME, "fail", "blind: the redactor did not change a fake secret (positive control)",
                         "owner palace lane: mempalace.redact stopped matching"))
         return
