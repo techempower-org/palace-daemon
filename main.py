@@ -1371,14 +1371,16 @@ def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, r
     """A drain pass is being cancelled: what earlier entries owe lives only in memory until the end of the pass,
     so write it before the cancel goes on (xreview r2 on #438). Any error from that write is logged, never
     allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError)."""
+    failed = failed_lines
     try:
-        _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
+        failed = _drain_lines_not_on_disk(proc_path, failed_lines)
+        _drain_write_pass_lines(path, proc_path, failed, requeue_lines)
     except Exception:  # noqa: BLE001
         _log.exception("drain-mine: owed entries not written on cancel")
         # What the write did not clear is still only in memory (a partial mine's next piece, a failed line).
         # `.processing` is what recovery folds back into the queue, so a second, plainer write goes there
         # (Flow 948194ae): a piece may then run twice, never be lost.
-        owed = list(requeue_lines) + list(failed_lines)
+        owed = list(requeue_lines) + list(failed)  # the filtered list: a line `.processing` holds is not owed twice (L2)
         if owed:
             try:
                 with open(proc_path, "a", encoding="utf-8") as f:
@@ -1984,6 +1986,9 @@ async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None 
         _ACTIVE_MINE_STATE.clear()
 
 
+_mine_watch_tasks: set = set()
+
+
 def _forget_mine_when_done(proc, active_mines: set) -> None:
     """Keep ``proc`` in ``active_mines`` until it exits, then drop it. No await here: the caller may be a cancel."""
     async def _wait():
@@ -1995,7 +2000,9 @@ def _forget_mine_when_done(proc, active_mines: set) -> None:
             active_mines.discard(proc)
 
     try:
-        asyncio.ensure_future(_wait())
+        task = asyncio.ensure_future(_wait())
+        _mine_watch_tasks.add(task)  # a reference until done: a bare task can be collected while pending (L3)
+        task.add_done_callback(_mine_watch_tasks.discard)
     except RuntimeError as e:  # no running loop: nothing will ever walk the set either
         _log.warning("drain-mine: could not watch mine pid %s: %s", getattr(proc, "pid", "?"), e)
         active_mines.discard(proc)
@@ -2122,11 +2129,14 @@ def _rebalance_claim(
         # from earlier plus this boundary's — so a crash still recovers them
         # (#244). `processing` in /mine/status therefore legitimately exceeds the
         # cap mid-pass: it is the remainder plus every deferral the pass holds.
+        owned_ids = {id(e) for _ln, e in owned}
         if not _write_processing(proc_path, keep + list(held) + displaced):
             handed_back = True
             _hand_arrivals_back(arrivals, path)
+            # back in the live queue: not also mined, or held, in this pass (#462 Oracle r1 L1)
+            keep = [x for x in keep if id(x[1]) in owned_ids]
+            displaced = [x for x in displaced if id(x[1]) in owned_ids]
 
-        owned_ids = {id(e) for _ln, e in owned}
         absorbed = sum(1 for _ln, e in keep if id(e) not in owned_ids)
         _DRAIN_BOUNDARY_STATE["last_boundary_merge_at"] = datetime.now().isoformat(timespec="seconds")
         _DRAIN_BOUNDARY_STATE["arrivals_absorbed_this_pass"] += absorbed
@@ -2148,7 +2158,10 @@ def _defer_entries(entries: list, path: str) -> None:
                 carried["drain_deferrals"] = _entry_deferrals(carried) + 1
                 f.write(json.dumps(carried) + "\n")
     except OSError:
+        # Raised, not swallowed: the pass removes `.processing` next, and it holds the only copy of these
+        # entries (#462 Oracle r1 M2). The pass's except leaves the file for recovery.
         _log.warning("drain-mine: could not defer %d entr(ies) back to the queue", len(entries))
+        raise
 
 
 def _atomic_write_lines(path: str, lines) -> None:
@@ -2634,6 +2647,10 @@ async def _drain_pending_mines() -> int:
         await _drain_settle_burst()
     except Exception:
         _log.exception("drain-mine: read failed; leaving %s in place", proc_path)
+        # What the pass holds only in memory (a partial mine's next piece, a failed line) goes where recovery
+        # folds it back, as a cancel does (#462 Oracle r1 M1, M2): not a failed boundary, a full disk at the end
+        # of the pass or a deferral that could not be written may lose it.
+        _drain_write_owed_on_cancel(path, proc_path, failed_lines, requeue_lines)
     finally:
         _DRAIN_BOUNDARY_STATE["arrivals_absorbed_last_pass"] = _DRAIN_BOUNDARY_STATE[
             "arrivals_absorbed_this_pass"

@@ -33,6 +33,18 @@
   the check's own, so a streak counter would need the very state that cannot be written.
 - Tests: `tests/test_secret_drawers_health_deadline.py`.
 
+### Fixed — *drain: no owed line is lost off the cancel path either (pd#462 Oracle r1, round 2)*
+
+- A boundary that failed outside a cancel, the end-of-pass write raising `OSError`, or any other error that ended the
+  pass, lost what only memory held (a partial mine's next piece, a failed line). The pass's `except` now writes it
+  through the cancel path's owed-write and `.processing`-append fallback (M1, M2).
+- `_defer_entries` swallowed an `OSError` and the pass then removed `.processing`, the only copy of the deferred
+  entries; it now raises, and the pass leaves the file for recovery (M2).
+- A failed `.processing` rewrite handed the arrivals back and also mined them in the same pass: they are taken out
+  of `keep` and `displaced` (L1). The cancel fallback appended the unfiltered failed lines: now the filtered list (L2).
+  The `_wait()` task is referenced until done (L3). Tests: `tests/test_drain_noncancel_loss.py`, including a real
+  `Task.cancel()` at the semaphore (L4). Unhashable queue fields stay Flow 0e0ce438.
+
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
 On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mining while the Stop hook's diary checkpoints kept writing into the held wing: 9355 of the 11573 runs the secret check counted were diary drawers, filed through `mempalace_diary_write`, which no hold reached.

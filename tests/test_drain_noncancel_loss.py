@@ -37,7 +37,8 @@ class TestBoundaryFailsOutsideACancel(DrainHarness):
             await main._drain_pending_mines()
         queued = self._recovered()
         dicts = [q for q in queued if isinstance(q.get("payload"), dict)]
-        self.assertEqual([q.get("pieces") for q in dicts if q["payload"].get("dir") == self.srcs[0]], [1], queued)
+        # recovery may also hold the mined entry itself (a repeat, never a loss): the piece must be there
+        self.assertIn(1, [q.get("pieces") for q in dicts if q["payload"].get("dir") == self.srcs[0]], queued)
         self.assertEqual(len([q for q in dicts if q["payload"].get("dir") == self.srcs[1]]), 1, queued)
 
 
