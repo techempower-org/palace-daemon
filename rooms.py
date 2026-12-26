@@ -40,7 +40,9 @@ def normalize_wing_slug(s: str) -> str:
     """
     if not s:
         return "unknown"
-    s = s.lower()
+    # Edge whitespace is not part of a name: every character outside [a-z0-9_] becomes "_" below, so "money "
+    # would be "money_", which the store rejects and no hold on money would match (pd#465).
+    s = s.strip().lower()  # "" afterwards falls to "unknown" at the end
     if s.startswith("wing_"):
         s = s[5:]
     s = re.sub(r"[^a-z0-9_]", "_", s)

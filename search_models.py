@@ -30,9 +30,15 @@ import rooms
 # Field validator helpers — shared so the three models agree on the
 # canonical shape.
 
+def _strip_wing(value):
+    """A wing name without edge whitespace: normalize_wing_slug turns every character outside [a-z0-9_] into "_",
+    so slugging "money " gave "money_" (a 500 from the store on /silent-save, and a hold on money not matching)."""
+    return value.strip() if isinstance(value, str) else value
+
+
 def _canon_wing(value):
     """Pydantic field validator: normalize wing per write/read symmetry."""
-    return rooms.normalize_wing_filter(value)
+    return rooms.normalize_wing_filter(_strip_wing(value))
 
 
 def _canon_room(value):
@@ -228,7 +234,7 @@ class MineBody(BaseModel):
         # normalized as a write-side wing.
         if not v or not v.strip():
             v = "general"
-        return normalize_wing_slug(v)
+        return normalize_wing_slug(_strip_wing(v))
 
     @field_validator("mode")
     @classmethod
@@ -296,7 +302,7 @@ class MemoryBody(BaseModel):
         from rooms import normalize_wing_slug
         if not v or not v.strip():
             v = "unknown"
-        return normalize_wing_slug(v)
+        return normalize_wing_slug(_strip_wing(v))
 
     @field_validator("room")
     @classmethod
@@ -356,7 +362,7 @@ class SilentSaveBody(BaseModel):
         from rooms import normalize_wing_slug
         if not v or not v.strip():
             return ""  # preserve empty so handler can warn
-        return normalize_wing_slug(v)
+        return normalize_wing_slug(_strip_wing(v))
 
 
 class BackfillAgeBody(BaseModel):
