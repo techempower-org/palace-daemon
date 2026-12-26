@@ -6064,21 +6064,24 @@ async def silent_save(
 
     # A hold naming this wing: not written and not queued (a queue is one more copy of the text the hold keeps
     # out); the transcript stays the source to re-mine once the hold is lifted (ruling (a) on da26f153).
-    held = await _write_hold(
-        "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
-    )
-    if held is not None:
-        _log.warning("/silent-save refused: %s", held.message)
+    def _held_answer(message: str) -> dict:
+        _log.warning("/silent-save refused: %s", message)
         return _ensure_warnings_fields({
             "count": msg_count,
             "themes": themes,
             "queued": False,
             "held": True,
             "error_code": _WING_HELD,
-            "error": held.message,
-            "warnings": daemon_warnings + [held.message],
-            "systemMessage": f"Palace: {held.message}",
+            "error": message,
+            "warnings": daemon_warnings + [message],
+            "systemMessage": f"Palace: {message}",
         })
+
+    held = await _write_hold(
+        "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
+    )
+    if held is not None:
+        return _held_answer(held.message)
 
     # Acquire write slot, check rebuild flag under lock, then write or queue.
     # Queue only when /repair is doing a rebuild — other modes (light/scan/
@@ -6097,6 +6100,10 @@ async def silent_save(
                 "systemMessage": messages.save_queued(msg_count, themes),
             })
         result = await _do_silent_save_write(payload)
+    # a hold written while this save waited for its slot: the write refused it, and the answer is the same held
+    # answer, never a 500 (CodeRabbit 5062324003 on #464)
+    if isinstance(result, dict) and result.get("held"):
+        return _held_answer(str(result.get("error") or "a hold refused the write"))
 
     # mempalace#86: tool_diary_write may return warnings/errors lists.
     # Forward them unchanged so clients/hook.py can surface them in the

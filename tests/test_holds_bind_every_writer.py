@@ -89,7 +89,14 @@ class TheHelper(_LockDir):
         self.assertEqual(got.holds, [HOLD])
         self.assertEqual(
             got.payload(),
-            {"success": False, "held": True, "error_code": "wing_held", "error": f"wing money is held ({HOLD}): not written"},
+            {
+                "success": False,
+                "held": True,
+                "error_code": "wing_held",
+                "error": f"wing money is held ({HOLD}): not written",
+                "warnings": [],
+                "errors": [f"wing money is held ({HOLD}): not written"],
+            },
         )
 
     def test_an_unheld_wing_and_a_mining_only_hold_refuse_nothing(self):
