@@ -1375,6 +1375,18 @@ def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, r
         _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
     except Exception:  # noqa: BLE001
         _log.exception("drain-mine: owed entries not written on cancel")
+        # What the write did not clear is still only in memory (a partial mine's next piece, a failed line).
+        # `.processing` is what recovery folds back into the queue, so a second, plainer write goes there
+        # (Flow 948194ae): a piece may then run twice, never be lost.
+        owed = list(requeue_lines) + list(failed_lines)
+        if owed:
+            try:
+                with open(proc_path, "a", encoding="utf-8") as f:
+                    f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in owed)
+                requeue_lines.clear()
+                failed_lines.clear()
+            except Exception:  # noqa: BLE001
+                _log.exception("drain-mine: owed entries not kept in %s either", proc_path)
 
 
 def _drain_blks_read_sync():
@@ -1458,9 +1470,22 @@ async def _drain_settle_burst() -> None:
     _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 
 
+def _entry_deferrals(entry) -> int:
+    """An entry's ``drain_deferrals`` as a count; a missing or junk value (``"x"``, a list, inf, a bool) is 0.
+    A queue line is outside input: the plain ``int()`` raised in a boundary after its merge file was removed,
+    losing that boundary's arrivals (Flow 88c2da65)."""
+    v = entry.get("drain_deferrals", 0) if isinstance(entry, dict) else 0
+    if isinstance(v, bool):
+        return 0
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _drain_entry_priority(entry: dict) -> int:
     """Sort key for one queue entry; lower runs first."""
-    if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
+    if _entry_deferrals(entry) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
         return 0
     payload = entry.get("payload") or {}
     if payload.get("wing") in _DRAIN_SMALL_WINGS:
@@ -1959,9 +1984,37 @@ async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None 
         _ACTIVE_MINE_STATE.clear()
 
 
+def _forget_mine_when_done(proc, active_mines: set) -> None:
+    """Keep ``proc`` in ``active_mines`` until it exits, then drop it. No await here: the caller may be a cancel."""
+    async def _wait():
+        try:
+            await proc.wait()
+        except Exception as e:  # noqa: BLE001
+            _log.warning("drain-mine: waiting for mine pid %s failed: %s", getattr(proc, "pid", "?"), e)
+        finally:
+            active_mines.discard(proc)
+
+    try:
+        asyncio.ensure_future(_wait())
+    except RuntimeError as e:  # no running loop: nothing will ever walk the set either
+        _log.warning("drain-mine: could not watch mine pid %s: %s", getattr(proc, "pid", "?"), e)
+        active_mines.discard(proc)
+
+
 def _dedup_key(entry: dict) -> tuple:
     payload = entry.get("payload") or {}
     return (payload.get("dir"), payload.get("wing"), payload.get("mode", "convos"))
+
+
+def _hand_arrivals_back(arrivals: list, path: str) -> None:
+    """Append the raw lines of a boundary's arrivals to the live queue (they are held only in memory)."""
+    if not arrivals:
+        return
+    try:
+        with _pending_mines_lock(path), open(path, "a", encoding="utf-8") as f:
+            f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln, _e in arrivals)
+    except Exception:  # noqa: BLE001
+        _log.exception("drain-mine: %d arrival(s) not handed back to the queue", len(arrivals))
 
 
 def _rebalance_claim(
@@ -2028,49 +2081,60 @@ def _rebalance_claim(
             except OSError:
                 pass
 
-    # Dedup arrivals against the claim and against each other, newest wins but
-    # the HIGHEST deferral count survives — same rule the pass-level dedup uses,
-    # so a target that keeps being reposted while being deferred still escapes.
-    by_key: dict = {}
-    for _ln, e in owned:
-        by_key[_dedup_key(e)] = e
-    unique_arrivals: list = []
-    for ln, e in reversed(arrivals):
-        k = _dedup_key(e)
-        prior = by_key.get(k)
-        if prior is not None:
-            d = int(e.get("drain_deferrals", 0) or 0)
-            if d > int(prior.get("drain_deferrals", 0) or 0):
-                prior["drain_deferrals"] = d
-            continue
-        by_key[k] = e
-        unique_arrivals.append((ln, e))
-    unique_arrivals.reverse()
+    # From here the arrivals are held only in memory (their merge file is gone) until `.processing` says so:
+    # whatever stops the boundary before that hands their lines back to the live queue and goes on
+    # (Flow e6486a48, 88c2da65). A duplicate on the next pass is collapsed by its dedup; a loss is not.
+    handed_back = False
+    try:
+        # Dedup arrivals against the claim and against each other, newest wins but
+        # the HIGHEST deferral count survives — same rule the pass-level dedup uses,
+        # so a target that keeps being reposted while being deferred still escapes.
+        by_key: dict = {}
+        for _ln, e in owned:
+            by_key[_dedup_key(e)] = e
+        unique_arrivals: list = []
+        for ln, e in reversed(arrivals):
+            k = _dedup_key(e)
+            prior = by_key.get(k)
+            if prior is not None:
+                d = _entry_deferrals(e)
+                if d > _entry_deferrals(prior):
+                    prior["drain_deferrals"] = d
+                continue
+            by_key[k] = e
+            unique_arrivals.append((ln, e))
+        unique_arrivals.reverse()
 
-    combined = list(owned) + unique_arrivals
-    order = sorted(
-        range(len(combined)),
-        key=lambda i: (_drain_entry_priority(combined[i][1]), i),
-    )
-    keep_idx = order[:budget]
-    keep = [combined[i] for i in keep_idx]
-    displaced = [combined[i] for i in range(len(combined)) if i not in set(keep_idx)]
-    # NOT written back here. A deferral written mid-pass is re-absorbed by the
-    # NEXT boundary — which re-increments its counter every boundary, so a
-    # backlog entry reaches #261's escape threshold within one pass and starts
-    # outranking the very projects mines this change exists to promote. Caught
-    # by #260's own tests. Deferrals are accumulated and written ONCE, at the
-    # end of the pass; `.processing` carries ALL of them meanwhile — `held`
-    # from earlier plus this boundary's — so a crash still recovers them
-    # (#244). `processing` in /mine/status therefore legitimately exceeds the
-    # cap mid-pass: it is the remainder plus every deferral the pass holds.
-    _write_processing(proc_path, keep + list(held) + displaced)
+        combined = list(owned) + unique_arrivals
+        order = sorted(
+            range(len(combined)),
+            key=lambda i: (_drain_entry_priority(combined[i][1]), i),
+        )
+        keep_idx = order[:budget]
+        keep = [combined[i] for i in keep_idx]
+        displaced = [combined[i] for i in range(len(combined)) if i not in set(keep_idx)]
+        # NOT written back here. A deferral written mid-pass is re-absorbed by the
+        # NEXT boundary — which re-increments its counter every boundary, so a
+        # backlog entry reaches #261's escape threshold within one pass and starts
+        # outranking the very projects mines this change exists to promote. Caught
+        # by #260's own tests. Deferrals are accumulated and written ONCE, at the
+        # end of the pass; `.processing` carries ALL of them meanwhile — `held`
+        # from earlier plus this boundary's — so a crash still recovers them
+        # (#244). `processing` in /mine/status therefore legitimately exceeds the
+        # cap mid-pass: it is the remainder plus every deferral the pass holds.
+        if not _write_processing(proc_path, keep + list(held) + displaced):
+            handed_back = True
+            _hand_arrivals_back(arrivals, path)
 
-    owned_ids = {id(e) for _ln, e in owned}
-    absorbed = sum(1 for _ln, e in keep if id(e) not in owned_ids)
-    _DRAIN_BOUNDARY_STATE["last_boundary_merge_at"] = datetime.now().isoformat(timespec="seconds")
-    _DRAIN_BOUNDARY_STATE["arrivals_absorbed_this_pass"] += absorbed
-    return keep, absorbed, displaced
+        owned_ids = {id(e) for _ln, e in owned}
+        absorbed = sum(1 for _ln, e in keep if id(e) not in owned_ids)
+        _DRAIN_BOUNDARY_STATE["last_boundary_merge_at"] = datetime.now().isoformat(timespec="seconds")
+        _DRAIN_BOUNDARY_STATE["arrivals_absorbed_this_pass"] += absorbed
+        return keep, absorbed, displaced
+    except BaseException:
+        if not handed_back:
+            _hand_arrivals_back(arrivals, path)
+        raise
 
 
 def _defer_entries(entries: list, path: str) -> None:
@@ -2081,7 +2145,7 @@ def _defer_entries(entries: list, path: str) -> None:
         with open(path, "a", encoding="utf-8") as f:
             for _ln, entry in entries:
                 carried = dict(entry)
-                carried["drain_deferrals"] = int(carried.get("drain_deferrals", 0) or 0) + 1
+                carried["drain_deferrals"] = _entry_deferrals(carried) + 1
                 f.write(json.dumps(carried) + "\n")
     except OSError:
         _log.warning("drain-mine: could not defer %d entr(ies) back to the queue", len(entries))
@@ -2107,12 +2171,14 @@ def _atomic_write_lines(path: str, lines) -> None:
         raise
 
 
-def _write_processing(proc_path: str, entries: list) -> None:
-    """``.processing`` must describe exactly what the pass still owes (#244)."""
+def _write_processing(proc_path: str, entries: list) -> bool:
+    """``.processing`` must describe exactly what the pass still owes (#244). True when it was rewritten."""
     try:
         _atomic_write_lines(proc_path, [ln for ln, _entry in entries])
+        return True
     except OSError:
         _log.warning("drain-mine: could not rewrite %s", proc_path)
+        return False
 
 
 def _recover_orphaned_processing(path: str, proc_path: str) -> int:
@@ -2189,7 +2255,7 @@ async def _drain_pending_mines() -> int:
                 entry = json.loads(line)
                 payload = entry.get("payload", {})
                 key = (payload.get("dir"), payload.get("wing"), payload.get("mode", "convos"))
-                deferrals = int(entry.get("drain_deferrals", 0) or 0)
+                deferrals = _entry_deferrals(entry)
                 if key in seen:
                     # Keep the newest entry but the HIGHEST deferral count of
                     # the group: a target that keeps being re-posted while it
@@ -2197,7 +2263,7 @@ async def _drain_pending_mines() -> int:
                     # taking the newest copy's count would reset its claim to
                     # the escape hatch on every repost.
                     kept = seen[key]
-                    if deferrals > int(kept.get("drain_deferrals", 0) or 0):
+                    if deferrals > _entry_deferrals(kept):
                         kept["drain_deferrals"] = deferrals
                     continue
                 seen[key] = entry
@@ -2436,7 +2502,12 @@ async def _drain_pending_mines() -> int:
                         # cancelled (no await in a finally a cancel runs through)
                         _drain_cooldown_until = ended + _drain_cooldown_s(ended - mine_started)
                         if active_mines is not None:
-                            active_mines.discard(proc)
+                            if proc.returncode is None:
+                                # cancelled (or raised) while it ran: shutdown must still reach it, or it
+                                # runs on beside the requeued entry (Flow e556b9a8)
+                                _forget_mine_when_done(proc, active_mines)
+                            else:
+                                active_mines.discard(proc)
                         _drop_mine_phase_file(phase_file)
                         _instruments.invalidate_source(directory)
                         _STATUS_SNAPSHOT.invalidate()

@@ -135,6 +135,32 @@ class TestPartialBoundary(DrainHarness):
         self.assertIn(self.srcs[1], dirs, dirs)  # the entry not yet run
 
 
+    async def test_a_boundary_that_raises_after_the_merge_hands_the_arrivals_back(self):
+        """Flow e6486a48: any error between reading the arrivals and the rewrite of .processing (here the sort)
+        returns their lines to the live queue; the pass ends as it did, and recovery holds them."""
+        await self._enqueue(*self.srcs[:2])
+
+        async def arrival():
+            await self._enqueue(self.srcs[2])
+
+        self.on_mine = arrival
+        calls = []
+        real = main._drain_entry_priority
+
+        def boom(entry):
+            if not self.spawned:  # the pass's own ordering, before any mine
+                return real(entry)
+            calls.append(1)
+            raise ValueError("sort broke")
+
+        with patch.object(main, "_drain_entry_priority", side_effect=boom):
+            await self._run()
+        self.assertTrue(calls)
+        dirs = [q["payload"]["dir"] for q in self._recovered()]
+        self.assertIn(self.srcs[2], dirs, dirs)
+        self.assertIn(self.srcs[1], dirs, dirs)
+
+
 class TestCancelMidMine(DrainHarness):
     async def test_a_child_running_when_the_drain_is_cancelled_stays_reachable_by_shutdown(self):
         """Flow e556b9a8 (xreview r5/r6 on #445): the slot's finally discarded the child from active_mines on a
