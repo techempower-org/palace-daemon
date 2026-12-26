@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Security — *`palace_secrets.py --refile` re-files drawers with the full redact(), PIN pass included* (Flow da26f153)
+
+On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` in 9474 diary drawers. The daemon had run a pre-#812 redactor since 12-24 10:13, while the disk has held mempalace #812 (the PIN pass) since 12-25 20:44. The hook's diary path files through the daemon, and the money mining hold does not cover it. palace-secrets' own redaction applies only the strong passes, so nothing could re-file those drawers under the PIN pass.
+
+- **`scripts/checks/palace_secrets.py --refile --since ISO [--until ISO] [--wing W]… [--room R]… [--commit]`** reads the drawers of every table filed in the window. It judges each one with `mempalace.redact.redact()`, which runs every pass, the PIN pass included.
+  - The judgement covers the document and every metadata string at any depth, dict keys included.
+  - A `content_hash` of 64 hex characters and a `source_file` that is an absolute path with no blank stay as they are: the same two exempt shapes as palace-secret-drawers.
+  - Probe-wing rows are left out.
+- **Split drawers.** Every chunk of a split drawer that has one chunk in the window is read, whatever its date. The chunks are joined whole and redacted once.
+  - Each placeholder is placed back on the chunks with palace-secret-drawers' `_place`. A run across a cut is hidden in every chunk it touches: the chunk where it starts gets the placeholder, and the others lose their part of it.
+  - A split's chunks are found by `parent_drawer_id`, or by `parent_entry_id` alone (diary chunks from before both keys were stamped), in every table: a split whose chunks sit in both the shared and the private table is joined whole, and each chunk is written to its own table.
+  - A split with a chunk missing or doubled is refused and counted as `incomplete`. A split whose chunks carry no `split_total` is refused as `no split_total`: nothing then shows that its last chunk exists. The writers since `split_total` (diary and add_drawer) always stamp it; 54057 older chunks have none (54047 shared, 10 private; measured 2026-12-26, none filed since 12-25), and those are left to another repair path.
+  - A redaction that cannot be placed is refused and counted as `unplaced`, and so is one whose placement is ambiguous (periodic text, where a placeholder's possible span is wider than its certain one). No text that no redaction matched is ever cut.
+- **Links.** A row, or a split, whose `source_file` the redaction would change is refused and counted as `link`. Closets and drawers link by `source_file`, and a window could change one side only; the nightly scan's `linked_rows` redacts both sides.
+- **Window.** A naive `filed_at` is local time. The SQL prefilter starts at the window's start in local time, less 14 hours, so it admits every row the exact comparison admits, whatever offset `--since` is given in.
+- **Writes.** It is a dry run unless `--commit`. With `--commit` it writes only through `redact_rows`: the rows are locked, each must still be the version judged (an md5 compare-and-set), a 0600 backup is taken, and each row is updated and re-embedded.
+- **Output.** It prints counts only: rows read, rows that would change by wing and by kind, refused rows and splits by reason, and redacted/failed. A wing name a strong pass would take prints as `<wing name holds a secret shape>`, and an exception prints its class name only. It never prints a value or drawer text. It is never part of the nightly check: `--refile` is a lane's command for a window.
+
 ### Tests — *the `/mine` preview's write trace refuses an incomplete log; strace by absolute path* (Flow 26c5d004; CodeRabbit and xreview r6 on #453)
 
 - **Incomplete audit log.** A line the audit hook could not write whole (a failed or short write) puts a byte in `<log>.failed`, opened before the hook is installed; `_assert_no_writes` then refuses the run, since a log missing lines proves no absence of writes. Before, the hook dropped the line and an installed-only log passed. Red: a child whose log hits its `RLIMIT_FSIZE` allowance after `installed`. The one case left: a write to the flag that fails as well.

@@ -39,6 +39,7 @@ import contextlib
 import datetime as dt
 import json
 import os
+import re
 import secrets as _secrets
 import string
 import sys
@@ -229,6 +230,299 @@ def strong_redact_value(value, passes, placeholder) -> tuple:
             hit += k
         return out, hit
     return value, hit
+
+
+# ---- --refile: the full redact() over drawers filed by an older redactor (Flow da26f153) ----
+# The strong passes above are the check's own. redact() also runs the broad #619 shapes, assignments and the
+# PIN pass (mempalace #809/#812). A drawer filed while the daemon ran an older redactor keeps what the newer one
+# takes: on 2026-12-26 the daemon had run a pre-#812 redactor since 12-24 10:13 while the disk had #812 from
+# 12-25 20:44, and secret_drawers counted 11573 such runs in 9474 diary drawers. --refile judges the drawers
+# of a window with redact() and re-files the changed ones in place through redact_rows (lock, md5
+# compare-and-set, 0600 backup, re-embed). It prints counts only, and writes nothing without --commit.
+
+# Metadata values exempt from the full redaction, only while they have the shape that makes them noise: the
+# same two secret_drawers exempts (a source_file links drawers and closets by its exact text).
+REFILE_EXEMPT_META = {
+    "content_hash": re.compile(r"[0-9a-f]{64}"),
+    "source_file": re.compile(r"/\S*"),
+}
+REFILE_LOOKBACK_H = 14  # filed_at is ISO text, "...Z" or naive local: fetch this much wider, then cut exactly
+
+
+def full_redactor():
+    """mempalace.redact.redact: every pass, the PIN pass included."""
+    from mempalace.redact import redact
+
+    return redact
+
+
+def _sd():
+    import secret_drawers
+
+    return secret_drawers
+
+
+def _added(old: str, new: str, other: str = "unknown") -> collections.Counter:
+    """Placeholder kinds ``new`` holds beyond ``old``; a change that adds none counts once as ``other``."""
+    if old == new:
+        return collections.Counter()
+    pat = _sd().PLACEHOLDER
+    got = collections.Counter(m.group(1) for m in pat.finditer(new))
+    got.subtract(m.group(1) for m in pat.finditer(old))
+    got = +got
+    return got or collections.Counter({other: 1})
+
+
+def _full_value(value, redact, top: bool = True) -> tuple:
+    """(value with every string at any depth, dict KEYS included, run through ``redact``, Counter of kinds)."""
+    hit = collections.Counter()
+    if isinstance(value, str):
+        out = redact(value)
+        return out, _added(value, out)
+    if isinstance(value, dict):
+        out = {}
+        for key, v in value.items():
+            if top and isinstance(v, str) and key in REFILE_EXEMPT_META and REFILE_EXEMPT_META[key].fullmatch(v):
+                out[key] = v
+                continue
+            nk = redact(key) if isinstance(key, str) else key
+            if isinstance(key, str):
+                hit += _added(key, nk)
+            if nk in out:
+                n = 2
+                while f"{nk}#{n}" in out:
+                    n += 1
+                nk = f"{nk}#{n}"
+            out[nk], k = _full_value(v, redact, False)
+            hit += k
+        return out, hit
+    if isinstance(value, list):
+        out = []
+        for v in value:
+            nv, k = _full_value(v, redact, False)
+            out.append(nv)
+            hit += k
+        return out, hit
+    return value, hit
+
+
+def full_redact_value(value, redact) -> tuple:
+    """(value redacted by ``redact`` at any depth, keys included, the two exempt shapes kept; placeholders added)."""
+    out, hit = _full_value(value, redact)
+    return out, sum(hit.values())
+
+
+def refile_split(docs: list, redact):
+    """The chunks of one split drawer, re-filed: the whole is redacted once and each placeholder placed back on
+    the chunks (secret_drawers._place), so a run across a cut is hidden in every chunk it touches: the chunk
+    where it starts gets the placeholder, the others lose their part of it. Each chunk is then redacted on its own
+    too (what a chunk alone matches). None when the whole's redaction cannot be placed, or a placeholder's place is
+    ambiguous (periodic text: its possible span is wider than its certain one), so no text a redaction did not
+    match is ever cut (refused, never guessed or widened; CodeRabbit on pd#457)."""
+    sd = _sd()
+    whole = "".join(docs)
+    cleaned = redact(whole)
+    if cleaned == whole:
+        return [redact(d) for d in docs]
+    spans = sd._place(whole, cleaned)
+    if spans is None:
+        return None
+    marks = list(sd.PLACEHOLDER.finditer(cleaned))
+    if len(marks) != len(spans):
+        return None
+    hides = []
+    for (ca, cb, pa, pb, _kind), m in zip(spans, marks):
+        if pb > pa and (pa < ca or pb > cb):
+            return None
+        hides.append((ca, cb, m.group(0)))
+    out, s = [], 0
+    for d in docs:
+        e = s + len(d)
+        parts, pos = [], s
+        for a, b, ph in hides:
+            if b <= s or a >= e:
+                continue
+            if a > pos:
+                parts.append(whole[pos:a])
+            if s <= a < e:
+                parts.append(ph)
+            pos = max(pos, min(b, e))
+        parts.append(whole[pos:e])
+        out.append(redact("".join(parts)))
+        s = e
+    return out
+
+
+def _parent(meta) -> str | None:
+    """A split chunk's drawer: parent_drawer_id, or parent_entry_id alone (diary chunks written before both
+    were stamped)."""
+    if not isinstance(meta, dict):
+        return None
+    for key in ("parent_drawer_id", "parent_entry_id"):
+        v = meta.get(key)
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
+def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> list:
+    """Scan rows (table, id, wing, new_doc, new_meta, kinds, md5s) for redact_rows, from (id, wing, document,
+    metadata, md5...) rows: each changed by the full redaction. ``tables`` (parallel to ``rows``) names each
+    row's table when they differ, else every row is ``table``'s. Chunks of a split drawer (_parent) are judged
+    together whatever their tables, in chunk order, each kept with its own table. Refused, never written, and
+    counted in ``refused``: a split whose chunks carry no split_total ("no split_total": nothing says its last
+    chunk is there; the writers before split_total are left to another path), one with a chunk missing or
+    doubled ("incomplete"), one whose redaction cannot be placed or is ambiguous ("unplaced"), and a row or a
+    split whose source_file the redaction would change ("link": closets and drawers link by it, and refile
+    reads a window, so a one-sided change would part them; the nightly scan's linked_rows handles both sides)."""
+    refused = collections.Counter() if refused is None else refused
+    tables = [table] * len(rows) if tables is None else list(tables)
+    found, groups = [], collections.defaultdict(list)
+    for t, row in zip(tables, rows):
+        parent = _parent(row[3])
+        if parent:
+            groups[parent].append((t, row))
+            continue
+        did, wing, doc, meta0, *md5 = row
+        nd = redact(doc or "")
+        nm, km = _full_value(meta0, redact)
+        kinds = _added(doc or "", nd) + km
+        if not kinds:
+            continue
+        if _source(meta0) != _source(nm):
+            refused["link"] += 1
+            continue
+        found.append((t, did, wing, nd, nm, kinds, tuple(md5)))
+    for parent, chunks in groups.items():
+        totals = {c[1][3].get("split_total") for c in chunks}
+        if totals == {None}:
+            refused["no split_total"] += 1
+            continue
+        try:
+            (total,) = {int(v) for v in totals}
+            idx = sorted(int(c[1][3].get("chunk_index")) for c in chunks)
+        except (TypeError, ValueError):
+            refused["incomplete"] += 1
+            continue
+        if idx != list(range(total)):
+            refused["incomplete"] += 1
+            continue
+        chunks.sort(key=lambda c: int(c[1][3]["chunk_index"]))
+        new = refile_split([c[1][2] or "" for c in chunks], redact)
+        if new is None:
+            refused["unplaced"] += 1
+            continue
+        out, link = [], False
+        for (t, (did, wing, doc, meta0, *md5)), nd in zip(chunks, new):
+            nm, km = _full_value(meta0, redact)
+            link = link or _source(meta0) != _source(nm)
+            kinds = _added(doc or "", nd, "straddle") + km
+            if kinds:
+                out.append((t, did, wing, nd, nm, kinds, tuple(md5)))
+        if link:
+            refused["link"] += 1
+            continue
+        found += out
+    return found
+
+
+def _when(text: str):
+    when = dt.datetime.fromisoformat(text)
+    return when if when.tzinfo else when.astimezone()
+
+
+def refile_scope(conn, args, refused, progress) -> tuple:
+    """(found, rows read) for the window: every table's drawers filed in [since, until), of the given wings and
+    rooms, plus every chunk of a split drawer one of them belongs to (whatever its date), probe rows left out."""
+    redact = full_redactor()
+    sd = _sd()
+    since = _when(args.since)
+    until = _when(args.until) if args.until else None
+    # stored stamps are naive local time (all of them on 12-26) or carry an offset: the SQL cutoff is the
+    # window's start in local time less the lookback, so the text compare admits every row the exact one does
+    stamp = (since.astimezone() - dt.timedelta(hours=REFILE_LOOKBACK_H)).strftime("%Y-%m-%dT%H:%M")
+    tagged = []
+    for table in TABLES:
+        sql = f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE metadata->>'filed_at' >= %s"
+        params: list = [stamp]
+        if args.wing:
+            sql += " AND wing = ANY(%s)"
+            params.append(list(args.wing))
+        if args.room:
+            sql += " AND room = ANY(%s)"
+            params.append(list(args.room))
+        for r in conn.execute(sql, params).fetchall():
+            when = sd.filed((r[3] or {}).get("filed_at") if isinstance(r[3], dict) else None)
+            if when is None or when < since or (until is not None and when >= until) or r[1] == PROBE_WING:
+                continue
+            tagged.append((table, r))
+    # a split's chunks may sit in two tables (shared and private): read them from every table, by either key
+    parents = sorted({p for _t, r in tagged if (p := _parent(r[3]))})
+    if parents:
+        have = {(t, r[0]) for t, r in tagged}
+        for table in TABLES:
+            for r in conn.execute(
+                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} "
+                "WHERE metadata->>'parent_drawer_id' = ANY(%s) OR metadata->>'parent_entry_id' = ANY(%s)",
+                (parents, parents),
+            ).fetchall():
+                if (table, r[0]) not in have:
+                    have.add((table, r[0]))
+                    tagged.append((table, r))
+    found = judge_refile("", [r for _t, r in tagged], redact, refused, [t for t, _r in tagged])
+    progress["rows"] = len(tagged)
+    return found, len(tagged)
+
+
+def refile_main(argv) -> int:
+    """palace_secrets.py --refile --since ISO [--until ISO] [--wing W]... [--room R]... [--commit]"""
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="palace_secrets.py --refile")
+    ap.add_argument("--since", required=True, help="filed_at from (ISO; naive = local time)")
+    ap.add_argument("--until", help="filed_at before (ISO)")
+    ap.add_argument("--wing", action="append", help="only this wing (repeatable)")
+    ap.add_argument("--room", action="append", help="only this room (repeatable)")
+    ap.add_argument("--commit", action="store_true", help="write through redact_rows (default: a dry run)")
+    args = ap.parse_args(argv)
+    import psycopg
+
+    env_file = Path(os.environ.get("PALACE_CHECKS_DSN_FILE") or "~/.config/palace-daemon/env").expanduser()
+    dsn = read_var(env_file, "MEMPALACE_POSTGRES_DSN")
+    if not dsn:
+        print("refile: no DSN in the daemon env file")
+        return 2
+    try:
+        return _refile_run(args, dsn, psycopg)
+    except Exception as exc:  # noqa: BLE001 -- counts only: an exception's text may hold drawer text
+        print(f"refile: failed ({exc_reason(exc)})")
+        return 2
+
+
+def _refile_run(args, dsn, psycopg) -> int:
+    full_redactor()  # mempalace importable before any connection
+    passes, placeholder = strong_passes()
+    refused, progress = collections.Counter(), {}
+    with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
+        conn.execute("SET statement_timeout = '300s'")
+        found, read = refile_scope(conn, args, refused, progress)
+        wings = collections.Counter(safe_label(r[2] or "-", passes, placeholder) for r in found)
+        kinds = collections.Counter()
+        for r in found:
+            kinds += r[5]
+        mode = "commit" if args.commit else "dry run"
+        print(f"refile {mode}: scanned {read} rows; {len(found)} would change")
+        for wing, n in wings.most_common():
+            print(f"  {wing}: {n}")
+        if kinds:
+            print("  kinds: " + ", ".join(f"{label(k)}×{n}" for k, n in kinds.most_common()))
+        if refused:
+            print("  refused: " + ", ".join(f"{k} {n}" for k, n in sorted(refused.items())))
+        if args.commit and found:
+            done, bad = redact_rows(conn, found, state_dir("backup"))
+            print(f"redacted {done} failed {bad}")
+            return 1 if bad else 0
+    return 0
 
 
 # ---- the line ----
@@ -929,6 +1223,8 @@ def body() -> None:
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     invocation = os.environ.get("INVOCATION_ID", "")
+    if argv[:1] == ["--refile"]:  # a lane's re-file of a window, never the nightly check (Flow da26f153)
+        return refile_main(argv[1:])
     if argv[:1] == ["--stopped"]:  # ExecStopPost: did this invocation write its line?
         text = stopped_line(
             invocation, *(os.environ.get(v, "") for v in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
