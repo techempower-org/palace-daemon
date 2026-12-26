@@ -10,6 +10,7 @@ write the directory. Each case runs in a fresh interpreter: the root is resolved
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = str(Path(__file__).resolve().parent.parent)
 
@@ -29,6 +31,10 @@ for p in cfg["early"]:
 import class_only_errors as C
 for p in cfg["late"]:
     sys.path.insert(0, p)
+if cfg.get("extend"):
+    import mempalace
+    for p in cfg["extend"]:
+        mempalace.__path__.append(p)
 mod = importlib.import_module(cfg["mod"])
 C.close_admission()
 print(json.dumps({"name": C.class_name(getattr(mod, cfg["cls"])()), "file": mod.__file__}))
@@ -50,8 +56,9 @@ class PackageRoot(unittest.TestCase):
         for prefix in {sys.prefix, sys.base_prefix, sys.exec_prefix}:
             assert not real.startswith(os.path.realpath(prefix) + os.sep), "the fake must sit outside the prefixes"
 
-    def child(self, mod="mempalace.searcher", early=(), late=()):
-        cfg = {"repo": REPO, "early": list(early), "late": list(late), "mod": mod, "cls": "SearchError"}
+    def child(self, mod="mempalace.searcher", early=(), late=(), extend=()):
+        cfg = {"repo": REPO, "early": list(early), "late": list(late), "mod": mod, "cls": "SearchError",
+               "extend": list(extend)}
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONSTARTUP")}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         r = subprocess.run(
@@ -83,6 +90,45 @@ class PackageRoot(unittest.TestCase):
         self.assertTrue(out["file"].startswith(str(self.pkg)), out)
         self.assertEqual(out["name"], "Exception")
 
+
+    def test_a_group_writable_package_dir_is_trusted(self):
+        # familiar's editable dir is 0775 (jp's own group, no other member): refusing group write would undo the fix
+        self.pkg.chmod(0o775)
+        self.addCleanup(self.pkg.chmod, 0o755)
+        self.assertEqual(self.child(early=[str(self.site)])["name"], "SearchError")
+
+    def test_a_package_dir_reached_through_a_symlink_keeps_its_class_names(self):
+        # the root is the realpath, so a module whose realpath'd __file__ is under it is admitted
+        real = self.site.parent / "real-site"
+        real.mkdir()
+        self.pkg.rename(real / "mempalace")
+        self.pkg.symlink_to(real / "mempalace", target_is_directory=True)
+        self.assertEqual(self.child(early=[str(self.site)])["name"], "SearchError")
+
+    def test_a_namespace_package_with_two_locations_has_no_root(self):
+        # called directly with its own name: on a host with mempalace installed, a regular mempalace beats any portions
+        a, b = self.site / "nsfake_cls_root", self.site.parent / "site2" / "nsfake_cls_root"
+        a.mkdir()
+        b.mkdir(parents=True)
+        sys.path.insert(0, REPO)
+        import class_only_errors as C
+
+        importlib.invalidate_caches()
+        with mock.patch.object(sys, "path", [str(self.site), str(self.site.parent / "site2")] + sys.path):
+            self.assertIsNone(C._package_root("nsfake_cls_root"))
+            # the control: one location is a root
+            b.rmdir()
+            importlib.invalidate_caches()
+            self.assertEqual(C._package_root("nsfake_cls_root"), os.path.realpath(a) + os.sep)
+
+    def test_a_sibling_dir_sharing_the_roots_prefix_is_not_trusted(self):
+        # the root ends in a separator: .../mempalace2/ is not under .../mempalace/
+        sib = self.site / "mempalace2"
+        sib.mkdir()
+        (sib / "evil.py").write_text("class SearchError(Exception):\n    pass\n", encoding="utf-8")
+        out = self.child(mod="mempalace.evil", early=[str(self.site)], extend=[str(sib)])
+        self.assertTrue(out["file"].startswith(str(sib)), out)
+        self.assertEqual(out["name"], "Exception")
 
 if __name__ == "__main__":
     unittest.main()

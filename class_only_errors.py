@@ -362,8 +362,9 @@ _SOURCE_ROOTS = tuple(
 # installs mempalace editable from ~/Projects/memorypalace, outside the prefixes, so its exception classes answered
 # their base's name. Resolved ONCE, here, when main imports this module at the top, before the lifespan's
 # close_admission: a module made at run time cannot move it, and find_spec is never asked again, so a mempalace
-# planted on sys.path or in sys.modules later is not trusted. A directory any other user can write is never a root
-# (a real .py could be planted there before startup imports it). It admits only modules whose top-level name is the
+# planted on sys.path or in sys.modules later is not trusted. A directory that any other user can write is never a
+# root (a real .py could be planted there before startup imports it); only the directory itself is checked, not its
+# parents, subdirectories or files (pd#468 Oracle r1). It admits only modules whose top-level name is the
 # package's own; frame locations (_trusted_file) still use _SOURCE_ROOTS only.
 _ROOTED_PACKAGES = ("mempalace",)
 
