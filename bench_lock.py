@@ -22,6 +22,7 @@ The contract (two compatible shapes — see #196 refcount):
    markers are reaped so a crashed bench can't wedge auto-mine forever.
 
 3. **Holds**: a ``<lane>-<why>.hold`` file in the refcount directory pauses mining until its owner removes it.
+   A hold that names wings (a ``wings: money, other`` line) also keeps diary writes out of them (``held_wings``).
    A hold is not a bench: it is never aged and never reaped (a mining hold for unredacted transcripts written as a
    ``.marker`` was reaped at 6 h on 2026-12-24, and the drain mined what it held for 17 minutes). Write one with
    the reason inside; remove it when the reason is gone. Benches keep their aged ``.marker`` files.
@@ -35,7 +36,9 @@ This module is the daemon-side half. The operator/bench-runner CLI is
 """
 from __future__ import annotations
 
+import logging
 import os
+import re
 
 
 def automine_disabled() -> tuple[bool, str]:
@@ -195,3 +198,44 @@ def bench_lock_active(_config_provider=None) -> tuple[bool, str]:
     if age > max_age:
         return (False, f"stale (age {int(age)}s > max {int(max_age)}s)")
     return (True, f"path={path} age={int(age)}s")
+
+
+# A hold names the wings it keeps the diary out of with one line, ``wings: money, sdp_spending`` (``=`` works
+# too, any case, comma or space separated). Sen 2026-12-26 04:53, ruling (a) on row da26f153: the money hold
+# paused mining while 9355 diary drawers kept landing in the held wing.
+_HOLD_WINGS = re.compile(r"(?im)^[ \t]*wings[ \t]*[:=][ \t]*(.*)$")
+_HOLD_READ_MAX = 65536
+
+
+_log = logging.getLogger("bench_lock")
+
+
+def held_wings(_config_provider=None) -> dict[str, list[str]]:
+    """``{wing: [hold names]}`` for every hold in the refcount directory that names wings, the wing in lower case
+    as written (the daemon normalizes both sides). A hold with no wings line pauses mining only and is not here;
+    a ``.marker`` never is; a plain-file lock names no wings. An unreadable hold is skipped and logged (it still
+    pauses mining through ``bench_lock_active``), and no directory at all holds nothing."""
+    path = bench_lock_path(_config_provider=_config_provider)
+    if not os.path.isdir(path):
+        return {}
+    try:
+        entries = sorted(os.listdir(path))
+    except OSError:
+        return {}
+    out: dict[str, list[str]] = {}
+    for name in entries:
+        if not name.endswith(".hold") or len(name) == len(".hold"):
+            continue
+        try:
+            with open(os.path.join(path, name), encoding="utf-8", errors="replace") as f:
+                text = f.read(_HOLD_READ_MAX)
+        except OSError as exc:
+            _log.warning("hold %s unreadable (%s): its wings line, if any, is not read", name, type(exc).__name__)
+            continue
+        hold = name[: -len(".hold")]
+        for m in _HOLD_WINGS.finditer(text):
+            for wing in re.split(r"[\s,]+", m.group(1)):
+                wing = wing.strip().lower()
+                if wing and hold not in out.setdefault(wing, []):
+                    out[wing].append(hold)
+    return out

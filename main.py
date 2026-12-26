@@ -2664,6 +2664,10 @@ async def _drain_pending_writes() -> int:
                     result = await _do_silent_save_write(entry["payload"])
                 if result.get("success"):
                     count += 1
+                elif result.get("held"):
+                    # dropped, not quarantined: a quarantine is one more copy of the text the hold keeps out;
+                    # the transcript stays the source to re-mine once the hold is lifted
+                    _log.warning("drain: queued save dropped: %s", result.get("error"))
                 else:
                     _log.warning("drain: replay failed: %s", result.get("error"))
                     failed_lines.append(line)
@@ -2720,6 +2724,13 @@ async def _do_silent_save_write(payload: dict) -> dict:
     Caller is expected to hold _write_sem. Returns mempalace's raw dict
     (typically {"success": True, "entry_id": ...} or {"success": False, "error": ...}).
     """
+    # A hold naming this wing (ruling (a) on da26f153): checked here as well as in /silent-save, because the
+    # rebuild drain replays queued saves through this function (Oracle r1 on #459) and a save queued before the
+    # hold was written must not be filed into the held wing on replay.
+    hold_args = {"wing": payload.get("wing"), "agent_name": payload.get("agent_name")}
+    holds = _diary_holds(hold_args)
+    if holds:
+        return {"success": False, "held": True, "error": _diary_held_reason(hold_args, holds)}
     raw_wing = payload.get("wing", "") or ""
     # Normalize wing the same way /memory POST does so /silent-save's
     # diary entries are reachable by the same wing filter post-#175.
@@ -2884,6 +2895,63 @@ def _fast_result_envelope(request_id, payload: dict) -> dict:
     }
 
 
+def _diary_wing_names(arguments) -> list[str]:
+    """Every spelling a diary write's wing can be filed under, normalized, first the one the tool files to: the
+    name with control characters stripped as ``sanitize_write_name`` strips them before the store's shape check
+    (Oracle r1 on #459: "mo<0x01>ney" is filed in money), then the raw name's slug, which /silent-save files to
+    since it slugs before the tool runs. The name is the wing given, else ``wing_<agent>`` (tool_diary_write's
+    default), which normalizes to the agent's name. [] when neither is given."""
+    if not isinstance(arguments, dict):
+        return []
+    raw = str(arguments.get("wing") or "").strip()
+    if not raw:
+        agent = str(arguments.get("agent_name") or "").strip()
+        raw = agent.replace(" ", "_") if agent else ""
+    if not raw:
+        return []
+    names: list[str] = []
+    try:
+        from mempalace.write_sanitizer import sanitize_write_name
+
+        clean = sanitize_write_name(raw, "wing")
+        if not clean["error"]:
+            names.append(_normalize_wing_slug(clean["cleaned"].strip().replace(" ", "_")))
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("diary wing sanitize failed (%s): the raw name alone is checked", type(exc).__name__)
+    raw_slug = _normalize_wing_slug(raw)
+    if raw_slug not in names:
+        names.append(raw_slug)
+    return [n for n in names if n]
+
+
+def _diary_wing(arguments) -> str:
+    """The wing a diary write is filed in, normalized (the first of ``_diary_wing_names``); "" when none."""
+    names = _diary_wing_names(arguments)
+    return names[0] if names else ""
+
+
+def _diary_holds(arguments) -> list[str]:
+    """The holds that keep this diary write out of its wing (bench_lock.held_wings), sorted; [] when none. A hold
+    on any spelling the write can be filed under holds it. A failure to read the holds lets the write through, as
+    an unreadable lock lets mining through, and is logged."""
+    names = set(_diary_wing_names(arguments))
+    if not names:
+        return []
+    try:
+        held = _held_wings()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("diary hold check failed (%s): the write goes ahead", type(exc).__name__)
+        return []
+    return sorted({h for named, holds in held.items() if _normalize_wing_slug(named) in names for h in holds})
+
+
+def _diary_held_reason(arguments, holds: list[str]) -> str:
+    return (
+        f"wing {_diary_wing(arguments)} is held ({', '.join(holds)}): diary not written; "
+        "the transcript stays the source"
+    )
+
+
 async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None) -> dict:
     """Run one JSON-RPC request through the fast intercept or the bounded slow path.
 
@@ -2907,6 +2975,16 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
             if isinstance(_payload, BaseException):
                 return _fast_failure_envelope(request_dict.get("id"), _tool, _payload)
             return _fast_result_envelope(request_dict.get("id"), _payload)
+        # A hold that names the diary's wing refuses the save before the semaphore and the tool executor:
+        # nothing is written and nothing is queued (ruling (a) on da26f153).
+        if _tool in _SAVE_TOOLS:
+            _holds = _diary_holds(_params.get("arguments"))
+            if _holds:
+                _why = _diary_held_reason(_params.get("arguments"), _holds)
+                _log.warning("/mcp %s refused: %s", _tool, _why)
+                return _fast_result_envelope(
+                    request_dict.get("id"), {"success": False, "held": True, "error": _why}
+                )
     if box is None:
         box = {}
     box["entered"] = _time.monotonic()
@@ -4246,6 +4324,7 @@ async def stats(x_api_key: str | None = Header(default=None)):
 from bench_lock import bench_lock_path as _bench_lock_path  # noqa: E402
 from bench_lock import bench_lock_active as _bench_lock_active  # noqa: E402
 from bench_lock import automine_disabled as _automine_disabled  # noqa: E402 (#190)
+from bench_lock import held_wings as _held_wings  # noqa: E402 (ruling (a) on da26f153)
 
 
 # Postgres helpers (#93/#96/#108) — extracted to postgres.py per #101 (fourth slice).
@@ -5886,6 +5965,21 @@ async def silent_save(
     # _do_silent_save_write) — they predate the model and serialize via
     # json for the rebuild queue. body.model_dump() round-trips cleanly.
     payload = body.model_dump()
+
+    # A hold naming this wing: not written and not queued (a queue is one more copy of the text the hold keeps
+    # out); the transcript stays the source to re-mine once the hold is lifted (ruling (a) on da26f153).
+    holds = _diary_holds({"wing": body.wing, "agent_name": body.agent_name})
+    if holds:
+        why = _diary_held_reason({"wing": body.wing, "agent_name": body.agent_name}, holds)
+        _log.warning("/silent-save refused: %s", why)
+        return _ensure_warnings_fields({
+            "count": msg_count,
+            "themes": themes,
+            "queued": False,
+            "held": True,
+            "warnings": daemon_warnings + [why],
+            "systemMessage": f"Palace: {why}",
+        })
 
     # Acquire write slot, check rebuild flag under lock, then write or queue.
     # Queue only when /repair is doing a rebuild — other modes (light/scan/

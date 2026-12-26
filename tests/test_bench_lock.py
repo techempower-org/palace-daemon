@@ -293,6 +293,17 @@ class TestTheCliKeepsAHold(unittest.TestCase):
         self.assertIn("hold", out.stdout)
         self.assertTrue(os.path.exists(self.hold), "status reaped the hold")
 
+    def test_status_names_the_wings_a_hold_keeps_the_diary_out_of(self):
+        with open(self.hold, "w") as f:
+            f.write("why\nwings: money, sdp_spending\n")
+        out = self.run_cli("status")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("diary held: money, sdp_spending", out.stdout)
+
+    def test_status_of_a_mining_only_hold_names_no_wings(self):
+        out = self.run_cli("status")
+        self.assertNotIn("diary held", out.stdout)
+
     def test_the_last_bench_out_leaves_mining_paused_while_a_hold_stands(self):
         self.assertEqual(self.run_cli("acquire").returncode, 0)
         out = self.run_cli("release")
