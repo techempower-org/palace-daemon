@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-secret-drawers judges by the rules palace-daemon loaded* (row fee2d43c)
+
+On 2026-12-26 the check failed with 11573 raw runs: it judges with the redactor on disk and took "since the rules loaded" from the daemon's start, but the daemon had run a pre-#812 redactor since 12-24 10:13 while the disk held #812 from 12-25 20:44, so every drawer the daemon filed under its older rules read as a writer that skipped redaction.
+
+- **`/health` names `redact_sha`**: the sha256 of the `mempalace.redact` source the daemon imported, read once at import (`main._REDACT_SHA`; null when it cannot be read).
+- **The check compares it** with the sha256 of the redact source it imported itself (`rules_since_for`). The same: since the daemon started, as before. Different: the daemon has not loaded the disk's rules, so every hit counts as older and the line warns `palace-daemon runs an older redactor than the disk …`, with the restart-and-refile step. Unknown (an older daemon, `/health` not answering): the daemon's start, as before.
+- Only `redact.py` is hashed: a change in another module the redactor imports is not seen. Config patterns and vault needles reload at run time and are not code.
+
 ### Security — *`palace_secrets.py --refile` re-files drawers with the full redact(), PIN pass included* (Flow da26f153)
 
 On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` in 9474 diary drawers. The daemon had run a pre-#812 redactor since 12-24 10:13, while the disk has held mempalace #812 (the PIN pass) since 12-25 20:44. The hook's diary path files through the daemon, and the money mining hold does not cover it. palace-secrets' own redaction applies only the strong passes, so nothing could re-file those drawers under the PIN pass.

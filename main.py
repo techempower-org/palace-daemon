@@ -3740,6 +3740,21 @@ def _memcg_snapshot() -> "dict | None":
     return _memcg_cache["value"]
 
 
+def _loaded_redact_sha() -> str | None:
+    """sha256 of the mempalace.redact source this process imported, read once at import (row fee2d43c):
+    CHECK palace-secret-drawers judges with the redactor on disk, and compares this to know whether the
+    daemon's writes were redacted by the same rules. None when it cannot be read."""
+    try:
+        from mempalace import redact as _redact_mod
+
+        return hashlib.sha256(Path(_redact_mod.__file__).read_bytes()).hexdigest()
+    except Exception:  # noqa: BLE001 -- unknown, never fatal: the check then keeps the daemon's start
+        return None
+
+
+_REDACT_SHA = _loaded_redact_sha()
+
+
 @app.get("/health")
 async def health():
     # Bypass semaphores — health must respond even when all slots are busy.
@@ -3778,6 +3793,7 @@ async def health():
         "status": status, "daemon": "palace-daemon", "version": VERSION,
         "palace": result, **cl,
         "db_errors": db_errors,
+        "redact_sha": _REDACT_SHA,
     }
     if memcg is not None:
         payload["postgres_memcg"] = memcg

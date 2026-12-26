@@ -29,12 +29,14 @@ from __future__ import annotations
 import bisect
 import collections
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.request
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -543,9 +545,17 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
 
 
 def assess(
-    new, raw, older, unhashed: int, n: int, since: dt.datetime, split: tuple | None = None
+    new,
+    raw,
+    older,
+    unhashed: int,
+    n: int,
+    since: dt.datetime,
+    split: tuple | None = None,
+    skew: bool = False,
 ) -> str:
-    """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined)."""
+    """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
+    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first."""
     window = f"{n} drawers filed since {since:%a %H:%M}"
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
@@ -597,6 +607,8 @@ def assess(
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
     warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
+    if skew:
+        warns.insert(0, "palace-daemon runs an older redactor than the disk (its writes were not judged by these rules)")
     if new:
         tally = collections.Counter()
         for kind, wings in new:
@@ -615,7 +627,7 @@ def assess(
             f"the rules loaded: {_by_wing(older_split)}"
         )
     if warns:
-        steps = []
+        steps = ["palace lane: restart palace-daemon at a boundary, then refile the window"] if skew else []
         if (
             new or older or older_split
         ):  # the wording the line had before unscanned drawers were reported
@@ -634,6 +646,42 @@ def assess(
     return line(
         NAME, "ok", f"0 new secrets, 0 raw in {window}; {unhashed} unhashed redactions"
     )
+
+
+_SHA_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def redact_source_sha(module) -> str | None:
+    """sha256 of the redact source the check imported (``module.__file__``), or None."""
+    try:
+        return hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+    except (OSError, TypeError, AttributeError):
+        return None
+
+
+def daemon_redact_sha() -> str | None:
+    """The sha256 of the mempalace.redact source palace-daemon imported, from its /health (``redact_sha``,
+    keyless); None for a daemon that does not say, or does not answer."""
+    base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=10) as r:
+            value = json.loads(r.read().decode("utf-8", "replace")).get("redact_sha")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, str) and _SHA_RE.fullmatch(value) else None
+
+
+def rules_since_for(start, loaded: str | None, disk: str | None, now: dt.datetime) -> tuple:
+    """(rules_since, skew). The check judges with the redactor on disk (``disk``); the daemon's writes were
+    redacted with the one it imported (``loaded``). The same rules: since the daemon started, as before.
+    Other rules: the daemon has not loaded the disk's, so nothing it filed was judged by them: every hit is
+    older (``now``) and the line says so (row fee2d43c, 2026-12-26: 11573 runs read raw for that reason).
+    Either unknown: the daemon's start, as before."""
+    if start is None:
+        return None, False
+    if loaded is None or disk is None or loaded == disk:
+        return start, False
+    return now, True
 
 
 def daemon_start() -> dt.datetime | None:
@@ -698,7 +746,11 @@ def body() -> None:
             ),
         )
         return
-    rules_since = daemon_start()
+    from mempalace import redact as _redact_mod
+
+    rules_since, skew = rules_since_for(
+        daemon_start(), daemon_redact_sha(), redact_source_sha(_redact_mod), now
+    )
     # filed_at is ISO text, "…Z" or naive local: fetch 14 h wide, then parse and cut exactly.
     stamp = (since - dt.timedelta(hours=14)).strftime("%Y-%m-%dT%H:%M")
     try:
@@ -785,6 +837,7 @@ def body() -> None:
             n,
             since.astimezone(),
             split,
+            skew,
         ),
     )
 
