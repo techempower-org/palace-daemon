@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Security — *`palace_secrets.py --refile` re-files drawers with the full redact(), PIN pass included* (Flow da26f153)
+
+On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` in 9474 diary drawers. The daemon had run a pre-#812 redactor since 12-24 10:13, while the disk has held mempalace #812 (the PIN pass) since 12-25 20:44. The hook's diary path files through the daemon, and the money mining hold does not cover it. palace-secrets' own redaction applies only the strong passes, so nothing could re-file those drawers under the PIN pass.
+
+- **`scripts/checks/palace_secrets.py --refile --since ISO [--until ISO] [--wing W]… [--room R]… [--commit]`** reads the drawers of every table filed in the window. It judges each one with `mempalace.redact.redact()`, which runs every pass, the PIN pass included.
+  - The judgement covers the document and every metadata string at any depth, dict keys included.
+  - A `content_hash` of 64 hex characters and a `source_file` that is an absolute path with no blank stay as they are: the same two exempt shapes as palace-secret-drawers.
+  - Probe-wing rows are left out.
+- **Split drawers.** Every chunk of a split drawer that has one chunk in the window is read, whatever its date. The chunks are joined whole and redacted once.
+  - Each placeholder is placed back on the chunks with palace-secret-drawers' `_place`. A run across a cut is hidden in every chunk it touches: the chunk where it starts gets the placeholder, and the others lose their part of it.
+  - A split with a chunk missing or doubled is refused and counted as `incomplete`. A redaction that cannot be placed is refused and counted as `unplaced`.
+- **Writes.** It is a dry run unless `--commit`. With `--commit` it writes only through `redact_rows`: the rows are locked, each must still be the version judged (an md5 compare-and-set), a 0600 backup is taken, and each row is updated and re-embedded.
+- **Output.** It prints counts only: rows read, rows that would change by wing and by kind, refused splits, and redacted/failed. It never prints a value or drawer text. It is never part of the nightly check: `--refile` is a lane's command for a window.
+
 ### Tests — *the `/mine` preview's write trace refuses an incomplete log; strace by absolute path* (Flow 26c5d004; CodeRabbit and xreview r6 on #453)
 
 - **Incomplete audit log.** A line the audit hook could not write whole (a failed or short write) puts a byte in `<log>.failed`, opened before the hook is installed; `_assert_no_writes` then refuses the run, since a log missing lines proves no absence of writes. Before, the hook dropped the line and an installed-only log passed. Red: a child whose log hits its `RLIMIT_FSIZE` allowance after `installed`. The one case left: a write to the flag that fails as well.

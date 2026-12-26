@@ -177,6 +177,61 @@ class RefileCli(unittest.TestCase):
         self.assertNotRegex(out, re.compile(r"\bx\b"))
 
 
+class _Conn:
+    """A fake connection: the window query returns ``rows``, the parent query ``chunks``."""
+
+    def __init__(self, rows, chunks=()):
+        self.rows, self.chunks, self.sql = rows, list(chunks), []
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+        res = mock.MagicMock()
+        res.fetchall.return_value = self.chunks if "parent_drawer_id' = ANY" in sql else self.rows
+        return res
+
+
+class RefileScope(unittest.TestCase):
+    def _args(self, **kw):
+        a = mock.MagicMock(since="2026-12-25T20:44:00-08:00", until=None, wing=None, room=None)
+        for k, v in kw.items():
+            setattr(a, k, v)
+        return a
+
+    def test_probe_rows_and_rows_outside_the_window_are_left_out(self):
+        rows = [
+            ("d1", "money", f"in {NEEDLE}", {"filed_at": "2026-12-26T01:00:00"}, "a", "b", "c"),
+            ("d2", psec.PROBE_WING, f"probe {NEEDLE}", {"filed_at": "2026-12-26T01:00:00"}, "a", "b", "c"),
+            ("d3", "money", f"early {NEEDLE}", {"filed_at": "2026-12-25T20:00:00"}, "a", "b", "c"),
+        ]
+        with mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
+            psec, "TABLES", ("mempalace_drawers",)
+        ):
+            found, read = psec.refile_scope(_Conn(rows), self._args(), collections.Counter(), {})
+        self.assertEqual([f[1] for f in found], ["d1"])
+        self.assertEqual(read, 1)
+
+    def test_every_chunk_of_a_split_drawer_in_the_window_is_read_whatever_its_date(self):
+        meta = {"parent_drawer_id": "p", "split_total": 2}
+        rows = [("p_c1", "w", "VALUE12 tail", {**meta, "chunk_index": 1, "filed_at": "2026-12-26T01:00:00"}, "a", "b", "c")]
+        chunks = rows + [("p_c0", "w", "head SECRET", {**meta, "chunk_index": 0, "filed_at": "2026-12-20T01:00:00"}, "a", "b", "c")]
+        conn = _Conn(rows, chunks)
+        with mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
+            psec, "TABLES", ("mempalace_drawers",)
+        ):
+            found, read = psec.refile_scope(conn, self._args(), collections.Counter(), {})
+        self.assertEqual({f[1]: f[3] for f in found}, {"p_c0": "head [redacted fake]", "p_c1": " tail"})
+        self.assertEqual(read, 2)
+
+    def test_wing_and_room_filters_reach_the_query(self):
+        conn = _Conn([])
+        with mock.patch.object(psec, "full_redactor", lambda: fake_redact), mock.patch.object(
+            psec, "TABLES", ("mempalace_drawers",)
+        ):
+            psec.refile_scope(conn, self._args(wing=["money"], room=["diary"]), collections.Counter(), {})
+        self.assertIn("wing = ANY(%s)", conn.sql[0])
+        self.assertIn("room = ANY(%s)", conn.sql[0])
+
+
 class RealRedactor(unittest.TestCase):
     def test_the_full_redactor_takes_a_pin_the_strong_passes_leave(self):
         try:
