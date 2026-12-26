@@ -769,7 +769,7 @@ def daemon_redact_sha() -> str | None:
     chunked framing and the body each block on their own recv, and a server dripping in any of them held the
     check past the deadline (every recv under the socket timeout, their total under nothing). The exchange runs
     on a daemon thread that is joined with the time left; a thread still running at the deadline is abandoned
-    (it ends at its own socket timeout, which is the time left when it started), and nothing it later returns
+    (against a drip it lives as long as the drip does: harmless, one call per run and process exit ends it), and nothing it later returns
     is read: the result is taken only from a thread that has ended, and the thread writes no line."""
     base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
     deadline = time.monotonic() + _HEALTH_DEADLINE_S
@@ -778,14 +778,18 @@ def daemon_redact_sha() -> str | None:
     def work():
         try:
             out["text"] = _fetch_health(base, deadline)
-        except Exception:  # noqa: BLE001 -- the answer is unknown, whatever went wrong on the wire
+        except (OSError, ValueError, http.client.HTTPException):  # the wire: the answer is unknown
             out["text"] = None
+        except BaseException as exc:  # noqa: BLE001 -- a real bug: handed to the caller, raised there
+            out["error"] = exc
 
     worker = threading.Thread(target=work, name="secret-drawers-health", daemon=True)
     worker.start()
     worker.join(max(0.0, deadline - time.monotonic()))
     if worker.is_alive():
         return None
+    if "error" in out:
+        raise out["error"]
     text = out.get("text")
     if text is None:
         return None

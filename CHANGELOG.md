@@ -25,7 +25,7 @@
 - Round 2 (Oracle r1 HOLD on #466): the deadline now bounds the WHOLE /health exchange. `urlopen` (connect, status line,
   headers) and the chunked framing were bounded only per recv, so a drip in any of them held the check 6 s past a 1.5 s
   deadline, and a server dripping forever until systemd killed the unit. The exchange runs on a daemon thread joined with
-  the time left (an abandoned thread ends at its socket timeout, now the time left, and writes no line); real-socket tests
+  the time left (an abandoned thread lives as long as a drip does, which is harmless: one call per run, and exit ends it; it writes no line; a real bug in the read (not OSError/ValueError/HTTPException) is raised on the main thread, not read as unknown); real-socket tests
   drip the status line, a header, the chunk-size line and a trailer. An unknown sha (a flaky /health) no longer deletes
   the skew state, so the clock is not restarted; the state write uses its own temp name; the fail line says
   "skew for over 6 h"; docs say it fails at the first run after 6 h (about a day with the 04:35 timer). Not fixed, by
