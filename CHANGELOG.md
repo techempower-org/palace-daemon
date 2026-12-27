@@ -68,6 +68,43 @@
   the check's own, so a streak counter would need the very state that cannot be written.
 - Tests: `tests/test_secret_drawers_health_deadline.py`.
 
+### Fixed — *refile-zero round 2 (pd#463 Oracle r1)*
+
+- A zero now means something: each run builds a fake secret and fails ("blind") unless the redactor takes it out (M1;
+  changing only the label beside it, or only its case, does not count); a window that reads 0 rows warns "blind (window read 0 rows)".
+  `body()` is tested with a mocked connection (unreachable DB, no DSN, class name only, the read-only setting sent
+  before any measurement) (M2); that a live PostgreSQL session enforces the setting is not verified.
+- Slice hits with no parsable `filed_at` are counted apart ("no filed_at: needs a manual look"): `--since` can never reach them (L1).
+  ExecStopPost `--stopped` writes a fail line after a kill; the reads stay budgeted by `statement_timeout` and
+  `PALACE_REFILE_BUDGET_S` (L2). When `palace-secret-drawers.skew` exists the next step says restart the daemon first (L4).
+  The suggested `--wing` flag is dropped for a wing name that is not plain (L5), and the installer names this check.
+- Round 2 (Oracle r2): the suggested `--wing` flag is offered only for a wing whose printed label is its name, so a
+  secret-shaped wing name is never printed raw (N1); a redactor that cannot load (a locked vault) reports its class and
+  vault hint, not "stopped matching" (N2); `main()` is tested with and without `--stopped` (N4); undated drawers say they
+  need a manual look, since `--refile` has no flag that reaches them (N5); import order fixed (N6). The skew step
+  ("restart palace-daemon first") takes effect with #466, which writes the state file it reads (N3).
+- Not changed, by choice: L3 (a refused split counted again on each page where one of its chunks appears): a count on a
+  line that already says "not a failure", and not worth the weight of de-duplicating it now.
+- Round 3 (CodeRabbit on 245f2d92): the suggested command names every affected wing or none (a filter that left a wing
+  out left its hits behind after `--commit`); it is kept within `line()`'s 200-character next field by dropping the
+  filters, never cut mid-argument; all-undated hits say to inspect them manually, not to refile them by an id `--refile`
+  has no selector for; and the receipt is written only after the line was saved (`checklib.saved()` says whether the
+  last `emit()` saved it), so ExecStopPost replaces yesterday's line when today's could not be saved.
+- CodeRabbit on f4fdbd6d: the suggested command binds each wing to its flag (`--wing=<name>`), so a wing that starts
+  with a hyphen is not read as an option; the `body()` tests use a fake redactor, never the host's (a locked vault).
+
+### Added — *CHECK palace-refile-zero: a nightly refile dry run that must read zero*
+
+- `scripts/checks/refile_zero.py` (system unit + timer, daily 05:10): `palace_secrets.py --refile` as a dry run, judged by the same
+  functions (`refile_scope`, the new `refile_slice`, `judge_refile`, `full_redactor`), in a read-only session. Every drawer filed in the
+  trailing 26 h must read zero (**fail** otherwise); a rotating slice (md5(id) first byte mod 7 = the UTC day mod 7, the whole palace
+  weekly, read in pages until a 2400 s budget) that does not is a **warn** with the `--refile` command to run, as is a slice
+  not read to its end. Counts per wing and per kind only; refused splits are counted apart and are not a failure. Settings:
+  `PALACE_REFILE_WINDOW_H`, `_SLICES`, `_BUDGET_S`. Why: 2026-12-26, a lane refiled 418 of 138,447 drawers that an older redactor had
+  written, and nothing noticed when the rules grew (Flow 0346b107).
+- `palace_secrets.py`: `refile_add_split_chunks` (taken out of `refile_scope`, unchanged), `slice_of`, `refile_slice`.
+- Tests: `tests/test_refile_zero.py`; `tests/test_check_system_units.py` counts the new unit.
+
 ### Security — *a wing hold binds every writer* (Sen 2026-12-26 09:04, row b67aa239; follow-up to #459)
 
 #459 kept the diary path out of a held wing; every other writer still filed into it. Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary path and any upsert refuse a held wing with one named error, via bench_lock in ONE shared helper, not per endpoint; … the lead-run refile is the one flagged exception."
