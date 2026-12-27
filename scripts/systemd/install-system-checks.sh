@@ -7,8 +7,11 @@
 # namespaces (kernel.apparmor_restrict_unprivileged_userns=1) and a user unit's ProtectSystem=/ProtectHome=/
 # ReadWritePaths=/PrivateTmp= are silently skipped (#366; Flow 971f6aa7). In this order, and nothing is installed
 # until every check has passed steps 1-3:
-#   1. preconditions: ~/.config/palace-checks/env names PALACE_CHECKS_DIR as the line dir the units may write (as
-#      install-checks.sh requires); no drop-in dir exists for a check's unit or timer (or palace-vault-files); if a
+#   1. preconditions: the units' env file is /etc/palace-checks/env, root:root 0600 in a 0700 dir, because PID 1 reads
+#      an EnvironmentFile as root and would follow a symlink the account planted in its home (Flow 01969745); when it
+#      is absent, root_env.py makes it from ~/.config/palace-checks/env (a regular file the account owns, never a
+#      symlink, no value printed), and an existing one is kept as it is, never overwritten (the only change before
+#      step 4); it names PALACE_CHECKS_DIR as the line dir the units may write (as install-checks.sh requires); no drop-in dir exists for a check's unit or timer (or palace-vault-files); if a
 #      check has user-unit copies, the account's user manager answers (else nothing changes: the user units stay);
 #   2. render each .service.in with the account, its home, uid and gid (@USER@/@HOME@/@UID@/@GID@), so no account
 #      name is in this repo. The two needle checks may write exactly two files in the runtime dir, the vault CLI's lock
@@ -61,7 +64,8 @@ case "$user$home$uid$gid$group" in *[!A-Za-z0-9_./-]*) echo "refusing an unusual
 dest=/etc/systemd/system
 userdir="$home/.config/systemd/user"
 checks="$home/.local/state/checks"
-envfile="$home/.config/palace-checks/env"
+envfile="$home/.config/palace-checks/env"   # the account's copy: the source of the root copy, read once
+sys_env=/etc/palace-checks/env              # what the system units load (EnvironmentFile=)
 rt="/run/user/$uid"
 py="$home/.local/share/palace-daemon/venv/bin/python"
 needle_probe="$(cd "$here/../checks" && pwd)/needle_probe.py"
@@ -99,8 +103,10 @@ line_of() {
 }
 
 # --- 1. preconditions ------------------------------------------------------------------------------------------------
-[ -r "$envfile" ] || { echo "install-system-checks: $envfile is missing (docs/CHECKS.md)" >&2; exit 4; }
-want="$(sed -n 's/^PALACE_CHECKS_DIR=//p' "$envfile" | tr -d '"')"
+python3 -I "$here/root_env.py" ensure --src "$envfile" --dest "$sys_env" --src-uid "$uid" \
+  || { echo "install-system-checks: no root-owned $sys_env, and it could not be made from $envfile (docs/CHECKS.md)" >&2; exit 4; }
+want="$(python3 -I "$here/root_env.py" get --dest "$sys_env" PALACE_CHECKS_DIR)" \
+  || { echo "install-system-checks: $sys_env could not be read" >&2; exit 4; }
 [ "$want" = "$checks" ] || { echo "install-system-checks: PALACE_CHECKS_DIR must be $checks (the units' writable line dir)" >&2; exit 4; }
 for n in "${names[@]}"; do
   for d in "$dest/palace-check-$n.service.d" "$dest/palace-check-$n.timer.d" "$dest/$vf.d"; do
