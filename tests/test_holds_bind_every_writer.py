@@ -61,12 +61,17 @@ class _LockDir(unittest.TestCase):
         """Run one MCP tools/call through main._call. Returns the result payload when the write was refused;
         raises _Reached when it got as far as the tool executor."""
         req = {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+        # the slot is granted (the drawer's wing is read inside it, CodeRabbit review 6517581923 on #464); the
+        # tool executor is where _Reached is raised
         with (
-            mock.patch.object(main, "_sem_for", side_effect=_Reached(tool)),
+            mock.patch.object(main, "_sem_for", return_value=_AsyncCM()),
+            mock.patch.object(main._mp, "handle_request", side_effect=_Reached(tool)),
             mock.patch.object(main, "_drawer_wing_of", return_value=drawer_wing, create=True),
         ):
             out = asyncio.run(main._call(req))
         self.assertEqual(out["id"], 5)
+        if "result" not in out:  # the executor's _Reached came back as an error envelope: not refused
+            raise _Reached(tool)
         return json.loads(out["result"]["content"][0]["text"])
 
     def assert_held(self, payload, wing="money"):
