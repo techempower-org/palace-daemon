@@ -37,6 +37,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import datetime as dt
+import itertools
 import json
 import os
 import re
@@ -492,22 +493,21 @@ def slice_of(drawer_id: str, n: int) -> int:
     return hashlib.md5(drawer_id.encode()).digest()[0] % n
 
 
-def refile_slice(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE) -> dict:
+def refile_pages(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE):
     """The full redaction judged over the drawers in slice ``k`` of ``n`` (every table, probe rows left out), in keyset
-    pages by id, so a weekly rotation re-judges the whole palace under today's rules. Chunks of a split drawer are
-    fetched whole whatever their slice (refile_add_split_chunks) and judged with it. Returns {(table, id): row}
-    of the rows the redaction would change (a row a later page sees again is counted once). ``stop_at`` (a
-    ``time.monotonic()`` value) stops at the first page boundary past it. ``progress`` gets "rows" (rows read),
-    "stopped" (budget ran out) and "complete" (every table read to its end)."""
+    pages by id: yields each page's rows for redact_rows, so a caller holds one page at a time. Chunks of a split
+    drawer are fetched whole whatever their slice (refile_add_split_chunks) and judged with it, so a split can come
+    again on a later page (and be counted again in ``refused``). ``stop_at`` (a ``time.monotonic()`` value) stops at
+    the first page boundary past it. ``progress`` gets "rows" (rows read), "stopped" (budget ran out) and "complete"
+    (every table read to its end)."""
     redact = full_redactor()
     progress.update(rows=0, stopped=False, complete=False)
-    found: dict = {}
     for table in TABLES:
         last = ""
         while True:
             if stop_at is not None and time.monotonic() >= stop_at:
                 progress["stopped"] = True
-                return found
+                return
             rows = conn.execute(
                 f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s "
                 "AND mod(get_byte(decode(md5(id), 'hex'), 0), %s) = %s ORDER BY id LIMIT %s",
@@ -519,23 +519,79 @@ def refile_slice(conn, k: int, n: int, refused, progress, stop_at=None, page: in
             progress["rows"] += len(rows)
             tagged = [(table, r) for r in rows if r[1] != PROBE_WING]
             refile_add_split_chunks(conn, tagged)
-            for hit in judge_refile("", [r for _t, r in tagged], redact, refused, [t for t, _r in tagged]):
-                found[(hit[0], hit[1])] = hit
+            yield judge_refile("", [r for _t, r in tagged], redact, refused, [t for t, _r in tagged])
     progress["complete"] = True
+
+
+def refile_slice(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE) -> dict:
+    """Every page of refile_pages in one {(table, id): row} (a row a later page sees again is counted once): for the
+    nightly check, whose weekly rotation re-judges the whole palace under today's rules."""
+    found: dict = {}
+    for hits in refile_pages(conn, k, n, refused, progress, stop_at, page):
+        for hit in hits:
+            found[(hit[0], hit[1])] = hit
     return found
 
 
+SLICES_MAX = 256  # a slice is one byte of md5(id) mod N: past 256 some slices would be empty
+
+
+def _slice_arg(text: str) -> tuple:
+    """"K/N" as (k, n), K from 1 as the CHECK line prints it ("slice 3/7")."""
+    import argparse
+
+    m = re.fullmatch(r"([0-9]{1,3})/([0-9]{1,3})", text)
+    k, n = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    if not 1 <= k <= n <= SLICES_MAX:
+        raise argparse.ArgumentTypeError(f"K/N with 1 <= K <= N <= {SLICES_MAX}")
+    return k - 1, n
+
+
+def refile_select(hits: list, skip_kind, full_wings) -> tuple:
+    """(rows to re-file, those of them in a full wing, how many of these gain only ``skip_kind``, rows skipped).
+
+    A row that gains only ``skip_kind`` is skipped, unless its wing is in ``full_wings``. A split is one drawer: its
+    chunks are kept or skipped together, on what all of them gain. A run across a cut puts its placeholder in one
+    chunk and takes the rest from the next ("straddle"), so chunk by chunk one side could be written without the
+    other, and part of the secret would stay with nothing marking it."""
+    drawers = collections.defaultdict(list)
+    for hit in hits:
+        parent = _parent(hit[4])
+        drawers[("split", parent) if parent else ("row", hit[0], hit[1])].append(hit)
+    keep, full, only, skipped = [], [], 0, 0
+    for group in drawers.values():
+        gained = {kind for hit in group for kind in hit[5]}
+        narrow = skip_kind in gained and gained <= {skip_kind, "straddle"}
+        if any(hit[2] in full_wings for hit in group):
+            full += group
+            only += len(group) if narrow else 0
+        elif narrow:
+            skipped += len(group)
+            continue
+        keep += group
+    return keep, full, only, skipped
+
+
 def refile_main(argv) -> int:
-    """palace_secrets.py --refile --since ISO [--until ISO] [--wing W]... [--room R]... [--commit]"""
+    """palace_secrets.py --refile (--since ISO [--until ISO] [--wing W]... [--room R]... | --slice K/N)
+    [--skip-kind code [--full-wing W]...] [--commit]"""
     import argparse
 
     ap = argparse.ArgumentParser(prog="palace_secrets.py --refile")
-    ap.add_argument("--since", required=True, help="filed_at from (ISO; naive = local time)")
+    scope = ap.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--since", help="filed_at from (ISO; naive = local time); the whole scope is held in memory")
+    scope.add_argument("--slice", type=_slice_arg, metavar="K/N",
+                       help="slice K of N of every drawer (1/1 = all of them), read and written a page at a time")
     ap.add_argument("--until", help="filed_at before (ISO)")
     ap.add_argument("--wing", action="append", help="only this wing (repeatable)")
     ap.add_argument("--room", action="append", help="only this room (repeatable)")
+    ap.add_argument("--skip-kind", choices=("code",), help="leave alone a drawer that gains only this kind")
+    ap.add_argument("--full-wing", action="append", default=[], metavar="W",
+                    help="this wing ignores --skip-kind; its rows are counted apart (repeatable)")
     ap.add_argument("--commit", action="store_true", help="write through redact_rows (default: a dry run)")
     args = ap.parse_args(argv)
+    if args.slice and (args.until or args.wing or args.room):
+        ap.error("--slice takes no --until, --wing or --room")  # it reads every wing: never look filtered and not be
     import psycopg
 
     env_file = Path(os.environ.get("PALACE_CHECKS_DSN_FILE") or "~/.config/palace-daemon/env").expanduser()
@@ -554,26 +610,50 @@ def _refile_run(args, dsn, psycopg) -> int:
     full_redactor()  # mempalace importable before any connection
     passes, placeholder = strong_passes()
     refused, progress = collections.Counter(), {}
+    wings, kinds, n = collections.Counter(), collections.Counter(), collections.Counter()
+    seen: set = set()  # a split comes again with each page that holds one of its chunks
+
+    def report(stopped: bool) -> None:
+        mode = "commit" if args.commit else "dry run"
+        early = "STOPPED early: " if stopped else ""
+        print(f"refile {mode}: {early}scanned {progress.get('rows', 0)} rows; {n['found']} would change")
+        for wing, k in wings.most_common():
+            print(f"  {wing}: {k}")
+        if kinds:
+            print("  kinds: " + ", ".join(f"{label(k)}×{v}" for k, v in kinds.most_common()))
+        if args.full_wing:
+            print(f"  full-wing rows: {n['full']} would change (of which code-only {n['only']})")
+        if args.skip_kind:
+            print(f"  skipped (only {args.skip_kind}): {n['skipped']}")
+        if refused:
+            print("  refused: " + ", ".join(f"{k} {v}" for k, v in sorted(refused.items())))
+        if args.commit and n["found"]:
+            print(f"redacted {n['done']} failed {n['bad']}")
+
     with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
         conn.execute("SET statement_timeout = '300s'")
-        found, read = refile_scope(conn, args, refused, progress)
-        wings = collections.Counter(safe_label(r[2] or "-", passes, placeholder) for r in found)
-        kinds = collections.Counter()
-        for r in found:
-            kinds += r[5]
-        mode = "commit" if args.commit else "dry run"
-        print(f"refile {mode}: scanned {read} rows; {len(found)} would change")
-        for wing, n in wings.most_common():
-            print(f"  {wing}: {n}")
-        if kinds:
-            print("  kinds: " + ", ".join(f"{label(k)}×{n}" for k, n in kinds.most_common()))
-        if refused:
-            print("  refused: " + ", ".join(f"{k} {n}" for k, n in sorted(refused.items())))
-        if args.commit and found:
-            done, bad = redact_rows(conn, found, state_dir("backup"))
-            print(f"redacted {done} failed {bad}")
-            return 1 if bad else 0
-    return 0
+        if args.slice:
+            pages = refile_pages(conn, *args.slice, refused, progress, page=PAGE)
+        else:
+            found, progress["rows"] = refile_scope(conn, args, refused, progress)
+            pages = [found]
+        try:
+            for hits in pages:
+                hits = [h for h in hits if (h[0], h[1]) not in seen]
+                seen.update((h[0], h[1]) for h in hits)
+                keep, full, only, skipped = refile_select(hits, args.skip_kind, set(args.full_wing))
+                n.update(found=len(keep), full=len(full), only=only, skipped=skipped)
+                wings.update(safe_label(h[2] or "-", passes, placeholder) for h in keep)
+                for h in keep:
+                    kinds.update(h[5])
+                if args.commit and keep:
+                    done, bad = redact_rows(conn, keep, state_dir("backup"))
+                    n.update(done=done, bad=bad)
+        except BaseException:  # an interrupt too: pages already written are reported before it goes on
+            report(stopped=True)
+            raise
+    report(stopped=False)
+    return 1 if n["bad"] else 0
 
 
 # ---- the line ----
@@ -1053,11 +1133,16 @@ def prune_backups(bdir: Path) -> None:
 
 
 def _backup_file(bdir: Path, name: str):
+    """A new 0600 backup, never one that exists: a second one in the same second (refile writes page by page) is
+    numbered -2, -3…"""
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    fd = os.open(
-        bdir / f"{stamp}-{name}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-    )
-    return os.fdopen(fd, "w", encoding="utf-8")
+    for n in itertools.count(1):
+        path = bdir / f"{stamp}-{name}{f'-{n}' if n > 1 else ''}.jsonl"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        return os.fdopen(fd, "w", encoding="utf-8")
 
 
 def redact_rows(conn, found, bdir: Path) -> tuple:
