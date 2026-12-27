@@ -2,6 +2,184 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
+
+- The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
+  space-free absolute `source_file`). A write goes through `mempalace.redact.redact_metadatas`, which also keeps a 64-hex
+  `source_key`, a bundle's comma-joined digests, any digest under a `*_hash`/`*_sha256`-like key and a `source_path`. So a
+  clean drawer with one of those was a **fail**: "raw secret-shaped run(s)" (`other_metadata.hex`). Each value is now judged
+  by `redact_metadatas`, under its own key. A string inside a list has no key of its own, so it is judged by the full
+  `redact()`, as a write judges it (`_redact_value` in mempalace.redact). `_EXEMPT_META` is gone. Keys are still judged
+  by `redact()`.
+- One place is stricter than a write: a write keeps any whole hex value under a `*_id` key, so a value it keeps under a key
+  that names a credential (`webhook_id`, `api_key_id`, at any depth) is judged by the full `redact()` too. So is an id at
+  any depth inside such a key (`{"webhooks": {"door": {"id": …}}}`) and a digest directly inside one; a deeper digest is
+  not. The names are mempalace's own (`_CREDENTIAL_KEY`, techempower-org/mempalace#835), or a copy of them while the
+  installed mempalace has none. A digest named for one (`secret_hash`, `token_sha256`) is left to the write's judgement.
+- A token under `id`, `ids` or `drawer_id` stays clean on purpose: a write keeps it, since those hold generated ids.
+- A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
+- Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
+
+### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
+
+- The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile
+  ran the full `redact()` on each metadata string, while a write goes through `mempalace.redact.redact_metadatas`, which
+  keeps a 64-hex `source_key` and skips the broad shapes on identity fields. `--refile --commit` would have replaced those
+  keys with a placeholder. `judge_refile` now judges metadata values with `redact_metadatas` itself. Metadata keys are
+  still judged (a write leaves them alone).
+- `REFILE_EXEMPT_META`, `_full_value` and `full_redact_value` are gone: the write path's rules cover both exemptions. One
+  change in effect: a space-free absolute `source_file` that holds a provider key is no longer passed over; the row is
+  refused as `link`, as one with a space already was.
+- Tests: `tests/test_refile_judges_metadata_like_writes.py` runs the real redactor with an empty HOME.
+
+### Added — *`--refile --slice K/N`, `--skip-kind code` and `--full-wing W`* (Flow 0346b107)
+
+- `palace_secrets.py --refile --slice K/N [--commit]` walks one slice of every drawer in keyset pages and writes page by page
+  (`refile_pages`, which `refile_slice` now collects for the check). `--refile --since` holds its whole scope in memory, so a
+  big wing or the whole palace was unbounded. K counts from 1, as the CHECK line prints it. Not with `--since`, `--until`,
+  `--wing` or `--room`.
+- `--skip-kind code` leaves alone a drawer that gains only `code` (the PIN pass); one that gains any other kind is written with
+  the full redaction. `--full-wing W` exempts a wing, its rows counted on their own line. A split is kept or skipped whole:
+  chunk by chunk, a PIN across a cut could lose one half and keep the other. Both work with `--since` too.
+- The counts of a `--commit` run are now printed after the writes, and a run that fails part way prints them as `STOPPED early`.
+- A second backup in the same second gets its own file (`-2`); it used to fail its batch.
+- `redact_rows` writes a page in one transaction across tables, with every backup on disk before the first update. It committed
+  table by table, so a failure could leave a split half written, and a rerun with `--skip-kind code` could skip the rest. A page
+  that fails is now counted whole as failed, also when the embedder raises. The nightly palace-secrets redaction uses the same
+  writer: its hits are one batch, so one changed row fails that night's batch in every table, not in its own only.
+- A split the old writer may have left half written (one table's chunks done, the other's raw) shows as `part-redacted` and is
+  never skipped as only code.
+- A split is taken once per run by drawer: a chunk that changed after its split's page failed is no longer written alone.
+- `of which code-only` is counted without `--skip-kind` too. Tests: `tests/test_refile_page_is_one_transaction.py`.
+
+### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
+
+- **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the
+  fail-closed refusal (an unreadable hold refuses every wing). `_drain_pending_writes` appends such an entry back to
+  the pending file (not the quarantine, which is never replayed), so the next drain files it once the hold is
+  readable; a named-wing hold still drops its entry, as before (the transcript is the source to re-mine). The drain
+  runs only after a rebuild, so a requeued entry waits for the next one (no other retry trigger yet).
+- **/silent-save checks the hold again before the durable enqueue**, inside the write slot: a hold written while the
+  save waited no longer leaves a queue copy.
+- **A requeue that fails part-way keeps what is owed (round 2, and the delta read's F1 and F2).** The append goes line
+  by line, each synced; the lines it confirmed stay in the pending file once, and the rest go to
+  `palace-daemon-pending.jsonl.requeue` (behind what an earlier failure left there), which the next drain puts back,
+  all or none, before it renames the pending file. A line whose write or fsync fails is cut off again, so no half line
+  is left for the next save to be glued onto, and none is in both files; if the cut fails too, the recovery skips a
+  line the pending file already holds, and a drain that could file a save twice waits for the next one. An append
+  after somebody's half line starts a new line. `/silent-save`'s own append goes through the same helper, now synced
+  and under one lock with the cut. Only a rest that reached neither file is quarantined, never the confirmed prefix.
+- **`.requeue` goes only after the pending file's copies are on disk, and the drain waits while it cannot be read**
+  (review 6518714309). A line the pending file already holds may come from an append whose sync failed, so the recovery
+  writes those bytes again in place and syncs them before it removes `.requeue`. A `.requeue` that cannot be read now
+  stops the drain (the saves stay in the pending file until it can be read); one that does not decode stops it only
+  when it shares a line with the pending file.
+- **The lookup of a drawer's wing is bounded.** It runs inside the write slot, so it is given up after
+  `PALACE_MCP_TOOL_TIMEOUT_SECONDS` (0 = no limit) and the write is refused as before when the wing cannot be read. It
+  has its own threads (`palace-hold`, one per write slot): stalled lookups never use up the shared ones.
+- **A named hold outranks an unreadable one for a queued save.** `refuse_if_held` returns the named refusal when a
+  readable hold names the target wing, even while another hold file is unreadable (every other write is still
+  refused, as `unreadable`): the drain drops the money save as before instead of putting its text back on disk.
+- **A drawer's wing is read inside the write slot.** The check before the slot no longer resolves a drawer id
+  through the live collection (a rebuild owns it until the slot is granted); the check inside the slot does, and
+  still refuses a drawer in a held wing.
+- **`bench-lock.sh status`** counts a broken symlink as a hold entry (the daemon cannot read it and refuses every wing
+  write) in both hold loops, and labels its hold lines a local file check as the shell user (the daemon reads as its
+  service user, the first 65536 characters).
+
+### Security — *the exception-class name table closes once the daemon has started* (pd#428 WARN; Flow 0a796ee3)
+
+`class_only_errors` tables the exception classes of the modules it trusts, so an exception's class name shown in a 500 body or log line comes from the table, never from the class. A module made at run time whose `__file__` named a real trusted file passed the file test, and could plant a class name before its first scan.
+
+- A module's name and `__file__` are claims a run-time module can make true: it can be named `ftplib`, point at the real `ftplib.py`, and be put in `sys.modules` before ftplib is first imported. A first fix that asked the import system (`sys.meta_path`) to resolve the name to the same file did not stop that (xreview r1 on #454), and called arbitrary finders under the table's lock, so it was dropped.
+- Admission is now a phase. `close_admission()` runs from the lifespan once startup is done: it scans what is loaded one last time and shuts the table. A module that appears later is never tabled, and its classes answer their nearest tabled base (`Exception` for a late stdlib error). `close_admission()` imports the drivers itself (xreview r2 on #454: nothing in startup is promised to have), scans and closes in one critical section; the daemon's own exception-defining modules are all imported at the top of `main`. A test in a fresh interpreter pins the driver classes' names after a close that nothing else prepared.
+- Not closed: code that runs in the daemon's process before the close (at import, or in startup) is past this table's threat model. Cost: a lazily imported module's own exceptions show their base's name, and so do those of a module that is still importing at the close (the final scan skips it and does not retry). A scan already under way when the close runs holds the table's lock, which the close waits for (xreview r3 on #454).
+
+### Fixed — *palace-secret-drawers: the /health read holds its deadline, and a skew that lasts fails (pd#458 r3 lows)*
+
+- `_read_bounded` read with `stream.read(4096)`, which blocks until 4096 bytes or EOF, and urlopen's timeout is per
+  recv: a server sending 1 byte every 2 s (Content-Length 30) held the check 58 s past its 10 s deadline, on the 200 and
+  the 503 path. It now reads with `read1` (one recv per call) and checks the deadline between calls (Flow d1090708).
+  Tested with a real local socket server that drips, not a faked clock.
+- Under a known skew (the daemon's redactor sha is not the disk's) every hit reads "older", so a real skipped redaction
+  stayed a warn with nothing paging. The warn now says how long the skew has lasted, and the line fails after
+  `SKEW_FAIL_AFTER` (6 h) of the same pair of shas, hits or not. The age comes from a small state file
+  (`palace-secret-drawers.skew`: the two shas and a time, in the check's own line dir, so it survives a restart of the
+  check); a state that cannot be written reads "age unknown" and stays a warn. The dead `if skew:` branch of the failing
+  line, and its stale comment, are gone: the scanners put no hit in `raw` under skew.
+- Round 2 (Oracle r1 HOLD on #466): the deadline now bounds the WHOLE /health exchange. `urlopen` (connect, status line,
+  headers) and the chunked framing were bounded only per recv, so a drip in any of them held the check 6 s past a 1.5 s
+  deadline, and a server dripping forever until systemd killed the unit. The exchange runs on a daemon thread joined with
+  the time left (an abandoned thread lives as long as a drip does, which is harmless: one call per run, and exit ends it; it writes no line; a real bug in the read (not OSError/ValueError/HTTPException) is raised on the main thread, not read as unknown); real-socket tests
+  drip the status line, a header, the chunk-size line and a trailer. An unknown sha (a flaky /health) no longer deletes
+  the skew state, so the clock is not restarted; the state write uses its own temp name; the fail line says
+  "skew for over 6 h"; docs say it fails at the first run after 6 h (about a day with the 04:35 timer). Not fixed, by
+  choice: L3 (an unwritable state dir reads "age unknown" and warns forever): it is visible in the line and the dir is
+  the check's own, so a streak counter would need the very state that cannot be written.
+- Tests: `tests/test_secret_drawers_health_deadline.py`.
+
+### Fixed — *refile-zero round 2 (pd#463 Oracle r1)*
+
+- A zero now means something: each run builds a fake secret and fails ("blind") unless the redactor takes it out (M1;
+  changing only the label beside it, or only its case, does not count); a window that reads 0 rows warns "blind (window read 0 rows)".
+  `body()` is tested with a mocked connection (unreachable DB, no DSN, class name only, the read-only setting sent
+  before any measurement) (M2); that a live PostgreSQL session enforces the setting is not verified.
+- Slice hits with no parsable `filed_at` are counted apart ("no filed_at: needs a manual look"): `--since` can never reach them (L1).
+  ExecStopPost `--stopped` writes a fail line after a kill; the reads stay budgeted by `statement_timeout` and
+  `PALACE_REFILE_BUDGET_S` (L2). When `palace-secret-drawers.skew` exists the next step says restart the daemon first (L4).
+  The suggested `--wing` flag is dropped for a wing name that is not plain (L5), and the installer names this check.
+- Round 2 (Oracle r2): the suggested `--wing` flag is offered only for a wing whose printed label is its name, so a
+  secret-shaped wing name is never printed raw (N1); a redactor that cannot load (a locked vault) reports its class and
+  vault hint, not "stopped matching" (N2); `main()` is tested with and without `--stopped` (N4); undated drawers say they
+  need a manual look, since `--refile` has no flag that reaches them (N5); import order fixed (N6). The skew step
+  ("restart palace-daemon first") takes effect with #466, which writes the state file it reads (N3).
+- Not changed, by choice: L3 (a refused split counted again on each page where one of its chunks appears): a count on a
+  line that already says "not a failure", and not worth the weight of de-duplicating it now.
+- Round 3 (CodeRabbit on 245f2d92): the suggested command names every affected wing or none (a filter that left a wing
+  out left its hits behind after `--commit`); it is kept within `line()`'s 200-character next field by dropping the
+  filters, never cut mid-argument; all-undated hits say to inspect them manually, not to refile them by an id `--refile`
+  has no selector for; and the receipt is written only after the line was saved (`checklib.saved()` says whether the
+  last `emit()` saved it), so ExecStopPost replaces yesterday's line when today's could not be saved.
+- CodeRabbit on f4fdbd6d: the suggested command binds each wing to its flag (`--wing=<name>`), so a wing that starts
+  with a hyphen is not read as an option; the `body()` tests use a fake redactor, never the host's (a locked vault).
+
+### Added — *CHECK palace-refile-zero: a nightly refile dry run that must read zero*
+
+- `scripts/checks/refile_zero.py` (system unit + timer, daily 05:10): `palace_secrets.py --refile` as a dry run, judged by the same
+  functions (`refile_scope`, the new `refile_slice`, `judge_refile`, `full_redactor`), in a read-only session. Every drawer filed in the
+  trailing 26 h must read zero (**fail** otherwise); a rotating slice (md5(id) first byte mod 7 = the UTC day mod 7, the whole palace
+  weekly, read in pages until a 2400 s budget) that does not is a **warn** with the `--refile` command to run, as is a slice
+  not read to its end. Counts per wing and per kind only; refused splits are counted apart and are not a failure. Settings:
+  `PALACE_REFILE_WINDOW_H`, `_SLICES`, `_BUDGET_S`. Why: 2026-12-26, a lane refiled 418 of 138,447 drawers that an older redactor had
+  written, and nothing noticed when the rules grew (Flow 0346b107).
+- `palace_secrets.py`: `refile_add_split_chunks` (taken out of `refile_scope`, unchanged), `slice_of`, `refile_slice`.
+- Tests: `tests/test_refile_zero.py`; `tests/test_check_system_units.py` counts the new unit.
+
+### Security — *a wing hold binds every writer* (Sen 2026-12-26 09:04, row b67aa239; follow-up to #459)
+
+#459 kept the diary path out of a held wing; every other writer still filed into it. Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary path and any upsert refuse a held wing with one named error, via bench_lock in ONE shared helper, not per endpoint; … the lead-run refile is the one flagged exception."
+
+- **One helper**: `bench_lock.refuse_if_held(targets)` decides, given one list of spellings per wing a write files into or upserts in, and answers a `WingHeld` (one fixed message, `wing <w> is held (<holds>): not written`, naming the hold and never any text) or nothing. `bench_lock.wing_spellings` is now the one copy of #459's sanitize-then-slug rule (main.py kept it before).
+- **One gate in main.py**, `_write_hold(tool, arguments)`, names the wings each write tool touches and is called in `_call` (the MCP door, POST and PATCH /memory, every internal caller) and in `/silent-save` and `_do_silent_save_write` (which the rebuild drain replays through). Gated tools:
+  - `mempalace_add_drawer` and `mempalace_diary_write` (the wing given; a diary with none is filed in `wing_<agent>`);
+  - `mempalace_update_drawer` (a move into a held wing, and any update of a drawer already in one) and `mempalace_rate_memory` (a metadata upsert). The drawer's wing is read through the update tool's own resolver, only while a hold names a wing; a drawer whose wing cannot be read is refused while any wing is held;
+  - `mempalace_checkpoint` (every item's wing and its diary's, `wing_cursor-ide` by default);
+  - `mempalace_rename_wing` (both sides);
+  - `mempalace_mine` through MCP, which no mining pause reaches (the daemon's POST /mine, its drain and the watcher already pause for any hold). With no wing it takes its wings from the mining config, so it is refused while any wing is held.
+- **One named error everywhere**: `held: true`, `error_code: "wing_held"` and the message. Each path keeps its status convention: the diary paths answer 200 (`/silent-save` with `held: true` and the error in `warnings`), an MCP tool a `success: false` result, and **POST and PATCH /memory 409** (the daemon's status for a request refused because of the bench lock or a conflicting state; 400 there means a malformed request).
+- **Not gated, and why**: the delete tools and `mempalace_sync` remove drawers and file no text; the KG tools name no wing; the coordination tools (event, task, patch, artifact) write the logstream; `mempalace_rooms_remove` refuses while any drawer uses the room, so it changes no drawer.
+- **The flagged exception**: `scripts/checks/palace_secrets.py --refile` writes through its own database connection (`redact_rows`) to take secrets out of drawers already filed, which are in the held wing; it never goes through the daemon or the helper, and a test holds it to that.
+- A hold with no wings line still pauses mining only and blocks no writer; with no wing held, the gate reads nothing beyond the hold files.
+- `scripts/bench-lock.sh status` shows a hold's wings as `writes held: …` (was `diary held: …`).
+- A diary with no wing is checked under the wing the tool files it in, prefix included: agent `Wing Ops` is filed in `wing_wing_ops` (normalized `wing_ops`), and the gate checked `ops` (since #459).
+- An unreadable hold is warned about again after a good read: the once-per-name set (#461) never cleared, so a hold that went unreadable a second time was silent (Oracle on #461). A hold that is gone leaves the set too (Oracle r1 L3 on #464).
+- **Fail closed: while any hold file is unreadable, every wing write is refused with `wing_held` until the file is readable or removed (Sen 2026-12-26 10:51).** Its wings cannot be known, and it already pauses mining (the refcount counts it by name), so writes match mining. The error says a hold is unreadable and names it. A lock directory that cannot be read at all still lets writes through, as it lets mining through. `bench-lock.sh status` marks such a hold `unreadable: every wing write refused`; reading it there killed `status` before (sed exit 4 under `set -e`).
+- **The wing checked is the wing as finally stored** (Oracle r1 M1 on #464): `/silent-save` and the drain replay gate the wing handed to `tool_diary_write`, after its last normalization. `SilentSaveBody` slugs the wing once and the write again, and `rooms.normalize_wing_slug` strips one `wing_` per pass, so `Wing Wing Money` passed a gate on `wing_wing_money` and was filed in `wing_money`.
+- **More writers gated** (Oracle r1 on #464): `mempalace_create_tunnel` (it stores a free-text label on both endpoints: both wings are checked), and the daemon-native `mempalace_rooms_rename`, reached through `/mcp` outside `_call` (it cascades to every drawer in the room, in any wing, so it is refused while any wing is held).
+- **Checked again inside the slot**: `_call` (the MCP door and POST/PATCH `/memory`) asks the gate a second time once it holds its concurrency slot, so a hold written while a call waited still refuses it, as `/silent-save` already did. A `/silent-save` refused that way inside its slot answers the same held response, not a 500 (CodeRabbit on #464).
+- The refusal payload carries `warnings: []` and `errors: [<message>]`, as every write response does (CodeRabbit on #464).
+- **Limit:** a hold refuses the writes that reach the gate after it is written. A write already past its in-slot check when the hold appears still completes (at most one tool call per slot, bounded by the tool timeout). Wait for in-flight writes before relying on a fresh hold.
+
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
 On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mining while the Stop hook's diary checkpoints kept writing into the held wing: 9355 of the 11573 runs the secret check counted were diary drawers, filed through `mempalace_diary_write`, which no hold reached.
@@ -15,6 +193,12 @@ On 2026-12-26 the money hold (`morpheus-palace-money-pin-hold.hold`) paused mini
 - An unreadable hold is logged by name (`bench_lock` logger) instead of skipped silently.
 - Only the diary path: other writers (`/memory`, add_drawer) are not gated by wing.
 - The gate sanitizes the unstripped name, as the tool does (cut at 256 characters, then strip), so a padded name (spaces, the wing, more spaces) cannot pass the gate and still be filed in the held wing; an unreadable hold is warned about once per name, not once per write. Oracle r2 on #459.
+
+### Fixed — *CHECK palace-mine-lag: a cancel is the driver's class, the budget bounds each lookup, the line says what cancelled* (pd#446 follow-ups; Flow 386683a3, f352d13a, f4619207, d088772d)
+
+- A cancelled lookup is recognised by `isinstance(exc, psycopg.errors.QueryCanceled)`, not by a class named `QueryCanceled`: a look-alike from anywhere else is a database failure. A cancel that is not the statement timeout (SQLSTATE 57014 also covers a user cancel) is not said to be "at 5 s": the line reads "N of M lookups cancelled (T at the 5 s statement timeout, not retried)".
+- Each lookup runs under `statement_timeout = min(5 s, run budget left)`, so the last lookup cannot run its own 5 s past the 60 s budget, and none is started on a budget the SET used up. The budget stays soft (the SET round trip and result processing are outside the server's timeout), the line counts cancels by kind: at the 5 s timeout, cut by the run budget (to as little as X s), and other than the statement timeout (xreview r1/r2 on #452).
+- Tests: a minority of unrun lookups with a fast median (the head counts every transcript, the budget suffix is on the line), `assess({}, ..., not_judged=N)`, and a real-driver test in `test_check_mine_lag_live.py` (`MINE_LAG_TEST_DSN`): a `pg_sleep` past a 100 ms timeout is cancelled and the next lookup on the same autocommit connection succeeds.
 
 ### Fixed — *CHECK palace-secret-drawers judges by the rules palace-daemon loaded* (row fee2d43c)
 
@@ -98,6 +282,17 @@ On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` 
   - round 7: a lock freed after the deadline is not taken, and no try follows a sleep that woke past it; a zero wait still tries once; a FIFO put in a recorded file's place before the fingerprint is refused without blocking; a file grown before the fingerprint is read only to its recorded size; a file added before it is refused unread.
   - round 8: a lock acquired past the deadline on a later try is let go, and a first try that takes long still holds; the walk stops at the entry bound without listing the rest; no more than one byte past a recorded size is read.
   - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose read outlives its limit ends instead of keeping its patches.
+### Fixed — *a burst read that outlasts its bound keeps the wall-time rest*
+
+- `_drain_settle_burst` checked the 30 s freshness bound before the read after a mine, an await of up to 4 s. A
+  measurement 29 s old when asked and 32 s old when answered was settled as if fresh; the bound is now checked again
+  after the read and the wall-time rest stands (Flow 12411088, palace-daemon#445 review r2).
+- The comment on the read thread said at most one exists; the marker is set when the thread's work ends, a moment
+  before its hand-off to the loop, so a new read may start while the old thread only finishes delivering. Reworded,
+  with the window-average note (Flow 48530569, 1558da25).
+- Tests: a read that advances the clock, a burst then quiet in one window, non-finite mine times, a pass ended by an
+  exception, a late pause, a raising mine, a cancelled read waiter, a closed loop (Flows 1558da25, 04810b9a,
+  8b43a74e), in `tests/test_drain_duty_cycle.py`.
 
 ### Fixed — *the mine drain after a rebuild runs alone*
 
@@ -166,6 +361,13 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
 - The test package sets the floor to 0 outright (it used `setdefault`), so a floor exported in the
   caller's shell no longer makes the suite depend on the test host's free memory. The late-hold test
   now proves both reads happen, the second with the mine slot held.
+
+### Changed — *CI builds its test venv from `requirements-dev.txt` (#269)*
+
+- The tests workflow now runs `pip install -r requirements-dev.txt`, the file a developer uses.
+  Its two workaround installs (`--no-deps chroma-hnswlib` and a `--no-deps --force-reinstall` of
+  the fork) are gone: `chroma-hnswlib` has been in `requirements.txt` since 461eddd, and
+  `requirements-dev.txt` names the fork. CI now tests the same install a developer gets.
 
 ### Fixed — *CHECK palace-redact-needles names the cause it measured*
 
@@ -265,6 +467,23 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
     #453). The
     snapshots alone do not see writes made and removed within a run, or writes outside HOME and the work tree;
     the write trace (see *Tests — `POST /mine?dry_run=true`* above) covers those, within its own limits.
+
+### Added — *`GET /session`: a session's drawers by an indexed `session_id` lookup (#240)*
+
+- `GET /session?session_id=<id>[&limit=n]` returns every drawer and diary entry whose metadata carries that
+  `session_id`, in filed order, in the `/source` envelope, with `page_full` when there may be more.
+- It answers only when `mempalace_drawers_meta_session_id_idx` exists and is valid. Without it the lookup is a
+  parallel sequential scan of every drawer (read-only `EXPLAIN`, 2026-12-20: cost 392,279), so the route answers
+  503 naming the index instead of scanning. The index is not built yet; run-book:
+  `docs/ops/mempalace-drawers-session-id-index.md`.
+- The lookup asks for the `session_id` both as the sanitising writers store it (`mempalace.config.sanitize_session_id`:
+  only `[A-Za-z0-9_-]`, cut at 128, with the same rules in a fallback when mempalace cannot be imported) and as
+  given, stripped, for the writers that store it raw (the session-mode miner, the sweeper, the adapters). So
+  `abc.def` finds both a stored `abcdef` and a stored `abc.def`, and an overlong id finds the cut one and the whole
+  one. An id with nothing usable left, or the `unknown` placeholder (which the sanitising writers store as no
+  key), is a 400 before the database, and so is a raw id longer than 1024 characters.
+- `/silent-save` already passes `session_id` through on main (#419, #259), so this change no longer touches it.
+- Tests: `tests/test_session_route.py`, `tests/test_session_route_oracle.py` (the 401s, the raw id, the index SQL).
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
@@ -385,6 +604,14 @@ The Stop hook's checkpoint and the post-compact summary carried the session id o
 - This relies on the fork of mempalace, which declares `session_id` in `tool_diary_write` and in `mempalace_diary_write`'s schema. Upstream mempalace does not. Two tests read the installed mempalace itself (no stand-in): that `tool_diary_write` has a `session_id` parameter and that the tool's schema names it. So running on upstream fails in the tests rather than at every save.
 - Tests: `tests/test_session_id_field.py` drives `hook_stop` and `hook_postcompact` to their diary write, and `_do_silent_save_write` with a stand-in `tool_diary_write`. They check what is forwarded, not the metadata mempalace stores; that part rests on the fork's own `tests/test_checkpoint_session_id.py`, which reads the stored id back.
 
+### Fixed — *a per-request rerank test no longer downloads the model*
+
+`tests/test_rerank_per_request.py::test_explicit_true_overrides_env_false` forces rerank on, so it went past the gate into the real ranker. With no model cached, FlashRank downloaded it from huggingface.co: on every CI run (an empty `/tmp`), and on any host without the model. That is a network call in a suite that promises none (#273), and the test was not gated by the live-model probe.
+
+- The test now uses a stand-in ranker and a stand-in `RerankRequest`.
+- It also checks what it only implied before: past the gate the ranker ran once, on the query, with `status: ok`.
+- The real model stays covered by the live tests, which run only where it is cached.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:
@@ -485,6 +712,26 @@ At parent nice 19 the CPU check could not fail: `min(19, nice + 10)` is 19, whic
   - The daemon process itself is not lowered, so `/search` keeps the unit's priority.
   - The environment is unchanged: the backfill child keeps the daemon's own environment plus the DSN (above). The mine children's allowlist (`main._mine_child_env`) is deliberately not applied to it, because an allowlist drops TLS settings.
 - Tests: `tests/test_backfill_low_priority.py` starts a real child through the route handler. A stand-in prints its own I/O class, niceness and a few chosen environment names. The tests check that the child is idle and its niceness is the parent's +10 (capped at 19), that the parent's class and niceness, both read before the spawn, are unchanged, that the child keeps names an allowlist would drop, and that the switch turns the priority off.
+
+### Added — *the tail a session wrote after its last hook reaches the palace (Flow b459078a)*
+
+- **Why.** A session on another host mines its transcript on every Stop hook, but the daemon mines the copy that has synced so far. Bytes that arrive after the last Stop were never queued again. Measured on the production palace host on 2026-12-16: 53 of 564 mined transcripts had grown since their last mine and been quiet for 15 min or more, 7.5 MB in all. The median was 690 bytes each, which is the session's last turn.
+- **A periodic pass, off by default** (`PALACE_REMINE_TAIL=1` turns it on). Every `PALACE_REMINE_INTERVAL_S` (600 s) it reads the daemon's witness map. It does not walk the tree. It picks the transcripts whose size, mtime or inode no longer match what their last mine read and that have had no write for `PALACE_REMINE_QUIET_S` (1800 s). The mtime is the source host's, because sync keeps it, so a late tail is eligible as soon as it lands.
+- **It queues, it never mines.** At most `PALACE_REMINE_MAX_FILES` (5) files and `PALACE_REMINE_MAX_BYTES` (256 MiB) of file size go to the pending-mines queue in one pass, at priority 3, behind every hook entry; the escape after 5 deferrals still applies. The drain mines them under all of its own rules: one mine at a time, the re-mine cooldown, the miner's cap, the pause switches and the witness update. The pass skips a round while hook mines are queued or the drain is running.
+- **The gates a hook mine would meet are checked again at queue time:** the transcript suffix, an absolute path with no traversal, at least 100 bytes, not a symlink, and `_mineable_path_problem` for the mode. Being mined once is not enough, because rules can change after the mine.
+- **The witness records more.** The drain now stores the request's `wing`, `extract` and `tunnels`, and the file's inode, in each witness. While the pass is on, the unchanged check also compares the inode when one is recorded, so a file renamed into place with the same size and mtime is mined, not skipped. Off, the check is unchanged: size and mtime only. A witness written before this change takes its wing from its drawers, but only when every drawer of that file is in one wing. Otherwise it is skipped and counted as `no_wing` or `wing_ambiguous`.
+- **A shrunk or replaced file** is queued once. The miner's reconcile deletes the drawers the new read no longer produces. The witness then matches, and a 1 h backoff keeps a failing file from being queued every pass.
+- **`GET /mine/status` gains `remine`:** the last pass's counts and its skip reasons, with no paths.
+- **The byte budget is not a hard cap.** When the first eligible file alone is larger than `PALACE_REMINE_MAX_BYTES`, it goes in a pass of its own: one oversized file can exceed the pass budget (the miner's own size cap still applies to it). The pass after it goes on from that file, so the files behind it are not starved.
+- **After the CodeRabbit review (pd#403, review 6428723961):**
+  - only one regular file is a target; a witnessed transcript that became a directory, or anything other than a file, is counted `excluded`. The drain refuses a re-mine entry that is no longer one regular file, so a re-mine never becomes a directory mine;
+  - a request someone made always beats the pass's inferred one for the same target: a hook line replaces a re-mine entry the drain already holds, and a newer re-mine line never supersedes a queued hook line, also when both arrive in one claim boundary. The witness also keeps the request's `limit`, and the re-mine entry carries it;
+  - the legacy-wing lookup is asked on every pass, never cached (a cached failure kept a tail out until a restart; a cached wing could outlive a move of its drawers). The selection holds one read slot, so `_exclusive_palace` never runs while a lookup does;
+  - a failed mine starts its 1 h backoff at the failure, not at queue time;
+  - entries written before an append failure are still held and drained;
+  - `remine.skipped_reason` is a fixed code (`paused: disk_floor`, `paused: mining_paused`, `paused: rebuild`, `queue busy`), never a reason's text, which can name a path.
+- **Rollback condition.** A daemon from before this change reads a re-mine entry as an ordinary one: it translates the daemon-side path a second time and runs it at hook priority. Before downgrading, set `PALACE_REMINE_TAIL=0` and let the drain empty the queue (`palace-daemon-pending-mines.jsonl` and its `.processing` hold no line with `"origin": "remine"`), or remove those lines from `palace-daemon-pending-mines.jsonl` with the daemon stopped. Where the client path mapping is the identity, a second translation changes nothing.
+- Tests: `tests/test_remine_tail.py`, `tests/test_remine_tail_review.py`.
 
 ### Fixed — *a fresh install resolves `tokenizers` below 1.0*
 

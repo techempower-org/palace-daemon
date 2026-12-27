@@ -29,6 +29,7 @@ import sqlite3
 import sys
 import threading
 import concurrent.futures as _futures
+import errno
 import fcntl
 import fnmatch
 import shutil
@@ -97,6 +98,7 @@ import rerank as _rerank
 # block further down. The re-export block stays where it is to keep
 # its documentary intent.
 import rooms as _rooms
+import remine_tail as _remine_tail
 
 # ── Config (env vars override CLI defaults) ───────────────────────────────────
 
@@ -277,6 +279,12 @@ _SOURCE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix
 _TOOL_EXECUTOR = _futures.ThreadPoolExecutor(
     max_workers=max(1, PALACE_TOOL_EXECUTOR_WORKERS),
     thread_name_prefix="palace-tool",
+)
+# The hold gate's lookup of a drawer's wing (_write_hold) has its own threads: it is given up after the tool timeout but
+# its thread runs on, and on the default executor each retry would park one more of the threads everything else uses.
+_HOLD_EXECUTOR = _futures.ThreadPoolExecutor(
+    max_workers=max(1, PALACE_MAX_WRITE_CONCURRENCY),
+    thread_name_prefix="palace-hold",
 )
 # The save lane's own threads (see _SAVE_TOOLS): parked reads in _TOOL_EXECUTOR
 # can never leave a diary_write waiting for a thread.
@@ -626,16 +634,53 @@ def _pending_writes_path() -> str:
     return os.path.join(parent, "palace-daemon-pending.jsonl")
 
 
+# Held across one append (and the cut that undoes a failed one): /silent-save appends from a worker thread, so without
+# it a cut could take a save accepted after the failed write.
+_PENDING_WRITES_LOCK = threading.Lock()
+
+
+def _append_pending_writes(path: str, chunks: list) -> "tuple[int, bool, OSError | None]":
+    """Append ``chunks`` (each one or more whole lines) to the pending-writes file, each synced before the next.
+
+    A chunk whose write or fsync fails is cut off again, so it is wholly in the file or not in it. Returns how many
+    chunks are in, whether the failed one was cut off (True when nothing failed), and the error. An append after
+    somebody's half line starts a new line, so only that half line is lost to the drain (F1 on pd#464)."""
+    done = 0
+    try:
+        # unbuffered: a buffered write that failed to flush would be written again by close(), after the cut
+        with _PENDING_WRITES_LOCK, open(path, "a+b", buffering=0) as f:
+            for chunk in chunks:
+                data = chunk.encode("utf-8")
+                pos = f.seek(0, os.SEEK_END)
+                if pos:
+                    f.seek(pos - 1)
+                    if f.read(1) != b"\n":
+                        data = b"\n" + data
+                try:
+                    if f.write(data) != len(data):
+                        raise OSError(errno.ENOSPC, "short write")
+                    os.fsync(f.fileno())
+                except OSError as e:
+                    try:
+                        f.truncate(pos)
+                    except OSError as cut:
+                        _log.warning("pending writes: a failed append could not be cut off (%s)", cut)
+                        return done, False, e
+                    return done, True, e
+                done += 1
+    except OSError as e:
+        return done, True, e
+    return done, True, None
+
+
 async def _enqueue_pending_write(payload: dict) -> None:
     """Append a silent-save payload to the pending-writes queue (off-loop)."""
     path = _pending_writes_path()
     line = json.dumps({"payload": payload, "enqueued_at": datetime.now().isoformat()})
 
-    def _append():
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-
-    await asyncio.to_thread(_append)
+    _, _, err = await asyncio.to_thread(_append_pending_writes, path, [line + "\n"])
+    if err is not None:
+        raise err
 
 
 # Ceiling on a single-file projects-mode mine. The point of mining one file
@@ -1253,9 +1298,12 @@ _DRAIN_BURST_QUIET_BLOCKS_PER_S = 5_000.0
 _DRAIN_BURST_MIN_BLOCKS = 100_000
 _DRAIN_BURST_SETTLE_MAX_S = 30.0
 # One read: connect_timeout and statement_timeout bound the usual stalls, the await is bounded by
-# _DRAIN_BLKS_READ_TIMEOUT_S, and the thread it runs on is a daemon thread of which at most one
-# exists: a read still running (a stall no timeout reached) makes the next read unmeasured
-# instead of starting another thread, and never holds up the process's exit.
+# _DRAIN_BLKS_READ_TIMEOUT_S, and the thread it runs on is a daemon thread: a read still running
+# (a stall no timeout reached) makes the next read unmeasured instead of starting another thread,
+# and never holds up the process's exit. "Still running" ends when the thread's work ends, a moment
+# before its hand-off to the loop: a new read may start while the old thread only finishes that
+# hand-off, which does nothing more than deliver (or drop, to a cancelled or closed waiter).
+# The window is an average: a burst then quiet inside one window is judged as the whole window.
 _DRAIN_BLKS_READ_TIMEOUT_S = 4.0
 _DRAIN_BLKS_READ_SQL = (
     "SELECT blks_read, stats_reset::text FROM pg_stat_database WHERE datname = current_database()"
@@ -1367,14 +1415,144 @@ def _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds: float, window
     return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * excess / _DRAIN_BURST_BLOCKS_PER_S)
 
 
+def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
+    """The owed ``lines`` whose target no line in ``files`` names, for a cancel to requeue.
+
+    Called after the pass popped those entries, so a line on the live queue or in ``.processing`` for the same
+    ``_dedup_key`` is a newer request for it (or, after a failed rewrite, the entry's own line, which recovery
+    puts back). The next pass's dedup keeps the line later in the file, so appending the older one would let
+    it win. A file or line that cannot be read supersedes nothing: a double, never a loss.
+
+    ``files`` are read oldest first: ``.processing`` before the live queue, whose lines were posted after the claim
+    that filled ``.processing`` (CodeRabbit 5063513799 on #447: read the other way, an older claimed request B
+    replaced a newer live request C, and the carrier ran B's payload).
+
+    A dropped line's earned priority is not lost (CodeRabbit on #447): when its ``drain_deferrals`` is higher than
+    the newer request's, a copy of the NEWER request carrying that count is appended in its place. The next pass's
+    dedup keeps the last line's payload and the group's highest count, so the newer request runs, with the count.
+    A continuation's ``pieces`` is carried the same way (review 6518012864): the rest of a transcript mined in pieces
+    resumes at once on the newer request instead of waiting out the fresh-request interval, and the piece cap
+    counts on from where it was. Recovery puts ``.processing`` back before the live queue, so the carrier stays last.
+
+    A re-mine pass line (``origin`` ``"remine"``, pd#403) on disk never supersedes an owed line someone requested:
+    the owed line is compared with the last NON-remine line for its key, and is kept only when every disk line for
+    the key is a re-mine line, so the hook's extract and limit run (Oracle r1 L3 and r2 on #447). The newer request
+    a line is dropped against, and a carrier copies, is that last non-remine line when there is one."""
+    queued: dict = {}  # key -> the last disk line for it
+    requested: dict = {}  # key -> the last disk line for it that is not a re-mine line
+    for name in files:
+        try:
+            with open(name, encoding="utf-8") as f:
+                held = f.readlines()
+        except (OSError, UnicodeError):
+            continue
+        for ln in held:
+            key = _owed_line_key(ln)
+            if key is not None:
+                queued[key] = ln
+                if _line_origin(ln) != _INFERRED_ORIGIN:
+                    requested[key] = ln
+    kept = []
+    carried: dict = {}  # key -> (deferrals, pieces, carrier line)
+    for ln in lines:
+        key = _owed_line_key(ln)
+        if key is None or key not in queued:  # a line it cannot key is kept: a raise would skip the write
+            kept.append(ln)
+            continue
+        if key not in requested and _line_origin(ln) != _INFERRED_ORIGIN:
+            kept.append(ln)  # appended after the re-mine lines, and #403's dedup prefers it either way round
+            continue
+        newer_line = requested.get(key, queued[key])
+        before = carried.get(key, (0, 0, None))
+        earned = max(_line_deferrals(ln), _line_deferrals(newer_line), before[0])
+        pieces = max(_line_pieces(ln), _line_pieces(newer_line), before[1])
+        if earned > _line_deferrals(newer_line) or pieces > _line_pieces(newer_line):
+            newer = json.loads(newer_line)
+            if earned > _line_deferrals(newer_line):
+                newer["drain_deferrals"] = earned
+            if pieces > _line_pieces(newer_line):
+                newer["pieces"] = pieces
+            carried[key] = (earned, pieces, json.dumps(newer))
+    kept.extend(line for _earned, _pieces, line in carried.values())
+    return kept
+
+
+# The ``origin`` of a line the re-mine tail pass queued (pd#403's ``_REMINE_ORIGIN``): an inferred request.
+_INFERRED_ORIGIN = "remine"
+
+
+def _line_origin(line: str):
+    """A queue line's ``origin``, or None."""
+    try:
+        entry = json.loads(line)
+        return entry.get("origin") if isinstance(entry, dict) else None
+    except Exception:  # noqa: BLE001 - an origin it cannot read is none
+        return None
+
+
+def _line_deferrals(line: str) -> int:
+    """A queue line's ``drain_deferrals`` as an int; 0 for anything else."""
+    return _line_count(line, "drain_deferrals")
+
+
+def _line_pieces(line: str) -> int:
+    """A queue line's ``pieces`` (a continuation's piece count) as an int; 0 for anything else."""
+    return _line_count(line, "pieces")
+
+
+def _line_count(line: str, field: str) -> int:
+    try:
+        value = json.loads(line).get(field, 0)
+        return value if type(value) is int and value > 0 else 0
+    except Exception:  # noqa: BLE001 - a count it cannot read is no count
+        return 0
+
+
+def _owed_line_key(line: str):
+    """``_dedup_key`` of a queue line, or None when the line is not JSON, not an entry with a payload dict, or
+    its key cannot go in a set (a list or object as a payload value)."""
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError):  # too deep to parse is unreadable too (xreview r1 on #447)
+        return None
+    if not isinstance(entry, dict) or not isinstance(entry.get("payload"), dict):
+        return None  # only a real payload dict: [] / "" / 0 / false / null are not an empty one (CodeRabbit on #447)
+    key = _dedup_key(entry)
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key
+
+
 def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> None:
     """A drain pass is being cancelled: what earlier entries owe lives only in memory until the end of the pass,
     so write it before the cancel goes on (xreview r2 on #438). Any error from that write is logged, never
-    allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError)."""
+    allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError).
+
+    The filter and the append run under the appenders' lock (CodeRabbit on #447): a /mine POST for the same target
+    that landed between them would sit before the older owed line, which would then win. A lock that cannot be
+    taken is logged and the write goes on without it: an unlocked write risks that order, a skipped one loses work.
+    An error raised as the lock is released (flock LOCK_UN, the close) is logged too (Oracle r1 on #447)."""
     try:
-        _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
-    except Exception:  # noqa: BLE001
-        _log.exception("drain-mine: owed entries not written on cancel")
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(_pending_mines_lock(path))
+            except Exception:  # noqa: BLE001
+                _log.exception("drain-mine: pending-mines lock unavailable on cancel; writing without it")
+            try:
+                # Oldest file first: a live-queue line is newer than its .processing copy (CodeRabbit 5063513799).
+                requeue_lines[:] = _drain_lines_not_superseded((proc_path, path), requeue_lines)
+            except Exception:  # noqa: BLE001 -- the filter only drops doubles: on any error write them all
+                _log.exception("drain-mine: superseded filter failed on cancel; every owed line is written")
+            try:
+                _drain_write_pass_lines(
+                    path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines
+                )
+            except Exception:  # noqa: BLE001
+                _log.exception("drain-mine: owed entries not written on cancel")
+    except Exception:  # noqa: BLE001 -- only the lock's release can raise here
+        _log.exception("drain-mine: pending-mines lock release failed on cancel")
 
 
 def _drain_blks_read_sync():
@@ -1454,6 +1632,9 @@ async def _drain_settle_burst() -> None:
     if _drain_now() - ended > _DRAIN_BURST_SETTLE_MAX_S:
         return
     blks_after = await _drain_blks_read()
+    # the bound again: the read above can last _DRAIN_BLKS_READ_TIMEOUT_S, past the check before it (Flow 12411088)
+    if _drain_now() - ended > _DRAIN_BURST_SETTLE_MAX_S:
+        return
     window = mine_seconds + (_drain_now() - ended)  # the before read sat just before the spawn
     _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 
@@ -1462,6 +1643,10 @@ def _drain_entry_priority(entry: dict) -> int:
     """Sort key for one queue entry; lower runs first."""
     if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
         return 0
+    # The re-mine tail pass (Flow b459078a) fills idle time: behind every hook entry, still under the
+    # escape hatch above, so it cannot starve.
+    if entry.get("origin") == _REMINE_ORIGIN:
+        return 3
     payload = entry.get("payload") or {}
     if payload.get("wing") in _DRAIN_SMALL_WINGS:
         return 1
@@ -1614,7 +1799,7 @@ def _mined_state_key(directory: str, mode: str) -> str:
 def _source_witness(directory: str) -> "dict | None":
     """``{"mtime", "size"}`` for a FILE, else ``None``.
 
-    ``None`` means "no opinion", which callers must treat as "mine it":
+    (and ``"ino"``). ``None`` means "no opinion", which callers must treat as "mine it":
     directories are excluded because a directory's mtime says nothing about
     what changed inside it, and a path this host cannot stat may still be
     one the miner can reach through ``PALACE_DAEMON_PATH_MAP``.
@@ -1625,7 +1810,9 @@ def _source_witness(directory: str) -> "dict | None":
         return None
     if not os.path.isfile(directory):
         return None
-    return {"mtime": stat.st_mtime, "size": stat.st_size}
+    # ``ino`` too (Flow b459078a): a rename into place keeps neither inode nor, usually, size and mtime,
+    # but when it does keep both, the inode is the only sign the file was replaced.
+    return {"mtime": stat.st_mtime, "size": stat.st_size, "ino": stat.st_ino}
 
 
 _TRANSCRIPT_MODES = frozenset({"convos", "session"})
@@ -1751,10 +1938,15 @@ def _drain_should_skip_unchanged(directory: str, mode: str, state: dict) -> bool
     recorded = state.get(_mined_state_key(directory, mode))
     if not isinstance(recorded, dict):
         return False
-    return (
-        recorded.get("size") == witness["size"]
-        and recorded.get("mtime") == witness["mtime"]
-    )
+    if recorded.get("size") != witness["size"] or recorded.get("mtime") != witness["mtime"]:
+        return False
+    # The inode is compared only while the re-mine tail pass is on (Oracle r1 on pd#403): off, the check is
+    # main's, so an identical copy re-delivered under a new inode is skipped as before. A witness written
+    # before ``ino`` was recorded matches on size and mtime alone.
+    if not _remine_tail.config_from_env().enabled:
+        return True
+    recorded_ino = recorded.get("ino")
+    return not isinstance(recorded_ino, int) or recorded_ino == witness["ino"]
 
 
 # ── #293: the claim is a bounded ROLLING priority queue, not a frozen batch ──
@@ -1959,6 +2151,22 @@ async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None 
         _ACTIVE_MINE_STATE.clear()
 
 
+def _entry_pieces(entry: dict) -> int:
+    """An entry's ``pieces`` (a continuation's piece count) as an int; 0 for anything else, a bool included."""
+    value = entry.get("pieces", 0)
+    return value if type(value) is int and value > 0 else 0
+
+
+def _carry_pieces(kept: dict, dropped: dict) -> None:
+    """A dedup keeps the newest entry of a target; it keeps the group's highest ``pieces`` too, as it does
+    ``drain_deferrals`` (Oracle delta2 L1 on #447). Recovery puts ``.processing`` before the live queue, so a
+    continuation there is followed by a same-target repost, which wins; without this its ``pieces`` was lost, the
+    rest of the transcript waited out the fresh-request interval and the piece cap restarted."""
+    p = _entry_pieces(dropped)
+    if p > _entry_pieces(kept):
+        kept["pieces"] = p
+
+
 def _dedup_key(entry: dict) -> tuple:
     payload = entry.get("payload") or {}
     return (payload.get("dir"), payload.get("wing"), payload.get("mode", "convos"))
@@ -2031,19 +2239,37 @@ def _rebalance_claim(
     # Dedup arrivals against the claim and against each other, newest wins but
     # the HIGHEST deferral count survives — same rule the pass-level dedup uses,
     # so a target that keeps being reposted while being deferred still escapes.
+    owned = list(owned)
     by_key: dict = {}
-    for _ln, e in owned:
+    owned_at: dict = {}
+    for i, (_ln, e) in enumerate(owned):
         by_key[_dedup_key(e)] = e
+        owned_at[_dedup_key(e)] = i
     unique_arrivals: list = []
+    arrival_at: dict = {}
     for ln, e in reversed(arrivals):
         k = _dedup_key(e)
         prior = by_key.get(k)
         if prior is not None:
-            d = int(e.get("drain_deferrals", 0) or 0)
+            d = max(int(e.get("drain_deferrals", 0) or 0), int(prior.get("drain_deferrals", 0) or 0))
+            if prior.get("origin") == _REMINE_ORIGIN and e.get("origin") != _REMINE_ORIGIN:
+                # A request someone made replaces the re-mine pass's inferred one: its extract, tunnels and
+                # limit are what run (CodeRabbit on pd#403), whether the re-mine line is owned or a newer
+                # arrival in the same boundary (Oracle r1 L1). The highest deferral count still survives.
+                if d:
+                    e["drain_deferrals"] = d
+                if k in owned_at:
+                    owned[owned_at[k]] = (ln, e)
+                else:
+                    unique_arrivals[arrival_at[k]] = (ln, e)
+                by_key[k] = e
+                continue
             if d > int(prior.get("drain_deferrals", 0) or 0):
                 prior["drain_deferrals"] = d
+            _carry_pieces(prior, e)
             continue
         by_key[k] = e
+        arrival_at[k] = len(unique_arrivals)
         unique_arrivals.append((ln, e))
     unique_arrivals.reverse()
 
@@ -2107,10 +2333,24 @@ def _atomic_write_lines(path: str, lines) -> None:
         raise
 
 
+def _processing_line(line: str, entry: dict) -> str:
+    """The line ``.processing`` holds for an entry: the entry as the dedup left it (CodeRabbit 5064316594 on #447).
+
+    Both dedups carry the group's highest ``pieces`` and ``drain_deferrals`` into the kept entry; writing its
+    original line dropped them, and a cancel or restart before the target ran lost the counts. An entry the dedup did
+    not change keeps its original bytes."""
+    try:
+        if json.loads(line) == entry:
+            return line
+    except (ValueError, RecursionError):
+        pass
+    return json.dumps(entry)
+
+
 def _write_processing(proc_path: str, entries: list) -> None:
     """``.processing`` must describe exactly what the pass still owes (#244)."""
     try:
-        _atomic_write_lines(proc_path, [ln for ln, _entry in entries])
+        _atomic_write_lines(proc_path, [_processing_line(ln, entry) for ln, entry in entries])
     except OSError:
         _log.warning("drain-mine: could not rewrite %s", proc_path)
 
@@ -2130,14 +2370,35 @@ def _recover_orphaned_processing(path: str, proc_path: str) -> int:
     deferred entries in both files, and recovery folds back the copies that
     are already queued. The next pass's dedup collapses them — duplication,
     never loss, which is the direction this has to fail in.
+
+    The batch goes back BEFORE the live queue, not after it (CodeRabbit 5063513799 on #447): a live line was posted
+    after the claim that filled ``.processing``, and the next pass's dedup keeps the LAST line of a target, so
+    appending let an older claimed request (and a cancel's carrier ahead of it) lose to its own stale copy. The
+    rewrite is atomic and runs under the appenders' lock, so a POST lands before it or after it, never inside. A lock
+    that cannot be taken falls back to appending: the order may then be wrong, but no line is lost.
     """
     if not os.path.isfile(proc_path):
         return 0
     try:
         with open(proc_path, encoding="utf-8") as f:
             lines = [ln for ln in f.readlines() if ln.strip()]
-        with open(path, "a", encoding="utf-8") as f:
-            f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(_pending_mines_lock(path))
+                locked = True
+            except Exception:  # noqa: BLE001 -- without the lock a rewrite could drop a racing POST: append
+                _log.exception("drain-mine: pending-mines lock unavailable on recovery; appending the batch")
+                locked = False
+            if not locked:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
+            elif lines:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        live = [ln for ln in f.readlines() if ln.strip()]
+                except FileNotFoundError:
+                    live = []
+                _atomic_write_lines(path, lines + live)
         os.remove(proc_path)
         if lines:
             _log.info("drain-mine: recovered %d orphaned entr%s from %s", len(lines),
@@ -2161,6 +2422,12 @@ async def _drain_pending_mines() -> int:
     path = _pending_mines_path()
     proc_path = path + ".processing"
     _recover_orphaned_processing(path, proc_path)
+    if os.path.lexists(proc_path):
+        # Recovery failed (EMFILE opening the live queue once the lock was open, an unreadable batch): the claim
+        # below would rename the live queue over the orphaned batch and lose it (CodeRabbit 5064316599 on #447).
+        # Claim nothing; the next drain recovers it.
+        _log.warning("drain-mine: %s is still there after recovery; no claim this pass", proc_path)
+        return 0
     if not os.path.isfile(path):
         return 0
     try:
@@ -2197,8 +2464,17 @@ async def _drain_pending_mines() -> int:
                     # taking the newest copy's count would reset its claim to
                     # the escape hatch on every repost.
                     kept = seen[key]
+                    if kept.get("origin") == _REMINE_ORIGIN and entry.get("origin") != _REMINE_ORIGIN:
+                        # Except over a re-mine pass's line: an older request someone made wins over the
+                        # inferred one (CodeRabbit on pd#403).
+                        entry["drain_deferrals"] = max(deferrals, int(kept.get("drain_deferrals", 0) or 0))
+                        idx = next(i for i, (_l, e) in enumerate(unique_entries) if e is kept)
+                        unique_entries[idx] = (line, entry)
+                        seen[key] = entry
+                        continue
                     if deferrals > int(kept.get("drain_deferrals", 0) or 0):
                         kept["drain_deferrals"] = deferrals
+                    _carry_pieces(kept, entry)
                     continue
                 seen[key] = entry
                 unique_entries.append((line, entry))
@@ -2278,7 +2554,12 @@ async def _drain_pending_mines() -> int:
                 if not isinstance(raw_dir, str) or not raw_dir:
                     _log.warning("drain-mine: skipping entry — invalid 'dir'")
                     continue
-                directory = _translate_client_path(raw_dir)
+                # A re-mine tail entry already holds the daemon-side path (it came from the witness
+                # map, which records translated paths); every other entry is in the client's namespace.
+                if entry.get("origin") == _REMINE_ORIGIN:
+                    directory = raw_dir
+                else:
+                    directory = _translate_client_path(raw_dir)
                 dir_path = Path(directory)
                 # Same path-shape gate as /mine (absolute + no traversal).
                 if not dir_path.is_absolute() or ".." in dir_path.parts:
@@ -2296,6 +2577,10 @@ async def _drain_pending_mines() -> int:
                     _log.warning("drain-mine: skipping %s — invalid mode %r", directory, mode)
                     continue
                 problem = _mineable_path_problem(dir_path, mode)
+                if not problem and entry.get("origin") == _REMINE_ORIGIN and not _is_regular_file(directory):
+                    # A re-mine refreshes ONE witnessed transcript; it never becomes a directory mine, whatever
+                    # replaced the file after it was queued (CodeRabbit on pd#403).
+                    problem = "a re-mine entry that is no longer one regular file"
                 if problem:
                     _log.warning("drain-mine: skipping %s — %s", directory, problem)
                     continue
@@ -2467,6 +2752,9 @@ async def _drain_pending_mines() -> int:
                     if pre_mine_witness is not None:
                         mined_state[_mined_state_key(directory, mode)] = {
                             **pre_mine_witness, "mined_at": _time.time(),
+                            # What was ASKED, so the re-mine tail pass (Flow b459078a) can queue
+                            # this file again the same way after its session has ended.
+                            **_witness_request(payload),
                         }
                         # Flushed HERE, after each successful mine, not once
                         # at the end of the pass. The end-of-pass version was
@@ -2501,6 +2789,7 @@ async def _drain_pending_mines() -> int:
                     else:
                         _log.warning("drain-mine: giving up on %s after %d lock retries", directory, tries)
                         failed_lines.append(line)
+                        _remine_hold_failed(entry)
                 else:
                     _log.warning(
                         "drain-mine: replay returned %s for %s\n  stderr: %s",
@@ -2509,6 +2798,7 @@ async def _drain_pending_mines() -> int:
                         _stderr_excerpt(stderr),
                     )
                     failed_lines.append(line)
+                    _remine_hold_failed(entry)
             except asyncio.CancelledError:
                 # A cancel between the pop and the mine's result (the slot wait, the
                 # needle wait, the read before, the spawn, the mine itself: every await
@@ -2521,6 +2811,7 @@ async def _drain_pending_mines() -> int:
             except Exception:
                 _log.exception("drain-mine: entry replay raised")
                 failed_lines.append(line)
+                _remine_hold_failed(entry)
             finally:
                 try:
                     # Budget is entries CONSUMED, matching #261's "deduped targets
@@ -2635,6 +2926,322 @@ async def _drain_pending_mines_alone() -> int:
             _kick_mine_drain()
 
 
+# ── Flow b459078a: re-mine a transcript's tail after its session ends ─────────
+#
+# A producer, not a second miner: the pass appends stale transcripts to the pending-mines queue and the
+# drain mines them under every rule it has. Pure selection logic is in remine_tail.py.
+_REMINE_ORIGIN = "remine"
+_REMINE_STATE = _remine_tail.PassState()
+_REMINE_STATUS: dict = {}
+_remine_task: "asyncio.Task | None" = None
+
+# The fields of a /mine request the drain records in a witness (the caller's own values, as asked).
+_WITNESS_REQUEST_FIELDS = ("wing", "extract", "tunnels", "limit")  # limit: a re-mine keeps the caller's bound
+
+
+def _witness_request(payload: dict) -> dict:
+    return {k: payload[k] for k in _WITNESS_REQUEST_FIELDS if payload.get(k) is not None}
+
+
+# A hook does not post a transcript under this size (mempalace hooks_cli._ingest_transcript).
+_HOOK_MIN_TRANSCRIPT_BYTES = 100
+
+
+def _remine_path_problem(path: str, mode: str) -> "str | None":
+    """The gates a hook mine of ``path`` would meet, checked again at queue time; ``None`` = may queue.
+
+    Being in the witness map once is not enough: a rule can change after the file was mined. These are
+    the hook's transcript validator (suffix, no traversal, at least 100 bytes), the gates POST /mine and
+    the drain apply (absolute, no traversal, ``_mineable_path_problem`` for the mode), and the miner's own
+    single-file skips (a symlink, a non-regular file). There is no path-based private-path guard in the
+    daemon or the miner to apply (searched 2026-12-16); private content is routed by the miner's content
+    markers inside the mine, which a re-mine runs unchanged.
+    """
+    p = Path(path)
+    if not p.is_absolute() or ".." in p.parts:
+        return "non-absolute or contains '..'"
+    if p.suffix.lower() not in (".jsonl", ".json"):
+        return f"suffix {p.suffix or '<none>'} is not a transcript"
+    if p.is_symlink():
+        return "a symlink (the miner skips those)"
+    problem = _mineable_path_problem(p, mode)
+    if problem:
+        return problem
+    try:
+        if p.stat().st_size < _HOOK_MIN_TRANSCRIPT_BYTES:
+            return f"under {_HOOK_MIN_TRANSCRIPT_BYTES} bytes (a hook does not post those)"
+    except OSError as e:
+        return f"stat failed: {e.strerror or e}"
+    return None
+
+
+def _is_regular_file(path: str) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _remine_hold_failed(entry) -> None:
+    """A re-mine entry's mine failed: its backoff runs from now (CodeRabbit on pd#403). Never raises."""
+    try:
+        if not isinstance(entry, dict) or entry.get("origin") != _REMINE_ORIGIN:
+            return
+        payload = entry.get("payload") or {}
+        path, mode = payload.get("dir"), payload.get("mode", "convos")
+        if isinstance(path, str) and isinstance(mode, str):
+            _remine_tail.hold_failed(_REMINE_STATE, path, mode, _remine_tail.config_from_env())
+    except Exception:  # noqa: BLE001 - bookkeeping; the failure itself is already recorded
+        _log.exception("remine: could not hold a failed entry")
+
+
+def _remine_over_cap(path: str) -> bool:
+    return _instruments.transcript_over_cap(path) is not None
+
+
+def _remine_wing_lookup(path: str) -> tuple:
+    """``(wing, None)`` when every drawer of ``path`` is in one wing, else ``(None, reason)``.
+
+    For a witness written before the drain recorded the wing. Two indexed lookups on ``source_file``
+    (mempalace#567): one drawer's wing, then any drawer of the same file in another wing. Never a guess.
+    """
+    try:
+        col = _mp._get_collection()
+        if col is None:
+            return None, "no_wing"
+        first = col.get(where={"source_file": path}, limit=1, include=["metadatas"])
+        metas = first.get("metadatas") or []
+        wing = (metas[0] or {}).get("wing") if metas else None
+        if not isinstance(wing, str) or not wing:
+            return None, "no_wing"
+        other = col.get(
+            where={"$and": [{"source_file": path}, {"wing": {"$ne": wing}}]},
+            limit=1,
+            include=["metadatas"],
+        )
+        if other.get("ids"):
+            return None, "wing_ambiguous"
+        return wing, None
+    except Exception as e:
+        _log.warning("remine: wing lookup failed for %s: %s", path, e)
+        return None, "no_wing"
+
+
+def _queue_is_busy() -> bool:
+    """True while hook mines are queued or a drain is running: the pass only fills idle time."""
+    path = _pending_mines_path()
+    for p in (path, path + ".processing"):
+        try:
+            if os.path.getsize(p) > 0:
+                return True
+        except OSError:
+            continue
+    task = _mine_drain_task
+    return task is not None and not task.done()
+
+
+async def _remine_pass(cfg: "_remine_tail.Config | None" = None) -> dict:
+    """One pass: queue the transcripts whose tail never reached the palace. Returns its status."""
+    cfg = cfg or _remine_tail.config_from_env()
+    status: dict = {"enabled": cfg.enabled, "interval_s": cfg.interval_s, "last_pass_at": _time.time()}
+    # The status carries a fixed code, never the reason's text: a disk-floor or bench-lock reason can name a path
+    # (CodeRabbit on pd#403). The text goes to the log.
+    paused = None
+    floor = _mine_disk_floor_problem()
+    pause = None if floor else _mine_pause_problem()
+    if floor:
+        paused = "disk_floor"
+    elif pause:
+        paused = "mining_paused"
+    elif _repair_state.get("in_progress") and _repair_state.get("mode") == "rebuild":
+        paused = "rebuild"
+    if paused:
+        _log.info("remine: pass skipped, %s", floor or pause or "a rebuild is in progress")
+        status["skipped_reason"] = f"paused: {paused}"
+    elif _queue_is_busy():
+        status["skipped_reason"] = "queue busy"
+    if "skipped_reason" in status:
+        _REMINE_STATUS.clear()
+        _REMINE_STATUS.update(status)
+        return status
+    state = await asyncio.to_thread(_load_mined_state)
+    # One read slot for the selection: its legacy-wing lookups open the collection, and _exclusive_palace takes
+    # every read slot, so it never runs while a lookup does (CodeRabbit on pd#403; it matters for a Chroma palace).
+    async with _read_sem:
+        targets, counters = await asyncio.to_thread(
+            _remine_tail.select,
+            state,
+            cfg,
+            _REMINE_STATE,
+            problem=_remine_path_problem,
+            over_cap=_remine_over_cap,
+            wing_lookup=_remine_wing_lookup,
+        )
+    path = _pending_mines_path()
+    appended: list = []
+    try:
+        await _remine_append(path, targets, appended)
+    finally:
+        # What was written is held and drained even when a later append failed: the next pass would find the
+        # queue non-empty and skip as "queue busy", stranding it (CodeRabbit on pd#403).
+        _remine_tail.hold(_REMINE_STATE, appended, cfg)
+        if appended:
+            _kick_mine_drain()
+    targets = appended
+    if targets:
+        _log.info(
+            "remine: queued %d transcript tail(s) (%d stale of %d scanned)",
+            len(targets), counters["stale"], counters["scanned"],
+        )
+    status.update(counters)
+    _REMINE_STATUS.clear()
+    _REMINE_STATUS.update(status)
+    return status
+
+
+async def _remine_append(path: str, targets: list, appended: list) -> None:
+    """Append one queue line per target, recording each in ``appended`` once it is written."""
+    for t in targets:
+        payload = {"dir": t.path, "wing": t.wing, "mode": t.mode}
+        for k in ("extract", "tunnels", "limit"):
+            if t.record.get(k) is not None:
+                payload[k] = t.record[k]
+        line = json.dumps(
+            {"payload": payload, "enqueued_at": datetime.now().isoformat(), "origin": _REMINE_ORIGIN}
+        )
+        await asyncio.to_thread(_append_pending_mine_line, path, line)
+        appended.append(t)
+
+
+async def _remine_loop(cfg: "_remine_tail.Config") -> None:
+    """Every ``cfg.interval_s``, one pass. The first runs one interval after startup, never at boot."""
+    while True:
+        await asyncio.sleep(cfg.interval_s)
+        try:
+            await _remine_pass(cfg)
+        except Exception:
+            _log.exception("remine: pass raised; the next one runs on schedule")
+
+
+def _start_remine_task() -> "asyncio.Task | None":
+    """Start the pass when ``PALACE_REMINE_TAIL=1``; otherwise no task exists at all."""
+    global _remine_task
+    cfg = _remine_tail.config_from_env()
+    _REMINE_STATUS.clear()
+    _REMINE_STATUS.update({"enabled": cfg.enabled, "interval_s": cfg.interval_s})
+    if not cfg.enabled:
+        return None
+    _remine_task = asyncio.get_running_loop().create_task(_remine_loop(cfg))
+    _log.info(
+        "remine: tail pass on (every %ds, quiet %ds, at most %d files / %d MiB a pass)",
+        int(cfg.interval_s), int(cfg.quiet_s), cfg.max_files, cfg.max_bytes // (1024 * 1024),
+    )
+    return _remine_task
+
+
+def _requeue_pending_writes(path: str, lines: list) -> list:
+    """Append owed saves to the pending file one line at a time, so a failure part-way leaves a known confirmed prefix.
+    The rest goes to ``<path>.requeue``, behind what an earlier failure left there; the next drain puts it back
+    (``_recover_pending_requeue``). Returns the lines that could not be kept in either file, for the quarantine: never
+    the confirmed prefix (CodeRabbit 5063201136 on #464).
+
+    A line is in one of the two files, with one exception: when its append failed AND could not be cut off again, it
+    may be in both, and the recovery skips it there (F2 on pd#464)."""
+    lines = [ln if ln.endswith("\n") else ln + "\n" for ln in lines]
+    # append: a /silent-save that queued during this drain already wrote to a fresh pending file
+    done, _, err = _append_pending_writes(path, lines)
+    if err is not None:
+        _log.warning("drain: requeue stopped after %d of %d entries (%s)", done, len(lines), err)
+    rest = lines[done:]
+    if not rest:
+        return []
+    rpath = path + ".requeue"
+    try:
+        earlier = []
+        if os.path.isfile(rpath):
+            with open(rpath, encoding="utf-8") as f:
+                earlier = [ln for ln in f.readlines() if ln.strip()]
+        _atomic_write_lines(rpath, earlier + rest)
+        _log.warning("drain: %d owed saves kept in %s for the next drain", len(rest), rpath)
+        return []
+    except OSError as e:
+        _log.warning("drain: recovery file %s not written (%s); quarantining %d entries", rpath, e, len(rest))
+        return rest
+
+
+def _confirm_pending_lines(path: str, owed: set) -> set:
+    """Which of the ``owed`` lines (bytes, no newline) the pending file holds, once they are on disk. Raises OSError.
+
+    They may be there from an append whose fsync failed, and after a failed fsync the next one can answer success
+    without writing anything (the kernel has marked the pages clean). So the bytes up to the last owed line are written
+    again in place, then synced; what a /silent-save appended behind them is not touched (CodeRabbit 5064066203 on
+    #464)."""
+    if not os.path.isfile(path):
+        return set()
+    with _PENDING_WRITES_LOCK, open(path, "r+b", buffering=0) as f:
+        data = f.read()
+        found, end, pos = set(), 0, 0
+        for ln in data.split(b"\n"):
+            pos += len(ln) + 1
+            if ln in owed:
+                found.add(ln)
+                end = pos
+        if found:
+            f.seek(0)
+            head = data[:end]
+            if f.write(head) != len(head):
+                raise OSError(errno.EIO, "short write")
+            os.fsync(f.fileno())
+    return found
+
+
+def _recover_pending_requeue(path: str) -> bool:
+    """Put ``<path>.requeue`` (owed saves a failed requeue could not append) back on the pending file, all of it or
+    none, and remove it once the append is synced. A line already in the pending file (byte for byte; each carries its
+    own ``enqueued_at``) is skipped once it is confirmed on disk, so a recovery cut short is not appended twice.
+
+    False: the drain must not run now, because the pending file may hold lines ``.requeue`` still owes. Filing them
+    would leave nothing for the next recovery to compare with, and it would file them again (F2 on pd#464). That is
+    also the answer when ``.requeue`` cannot be read: what it owes is unknown (CodeRabbit 5064066202). The saves stay
+    in the pending file until it can be read."""
+    rpath = path + ".requeue"
+    if not os.path.isfile(rpath):
+        return True
+    try:
+        with open(rpath, "rb") as f:
+            owed = [ln for ln in f.read().split(b"\n") if ln.strip()]
+    except OSError as e:
+        _log.warning("drain: %s could not be read (%s); nothing is drained now", rpath, e)
+        return False
+    try:
+        present = _confirm_pending_lines(path, set(owed))
+    except OSError as e:
+        _log.warning("drain: the pending file could not be read and synced (%s); nothing is drained now", e)
+        return False
+    try:
+        missing = [ln.decode("utf-8") + "\n" for ln in owed if ln not in present]
+    except ValueError as e:
+        # it stays for an operator; a file that will never decode must not stop every later drain, unless a line of it
+        # is in the pending file as well
+        _log.warning(
+            "drain: %s could not be decoded (%s); %s", rpath, type(e).__name__,
+            "nothing is drained now" if present else "the pending file is drained without it",
+        )
+        return not present
+    if missing:
+        _, cut, err = _append_pending_writes(path, ["".join(missing)])
+        if err is not None:
+            _log.warning("drain: %s could not be put back on the pending file (%s); it stays for the next drain", rpath, err)
+            # cut off: the pending file holds none of the missing lines. A skipped one it does hold is still in both.
+            return cut and not present
+    try:
+        os.remove(rpath)
+    except OSError as e:
+        _log.warning("drain: %s was put back but not removed (%s); nothing is drained now", rpath, e)
+        return False
+    return True
+
+
 async def _drain_pending_writes() -> int:
     """Replay queued silent-saves after a rebuild completes.
 
@@ -2645,7 +3252,7 @@ async def _drain_pending_writes() -> int:
     pass doesn't replay successful saves.
     """
     path = _pending_writes_path()
-    if not os.path.isfile(path):
+    if not _recover_pending_requeue(path) or not os.path.isfile(path):
         return 0
     proc_path = path + ".processing"
     try:
@@ -2654,6 +3261,7 @@ async def _drain_pending_writes() -> int:
         return 0
     count = 0
     failed_lines: list[str] = []
+    requeue_lines: list[str] = []
     try:
         with open(proc_path, encoding="utf-8") as f:
             lines = [ln for ln in f.readlines() if ln.strip()]
@@ -2664,6 +3272,12 @@ async def _drain_pending_writes() -> int:
                     result = await _do_silent_save_write(entry["payload"])
                 if result.get("success"):
                     count += 1
+                elif result.get("held") and result.get("unreadable"):
+                    # a hold nobody could read refuses every wing, this one included: the save was accepted
+                    # (queued: true) and is still owed, so it goes back to the pending file, not to the
+                    # quarantine (never replayed) and not away (CodeRabbit 5062884878 on #464)
+                    _log.warning("drain: queued save kept for the next drain: %s", result.get("error"))
+                    requeue_lines.append(line)
                 elif result.get("held"):
                     # dropped, not quarantined: a quarantine is one more copy of the text the hold keeps out;
                     # the transcript stays the source to re-mine once the hold is lifted
@@ -2674,6 +3288,8 @@ async def _drain_pending_writes() -> int:
             except Exception:
                 _log.exception("drain: entry replay raised")
                 failed_lines.append(line)
+        if requeue_lines:
+            failed_lines.extend(_requeue_pending_writes(path, requeue_lines))
         if failed_lines:
             qpath = _quarantine_path(proc_path)
             _atomic_write_lines(qpath, failed_lines)
@@ -2718,6 +3334,15 @@ def _session_id_or_empty(value) -> str:
     return "" if value == "unknown" else value
 
 
+def _silent_save_wing(raw) -> str:
+    """The wing a /silent-save write hands tool_diary_write: normalized the same way /memory POST does, so its
+    diary entries are reachable by the same wing filter post-#175 (pre-fix: wing="Palace_Daemon" was stored as
+    "Palace_Daemon" and /search?wing=Palace_Daemon missed it). An empty wing stays empty: /silent-save's handler
+    warns on empty rather than coercing to "unknown". The hold gate checks this value, never an earlier one."""
+    raw = raw if isinstance(raw, str) else ""
+    return _normalize_wing_slug(raw) if raw else ""
+
+
 async def _do_silent_save_write(payload: dict) -> dict:
     """Write a diary checkpoint via tool_diary_write in an executor.
 
@@ -2727,21 +3352,16 @@ async def _do_silent_save_write(payload: dict) -> dict:
     # A hold naming this wing (ruling (a) on da26f153): checked here as well as in /silent-save, because the
     # rebuild drain replays queued saves through this function (Oracle r1 on #459) and a save queued before the
     # hold was written must not be filed into the held wing on replay.
-    hold_args = {"wing": payload.get("wing"), "agent_name": payload.get("agent_name")}
-    holds = _diary_holds(hold_args)
-    if holds:
-        return {"success": False, "held": True, "error": _diary_held_reason(hold_args, holds)}
-    raw_wing = payload.get("wing", "") or ""
-    # Normalize wing the same way /memory POST does so /silent-save's
-    # diary entries are reachable by the same wing filter post-#175.
-    # Pre-fix: hook sends wing="Palace_Daemon" → stored as "Palace_Daemon";
-    # /search?wing=Palace_Daemon normalizes to "palace_daemon" → misses.
-    # Empty wing stays empty — /silent-save's handler warns on empty
-    # rather than coercing to "unknown", so preserve that contract here.
-    wing = _normalize_wing_slug(raw_wing) if raw_wing else ""
+    wing = _silent_save_wing(payload.get("wing"))
+    agent_name = payload.get("agent_name", "session-hook")
+    # The gate sees the wing exactly as it is handed to tool_diary_write, after the last normalization (Oracle r1
+    # M1 on #464: SilentSaveBody slugs once and this function again, and the slug strips one wing_ per pass, so
+    # "Wing Wing Money" passed a gate on the once-slugged wing_wing_money and was filed in wing_money).
+    held = await _write_hold("mempalace_diary_write", {"wing": wing, "agent_name": agent_name})
+    if held is not None:
+        return held.payload()
     entry = payload.get("entry", "")
     topic = _canonical_topic(payload.get("topic", CHECKPOINT_TOPIC))
-    agent_name = payload.get("agent_name", "session-hook")
     loop = asyncio.get_running_loop()
 
     def _work():
@@ -2895,64 +3515,134 @@ def _fast_result_envelope(request_id, payload: dict) -> dict:
     }
 
 
-def _diary_wing_names(arguments) -> list[str]:
-    """Every spelling a diary write's wing can be filed under, normalized, first the one the tool files to: the
-    name with control characters stripped as ``sanitize_write_name`` strips them before the store's shape check
-    (Oracle r1 on #459: "mo<0x01>ney" is filed in money), then the raw name's slug, which /silent-save files to
-    since it slugs before the tool runs. The name is the wing given, else ``wing_<agent>`` (tool_diary_write's
+# Every tool that files text into a wing or upserts a drawer in one (Sen 2026-12-26 09:04, ruling on row b67aa239:
+# "a wing hold binds EVERY writer"). _write_hold names the wings each one touches; bench_lock.refuse_if_held decides.
+# Not here: the delete tools and mempalace_sync (they remove drawers, never file text), the KG tools (no wing), the
+# coordination tools (event/task/patch/artifact: the logstream, no wing), mempalace_rooms_remove (it refuses while
+# any drawer uses the room, so no drawer changes), and the lead-run refile (scripts/checks/palace_secrets.py --refile: its own database
+# connection, the one flagged exception, which removes secrets from a held wing and so must keep working on one).
+_HOLD_GATED_TOOLS = frozenset({
+    "mempalace_add_drawer",
+    "mempalace_diary_write",
+    "mempalace_update_drawer",
+    "mempalace_rate_memory",
+    "mempalace_checkpoint",
+    "mempalace_rename_wing",
+    "mempalace_mine",
+    "mempalace_create_tunnel",
+    "mempalace_rooms_rename",
+})
+# tool_checkpoint's diary default agent (tools_diary.tool_checkpoint): its diary is filed in wing_cursor-ide
+_CHECKPOINT_DIARY_AGENT = "cursor-ide"
+
+
+def _diary_spellings(arguments) -> list[str]:
+    """The spellings a diary write is filed under: the wing given, else ``wing_<agent>`` (tool_diary_write's
     default), which normalizes to the agent's name. [] when neither is given."""
     if not isinstance(arguments, dict):
         return []
-    # unstripped: the tool cuts a name at its length cap before it strips (Oracle r2 on #459), so the gate does too
+    # unstripped: the tool cuts a name at its length cap before it strips (Oracle r2 on #459)
     given = str(arguments.get("wing") or "")
-    is_agent = not given.strip()
-    if is_agent:
-        given = str(arguments.get("agent_name") or "")
-    raw = given.strip().replace(" ", "_") if is_agent else given.strip()
-    if not raw:
-        return []
-    names: list[str] = []
-    try:
-        from mempalace.write_sanitizer import sanitize_write_name
-
-        clean = sanitize_write_name(given, "wing")
-        if not clean["error"]:
-            cut = clean["cleaned"].strip()
-            names.append(_normalize_wing_slug(cut.replace(" ", "_") if is_agent else cut))
-    except Exception as exc:  # noqa: BLE001
-        _log.warning("diary wing sanitize failed (%s): the raw name alone is checked", type(exc).__name__)
-    raw_slug = _normalize_wing_slug(raw)
-    if raw_slug not in names:
-        names.append(raw_slug)
-    return [n for n in names if n]
+    if given.strip():
+        return _wing_spellings(given)
+    return _wing_spellings(str(arguments.get("agent_name") or ""), agent=True)
 
 
 def _diary_wing(arguments) -> str:
-    """The wing a diary write is filed in, normalized (the first of ``_diary_wing_names``); "" when none."""
-    names = _diary_wing_names(arguments)
+    """The wing a diary write is filed in, normalized; "" when none."""
+    names = _diary_spellings(arguments)
     return names[0] if names else ""
 
 
-def _diary_holds(arguments) -> list[str]:
-    """The holds that keep this diary write out of its wing (bench_lock.held_wings), sorted; [] when none. A hold
-    on any spelling the write can be filed under holds it. A failure to read the holds lets the write through, as
-    an unreadable lock lets mining through, and is logged."""
-    names = set(_diary_wing_names(arguments))
-    if not names:
-        return []
+def _wing_target(value) -> list[str]:
+    return _wing_spellings(value) if isinstance(value, str) and value.strip() else []
+
+
+def _drawer_wing_of(drawer_id: str) -> "str | None":
+    """The wing a drawer is filed in, read as the update tool reads the drawer (a logical drawer's chunk group
+    included); None when it is not found or has no wing. Runs in an executor: it reads the collection, which the
+    write that follows opens anyway. Only called while a hold names a wing."""
+    col = _mp._get_collection()
+    # the update tool's own resolver first (tools_write._logical_drawer_record), else the collection's
+    resolve = getattr(_mp, "_logical_drawer_record", None) or getattr(_mp, "_collection_logical_drawer_record", None)
+    if callable(resolve):
+        record = resolve(col, drawer_id)
+        meta = (record or {}).get("metadata") if isinstance(record, dict) else None
+    else:
+        got = col.get(ids=[drawer_id], include=["metadatas"])
+        metas = got.get("metadatas") if isinstance(got, dict) else getattr(got, "metadatas", None)
+        meta = metas[0] if metas else None
+    wing = meta.get("wing") if isinstance(meta, dict) else None
+    return wing if isinstance(wing, str) and wing.strip() else None
+
+
+async def _write_hold(tool, arguments, read_drawer: bool = True) -> "WingHeld | None":
+    """The refusal for one write tool call, or None: the one gate every writer goes through (``_call`` for the MCP
+    door, POST and PATCH /memory and every internal caller; /silent-save and the drain replay through
+    ``_do_silent_save_write``). It names the wings the call files into or upserts in and asks
+    ``bench_lock.refuse_if_held``. Nothing is read beyond the hold files unless a hold names a wing.
+
+    ``read_drawer`` False: do not resolve a drawer id through the live collection (the check before the write slot:
+    a rebuild owns the collection until the slot is granted, CodeRabbit review 6517581923 on #464); the check inside
+    the slot reads it."""
+    if tool not in _HOLD_GATED_TOOLS:
+        return None
+    args = arguments if isinstance(arguments, dict) else {}
     try:
         held = _held_wings()
     except Exception as exc:  # noqa: BLE001
-        _log.warning("diary hold check failed (%s): the write goes ahead", type(exc).__name__)
-        return []
-    return sorted({h for named, holds in held.items() if _normalize_wing_slug(named) in names for h in holds})
-
-
-def _diary_held_reason(arguments, holds: list[str]) -> str:
-    return (
-        f"wing {_diary_wing(arguments)} is held ({', '.join(holds)}): diary not written; "
-        "the transcript stays the source"
-    )
+        _log.warning("hold check failed (%s): the write goes ahead", type(exc).__name__)
+        return None
+    if not held:
+        return None
+    targets: list[list[str]] = []
+    if tool == "mempalace_diary_write":
+        targets.append(_diary_spellings(args))
+    elif tool == "mempalace_add_drawer":
+        targets.append(_wing_target(args.get("wing")))
+    elif tool in ("mempalace_update_drawer", "mempalace_rate_memory"):
+        if tool == "mempalace_update_drawer":
+            targets.append(_wing_target(args.get("wing")))  # a move into a held wing
+        drawer_id = args.get("drawer_id")
+        if read_drawer and isinstance(drawer_id, str) and drawer_id:
+            # an upsert of a drawer already in a held wing; a wing that cannot be read is any wing. The call holds its
+            # write slot here and _call's own timeout starts later, so a stalled lookup is given up after the same
+            # time (CodeRabbit 5064066204 on #464).
+            timeout = PALACE_MCP_TOOL_TIMEOUT_SECONDS if PALACE_MCP_TOOL_TIMEOUT_SECONDS > 0 else None
+            try:
+                wing = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(_HOLD_EXECUTOR, _drawer_wing_of, drawer_id), timeout
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("%s: the drawer's wing could not be read (%s)", tool, type(exc).__name__)
+                wing = None
+            targets.append(_wing_target(wing) if wing else [_ANY_WING])
+    elif tool == "mempalace_checkpoint":
+        items = args.get("items")
+        for item in items if isinstance(items, list) else ():
+            if isinstance(item, dict):
+                targets.append(_wing_target(item.get("wing")))
+        diary = args.get("diary")
+        if isinstance(diary, dict):
+            agent = diary.get("agent_name", _CHECKPOINT_DIARY_AGENT)
+            targets.append(_diary_spellings({"wing": diary.get("wing", ""), "agent_name": agent}))
+    elif tool == "mempalace_rename_wing":
+        # both sides: the move rewrites every drawer of the old wing into the new one
+        targets.append(_wing_target(args.get("from_wing")))
+        targets.append(_wing_target(args.get("to_wing")))
+    elif tool == "mempalace_create_tunnel":
+        # a free-text label stored on both endpoints (Oracle r1 L4 on #464)
+        targets.append(_wing_target(args.get("source_wing")))
+        targets.append(_wing_target(args.get("target_wing")))
+    elif tool == "mempalace_rooms_rename":
+        # daemon-native: the rename cascades to every drawer in the room, in any wing, so the wings it touches
+        # cannot be known up front: refused while any wing is held (Oracle r1 L5 on #464)
+        targets.append([_ANY_WING])
+    elif tool == "mempalace_mine":
+        # with no wing the mine takes its wings from the mining config: it may file into a held one
+        wing = args.get("wing")
+        targets.append(_wing_target(wing) if isinstance(wing, str) and wing.strip() else [_ANY_WING])
+    return _refuse_if_held(targets, held=held)
 
 
 async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None) -> dict:
@@ -2978,20 +3668,23 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
             if isinstance(_payload, BaseException):
                 return _fast_failure_envelope(request_dict.get("id"), _tool, _payload)
             return _fast_result_envelope(request_dict.get("id"), _payload)
-        # A hold that names the diary's wing refuses the save before the semaphore and the tool executor:
-        # nothing is written and nothing is queued (ruling (a) on da26f153).
-        if _tool in _SAVE_TOOLS:
-            _holds = _diary_holds(_params.get("arguments"))
-            if _holds:
-                _why = _diary_held_reason(_params.get("arguments"), _holds)
-                _log.warning("/mcp %s refused: %s", _tool, _why)
-                return _fast_result_envelope(
-                    request_dict.get("id"), {"success": False, "held": True, "error": _why}
-                )
+        # A hold that names a wing this write files into refuses it before the semaphore and the tool executor:
+        # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239).
+        _held = await _write_hold(_tool, _params.get("arguments"), read_drawer=False)
+        if _held is not None:
+            _log.warning("%s refused: %s", _tool, _held.message)
+            return _fast_result_envelope(request_dict.get("id"), _held.payload())
     if box is None:
         box = {}
     box["entered"] = _time.monotonic()
     async with _sem_for(request_dict):
+        # again inside the slot: a hold written while this call waited for it still refuses the write, as
+        # /silent-save re-checks in _do_silent_save_write under its slot (Oracle r1 L6 on #464)
+        if request_dict.get("method") == "tools/call" and isinstance(_params, dict):
+            _held = await _write_hold(_params.get("name"), _params.get("arguments"))
+            if _held is not None:
+                _log.warning("%s refused in its slot: %s", _params.get("name"), _held.message)
+                return _fast_result_envelope(request_dict.get("id"), _held.payload())
         loop = asyncio.get_running_loop()
         # JSON-RPC params can be a dict, an array, or null; only the dict
         # form has a tool name. Be defensive so malformed requests turn
@@ -3360,6 +4053,9 @@ async def lifespan(app: FastAPI):
         app.state.watchdog_task = asyncio.create_task(_watchdog_loop(wdog_secs))
         logger.info("Systemd watchdog active (interval=%ds, tick=%ds).", wdog_secs, _watchdog_tick(wdog_secs))
 
+    # Flow b459078a: the re-mine tail pass. Off unless PALACE_REMINE_TAIL=1.
+    app.state.remine_task = _start_remine_task()
+
     # File-watcher service: mines configured directories on file change.
     # Configured via PALACE_WATCH_DIRS (comma-separated path[=wing]).
     # Mirrors the pattern used by the /mine endpoint above.
@@ -3471,6 +4167,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("File-watcher startup failed (non-fatal): %s", e)
 
+    # Startup is done: every module that matters is loaded. Close the exception-class name table (pd#428).
+    _class_only_errors.close_admission()
+
     yield
 
     # --- Shutdown: cancel background tasks first so uvicorn isn't blocked ---
@@ -3492,6 +4191,14 @@ async def lifespan(app: FastAPI):
             logger.warning("Shutdown goes on with breakdown scan(s) still in flight (not waited for)")
     except Exception as e:
         logger.error("Error cancelling breakdown scans (non-fatal): %s", type(e).__name__)
+    remine_task = getattr(app.state, "remine_task", None)
+    if remine_task is not None and not remine_task.done():
+        # It only queues; a mine it queued belongs to the drain and is stopped with the others below.
+        remine_task.cancel()
+        try:
+            await asyncio.wait_for(remine_task, timeout=3.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
     # The redact needle refresher is not stopped here: it is a daemon thread, so it never holds the process,
     # and a stop can wait behind a write-path vault fetch (xreview r2 on #355: a bounded await would still
     # leave that wait on an executor thread that interpreter exit joins).
@@ -3674,6 +4381,11 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
     # let the CLI consumer branch on failure mode rather than guessing.
     native_fn = _DAEMON_NATIVE_TOOLS.get(tool)
     if native_fn is not None:
+        # a daemon-native write never goes through _call: the hold gate is asked here (rooms_rename, Oracle r1 L5)
+        held = await _write_hold(tool, arguments)
+        if held is not None:
+            _log.warning("%s refused: %s", tool, held.message)
+            return JSONResponse(content=_fast_result_envelope(body.get("id"), held.payload()))
         loop = asyncio.get_running_loop()
         try:
             payload = await loop.run_in_executor(None, native_fn, arguments)
@@ -4206,7 +4918,9 @@ async def update_memory(drawer_id: str, request: Request, x_api_key: str | None 
         "method": "tools/call",
         "params": {"name": "mempalace_update_drawer", "arguments": args},
     })
-    return _unwrap(result)
+    unwrapped = _unwrap(result)
+    _raise_if_held(unwrapped)
+    return unwrapped
 
 
 # ── Wing-slug + canonical-rooms validation (#101 twelfth slice) ────────────
@@ -4228,6 +4942,15 @@ from rooms import (  # noqa: E402
 
 
 from search_models import MemoryBody  # noqa: E402
+
+
+def _raise_if_held(unwrapped) -> None:
+    """POST and PATCH /memory answer a write a hold refused (``_write_hold``) with 409 and the shared error as the
+    detail: the status the daemon already gives a request refused because of the bench lock
+    (/graph/structural-stats) or a conflicting state (/repair in progress), and not a 400, which here means the
+    request itself is malformed (a bad room, an empty PATCH)."""
+    if isinstance(unwrapped, dict) and unwrapped.get("held") and unwrapped.get("error_code") == _WING_HELD:
+        raise HTTPException(status_code=409, detail=unwrapped)
 
 
 @app.post("/memory")
@@ -4259,6 +4982,7 @@ async def store_memory(body: MemoryBody, x_api_key: str | None = Header(default=
     result, novelty_info = await asyncio.gather(write_coro, novelty_coro)
 
     unwrapped = _unwrap(result)
+    _raise_if_held(unwrapped)
     if isinstance(unwrapped, dict) and unwrapped.get('success'):
         unwrapped['toast'] = f'Filed to {wing}/{room}'
     if isinstance(unwrapped, dict):
@@ -4328,6 +5052,11 @@ from bench_lock import bench_lock_path as _bench_lock_path  # noqa: E402
 from bench_lock import bench_lock_active as _bench_lock_active  # noqa: E402
 from bench_lock import automine_disabled as _automine_disabled  # noqa: E402 (#190)
 from bench_lock import held_wings as _held_wings  # noqa: E402 (ruling (a) on da26f153)
+from bench_lock import ANY_WING as _ANY_WING  # noqa: E402 (row b67aa239)
+from bench_lock import WING_HELD as _WING_HELD  # noqa: E402
+from bench_lock import WingHeld  # noqa: E402
+from bench_lock import refuse_if_held as _refuse_if_held  # noqa: E402
+from bench_lock import wing_spellings as _wing_spellings  # noqa: E402
 
 
 # Postgres helpers (#93/#96/#108) — extracted to postgres.py per #101 (fourth slice).
@@ -4520,6 +5249,8 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         "active_mine": dict(_ACTIVE_MINE_STATE) or None,
         "last_mine": dict(_LAST_MINE_STATE) or None,
         "repair_in_progress": bool(_repair_state.get("in_progress")),
+        # Flow b459078a: the last re-mine tail pass (counts and skip reasons; no paths).
+        "remine": dict(_REMINE_STATUS) or {"enabled": False},
         "next": _peek(path) + _peek(proc_path),
         # #344 r1: the probe drains at priority 1, so its timing no longer shows the transcript backlog;
         # these do (entries per drain priority, and the oldest waiting entry's age per priority, seconds).
@@ -5971,18 +6702,24 @@ async def silent_save(
 
     # A hold naming this wing: not written and not queued (a queue is one more copy of the text the hold keeps
     # out); the transcript stays the source to re-mine once the hold is lifted (ruling (a) on da26f153).
-    holds = _diary_holds({"wing": body.wing, "agent_name": body.agent_name})
-    if holds:
-        why = _diary_held_reason({"wing": body.wing, "agent_name": body.agent_name}, holds)
-        _log.warning("/silent-save refused: %s", why)
+    def _held_answer(message: str) -> dict:
+        _log.warning("/silent-save refused: %s", message)
         return _ensure_warnings_fields({
             "count": msg_count,
             "themes": themes,
             "queued": False,
             "held": True,
-            "warnings": daemon_warnings + [why],
-            "systemMessage": f"Palace: {why}",
+            "error_code": _WING_HELD,
+            "error": message,
+            "warnings": daemon_warnings + [message],
+            "systemMessage": f"Palace: {message}",
         })
+
+    held = await _write_hold(
+        "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
+    )
+    if held is not None:
+        return _held_answer(held.message)
 
     # Acquire write slot, check rebuild flag under lock, then write or queue.
     # Queue only when /repair is doing a rebuild — other modes (light/scan/
@@ -5992,6 +6729,13 @@ async def silent_save(
             _repair_state["in_progress"]
             and _repair_state.get("mode") == "rebuild"
         ):
+            # a hold written while this save waited for its slot: no queue copy once a hold is effective
+            # (CodeRabbit review 6517164726 on #464)
+            held = await _write_hold(
+                "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
+            )
+            if held is not None:
+                return _held_answer(held.message)
             await _enqueue_pending_write(payload)
             return _ensure_warnings_fields({
                 "count": msg_count,
@@ -6001,6 +6745,10 @@ async def silent_save(
                 "systemMessage": messages.save_queued(msg_count, themes),
             })
         result = await _do_silent_save_write(payload)
+    # a hold written while this save waited for its slot: the write refused it, and the answer is the same held
+    # answer, never a 500 (CodeRabbit 5062324003 on #464)
+    if isinstance(result, dict) and result.get("held"):
+        return _held_answer(str(result.get("error") or "a hold refused the write"))
 
     # mempalace#86: tool_diary_write may return warnings/errors lists.
     # Forward them unchanged so clients/hook.py can surface them in the

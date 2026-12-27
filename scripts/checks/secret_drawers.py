@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import bisect
 import collections
+import contextlib
 import datetime as dt
 import hashlib
 import http.client
@@ -36,14 +37,16 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from checklib import emit, exc_reason, label, line, read_var, run
+from checklib import checks_dir, emit, exc_reason, label, line, read_var, run
 
 NAME = "palace-secret-drawers"
 WINDOW_HOURS = 24
@@ -105,15 +108,10 @@ def new_secrets(
 
 # Metadata is scanned by default: every string anywhere in it (nested lists and maps included), so a
 # field that copies drawer text (aaak_source: the verbatim diary line; entities: names taken from the
-# text) is covered, and so is one a writer adds later. Two fields are exempt, and only while their
-# value has the shape that makes them noise: a content_hash that is 64 hex characters, and a
-# source_file that is an absolute path with no blank (a week of drawers, 2026-12-13: 11,371 paths and
-# 90 hashes match the shape rules by construction). A path that carries a credential is a blind spot
-# this check accepts; any other value in those fields is scanned like the rest.
-_EXEMPT_META = {
-    "content_hash": re.compile(r"[0-9a-f]{64}"),
-    "source_file": re.compile(r"/\S*"),
-}
+# text) is covered, and so is one a writer adds later. No field is exempt here: each value is judged by
+# the write path's own function (mempalace.redact.redact_metadatas), under the key it is stored under,
+# so a digest or an id a write keeps (source_key, a bundle's content_hash) is never a raw run, and a
+# rule a write gains is not one this file can forget. Keys, which a write leaves alone, are judged by redact().
 # Field names the line may print: fixed here, never taken from the data (a key is the writer's text
 # and can itself be secret-shaped; xreview r1 of #386). A hit anywhere else is "other_metadata".
 _NAMED_META = frozenset({"aaak_source", "entities"})
@@ -140,10 +138,36 @@ def _pairs(pairs):
     return _Pairs(pairs)
 
 
-def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
-    """([(label, text)], complete) for the strings in a drawer's metadata: values and keys, at any
+# A write keeps a whole hex value under any ``*_id`` key. Under one of these names that value can be the credential
+# itself (a webhook id is a bearer credential, #692), so the check does not take the write's word for it. The names are
+# the redactor's own (mempalace#835); this copy stands in while the installed one has none. "author", "tokenizer" and
+# "secretary" only start like one.
+_CREDENTIAL_KEY = re.compile(
+    r"(?i:webhook|passw|passphrase|credential|bearer|(?:api|private|access)[-_]?key)"
+    r"|(?i:secret)(?!ar|(?<=SECRET)AR)"
+    r"|(?i:token)(?!i[sz]|(?<=TOKEN)I[SZ])"
+    r"|(?i:auth)(?!or(?!i[sz])|(?<=AUTH)OR(?!I[SZ]))"
+)
+# A digest OF a credential is not one: under these names the write's judgement stands.
+_DIGEST_KEY = re.compile(r"(?i)(?:^|[_-])(?:hash|sha\d*|digest|checksum|etag|fingerprint)\Z")
+# At any depth inside a key that names a credential, an id is taken for one of its ids; a deeper digest is not.
+_ID_KEY = re.compile(r"(?i)(?:^|_)ids?\Z")
+
+
+def credential_key(redactor) -> re.Pattern:
+    """The pattern of keys that name a credential: the ``redactor`` module's, else this file's copy."""
+    theirs = getattr(redactor, "_CREDENTIAL_KEY", None)
+    return theirs if isinstance(theirs, re.Pattern) else _CREDENTIAL_KEY
+
+
+def _meta_leaves(meta, names: re.Pattern = _CREDENTIAL_KEY) -> tuple[list[tuple[str, str, tuple | None]], bool]:
+    """([(label, text, place)], complete) for the strings in a drawer's metadata: values and keys, at any
     depth. ``label`` is the top-level field when it is in ``_NAMED_META``, else "other_metadata" (a
-    key is always "other_metadata"). Metadata given as text is decoded keeping every pair of a repeated
+    key is always "other_metadata"). ``place`` is (key, whether it is a top-level one, whether the key
+    that holds its map names a credential, whether any key above it does) for a value that sits directly under a
+    key, else None (a key itself, a list's item): a write judges the first kind by its key. ``names`` tells a
+    credential's key; a list hands on what is above it.
+    Metadata given as text is decoded keeping every pair of a repeated
     key; text that is not JSON is scanned as it is, and JSON nested too deep to decode is UNSCANNED.
     The walk holds one iterator per level and spends budgets of nodes and characters, so its work and
     memory are bounded whatever the shape."""
@@ -159,51 +183,54 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
             # the redactor), so scanning the text would claim coverage it does not have.
             return [], False
         except json.JSONDecodeError:
-            return [("other_metadata", meta)], True  # not JSON: the text is the value
+            return [("other_metadata", meta, None)], True  # not JSON: the text is the value
         except ValueError:
             # valid JSON the decoder refuses (an integer past Python's digit limit, xreview r5):
             # still escaped, so not scanned as text either
             return [], False
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, tuple | None]] = []
     budget = _META_NODES
     chars = _META_TEXT_TOTAL
 
-    def take(field: str, text: str) -> bool:
+    def take(field: str, text: str, place: tuple | None = None) -> bool:
         """Keep one string to scan; False when it is over a character budget."""
         nonlocal chars
         chars -= len(text)
         if len(text) > _META_TEXT_MAX or chars < 0:
             return False
-        out.append((field, text))
+        out.append((field, text, place))
         return True
 
-    def visit(value, top: str | None, depth: int, stack: list) -> bool:
-        """Take one node; False when the walk must stop (out of a budget or too deep)."""
+    def visit(
+        value, top: str | None, depth: int, stack: list, above: tuple[bool, bool], place: tuple | None = None
+    ) -> bool:
+        """Take one node; False when the walk must stop (out of a budget or too deep). ``above``: whether the
+        nearest key above what the node holds names a credential, and whether any does."""
         nonlocal budget
         budget -= 1
         if budget < 0:
             return False
         if isinstance(value, str):
-            return take(top if top in _NAMED_META else "other_metadata", value)
+            return take(top if top in _NAMED_META else "other_metadata", value, place)
         elif isinstance(value, (dict, list, tuple)):
             if depth >= _META_DEPTH:
                 return False
             is_map = isinstance(value, (dict, _Pairs))
             it = iter(value.items()) if isinstance(value, dict) else iter(value)
-            stack.append((it, is_map, top, depth + 1))
+            stack.append((it, is_map, top, depth + 1, above))
         return True
 
     stack: list = []
-    if not visit(meta, None, 0, stack):
+    if not visit(meta, None, 0, stack, (False, False)):
         return out, False
     while stack:
-        it, is_map, top, depth = stack[-1]
+        it, is_map, top, depth, above = stack[-1]
         nxt = next(it, _END)
         if nxt is _END:
             stack.pop()
             continue
         if not is_map:
-            if not visit(nxt, top, depth, stack):
+            if not visit(nxt, top, depth, stack, above):
                 return out, False
             continue
         key, child = nxt
@@ -212,16 +239,8 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
             if budget < 0 or not take("other_metadata", key):
                 return out, False
         field = key if depth == 1 else top
-        if depth == 1:
-            rule = _EXEMPT_META.get(key)
-            if (
-                rule
-                and isinstance(child, str)
-                and len(child) <= 4096
-                and rule.fullmatch(child)
-            ):
-                continue
-        if not visit(child, field, depth, stack):
+        named = isinstance(key, str) and not isinstance(child, str) and names.search(key) is not None
+        if not visit(child, field, depth, stack, (named, named or above[1]), (key, depth == 1, *above)):
             return out, False
     return out, True
 
@@ -229,12 +248,43 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
 _END = object()
 
 
-def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None, skew: bool = False):
+def _as_judged(text: str, place: tuple | None, redact, redact_metadatas, names: re.Pattern = _CREDENTIAL_KEY) -> str:
+    """One metadata string as a write would store it at its place (see _meta_leaves), or as the full ``redact``
+    leaves it when the write keeps it under a key that names a credential, directly inside one, or as an id at any
+    depth inside one (the write is asked without the keys above, so it cannot say)."""
+    if place is None or redact_metadatas is None:
+        return redact(text)
+    key, top, parent, inside = place
+    if top:
+        out = redact_metadatas([{key: text}])[0][key]
+    else:
+        out = redact_metadatas([{"": {key: text}}])[0][""][key]  # nested: a write's top-level rules do not apply
+    if out != text:
+        return out
+    if parent or (
+        isinstance(key, str)
+        and ((names.search(key) and not _DIGEST_KEY.search(key)) or (inside and _ID_KEY.search(key)))
+    ):
+        return redact(text)
+    return out
+
+
+def scan_window(
+    rows: Iterable[tuple],
+    redact,
+    rules_since: dt.datetime | None,
+    skew: bool = False,
+    redact_metadatas=None,
+    names: re.Pattern = _CREDENTIAL_KEY,
+):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
     from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
     ``<field>.<kind>`` (field from ``_NAMED_META`` or "other_metadata"), and a metadata walk cut short
-    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current. With ``skew``
-    (the daemon runs another redactor than the disk's) every hit is older, timed or not (CodeRabbit on #458)."""
+    as ``other_metadata.unscanned``. ``redact_metadatas`` is the write path's function for metadata values;
+    without it (a test of the walk alone) they are judged by ``redact``. ``names`` tells a key that names a
+    credential (see credential_key). With ``rules_since`` unknown every raw hit
+    counts as current. With ``skew`` (the daemon runs another redactor than the disk's) every hit is older, timed or
+    not (CodeRabbit on #458)."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
@@ -248,14 +298,14 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None, 
         unhashed += sum(
             1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
         )
-        texts = [("", doc)]
+        texts = [("", doc, None)]
         if len(row) > 3 and row[3] is not None:
-            leaves, complete = _meta_leaves(row[3])
+            leaves, complete = _meta_leaves(row[3], names)
             texts += leaves
             if not complete:
                 bucket[(wing, UNSCANNED)] += 1
-        for field, text in texts:
-            cleaned = redact(text)
+        for field, text, place in texts:
+            cleaned = _as_judged(text, place, redact, redact_metadatas, names)
             if cleaned == text:
                 continue
             # a change that adds no placeholder is still a change: "unknown", never a miss
@@ -551,6 +601,52 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
 
 SKEW_WARN = "palace-daemon runs an older redactor than the disk (its writes were not judged by these rules)"
 SKEW_STEP = "palace lane: restart palace-daemon at a boundary, then refile the window"
+# A skew this old fails the line (Oracle r3 low on #458). Under skew every hit reads "older", so a real skipped
+# redaction could stay a warn for days with nothing paging. 6 h: a restart at the next boundary and a refile are
+# hours of lane work, and the check runs daily, so the second daily run that still sees the same skew fails.
+SKEW_FAIL_AFTER = dt.timedelta(hours=6)
+SKEW_STATE_FILE = "palace-secret-drawers.skew"
+
+
+def _skew_for(age: dt.timedelta | None) -> str:
+    if age is None:
+        return "(age unknown)"
+    minutes = int(age.total_seconds() // 60)
+    return f"(for {minutes // 60} h {minutes % 60} min)"
+
+
+def skew_age(state: Path, loaded: str | None, disk: str | None, now: dt.datetime) -> dt.timedelta | None:
+    """How long this skew (the pair of shas) has lasted, from a small state file in the check's own line dir:
+    {loaded, disk, since}, shas and a time, never a value. None when the shas agree or are unknown (the file is
+    removed: the next skew starts at zero), and None when the file cannot be written (the age is then unknown).
+    A different pair, or an unreadable file, starts at zero."""
+    if loaded is None or disk is None:
+        return None  # one unknown read (a slow or degraded /health) is not the end of a skew: leave the clock alone
+    if loaded == disk:
+        with contextlib.suppress(OSError):
+            state.unlink()
+        return None
+    since = now
+    try:
+        data = json.loads(state.read_text(encoding="utf-8"))
+        if data.get("loaded") == loaded and data.get("disk") == disk:
+            since = min(now, dt.datetime.fromisoformat(data["since"]))
+            return now - since
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    try:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state.with_name(f"{state.name}.{uuid.uuid4().hex}.tmp")  # its own name: overlapping runs never share one
+        try:
+            tmp.write_text(json.dumps({"loaded": loaded, "disk": disk, "since": since.isoformat()}), encoding="utf-8")
+            os.replace(tmp, state)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+    except OSError:
+        return None
+    return now - since
 
 
 def assess(
@@ -562,9 +658,13 @@ def assess(
     since: dt.datetime,
     split: tuple | None = None,
     skew: bool = False,
+    skew_age: dt.timedelta | None = None,
 ) -> str:
     """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
-    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first."""
+    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first, with its age
+    (``skew_age``: since the check first saw this pair of shas; None when that cannot be known). Under skew every
+    scanner puts its hits in ``older``, so ``raw`` is empty and the line could never fail: a skew older than
+    SKEW_FAIL_AFTER fails instead, hits or not."""
     window = f"{n} drawers filed since {since:%a %H:%M}"
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
@@ -607,9 +707,6 @@ def assess(
         coverage = "".join(f" [{also}]" for also in (not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
-        if skew:  # an untimed hit stays raw under skew: the failing line says the skew too (CodeRabbit)
-            fact = f"{SKEW_WARN}; {fact}"
-            nxt = f"{SKEW_STEP}; {nxt}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -619,8 +716,10 @@ def assess(
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
     warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
+    skew_failed = skew and skew_age is not None and skew_age >= SKEW_FAIL_AFTER
     if skew:
-        warns.insert(0, SKEW_WARN)
+        why = f"; failing: skew for over {SKEW_FAIL_AFTER.total_seconds() / 3600:g} h" if skew_failed else ""
+        warns.insert(0, f"{SKEW_WARN} {_skew_for(skew_age)}{why}")
     if new:
         tally = collections.Counter()
         for kind, wings in new:
@@ -654,7 +753,7 @@ def assess(
             steps.append("palace lane: look at those drawers' metadata and its writer")
         if not_joined:
             steps.append("palace lane: look at the split drawers' chunk indices and sizes")
-        return line(NAME, "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
+        return line(NAME, "fail" if skew_failed else "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
     return line(
         NAME, "ok", f"0 new secrets, 0 raw in {window}; {unhashed} unhashed redactions"
     )
@@ -679,10 +778,14 @@ def _read_bounded(stream, deadline: float) -> bytes | None:
     """At most ``_HEALTH_MAX`` bytes of ``stream`` before ``deadline`` (``time.monotonic()``); None past either
     (Oracle r2 low and CodeRabbit on #458: a large or slow-dripping answer must not hold the check)."""
     buf = bytearray()
+    # read1: one recv per call. read(4096) blocks until 4096 bytes or EOF, so a server dripping 1 byte every 2 s
+    # (Content-Length 30) held the check 58 s past a 10 s deadline that is only looked at between calls (Oracle r3
+    # on #458, Flow d1090708); each recv is itself bounded by urlopen's timeout.
+    read = getattr(stream, "read1", None) or stream.read
     while True:
         if time.monotonic() > deadline:
             return None
-        chunk = stream.read(4096)
+        chunk = read(4096)
         if not chunk:
             return bytes(buf)
         buf += chunk
@@ -690,25 +793,56 @@ def _read_bounded(stream, deadline: float) -> bytes | None:
             return None
 
 
+def _fetch_health(base: str, deadline: float) -> bytes | None:
+    """The /health body (200, or a degraded 503's), at most ``_HEALTH_MAX`` bytes, or None. Runs on a worker
+    thread; the caller bounds the WHOLE exchange (daemon_redact_sha)."""
+    left = max(0.05, deadline - time.monotonic())
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=left) as r:
+            return _read_bounded(r, deadline)
+    except urllib.error.HTTPError as err:
+        if err.code != 503:
+            return None
+        return _read_bounded(err, deadline)
+
+
 def daemon_redact_sha() -> str | None:
     """The sha256 of the mempalace.redact source palace-daemon imported, from its /health (``redact_sha``,
     keyless); None for a daemon that does not say, or does not answer. A degraded daemon answers 503 with
     the same body, and its sha is read from it (Oracle r1 on #458); a truncated, oversized or slow answer is
-    unknown (``_read_bounded``)."""
+    unknown (``_read_bounded``).
+
+    The WHOLE exchange is bounded by one deadline (Oracle r1 on #466, M1): connect, status line, headers, the
+    chunked framing and the body each block on their own recv, and a server dripping in any of them held the
+    check past the deadline (every recv under the socket timeout, their total under nothing). The exchange runs
+    on a daemon thread that is joined with the time left; a thread still running at the deadline is abandoned
+    (against a drip it lives as long as the drip does: harmless, one call per run and process exit ends it), and nothing it later returns
+    is read: the result is taken only from a thread that has ended, and the thread writes no line."""
     base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
     deadline = time.monotonic() + _HEALTH_DEADLINE_S
-    try:
+    out: dict = {}
+
+    def work():
         try:
-            with urllib.request.urlopen(f"{base}/health", timeout=_HEALTH_DEADLINE_S) as r:
-                text = _read_bounded(r, deadline)
-        except urllib.error.HTTPError as err:
-            if err.code != 503:
-                return None
-            text = _read_bounded(err, deadline)
-        if text is None:
-            return None
+            out["text"] = _fetch_health(base, deadline)
+        except (OSError, ValueError, http.client.HTTPException):  # the wire: the answer is unknown
+            out["text"] = None
+        except BaseException as exc:  # noqa: BLE001 -- a real bug: handed to the caller, raised there
+            out["error"] = exc
+
+    worker = threading.Thread(target=work, name="secret-drawers-health", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        return None
+    if "error" in out:
+        raise out["error"]
+    text = out.get("text")
+    if text is None:
+        return None
+    try:
         value = json.loads(text.decode("utf-8", "replace")).get("redact_sha")
-    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+    except (ValueError, AttributeError):
         return None
     return value if isinstance(value, str) and _SHA_RE.fullmatch(value) else None
 
@@ -761,7 +895,7 @@ def body() -> None:
     since = now - dt.timedelta(hours=WINDOW_HOURS)
     try:
         import psycopg
-        from mempalace.redact import redact
+        from mempalace.redact import redact, redact_metadatas
     except ImportError as exc:
         emit(
             NAME,
@@ -792,9 +926,9 @@ def body() -> None:
         return
     from mempalace import redact as _redact_mod
 
-    rules_since, skew = rules_since_for(
-        daemon_start(), daemon_redact_sha(), redact_source_sha(_redact_mod)
-    )
+    loaded_sha, disk_sha = daemon_redact_sha(), redact_source_sha(_redact_mod)
+    rules_since, skew = rules_since_for(daemon_start(), loaded_sha, disk_sha)
+    age = skew_age(checks_dir() / SKEW_STATE_FILE, loaded_sha, disk_sha, now)
     # filed_at is ISO text, "…Z" or naive local: fetch 14 h wide, then parse and cut exactly.
     stamp = (since - dt.timedelta(hours=14)).strftime("%Y-%m-%dT%H:%M")
     try:
@@ -829,7 +963,14 @@ def body() -> None:
                             if (filed(when) or now) >= since:
                                 yield wing, when, doc, TOO_BIG if too_big else meta
 
-            raw, older, unhashed, n = scan_window(window(), redact, rules_since, skew=skew)
+            raw, older, unhashed, n = scan_window(
+                window(),
+                redact,
+                rules_since,
+                skew=skew,
+                redact_metadatas=redact_metadatas,
+                names=credential_key(_redact_mod),
+            )
 
             def split_rows():
                 # ONE stream over both tables, ordered by parent then index: a drawer's chunks can sit in
@@ -882,6 +1023,7 @@ def body() -> None:
             since.astimezone(),
             split,
             skew,
+            age,
         ),
     )
 

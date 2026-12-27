@@ -153,6 +153,28 @@ class IndexedLookup(unittest.TestCase):
                 plan = conn.execute("EXPLAIN (FORMAT JSON) " + ml.SQL, {"paths": [A, B, C]}).fetchone()[0]
                 self.assertIsNone(ml.plan_problem(plan), plan)
 
+    def test_a_real_cancel_is_counted_and_the_next_lookup_on_the_same_connection_succeeds(self):
+        """pd#446 r1 #6 (Flow f4619207): the real driver cancels pg_sleep past a 100 ms statement_timeout, the check
+        counts it as the statement timeout's, and the next lookup on that autocommit connection still works."""
+        conn = self._connect()
+        first = {"done": False}
+
+        class SleepFirst:
+            def execute(self, sql, params=None):
+                if params and "paths" in params and not first["done"]:
+                    first["done"] = True
+                    return conn.execute("SELECT pg_sleep(2)")  # past the 100 ms timeout: the driver cancels it
+                return conn.execute(sql, params)
+
+        with unittest.mock.patch.object(ml, "QUERY_TIMEOUT_S", 0.1):
+            got = ml.lookup_each(SleepFirst(), [A, E])
+            # the line names the timeout in force, which is read when it is written: inside the patch
+            self.assertEqual(ml._lookups_counted(got, 2), "1 of 2 lookups cancelled at 0.1 s (not retried)")
+        self.assertEqual((got.cancelled, got.timed_out), ([A], 1))
+        self.assertEqual(got.not_run, [])
+        self.assertIn(E, got.newest)  # the next lookup, same connection, ran and found its drawer
+        conn.close()
+
     def test_an_invalid_index_counts_as_not_built_so_the_lookup_never_runs(self):
         name = ml.NAIVE_IDX
         self.conn.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = %s::regclass", (name,))

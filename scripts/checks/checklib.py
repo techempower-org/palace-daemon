@@ -20,6 +20,7 @@ OWNER = "owner palace lane"
 
 
 MAX_FIELD = 700
+MAX_NEXT = 200  # the next field's bound: a check that prints a command keeps it within this, never cut
 _SPACE = re.compile(r"\s+")
 
 
@@ -37,7 +38,7 @@ def label(text: object) -> str:
 def line(name: str, state: str, fact: str, nxt: str = OWNER) -> str:
     if state not in STATES:
         raise ValueError(f"unknown state {state!r}")
-    return f"CHECK {name} {state} · {clean(fact)} · {clean(nxt, 200)}"
+    return f"CHECK {name} {state} · {clean(fact)} · {clean(nxt, MAX_NEXT)}"
 
 
 def checks_dir() -> Path:
@@ -45,8 +46,19 @@ def checks_dir() -> Path:
     return Path(os.environ.get("PALACE_CHECKS_DIR") or default)
 
 
+_SAVED: dict = {}  # name -> whether the last emit() for it in this process saved its line
+
+
+def saved(name: str) -> bool:
+    """True when the last emit() for ``name`` in this process saved its line (a check's later step may rest on it)."""
+    return _SAVED.get(name, False)
+
+
 def emit(name: str, text: str) -> None:
-    """Save the line, then print exactly one line (marked when the save failed). Never raises."""
+    """Save the line, then print exactly one line (marked when the save failed). Never raises.
+
+    Whether the line was saved is kept for :func:`saved`."""
+    _SAVED[name] = False
     try:
         out = checks_dir()
         out.mkdir(parents=True, exist_ok=True)
@@ -63,6 +75,7 @@ def emit(name: str, text: str) -> None:
             os.replace(tmp, out / f"{name}.line")
         finally:
             os.close(dfd)
+        _SAVED[name] = True  # only with no error at all, so it agrees with the printed mark below
     except OSError as exc:
         text += f" [line not saved: {type(exc).__name__}]"
     try:
