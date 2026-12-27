@@ -388,7 +388,7 @@ class UndatedAndNextStep(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def test_l1_an_undated_hit_is_counted_apart_and_says_refile_by_id(self):
+    def test_l1_an_undated_hit_is_counted_apart(self):
         today = rz.today_slice(NOW, 7)
         ids = [f"u{i}" for i in range(400) if psec.slice_of(f"u{i}", 7) == today][:2]
         undated = (ids[0], "money", NEEDLE, {}, "a", "b", "c")  # no filed_at at all
@@ -396,7 +396,7 @@ class UndatedAndNextStep(unittest.TestCase):
         m = rz.measure(Conn([undated, garbled]), NOW)
         self.assertEqual(m["b"]["undated"] + m["a"]["undated"], 2)
         text = rz.render(m)
-        self.assertIn("no filed_at: needs a manual look", text)
+        self.assertIn("2 of them have no filed_at (--since cannot select them, --slice does)", text)
         self.assertNotIn("by id", text)  # --refile has no such flag (Oracle r2 N5; CodeRabbit 5062651533)
 
     def test_l4_a_skewed_daemon_says_restart_first(self):
@@ -591,7 +591,7 @@ class CodeRabbitRepairCommand(unittest.TestCase):
     def test_a_masked_wing_beside_a_plain_one_drops_every_wing_flag(self):
         nxt = self._next(["money", "wing with spaces;rm"])
         self.assertNotIn("--wing", nxt)
-        self.assertIn("--refile --since 2000-01-01`", nxt)
+        self.assertIn(f"--refile --since {SINCE}`", nxt)
 
     def test_a_single_plain_wing_keeps_its_flag(self):
         self.assertIn("--wing=money`", self._next(["money"]))
@@ -617,14 +617,109 @@ class CodeRabbitRepairCommand(unittest.TestCase):
         self.assertIn("restart palace-daemon", nxt)
         self.assertIn("`--commit`", nxt)
 
-    def test_all_undated_hits_say_manual_inspection_not_a_refile_by_id(self):
-        today = rz.today_slice(NOW, 7)
-        uid = next(f"u{i}" for i in range(400) if psec.slice_of(f"u{i}", 7) == today)
-        m = rz.measure(Conn([(uid, "money", NEEDLE, {}, "a", "b", "c")]), NOW)  # in today's slice, no filed_at
-        self.assertEqual(m["b"]["found"], 1)
-        nxt = rz.render(m).rsplit(" · ", 1)[1]
-        self.assertNotIn("by id", nxt)
-        self.assertIn("manual", nxt)
+
+SINCE = (NOW - dt.timedelta(hours=26)).astimezone().date().isoformat()  # the window's first day, local time
+
+
+class SuggestedCommand(unittest.TestCase):
+    """The command on the line is bounded and reaches every drawer the line counted (Flow 0346b107): it was
+    ``--refile --since 2000-01-01``, which reads the whole palace into memory. Each is RUN here, over the same rows."""
+
+    def setUp(self):
+        for p in patched():
+            p.start()
+            self.addCleanup(p.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        env = mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": tmp.name, "PALACE_SECRETS_STATE_DIR": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.k = rz.today_slice(NOW, 7)
+        self.mine = [f"i{i}" for i in range(400) if psec.slice_of(f"i{i}", 7) == self.k]
+        self.other = [f"i{i}" for i in range(400) if psec.slice_of(f"i{i}", 7) != self.k]
+
+    def check(self, rows):
+        """(the next field, the drawers its commands write, the ids a refile of everything would change)."""
+        import contextlib
+        import io
+        import shlex
+
+        text = rz.render(rz.measure(Conn(rows), NOW))
+        nxt = text.rsplit(" · ", 1)[1]
+        self.assertLessEqual(len(nxt), 200)
+        self.assertNotIn("…", nxt)
+        self.assertNotIn("2000-01-01", nxt)
+        commands = [c for c in nxt.split("`")[1::2] if c != "--commit"]
+        self.assertTrue(commands, nxt)
+        written = set()
+
+        class Pg(Conn):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        for command in commands:
+            prog, *argv = shlex.split(command)
+            self.assertEqual(prog, "palace_secrets.py")
+            pg = mock.MagicMock()
+            pg.connect.return_value = Pg(rows)
+            with (
+                mock.patch.dict(sys.modules, {"psycopg": pg}),
+                mock.patch.object(psec, "read_var", lambda *a: "x"),
+                mock.patch.object(psec, "redact_rows", lambda c, hits, d: written.update(h[1] for h in hits) or (len(hits), 0)),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(psec.main([*argv, "--commit"]), 0)
+        return nxt, written
+
+    def old(self, did, **kw):
+        return row(did, doc=NEEDLE, filed="2026-11-01T00:00:00+00:00", **kw)
+
+    def test_a_warn_names_todays_own_slice(self):
+        ids = self.mine[:3]
+        nxt, written = self.check([self.old(i, wing="diary") for i in ids] + [row("fresh")])
+        self.assertIn(f"`palace_secrets.py --refile --slice {self.k + 1}/7`", nxt)
+        self.assertNotIn("--since", nxt)
+        self.assertNotIn("--wing", nxt)  # --slice reads every wing, and refuses the flag
+        self.assertEqual(written, set(ids))
+
+    def test_a_window_hit_is_reached_by_the_windows_own_day(self):
+        did = self.other[0]
+        early = "2026-12-25T07:30:00+00:00"  # half an hour inside the 26 h window
+        nxt, written = self.check([row(did, wing="money", doc=NEEDLE, filed=early)])
+        self.assertIn(f"`palace_secrets.py --refile --since {SINCE} --wing=money`", nxt)
+        self.assertNotIn("--slice", nxt)
+        self.assertEqual(written, {did})
+
+    def test_hits_in_both_get_both_commands_whole_even_with_the_restart(self):
+        rows = [row(self.other[0], wing="money", doc=NEEDLE), self.old(self.mine[0], wing="diary")]
+        for skew in (False, True):
+            with self.subTest(skew=skew):
+                if skew:
+                    (self.dir / "palace-secret-drawers.skew").write_text("{}")
+                nxt, written = self.check(rows)
+                self.assertEqual("restart palace-daemon" in nxt, skew)
+                self.assertTrue(nxt.endswith("`--commit`"), nxt)
+                self.assertEqual(written, {self.other[0], self.mine[0]})
+
+    def test_the_longest_field_is_never_cut(self):
+        (self.dir / "palace-secret-drawers.skew").write_text("{}")
+        ids = [f"i{i}" for i in range(4000)]
+        with mock.patch.dict(os.environ, {"PALACE_REFILE_SLICES": "64"}), mock.patch.object(rz, "today_slice", lambda *_: 63):
+            mine = next(i for i in ids if psec.slice_of(i, 64) == 63)
+            nxt, written = self.check([row("x", doc=NEEDLE), self.old(mine)])
+        self.assertIn("--slice 64/64`", nxt)
+        self.assertEqual(written, {"x", mine})
+
+    def test_undated_hits_are_reached(self):
+        did = self.mine[0]
+        nxt, written = self.check([(did, "money", NEEDLE, {}, "a", "b", "c")])
+        self.assertIn("--slice", nxt)
+        self.assertNotIn("manual", nxt)
+        self.assertEqual(written, {did})
 
 
 if __name__ == "__main__":
