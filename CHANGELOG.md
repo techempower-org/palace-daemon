@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Security — *system units load their env from root-owned /etc, never from the account's home* (raven 103 b; Flow 01969745)
+
+- PID 1 reads a system unit's `EnvironmentFile=` as root before `User=` applies. `palace-daemon.service` named
+  `/home/jp/.config/palace-daemon/env` and six system checks `@HOME@/.config/palace-checks/env`, files the account can
+  swap for a symlink to anything root reads; with `Restart=always` the account only had to kill its own daemon. They
+  now name `/etc/palace-daemon/env` and `/etc/palace-checks/env` (root:root 0600 in 0700 dirs).
+- Both installers make the `/etc` file from the account's copy when it is absent (`scripts/systemd/root_env.py`:
+  a regular file the account owns, O_NOFOLLOW, no value printed) and never overwrite an existing one. The account's
+  `~/.config/palace-daemon/env` stays as its clients' copy (no reader changed); a key rotation updates both.
+- `tests/test_unit_env_off_home.py` fails on any system unit that names an env file or credential under a home;
+  the user units (outline/slack/calls/share mines, install-checks.sh's checks) stay allowed.
+
 ### Security — *the exception-class name table closes once the daemon has started* (pd#428 WARN; Flow 0a796ee3)
 
 `class_only_errors` tables the exception classes of the modules it trusts, so an exception's class name shown in a 500 body or log line comes from the table, never from the class. A module made at run time whose `__file__` named a real trusted file passed the file test, and could plant a class name before its first scan.

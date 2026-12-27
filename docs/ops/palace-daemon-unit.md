@@ -3,6 +3,23 @@
 The unit in this repo is the unit on the palace host, byte for byte, with nothing on top. `CHECK palace-unit-drift`
 ([CHECKS.md](../CHECKS.md)) compares them every day at 07:05.
 
+## The env file: two copies
+
+The unit loads its secrets from **`/etc/palace-daemon/env`**, root:root `0600` in a root:root `0700` directory. It
+used to load `~/.config/palace-daemon/env`. PID 1 reads an `EnvironmentFile=` as root before `User=` applies, so a
+file the account can replace with a symlink let the account have root read any file into the daemon's environment,
+or log a rejected line of it to the journal. Killing its own daemon was enough, because `Restart=always` re-reads
+the file about 10 s later (raven 103 b, Flow 01969745). `tests/test_unit_env_off_home.py` fails on any system unit
+in this repo that names an env file or credential under a home.
+
+The account keeps **`~/.config/palace-daemon/env`** as its own client copy. The MCP wrapper, hooks, checks and
+scripts read it as the account, and none of them changed. Only the clients' keys need to be in it:
+`PALACE_API_KEY`, `PALACE_DAEMON_URL` and `MEMPALACE_POSTGRES_DSN`.
+
+**A key rotation updates both files:** `/etc/palace-daemon/env` (as root, `sudoedit`; then restart the daemon in a
+quiet window) and `~/.config/palace-daemon/env` (as the account). The installer makes the `/etc` file only when it
+is absent and never overwrites it, so a rotation done only in the home copy never reaches the daemon.
+
 ## Change a setting
 
 Edit `palace-daemon.service` here, by PR, then install it (below). Do not add a drop-in, and do not run
@@ -22,6 +39,11 @@ On the palace host, from the synced tree after it is aligned to `main`:
 
     sudo python3 scripts/systemd/install_daemon_unit.py [--expect Environment]
 
+00. If `/etc/palace-daemon/env` is absent, it makes it from the `User=` account's `~/.config/palace-daemon/env`
+    (`scripts/systemd/root_env.py`). The source must be a regular file the account owns; it is never followed
+    through a symlink, and no value is printed. An existing `/etc` file is kept as it is, and is refused (exit 7,
+    nothing changed) if it is a symlink or anything but root's `0600` file in root's `0700` dir. This step runs even
+    when the unit already matches, so the daemon always has its file before its next start.
 0. It refuses to start, changing nothing, in two cases:
    - `--expect` names any key but `Environment` (exit 2);
    - the unit or a drop-in is a symlink (exit 3, named), because a backup would restore it as a plain file.
@@ -44,6 +66,9 @@ On the palace host, from the synced tree after it is aligned to `main`:
 
 Then:
 
+- The move to `/etc/palace-daemon/env` shows as an effective change in `EnvironmentFiles` (exit 3 with the restore
+  command). That is the expected result of this one install; `--expect` accepts only `Environment` (Sen's #349
+  ruling), so it is not waved through. It takes effect at the next restart.
 - Restart only if the change needs one (an `Environment=` or `ExecStart=` change does). Never between 01:00 and
   03:00, the nightly dump.
 - Run `systemctl --user start palace-check-unit-drift.service`. The line should read `ok`.
