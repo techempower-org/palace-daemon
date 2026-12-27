@@ -35,9 +35,10 @@
 
 ### Fixed — *refile-zero round 2 (pd#463 Oracle r1)*
 
-- A zero now means something: each run builds a fake secret and fails ("blind") unless the redactor changes it (M1); a
-  window that reads 0 rows warns "blind (window read 0 rows)". `body()` is tested (unreachable DB, no DSN, class name
-  only, read-only session proven by running it) (M2).
+- A zero now means something: each run builds a fake secret and fails ("blind") unless the redactor takes it out (M1;
+  changing only the label beside it does not count); a window that reads 0 rows warns "blind (window read 0 rows)".
+  `body()` is tested with a mocked connection (unreachable DB, no DSN, class name only, the read-only setting sent
+  before any measurement) (M2); that a live PostgreSQL session enforces the setting is not verified.
 - Slice hits with no parsable `filed_at` are counted apart ("no filed_at: needs a manual look"): `--since` can never reach them (L1).
   ExecStopPost `--stopped` writes a fail line after a kill; the reads stay budgeted by `statement_timeout` and
   `PALACE_REFILE_BUDGET_S` (L2). When `palace-secret-drawers.skew` exists the next step says restart the daemon first (L4).

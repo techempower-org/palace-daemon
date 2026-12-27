@@ -69,10 +69,12 @@ def fake_secret() -> str:
 
 
 def positive_control(redact) -> bool:
-    """True when ``redact`` changes a fake secret: a zero from a redactor that cannot see is not evidence."""
+    """True when ``redact`` takes a fake secret out: a zero from a redactor that cannot see is not evidence, and one
+    that rewrites only the label beside the key has not seen it."""
     key = fake_secret()
     text = f"aws_access_key_id = {key}"
-    return redact(text) != text  # a redactor that raises is the caller's: body() reports it by class (exc_reason)
+    out = redact(text)  # a redactor that raises is the caller's: body() reports it by class (exc_reason)
+    return out != text and key not in out
 
 
 def _undated(r) -> bool:
