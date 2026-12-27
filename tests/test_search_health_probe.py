@@ -3,7 +3,8 @@
 The probe took the whole search path: the read semaphore, the tool executor, the embedder, pgvector, BM25 and the
 graph, then the reranker. Under load it passed the companion's 10 s budget, and the companion served 503 for 70 s.
 The exact probe request is now answered by one indexed keyword lookup under ``SET LOCAL statement_timeout``, on its
-own threads, with no embedding and no wait on ``_read_sem``. It still fails (503, never 200) when the database cannot
+own threads, with no embedding and no wait on ``_read_sem``. (Since the CodeRabbit round the cap is a plain
+``SET statement_timeout`` on an async connection the worker polls to the probe's deadline.) It still fails (503, never 200) when the database cannot
 answer. Every other request, including near-misses of the probe, is unchanged.
 """
 
@@ -71,6 +72,12 @@ class _Conn:
     def cursor(self):
         return self.cur
 
+    def poll(self):  # an async connection that is always ready
+        return psycopg2.extensions.POLL_OK
+
+    def fileno(self):
+        return -1
+
     def close(self):
         self.closed = True
 
@@ -132,9 +139,9 @@ class TestTheProbeAnswersWhileTheReadsAreFull(_Base):
     async def test_the_lookup_is_one_capped_indexed_keyword_query_on_the_constant(self):
         await _search()
         cap = self._statement_timeout_s()
-        self.assertIsNotNone(cap, "the lookup ran without SET LOCAL statement_timeout")
+        self.assertIsNotNone(cap, "the lookup ran without a statement_timeout")
         self.assertLess(cap, 10)
-        self.assertTrue(any("SET LOCAL" in s for s in self.cur.sql))
+        self.assertIn("statement_timeout", self.cur.sql[0], "the cap must be set before the lookup runs")
         lookups = [(s, p) for s, p in zip(self.cur.sql, self.cur.params) if "statement_timeout" not in s]
         self.assertEqual(len(lookups), 1, lookups)
         sql, params = lookups[0]
@@ -144,6 +151,7 @@ class TestTheProbeAnswersWhileTheReadsAreFull(_Base):
         self.assertTrue(self.conn.closed, "the probe left its connection open")
         _args, kwargs = self.connect.call_args
         self.assertLessEqual(kwargs.get("connect_timeout", 99), 5)
+        self.assertEqual(kwargs.get("async_"), 1, "a blocking connection outlives the probe's deadline")
 
 
 class TestTheProbeFailsWhenTheDatabaseCannotAnswer(_Base):
@@ -263,9 +271,12 @@ class _StalledPostgres:
     """A local TCP server that finishes the postgres startup handshake, then never answers a query.
 
     It stands for a backend that has accepted the connection and stopped responding, which statement_timeout
-    (enforced by that backend) cannot end. ``connections`` counts the probes that reached it."""
+    (enforced by that backend) cannot end. ``connections`` counts the probes that reached it. With
+    ``answer=True`` it answers instead: the SET, then one row for the lookup (simple query protocol, which
+    psycopg2 uses); ``queries`` counts the queries it answered."""
 
-    def __init__(self):
+    def __init__(self, answer=False):
+        self.answer, self.queries = answer, 0
         import socket
         import threading
 
@@ -305,8 +316,33 @@ class _StalledPostgres:
                     out += self._msg(b"S", k.encode() + b"\0" + v.encode() + b"\0")
                 out += self._msg(b"K", struct.pack("!II", 1, 2)) + self._msg(b"Z", b"I")
                 c.sendall(out)
+                if self.answer:
+                    self._answer(c)
             except OSError:
                 continue  # the client side reads whatever comes next and gets nothing
+
+    def _answer(self, c):
+        import struct
+
+        while True:
+            head = c.recv(5)
+            if len(head) < 5:
+                return
+            kind, n = head[:1], struct.unpack("!I", head[1:])[0]
+            body = b""
+            while len(body) < n - 4:
+                body += c.recv(n - 4 - len(body))
+            if kind != b"Q":
+                return  # Terminate, or anything this fake does not speak
+            self.queries += 1
+            if b"statement_timeout" in body:
+                c.sendall(self._msg(b"C", b"SET\0") + self._msg(b"Z", b"I"))
+                continue
+            field = b"id\0" + struct.pack("!IhIhih", 0, 0, 25, -1, -1, 0)
+            row = b"drawer_1"
+            c.sendall(self._msg(b"T", struct.pack("!h", 1) + field)
+                      + self._msg(b"D", struct.pack("!hI", 1, len(row)) + row)
+                      + self._msg(b"C", b"SELECT 1\0") + self._msg(b"Z", b"I"))
 
     def close(self):
         self._closed = True
@@ -330,13 +366,30 @@ class TestAStalledLookupFreesItsWorker(unittest.IsolatedAsyncioTestCase):
                 t0 = time.monotonic()
                 with self.assertRaises(HTTPException) as cm:
                     await asyncio.wait_for(main.search_health_probe(), 5.0)
+                elapsed = time.monotonic() - t0
                 self.assertEqual(cm.exception.status_code, 503)
-                self.assertLess(time.monotonic() - t0, 2.0, i)
+                # the deadline's 503, not a protocol error: the handshake passed and the lookup went unanswered
+                self.assertIn("no answer in", str(cm.exception.detail))
+                self.assertGreaterEqual(elapsed, 0.45, i)
+                self.assertLess(elapsed, 2.0, i)
                 await asyncio.sleep(0.3)  # the worker's own deadline is the probe's; give it a beat to unwind
             self.assertEqual(srv.connections, 3, "a later probe never reached the database")
             pool = getattr(main, "_SEARCH_PROBE_EXECUTOR", main._PROBE_EXECUTOR)
             free = pool.submit(lambda: "free")
             self.assertEqual(free.result(timeout=2.0), "free")
+
+
+class TestTheRealDriverPathAnswers(unittest.IsolatedAsyncioTestCase):
+    # The fakes above stand in for psycopg2; this runs the real async driver against a local server that answers.
+    async def test_an_answering_server_is_a_200_with_a_match(self):
+        srv = _StalledPostgres(answer=True)
+        self.addCleanup(srv.close)
+        with patch.object(main._mp, "_config", _POSTGRES), \
+             patch.dict(os.environ, {"MEMPALACE_POSTGRES_DSN": srv.dsn}):
+            out = await asyncio.wait_for(main.search_health_probe(), 5.0)
+        self.assertTrue(out["health_probe"]["ok"])
+        self.assertTrue(out["health_probe"]["matched"])
+        self.assertEqual(srv.queries, 2)  # the SET, then the lookup
 
 
 class TestTheTimeoutSetting(unittest.TestCase):

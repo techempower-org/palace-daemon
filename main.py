@@ -5461,15 +5461,38 @@ async def bm25_fast(
 # search path: _read_sem (PALACE_MAX_READ_CONCURRENCY slots shared with every read), the tool executor, the embedder,
 # pgvector, BM25 and the graph, then the reranker, all under the 60 s tool timeout. Under load it passed the companion's
 # 10 s budget and the companion served 503 for 70 s. The exact probe request is answered here instead: one indexed
-# keyword lookup on doc_tsv under SET LOCAL statement_timeout, on its own two threads, never queued behind _read_sem
-# and never embedded. It stays honest: a database that cannot connect, a table that is gone, a statement cancelled at
-# its cap or a lookup that outlives PALACE_HEALTH_PROBE_TIMEOUT_S is a 503, never a 200. What it does not prove: that
-# the embedder or the graph answer (a real search does both).
+# keyword lookup on doc_tsv under statement_timeout, on its own two threads, never queued behind _read_sem and never
+# embedded. It stays honest: a database that cannot connect, a table that is gone, a statement cancelled at its cap or
+# a lookup that outlives PALACE_HEALTH_PROBE_TIMEOUT_S is a 503, never a 200. What it does not prove: that the
+# embedder or the graph answer (a real search does both).
+#
+# The worker ends at the same deadline as the request (pd#480 CodeRabbit 5066515339): the lookup runs on an async
+# psycopg2 connection that this thread polls with that deadline, and closes it when the deadline passes. A blocking
+# lookup outlived asyncio.wait_for, so two stalled backends held both threads and every later probe timed out in the
+# queue without reaching the database. Not bounded by the deadline: resolving a host NAME in the DSN (libpq does that
+# synchronously before the first poll).
 HEALTH_PROBE_QUERY = "_health_probe"
-PALACE_HEALTH_PROBE_TIMEOUT_S = float(os.getenv("PALACE_HEALTH_PROBE_TIMEOUT_S", "5"))
+
+
+def _health_probe_timeout_s(raw) -> float:
+    """PALACE_HEALTH_PROBE_TIMEOUT_S: a positive finite number of seconds; anything else is 5 (0, a negative number,
+    nan, inf or text would make every probe a 503 or take its cap away)."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 5.0
+    return value if math.isfinite(value) and value > 0 else 5.0
+
+
+PALACE_HEALTH_PROBE_TIMEOUT_S = _health_probe_timeout_s(os.getenv("PALACE_HEALTH_PROBE_TIMEOUT_S", "5"))
 _HEALTH_PROBE_STATEMENT_TIMEOUT = "3s"
 _HEALTH_PROBE_CONNECT_TIMEOUT_S = 3
-_PROBE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="palace-probe")
+# Its own name: _PROBE_EXECUTOR is the memcg probe's one-thread pool (pd#480 CodeRabbit 5066515336).
+_SEARCH_PROBE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="palace-search-probe")
+
+
+class _HealthProbeDeadline(Exception):
+    """The probe's worker gave up at its deadline and closed its connection."""
 
 
 def is_health_probe(q, limit, kind, wing, room, all_classes) -> bool:
@@ -5487,37 +5510,63 @@ async def search_health_probe() -> dict:
     if not dsn:
         raise HTTPException(status_code=503, detail="search probe: postgres backend not configured")
 
-    def _lookup() -> bool:
-        import psycopg2
+    cap = PALACE_HEALTH_PROBE_TIMEOUT_S
 
+    def _lookup() -> bool:
+        import select
+
+        import psycopg2
+        import psycopg2.extensions as _ext
+
+        deadline = _time.monotonic() + cap
+
+        def _settle(conn) -> None:
+            # The async connection's poll loop, every wait bounded by the deadline (poll(2), so no fd-number limit).
+            while True:
+                state = conn.poll()
+                if state == _ext.POLL_OK:
+                    return
+                left = deadline - _time.monotonic()
+                if left <= 0:
+                    raise _HealthProbeDeadline()
+                waiter = select.poll()
+                waiter.register(conn.fileno(), select.POLLIN if state == _ext.POLL_READ else select.POLLOUT)
+                waiter.poll(max(1, int(left * 1000)))
+
+        conn = None
         try:
-            conn = psycopg2.connect(dsn, connect_timeout=_HEALTH_PROBE_CONNECT_TIMEOUT_S)
+            conn = psycopg2.connect(dsn, connect_timeout=_HEALTH_PROBE_CONNECT_TIMEOUT_S, async_=1)
+            _settle(conn)
         except psycopg2.OperationalError as e:
             _record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
+            if conn is not None:
+                conn.close()
+            raise
+        except BaseException:
+            if conn is not None:
+                conn.close()
             raise
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(f"SET LOCAL statement_timeout = '{_HEALTH_PROBE_STATEMENT_TIMEOUT}'")
-                    cur.execute(
-                        "SELECT id FROM mempalace_drawers WHERE doc_tsv @@ plainto_tsquery('english', %s) LIMIT 1",
-                        [HEALTH_PROBE_QUERY],
-                    )
-                    return cur.fetchone() is not None
+            cur = conn.cursor()
+            # A session setting on a connection closed below (an async connection has no transaction for SET LOCAL).
+            cur.execute(f"SET statement_timeout = '{_HEALTH_PROBE_STATEMENT_TIMEOUT}'")
+            _settle(conn)
+            cur.execute(
+                "SELECT id FROM mempalace_drawers WHERE doc_tsv @@ plainto_tsquery('english', %s) LIMIT 1",
+                [HEALTH_PROBE_QUERY],
+            )
+            _settle(conn)
+            return cur.fetchone() is not None
         finally:
             conn.close()
 
     loop = asyncio.get_running_loop()
     t0 = _time.monotonic()
     try:
-        matched = await asyncio.wait_for(
-            loop.run_in_executor(_PROBE_EXECUTOR, _lookup), PALACE_HEALTH_PROBE_TIMEOUT_S
-        )
-    except asyncio.TimeoutError:
-        _log.warning("search probe: no answer in %.1fs", PALACE_HEALTH_PROBE_TIMEOUT_S)
-        raise HTTPException(
-            status_code=503, detail=f"search probe: no answer in {PALACE_HEALTH_PROBE_TIMEOUT_S:g}s"
-        )
+        matched = await asyncio.wait_for(loop.run_in_executor(_SEARCH_PROBE_EXECUTOR, _lookup), cap)
+    except (asyncio.TimeoutError, _HealthProbeDeadline):
+        _log.warning("search probe: no answer in %.1fs", cap)
+        raise HTTPException(status_code=503, detail=f"search probe: no answer in {cap:g}s")
     except Exception as e:
         _log.warning("search probe failed: %s", type(e).__name__)
         raise HTTPException(status_code=503, detail=_class_only_errors.client_detail(e, "GET", "/search"))
