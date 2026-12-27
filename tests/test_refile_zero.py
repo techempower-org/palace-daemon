@@ -11,6 +11,7 @@ import datetime as dt
 import importlib.util
 import re
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,12 +32,13 @@ rz = _load("refile_zero")
 rz.psec = psec  # one module object, so the patches below reach the check
 
 NEEDLE = "SECRETVALUE12"
+PIN = "FAKEPIN4821"  # a value only the code pass takes
 NOW = dt.datetime(2026, 12, 26, 9, 0, tzinfo=dt.timezone.utc)
 SHAPE = r"^CHECK palace-refile-zero (ok|warn|fail) · .+ · .+$"
 
 
 def fake_redact(text):
-    return text.replace(NEEDLE, "[redacted fake]")
+    return text.replace(NEEDLE, "[redacted fake]").replace(PIN, "[redacted code]")
 
 
 def setUpModule():
@@ -44,6 +46,12 @@ def setUpModule():
     patch = mock.patch.object(psec, "meta_redactor", lambda: list)  # metadata as it is: the text carries the needle
     patch.start()
     unittest.addModuleCleanup(patch.stop)
+    # The window starts on another date here than in UTC (SINCE), so a test on a UTC host tells the two apart.
+    zone = mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"})
+    zone.start()
+    time.tzset()
+    unittest.addModuleCleanup(time.tzset)  # runs after the next one, last in first out: back in the host's zone
+    unittest.addModuleCleanup(zone.stop)
 
 
 def fake_redact_and_key(text):
@@ -126,7 +134,7 @@ class Measured(unittest.TestCase):
         self.assertTrue(text.startswith("CHECK palace-refile-zero warn"), text)
         self.assertEqual((m["a"]["found"], m["b"]["found"]), (0, 3))
         self.assertIn("diary×3", text)
-        self.assertIn("--refile --slice", text)
+        self.assertIn("--refile --as-check --slice", text)
 
     def test_the_window_beats_the_slice_when_both_find(self):
         today = rz.today_slice(NOW, 7)
@@ -591,7 +599,7 @@ class CodeRabbitRepairCommand(unittest.TestCase):
     def test_a_masked_wing_beside_a_plain_one_drops_every_wing_flag(self):
         nxt = self._next(["money", "wing with spaces;rm"])
         self.assertNotIn("--wing", nxt)
-        self.assertIn(f"--refile --since {SINCE}`", nxt)
+        self.assertIn(f"--refile --as-check --since {SINCE}`", nxt)
 
     def test_a_single_plain_wing_keeps_its_flag(self):
         self.assertIn("--wing=money`", self._next(["money"]))
@@ -618,7 +626,7 @@ class CodeRabbitRepairCommand(unittest.TestCase):
         self.assertIn("`--commit`", nxt)
 
 
-SINCE = (NOW - dt.timedelta(hours=26)).astimezone().date().isoformat()  # the window's first day, local time
+SINCE = "2026-12-24"  # the window's first day, local time: it starts at 23:00 there, 07:00 on 12-25 in UTC
 
 
 class SuggestedCommand(unittest.TestCase):
@@ -681,7 +689,7 @@ class SuggestedCommand(unittest.TestCase):
     def test_a_warn_names_todays_own_slice(self):
         ids = self.mine[:3]
         nxt, written = self.check([self.old(i, wing="diary") for i in ids] + [row("fresh")])
-        self.assertIn(f"`palace_secrets.py --refile --slice {self.k + 1}/7`", nxt)
+        self.assertIn(f"`palace_secrets.py --refile --as-check --slice {self.k + 1}/7`", nxt)
         self.assertNotIn("--since", nxt)
         self.assertNotIn("--wing", nxt)  # --slice reads every wing, and refuses the flag
         self.assertEqual(written, set(ids))
@@ -690,7 +698,7 @@ class SuggestedCommand(unittest.TestCase):
         did = self.other[0]
         early = "2026-12-25T07:30:00+00:00"  # half an hour inside the 26 h window
         nxt, written = self.check([row(did, wing="money", doc=NEEDLE, filed=early)])
-        self.assertIn(f"`palace_secrets.py --refile --since {SINCE} --wing=money`", nxt)
+        self.assertIn(f"`palace_secrets.py --refile --as-check --since {SINCE} --wing=money`", nxt)
         self.assertNotIn("--slice", nxt)
         self.assertEqual(written, {did})
 
@@ -727,6 +735,110 @@ class SuggestedCommand(unittest.TestCase):
         self.assertIn("--slice", nxt)
         self.assertNotIn("manual", nxt)
         self.assertEqual(written, {did})
+
+    def test_the_commands_leave_the_code_only_drawers_the_check_leaves(self):
+        rows = [
+            row(self.other[0], wing="diary", doc=NEEDLE),
+            row(self.other[1], wing="diary", doc=PIN),
+            row(self.other[2], wing="money", doc=PIN),
+            self.old(self.mine[0], wing="diary"),
+            row(self.mine[1], wing="diary", doc=PIN, filed="2026-11-01T00:00:00+00:00"),
+            row(self.mine[2], wing="ha", doc=PIN, filed="2026-11-01T00:00:00+00:00"),
+        ]
+        _nxt, written = self.check(rows)
+        self.assertEqual(written, {self.other[0], self.other[2], self.mine[0], self.mine[2]})
+
+
+class CodeKind(unittest.TestCase):
+    """Sen's ruling of 2026-12-27: a drawer that gains only ``code`` is information, except in the full wings."""
+
+    def setUp(self):
+        for p in patched():
+            p.start()
+            self.addCleanup(p.stop)
+        self.k = rz.today_slice(NOW, 7)
+        self.mine = [f"i{i}" for i in range(400) if psec.slice_of(f"i{i}", 7) == self.k]
+        self.other = [f"i{i}" for i in range(400) if psec.slice_of(f"i{i}", 7) != self.k]
+
+    def run_check(self, rows):
+        m = rz.measure(Conn(rows), NOW)
+        return m, rz.render(m)
+
+    @staticmethod
+    def old(did, doc, wing="diary"):
+        return row(did, wing=wing, doc=doc, filed="2026-11-01T00:00:00+00:00")
+
+    def test_code_only_drawers_are_information_and_never_a_warn(self):
+        rows = [row(i, wing="diary", doc=f"pin {PIN}") for i in self.other[:2]]
+        rows += [self.old(i, PIN) for i in self.mine[:3]]
+        m, text = self.run_check(rows)
+        self.assertTrue(text.startswith("CHECK palace-refile-zero ok"), text)
+        self.assertEqual((m["a"]["found"], m["b"]["found"]), (0, 0))
+        self.assertIn("code-only, left as filed (not a failure): 2 in the window, 3 in the slice", text)
+        self.assertTrue(text.endswith(" · owner palace lane"), text)  # nothing to run
+
+    def test_the_information_is_counts_only(self):
+        _m, text = self.run_check([row(self.other[0], wing="diary", doc=f"pin {PIN}")])
+        for word in (PIN, "diary", self.other[0], "pin "):
+            self.assertNotIn(word, text)
+
+    def test_no_code_only_drawer_prints_no_information(self):
+        self.assertNotIn("code-only", self.run_check([row("d1")])[1])
+
+    def test_a_code_only_drawer_in_a_full_wing_still_counts(self):
+        for wing in ("money", "squire", "ha"):
+            with self.subTest(wing=wing, where="window"):
+                m, text = self.run_check([row(self.other[0], wing=wing, doc=PIN)])
+                self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
+                self.assertEqual(m["a"]["found"], 1)
+                self.assertIn(f"wings {wing}×1; kinds code×1", text)
+                self.assertNotIn("code-only", text)
+            with self.subTest(wing=wing, where="slice"):
+                m, text = self.run_check([self.old(self.mine[0], PIN, wing), row("fresh")])
+                self.assertTrue(text.startswith("CHECK palace-refile-zero warn"), text)
+                self.assertEqual((m["a"]["found"], m["b"]["found"]), (0, 1))
+
+    def test_a_wing_named_like_a_full_one_is_not_one(self):
+        for wing in ("money2", "Money", "ha_notes", ""):
+            with self.subTest(wing=wing):
+                _m, text = self.run_check([row(self.other[0], wing=wing, doc=PIN)])
+                self.assertTrue(text.startswith("CHECK palace-refile-zero ok"), text)
+
+    def test_a_drawer_that_gains_another_kind_too_counts_with_its_code(self):
+        m, text = self.run_check([row(self.other[0], wing="diary", doc=f"{PIN} {NEEDLE}")])
+        self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
+        self.assertEqual(m["a"]["kinds"], {"code": 1, "fake": 1})
+
+    def split(self, *docs):
+        return [
+            row(f"p_c{i}", wing="diary", doc=d, parent_drawer_id="p", split_total=len(docs), chunk_index=i)
+            for i, d in enumerate(docs)
+        ]
+
+    def test_a_split_is_judged_whole_as_the_refile_does(self):
+        """One value across the cut: the head gains ``code``, its tail only ``straddle``."""
+        head, tail = PIN[:6], PIN[6:]
+        m, text = self.run_check(self.split(f"x {head}", f"{tail} y"))
+        self.assertTrue(text.startswith("CHECK palace-refile-zero ok"), text)
+        self.assertEqual((m["a"]["found"], m["a"]["skipped"]), (0, 2))
+        m, text = self.run_check(self.split(f"x {head}", f"{tail} {NEEDLE}"))
+        self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
+        self.assertEqual((m["a"]["found"], m["a"]["skipped"]), (2, 0))  # the head goes with its tail's other kind
+
+    def test_an_undated_code_only_drawer_is_not_an_undated_hit(self):
+        m, text = self.run_check([(self.mine[0], "diary", PIN, {}, "a", "b", "c"), row("fresh")])
+        self.assertEqual(m["b"]["undated"], 0)
+        self.assertNotIn("no filed_at", text)
+
+    def test_a_code_only_drawer_in_the_slice_adds_no_slice_command(self):
+        _m, text = self.run_check([row(self.other[0], wing="money", doc=NEEDLE), self.old(self.mine[0], PIN)])
+        self.assertIn("--since", text)
+        self.assertNotIn("--slice", text)
+
+    def test_the_check_and_the_refile_read_one_list(self):
+        with mock.patch.object(psec, "FULL_WINGS", ("bank",)):
+            m, _t = self.run_check([row(self.other[0], wing="bank", doc=PIN), row(self.other[1], wing="money", doc=PIN)])
+        self.assertEqual((m["a"]["found"], m["a"]["skipped"]), (1, 1))
 
 
 if __name__ == "__main__":
