@@ -329,7 +329,7 @@ class Body(unittest.TestCase):
         self.assertIn("RuntimeError", self.lines[0])
         self.assertNotIn("SECRETDRAWER", self.lines[0])
 
-    def test_the_session_is_read_only_proven_by_running_it(self):
+    def test_the_read_only_setting_is_sent_before_measurement_mocked(self):
         self.dsn("postgresql://x")
         executed = []
         conn = mock.MagicMock()
