@@ -486,6 +486,11 @@ class MainEntry(unittest.TestCase):
             self.assertTrue((Path(tmp) / "palace-refile-zero.line").exists())
             self.assertEqual((Path(tmp) / "palace-refile-zero.receipt").read_text(), "inv-11")
 
+    def test_saved_is_false_for_a_name_never_emitted(self):
+        import checklib
+
+        self.assertFalse(checklib.saved("a-check-that-never-emitted"))
+
     def test_no_receipt_when_the_line_could_not_be_saved(self):
         """CodeRabbit 5062651541: emit() swallows a failed save; a receipt then would make --stopped skip the
         recovery and leave yesterday's line current."""
@@ -570,6 +575,12 @@ class CodeRabbitRepairCommand(unittest.TestCase):
         nxt = self._next(["a" * 48, "b" * 48, "c" * 48])
         self.assertIn("`--commit`", nxt)
         self.assertEqual(nxt.count("`"), 4)  # both commands whole
+
+    def test_the_restart_prefix_leaves_room_for_a_short_wings_flag(self):
+        (self.dir / "palace-secret-drawers.skew").write_text("{}")
+        nxt = self._next(["money"])
+        self.assertIn("restart palace-daemon", nxt)
+        self.assertIn("--wing money`", nxt)
 
     def test_the_restart_prefix_never_cuts_the_commit_step(self):
         (self.dir / "palace-secret-drawers.skew").write_text("{}")
