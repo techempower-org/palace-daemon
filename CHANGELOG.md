@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
+
+- **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the
+  fail-closed refusal (an unreadable hold refuses every wing). `_drain_pending_writes` appends such an entry back to
+  the pending file (not the quarantine, which is never replayed), so the next drain files it once the hold is
+  readable; a named-wing hold still drops its entry, as before (the transcript is the source to re-mine). The drain
+  runs only after a rebuild, so a requeued entry waits for the next one (no other retry trigger yet).
+- **/silent-save checks the hold again before the durable enqueue**, inside the write slot: a hold written while the
+  save waited no longer leaves a queue copy.
+- **A requeue that fails part-way keeps what is owed (round 2, and the delta read's F1 and F2).** The append goes line
+  by line, each synced; the lines it confirmed stay in the pending file once, and the rest go to
+  `palace-daemon-pending.jsonl.requeue` (behind what an earlier failure left there), which the next drain puts back,
+  all or none, before it renames the pending file. A line whose write or fsync fails is cut off again, so no half line
+  is left for the next save to be glued onto, and none is in both files; if the cut fails too, the recovery skips a
+  line the pending file already holds, and a drain that could file a save twice waits for the next one. An append
+  after somebody's half line starts a new line. `/silent-save`'s own append goes through the same helper, now synced
+  and under one lock with the cut. Only a rest that reached neither file is quarantined, never the confirmed prefix.
+- **`.requeue` goes only after the pending file's copies are on disk, and the drain waits while it cannot be read**
+  (review 6518714309). A line the pending file already holds may come from an append whose sync failed, so the recovery
+  writes those bytes again in place and syncs them before it removes `.requeue`. A `.requeue` that cannot be read now
+  stops the drain (the saves stay in the pending file until it can be read); one that does not decode stops it only
+  when it shares a line with the pending file.
+- **The lookup of a drawer's wing is bounded.** It runs inside the write slot, so it is given up after
+  `PALACE_MCP_TOOL_TIMEOUT_SECONDS` (0 = no limit) and the write is refused as before when the wing cannot be read. It
+  has its own threads (`palace-hold`, one per write slot): stalled lookups never use up the shared ones.
+- **A named hold outranks an unreadable one for a queued save.** `refuse_if_held` returns the named refusal when a
+  readable hold names the target wing, even while another hold file is unreadable (every other write is still
+  refused, as `unreadable`): the drain drops the money save as before instead of putting its text back on disk.
+- **A drawer's wing is read inside the write slot.** The check before the slot no longer resolves a drawer id
+  through the live collection (a rebuild owns it until the slot is granted); the check inside the slot does, and
+  still refuses a drawer in a held wing.
+- **`bench-lock.sh status`** counts a broken symlink as a hold entry (the daemon cannot read it and refuses every wing
+  write) in both hold loops, and labels its hold lines a local file check as the shell user (the daemon reads as its
+  service user, the first 65536 characters).
+
 ### Security — *the exception-class name table closes once the daemon has started* (pd#428 WARN; Flow 0a796ee3)
 
 `class_only_errors` tables the exception classes of the modules it trusts, so an exception's class name shown in a 500 body or log line comes from the table, never from the class. A module made at run time whose `__file__` named a real trusted file passed the file test, and could plant a class name before its first scan.
@@ -67,6 +102,31 @@
   written, and nothing noticed when the rules grew (Flow 0346b107).
 - `palace_secrets.py`: `refile_add_split_chunks` (taken out of `refile_scope`, unchanged), `slice_of`, `refile_slice`.
 - Tests: `tests/test_refile_zero.py`; `tests/test_check_system_units.py` counts the new unit.
+
+### Security — *a wing hold binds every writer* (Sen 2026-12-26 09:04, row b67aa239; follow-up to #459)
+
+#459 kept the diary path out of a held wing; every other writer still filed into it. Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary path and any upsert refuse a held wing with one named error, via bench_lock in ONE shared helper, not per endpoint; … the lead-run refile is the one flagged exception."
+
+- **One helper**: `bench_lock.refuse_if_held(targets)` decides, given one list of spellings per wing a write files into or upserts in, and answers a `WingHeld` (one fixed message, `wing <w> is held (<holds>): not written`, naming the hold and never any text) or nothing. `bench_lock.wing_spellings` is now the one copy of #459's sanitize-then-slug rule (main.py kept it before).
+- **One gate in main.py**, `_write_hold(tool, arguments)`, names the wings each write tool touches and is called in `_call` (the MCP door, POST and PATCH /memory, every internal caller) and in `/silent-save` and `_do_silent_save_write` (which the rebuild drain replays through). Gated tools:
+  - `mempalace_add_drawer` and `mempalace_diary_write` (the wing given; a diary with none is filed in `wing_<agent>`);
+  - `mempalace_update_drawer` (a move into a held wing, and any update of a drawer already in one) and `mempalace_rate_memory` (a metadata upsert). The drawer's wing is read through the update tool's own resolver, only while a hold names a wing; a drawer whose wing cannot be read is refused while any wing is held;
+  - `mempalace_checkpoint` (every item's wing and its diary's, `wing_cursor-ide` by default);
+  - `mempalace_rename_wing` (both sides);
+  - `mempalace_mine` through MCP, which no mining pause reaches (the daemon's POST /mine, its drain and the watcher already pause for any hold). With no wing it takes its wings from the mining config, so it is refused while any wing is held.
+- **One named error everywhere**: `held: true`, `error_code: "wing_held"` and the message. Each path keeps its status convention: the diary paths answer 200 (`/silent-save` with `held: true` and the error in `warnings`), an MCP tool a `success: false` result, and **POST and PATCH /memory 409** (the daemon's status for a request refused because of the bench lock or a conflicting state; 400 there means a malformed request).
+- **Not gated, and why**: the delete tools and `mempalace_sync` remove drawers and file no text; the KG tools name no wing; the coordination tools (event, task, patch, artifact) write the logstream; `mempalace_rooms_remove` refuses while any drawer uses the room, so it changes no drawer.
+- **The flagged exception**: `scripts/checks/palace_secrets.py --refile` writes through its own database connection (`redact_rows`) to take secrets out of drawers already filed, which are in the held wing; it never goes through the daemon or the helper, and a test holds it to that.
+- A hold with no wings line still pauses mining only and blocks no writer; with no wing held, the gate reads nothing beyond the hold files.
+- `scripts/bench-lock.sh status` shows a hold's wings as `writes held: …` (was `diary held: …`).
+- A diary with no wing is checked under the wing the tool files it in, prefix included: agent `Wing Ops` is filed in `wing_wing_ops` (normalized `wing_ops`), and the gate checked `ops` (since #459).
+- An unreadable hold is warned about again after a good read: the once-per-name set (#461) never cleared, so a hold that went unreadable a second time was silent (Oracle on #461). A hold that is gone leaves the set too (Oracle r1 L3 on #464).
+- **Fail closed: while any hold file is unreadable, every wing write is refused with `wing_held` until the file is readable or removed (Sen 2026-12-26 10:51).** Its wings cannot be known, and it already pauses mining (the refcount counts it by name), so writes match mining. The error says a hold is unreadable and names it. A lock directory that cannot be read at all still lets writes through, as it lets mining through. `bench-lock.sh status` marks such a hold `unreadable: every wing write refused`; reading it there killed `status` before (sed exit 4 under `set -e`).
+- **The wing checked is the wing as finally stored** (Oracle r1 M1 on #464): `/silent-save` and the drain replay gate the wing handed to `tool_diary_write`, after its last normalization. `SilentSaveBody` slugs the wing once and the write again, and `rooms.normalize_wing_slug` strips one `wing_` per pass, so `Wing Wing Money` passed a gate on `wing_wing_money` and was filed in `wing_money`.
+- **More writers gated** (Oracle r1 on #464): `mempalace_create_tunnel` (it stores a free-text label on both endpoints: both wings are checked), and the daemon-native `mempalace_rooms_rename`, reached through `/mcp` outside `_call` (it cascades to every drawer in the room, in any wing, so it is refused while any wing is held).
+- **Checked again inside the slot**: `_call` (the MCP door and POST/PATCH `/memory`) asks the gate a second time once it holds its concurrency slot, so a hold written while a call waited still refuses it, as `/silent-save` already did. A `/silent-save` refused that way inside its slot answers the same held response, not a 500 (CodeRabbit on #464).
+- The refusal payload carries `warnings: []` and `errors: [<message>]`, as every write response does (CodeRabbit on #464).
+- **Limit:** a hold refuses the writes that reach the gate after it is written. A write already past its in-slot check when the hold appears still completes (at most one tool call per slot, bounded by the tool timeout). Wait for in-flight writes before relying on a fresh hold.
 
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
@@ -250,6 +310,13 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
   caller's shell no longer makes the suite depend on the test host's free memory. The late-hold test
   now proves both reads happen, the second with the mine slot held.
 
+### Changed — *CI builds its test venv from `requirements-dev.txt` (#269)*
+
+- The tests workflow now runs `pip install -r requirements-dev.txt`, the file a developer uses.
+  Its two workaround installs (`--no-deps chroma-hnswlib` and a `--no-deps --force-reinstall` of
+  the fork) are gone: `chroma-hnswlib` has been in `requirements.txt` since 461eddd, and
+  `requirements-dev.txt` names the fork. CI now tests the same install a developer gets.
+
 ### Fixed — *CHECK palace-redact-needles names the cause it measured*
 
 - When the check could not ask the daemon (`GET /redact/needles` gave no answer in time, a bad
@@ -348,6 +415,23 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
     #453). The
     snapshots alone do not see writes made and removed within a run, or writes outside HOME and the work tree;
     the write trace (see *Tests — `POST /mine?dry_run=true`* above) covers those, within its own limits.
+
+### Added — *`GET /session`: a session's drawers by an indexed `session_id` lookup (#240)*
+
+- `GET /session?session_id=<id>[&limit=n]` returns every drawer and diary entry whose metadata carries that
+  `session_id`, in filed order, in the `/source` envelope, with `page_full` when there may be more.
+- It answers only when `mempalace_drawers_meta_session_id_idx` exists and is valid. Without it the lookup is a
+  parallel sequential scan of every drawer (read-only `EXPLAIN`, 2026-12-20: cost 392,279), so the route answers
+  503 naming the index instead of scanning. The index is not built yet; run-book:
+  `docs/ops/mempalace-drawers-session-id-index.md`.
+- The lookup asks for the `session_id` both as the sanitising writers store it (`mempalace.config.sanitize_session_id`:
+  only `[A-Za-z0-9_-]`, cut at 128, with the same rules in a fallback when mempalace cannot be imported) and as
+  given, stripped, for the writers that store it raw (the session-mode miner, the sweeper, the adapters). So
+  `abc.def` finds both a stored `abcdef` and a stored `abc.def`, and an overlong id finds the cut one and the whole
+  one. An id with nothing usable left, or the `unknown` placeholder (which the sanitising writers store as no
+  key), is a 400 before the database, and so is a raw id longer than 1024 characters.
+- `/silent-save` already passes `session_id` through on main (#419, #259), so this change no longer touches it.
+- Tests: `tests/test_session_route.py`, `tests/test_session_route_oracle.py` (the 401s, the raw id, the index SQL).
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
@@ -468,6 +552,14 @@ The Stop hook's checkpoint and the post-compact summary carried the session id o
 - This relies on the fork of mempalace, which declares `session_id` in `tool_diary_write` and in `mempalace_diary_write`'s schema. Upstream mempalace does not. Two tests read the installed mempalace itself (no stand-in): that `tool_diary_write` has a `session_id` parameter and that the tool's schema names it. So running on upstream fails in the tests rather than at every save.
 - Tests: `tests/test_session_id_field.py` drives `hook_stop` and `hook_postcompact` to their diary write, and `_do_silent_save_write` with a stand-in `tool_diary_write`. They check what is forwarded, not the metadata mempalace stores; that part rests on the fork's own `tests/test_checkpoint_session_id.py`, which reads the stored id back.
 
+### Fixed — *a per-request rerank test no longer downloads the model*
+
+`tests/test_rerank_per_request.py::test_explicit_true_overrides_env_false` forces rerank on, so it went past the gate into the real ranker. With no model cached, FlashRank downloaded it from huggingface.co: on every CI run (an empty `/tmp`), and on any host without the model. That is a network call in a suite that promises none (#273), and the test was not gated by the live-model probe.
+
+- The test now uses a stand-in ranker and a stand-in `RerankRequest`.
+- It also checks what it only implied before: past the gate the ranker ran once, on the query, with `status: ok`.
+- The real model stays covered by the live tests, which run only where it is cached.
+
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 
 A psycopg/psycopg2 error's message can quote connection details: the host, the user, and for a DSN the driver could not parse, the DSN with its password. Two paths put it where it should not be:
@@ -568,6 +660,26 @@ At parent nice 19 the CPU check could not fail: `min(19, nice + 10)` is 19, whic
   - The daemon process itself is not lowered, so `/search` keeps the unit's priority.
   - The environment is unchanged: the backfill child keeps the daemon's own environment plus the DSN (above). The mine children's allowlist (`main._mine_child_env`) is deliberately not applied to it, because an allowlist drops TLS settings.
 - Tests: `tests/test_backfill_low_priority.py` starts a real child through the route handler. A stand-in prints its own I/O class, niceness and a few chosen environment names. The tests check that the child is idle and its niceness is the parent's +10 (capped at 19), that the parent's class and niceness, both read before the spawn, are unchanged, that the child keeps names an allowlist would drop, and that the switch turns the priority off.
+
+### Added — *the tail a session wrote after its last hook reaches the palace (Flow b459078a)*
+
+- **Why.** A session on another host mines its transcript on every Stop hook, but the daemon mines the copy that has synced so far. Bytes that arrive after the last Stop were never queued again. Measured on the production palace host on 2026-12-16: 53 of 564 mined transcripts had grown since their last mine and been quiet for 15 min or more, 7.5 MB in all. The median was 690 bytes each, which is the session's last turn.
+- **A periodic pass, off by default** (`PALACE_REMINE_TAIL=1` turns it on). Every `PALACE_REMINE_INTERVAL_S` (600 s) it reads the daemon's witness map. It does not walk the tree. It picks the transcripts whose size, mtime or inode no longer match what their last mine read and that have had no write for `PALACE_REMINE_QUIET_S` (1800 s). The mtime is the source host's, because sync keeps it, so a late tail is eligible as soon as it lands.
+- **It queues, it never mines.** At most `PALACE_REMINE_MAX_FILES` (5) files and `PALACE_REMINE_MAX_BYTES` (256 MiB) of file size go to the pending-mines queue in one pass, at priority 3, behind every hook entry; the escape after 5 deferrals still applies. The drain mines them under all of its own rules: one mine at a time, the re-mine cooldown, the miner's cap, the pause switches and the witness update. The pass skips a round while hook mines are queued or the drain is running.
+- **The gates a hook mine would meet are checked again at queue time:** the transcript suffix, an absolute path with no traversal, at least 100 bytes, not a symlink, and `_mineable_path_problem` for the mode. Being mined once is not enough, because rules can change after the mine.
+- **The witness records more.** The drain now stores the request's `wing`, `extract` and `tunnels`, and the file's inode, in each witness. While the pass is on, the unchanged check also compares the inode when one is recorded, so a file renamed into place with the same size and mtime is mined, not skipped. Off, the check is unchanged: size and mtime only. A witness written before this change takes its wing from its drawers, but only when every drawer of that file is in one wing. Otherwise it is skipped and counted as `no_wing` or `wing_ambiguous`.
+- **A shrunk or replaced file** is queued once. The miner's reconcile deletes the drawers the new read no longer produces. The witness then matches, and a 1 h backoff keeps a failing file from being queued every pass.
+- **`GET /mine/status` gains `remine`:** the last pass's counts and its skip reasons, with no paths.
+- **The byte budget is not a hard cap.** When the first eligible file alone is larger than `PALACE_REMINE_MAX_BYTES`, it goes in a pass of its own: one oversized file can exceed the pass budget (the miner's own size cap still applies to it). The pass after it goes on from that file, so the files behind it are not starved.
+- **After the CodeRabbit review (pd#403, review 6428723961):**
+  - only one regular file is a target; a witnessed transcript that became a directory, or anything other than a file, is counted `excluded`. The drain refuses a re-mine entry that is no longer one regular file, so a re-mine never becomes a directory mine;
+  - a request someone made always beats the pass's inferred one for the same target: a hook line replaces a re-mine entry the drain already holds, and a newer re-mine line never supersedes a queued hook line, also when both arrive in one claim boundary. The witness also keeps the request's `limit`, and the re-mine entry carries it;
+  - the legacy-wing lookup is asked on every pass, never cached (a cached failure kept a tail out until a restart; a cached wing could outlive a move of its drawers). The selection holds one read slot, so `_exclusive_palace` never runs while a lookup does;
+  - a failed mine starts its 1 h backoff at the failure, not at queue time;
+  - entries written before an append failure are still held and drained;
+  - `remine.skipped_reason` is a fixed code (`paused: disk_floor`, `paused: mining_paused`, `paused: rebuild`, `queue busy`), never a reason's text, which can name a path.
+- **Rollback condition.** A daemon from before this change reads a re-mine entry as an ordinary one: it translates the daemon-side path a second time and runs it at hook priority. Before downgrading, set `PALACE_REMINE_TAIL=0` and let the drain empty the queue (`palace-daemon-pending-mines.jsonl` and its `.processing` hold no line with `"origin": "remine"`), or remove those lines from `palace-daemon-pending-mines.jsonl` with the daemon stopped. Where the client path mapping is the identity, a second translation changes nothing.
+- Tests: `tests/test_remine_tail.py`, `tests/test_remine_tail_review.py`.
 
 ### Fixed — *a fresh install resolves `tokenizers` below 1.0*
 
