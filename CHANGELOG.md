@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-refile-zero suggests a bounded refile* (Flow 0346b107)
+
+- Its next step was `--refile --since 2000-01-01`, which reads the whole palace into memory. A warn now names today's own slice
+  (`--refile --slice K/N`: just what the check counted), a window hit the window's first day (`--since <date>`, with the
+  `--wing` filters as before), and both when both are needed.
+- Undated drawers no longer ask for a manual look: `--slice` reaches them.
+- The tests run the suggested commands over the same fake rows and compare what they would write with what was counted.
+
 ### Added — *`--refile --slice K/N`, `--skip-kind code` and `--full-wing W`* (Flow 0346b107)
 
 - `palace_secrets.py --refile --slice K/N [--commit]` walks one slice of every drawer in keyset pages and writes page by page

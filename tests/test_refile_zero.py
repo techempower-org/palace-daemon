@@ -126,7 +126,7 @@ class Measured(unittest.TestCase):
         self.assertTrue(text.startswith("CHECK palace-refile-zero warn"), text)
         self.assertEqual((m["a"]["found"], m["b"]["found"]), (0, 3))
         self.assertIn("diary×3", text)
-        self.assertIn("--refile --since", text)
+        self.assertIn("--refile --slice", text)
 
     def test_the_window_beats_the_slice_when_both_find(self):
         today = rz.today_slice(NOW, 7)
@@ -713,6 +713,13 @@ class SuggestedCommand(unittest.TestCase):
             nxt, written = self.check([row("x", doc=NEEDLE), self.old(mine)])
         self.assertIn("--slice 64/64`", nxt)
         self.assertEqual(written, {"x", mine})
+
+    def test_a_fresh_drawer_in_todays_slice_needs_the_window_command_only(self):
+        did = self.mine[0]  # counted by the window and by the slice
+        nxt, written = self.check([row(did, wing="money", doc=NEEDLE)])
+        self.assertIn("--wing=money`", nxt)
+        self.assertNotIn("--slice", nxt)
+        self.assertEqual(written, {did})
 
     def test_undated_hits_are_reached(self):
         did = self.mine[0]
