@@ -220,14 +220,26 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str, tuple | None]], bool]:
 _END = object()
 
 
-def _as_written(text: str, place: tuple | None, redact, redact_metadatas) -> str:
-    """One metadata string as a write would store it at its place (see _meta_leaves)."""
+# A write keeps a whole hex value under any ``*_id`` key. Under one of these names that value can be the credential
+# itself (a webhook id is a bearer credential, #692), so the check does not take the write's word for it.
+_CREDENTIAL_KEY = re.compile(r"(?i)webhook|secret|token|passw|api[_-]?key|auth(?!or(?!i[sz]))")  # not "author"
+# A digest OF a credential is not one: under these names the write's judgement stands.
+_DIGEST_KEY = re.compile(r"(?i)(?:^|[_-])(?:hash|sha\d*|digest|checksum|etag|fingerprint)\Z")
+
+
+def _as_judged(text: str, place: tuple | None, redact, redact_metadatas) -> str:
+    """One metadata string as a write would store it at its place (see _meta_leaves), or as the full ``redact``
+    leaves it when the write keeps it under a key that names a credential."""
     if place is None or redact_metadatas is None:
         return redact(text)
     key, top = place
     if top:
-        return redact_metadatas([{key: text}])[0][key]
-    return redact_metadatas([{"": {key: text}}])[0][""][key]  # nested: a write's top-level rules do not apply
+        out = redact_metadatas([{key: text}])[0][key]
+    else:
+        out = redact_metadatas([{"": {key: text}}])[0][""][key]  # nested: a write's top-level rules do not apply
+    if out == text and isinstance(key, str) and _CREDENTIAL_KEY.search(key) and not _DIGEST_KEY.search(key):
+        return redact(text)
+    return out
 
 
 def scan_window(
@@ -260,7 +272,7 @@ def scan_window(
             if not complete:
                 bucket[(wing, UNSCANNED)] += 1
         for field, text, place in texts:
-            cleaned = _as_written(text, place, redact, redact_metadatas)
+            cleaned = _as_judged(text, place, redact, redact_metadatas)
             if cleaned == text:
                 continue
             # a change that adds no placeholder is still a change: "unknown", never a miss
