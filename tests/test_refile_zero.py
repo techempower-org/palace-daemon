@@ -267,6 +267,10 @@ class PositiveControl(unittest.TestCase):
     def test_a_no_op_redactor_fails_the_control(self):
         self.assertFalse(rz.positive_control(noop_redact))
 
+    def test_a_redactor_that_rewrites_only_the_label_fails_the_control(self):
+        # The text changes but the key is still in it: that redactor is blind to the secret.
+        self.assertFalse(rz.positive_control(lambda text: text.replace("aws_access_key_id", "[redacted label]")))
+
     def test_the_fake_secret_is_built_at_run_time_and_differs_each_run(self):
         a, b = rz.fake_secret(), rz.fake_secret()
         self.assertNotEqual(a, b)
