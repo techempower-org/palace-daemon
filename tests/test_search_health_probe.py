@@ -175,6 +175,29 @@ class TestTheProbeFailsWhenTheDatabaseCannotAnswer(_Base):
         self.cur.fail = psycopg2.errors.UndefinedTable('relation "mempalace_drawers" does not exist')
         await self._assert_503()
 
+    def _recorded(self):
+        return main._db_errors_summary()["total_last_window"]
+
+    async def test_each_driver_failure_is_recorded_once_for_health(self):
+        # CodeRabbit 5067999971: only a connect failure reached the db_errors ring; a statement cancelled at its
+        # cap, a lost connection or a missing table went to client_detail, which records nothing.
+        cases = (
+            ("statement cancelled", "cur", psycopg2.errors.QueryCanceled("canceling statement due to statement timeout")),
+            ("connection lost", "cur", psycopg2.OperationalError("server closed the connection unexpectedly")),
+            ("missing table", "cur", psycopg2.errors.UndefinedTable('relation "mempalace_drawers" does not exist')),
+            ("connect refused", "connect", psycopg2.OperationalError("could not connect to server")),
+        )
+        for name, where, exc in cases:
+            with self.subTest(name):
+                self.cur.fail, self.connect.side_effect = None, None
+                if where == "cur":
+                    self.cur.fail = exc
+                else:
+                    self.connect.side_effect = exc
+                before = self._recorded()
+                await self._assert_503()
+                self.assertEqual(self._recorded() - before, 1)
+
     async def test_a_connect_that_hangs_is_503_at_the_cap(self):
         def hang(*_a, **_k):
             time.sleep(2.5)
