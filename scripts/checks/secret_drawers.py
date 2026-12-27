@@ -233,11 +233,12 @@ _END = object()
 
 # The whole run stops this long after the process started (Flow da26f153). The unit's TimeoutStartSec is
 # 15 min, and a killed check writes no line at all: over a 24 h window of 192,742 drawers the check took 1727 s
-# (12-27). The deadline is checked on every drawer the window count and the window scan read, and the split
-# pass's own deadline is cut to it (_deadlines). Past it the run stops reading, still writes its line, and says
-# how far it got (WindowProgress): a warn at least, never ok. Like SPLIT_DEADLINE_S it is a rule for the
-# verdict, not a hard bound: one redaction, and waiting for the server's next page (statement_timeout), are not
-# interrupted. 12 min leaves 3 for those and for the queries before the scan.
+# (12-27). The deadline is checked between rows: on every row the window count and the window scan fetch,
+# before the window cut, and before each drawer is judged; the split pass's own deadline is cut to it
+# (_deadlines). Past it the run stops reading, still writes its line, and says how far it got (WindowProgress):
+# a warn at least, never ok. It is best-effort, a rule for the verdict and not a hard bound: it cannot interrupt
+# a fetch already in flight (the server's next page, bounded by the 150 s statement_timeout) or one redaction.
+# The 3 min left of the unit's 15 cover one statement timeout and the queries before the scan.
 RUN_DEADLINE_S = 12 * 60
 PROCESS_STARTED = time.monotonic()  # at import: the unit runs this file as __main__, so the process's start
 DEADLINE_STEP = "palace lane: the window outgrew the run deadline; judge the rest of it"
@@ -985,6 +986,16 @@ def body() -> None:
             def in_window(when) -> bool:
                 return (filed(when) or now) >= since
 
+            progress = WindowProgress()
+
+            def expired() -> bool:
+                # Checked on every row a cursor hands out, BEFORE the window cut: the SQL fetches 14 h wider,
+                # and rows the cut rejects would otherwise never meet the clock (CodeRabbit on #486). Expiry
+                # ends the stream (the with-block closes the cursor) and is seen through progress.late.
+                if time.monotonic() > run_deadline:
+                    progress.late = True
+                return progress.late
+
             def window_wings():
                 # The window's drawers by wing, without their text, so a run cut at the deadline can say
                 # how far it got. The same rows the window scan reads, cut by the same rule.
@@ -996,11 +1007,13 @@ def body() -> None:
                             (stamp,),
                         )
                         for row in cur:
+                            if expired():
+                                return
                             if in_window(row[1]):
                                 yield row[0], row[1]
 
-            progress = WindowProgress()
-            progress.totals = count_window(window_wings(), run_deadline)
+            totals = count_window(window_wings(), run_deadline)
+            progress.totals = None if progress.late else totals
 
             def window():
                 # Streamed (a server-side cursor), and a metadata value over _META_TEXT_MAX is sent
@@ -1016,12 +1029,19 @@ def body() -> None:
                             (_META_TEXT_MAX, _META_TEXT_MAX, stamp),
                         )
                         for wing, when, doc, meta, too_big in cur:
+                            if expired():
+                                return
                             if in_window(when):
                                 yield wing, when, doc, TOO_BIG if too_big else meta
 
-            raw, older, unhashed, n = scan_window(
-                window(), redact, rules_since, skew=skew, deadline=run_deadline, progress=progress
-            )
+            if progress.totals is None:
+                # The count itself ran into the deadline: the scan is not started (CodeRabbit on #486).
+                progress.late = True
+                raw, older, unhashed, n = collections.Counter(), collections.Counter(), 0, 0
+            else:
+                raw, older, unhashed, n = scan_window(
+                    window(), redact, rules_since, skew=skew, deadline=run_deadline, progress=progress
+                )
 
             def split_rows():
                 # ONE stream over both tables, ordered by parent then index: a drawer's chunks can sit in
