@@ -186,6 +186,20 @@ class OneTransaction(Case):
                 self.assertIn("redacted 2 failed 0", out)
                 self.assertEqual(conn.doc(PRIVATE, "p_c1"), "b [redacted code]")
 
+    def test_a_row_deleted_since_the_scan_fails_the_page_before_any_update(self):
+        conn = self.cross()
+
+        def delete_private_meanwhile(docs):
+            del conn.data[PRIVATE]["p_c1"]
+            return [[0.0] for _ in docs]
+
+        self.embed = delete_private_meanwhile
+        rc, out = self.run_cli(conn, *COMMIT)
+        self.assertEqual(rc, 1)
+        self.assertIn("redacted 0 failed 2", out)
+        self.assertEqual([e.split()[0] for e in conn.events], ["begin", "lock", "lock", "rollback"])
+        self.assertEqual(self.backups(), [])
+
     def test_an_update_that_fails_in_the_second_table_rolls_back_the_first(self):
         conn = self.cross()
 
@@ -235,6 +249,7 @@ class OneTransaction(Case):
         rc, out = self.run_cli(conn, *COMMIT)
         self.assertEqual(rc, 0)
         self.assertIn("redacted 2 failed 0", out)
+        self.assertNotIn("in the page being written", out)
         self.assertEqual(seen, [["p_c0", "p_c1"]] * 2)
         self.assertEqual([e.split()[0] for e in conn.events], ["begin", "lock", "lock", "update", "update", "commit"])
         texts = "".join(f.read_text() for f in self.backups())
@@ -275,6 +290,7 @@ class Stopped(Case):
                 self.assertIn("STOPPED early", out)
                 self.assertIn("redacted 3 failed 0", out)
                 self.assertEqual("in the page being written: 2" in out, raises is not None)
+                self.assertEqual("in the page being written" in out, raises is not None)
                 done = [i for i, r in conn.data[SHARED].items() if TOKEN not in r[1]]
                 self.assertEqual(done, ["d0", "d1", "d2"])
 

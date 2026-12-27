@@ -25,6 +25,14 @@
   chunk by chunk, a PIN across a cut could lose one half and keep the other. Both work with `--since` too.
 - The counts of a `--commit` run are now printed after the writes, and a run that fails part way prints them as `STOPPED early`.
 - A second backup in the same second gets its own file (`-2`); it used to fail its batch.
+- `redact_rows` writes a page in one transaction across tables, with every backup on disk before the first update. It committed
+  table by table, so a failure could leave a split half written, and a rerun with `--skip-kind code` could skip the rest. A page
+  that fails is now counted whole as failed, also when the embedder raises. The nightly palace-secrets redaction uses the same
+  writer: its hits are one batch, so one changed row fails that night's batch in every table, not in its own only.
+- A split the old writer may have left half written (one table's chunks done, the other's raw) shows as `part-redacted` and is
+  never skipped as only code.
+- A split is taken once per run by drawer: a chunk that changed after its split's page failed is no longer written alone.
+- `of which code-only` is counted without `--skip-kind` too. Tests: `tests/test_refile_page_is_one_transaction.py`.
 
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
