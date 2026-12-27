@@ -372,7 +372,7 @@ class UndatedAndNextStep(unittest.TestCase):
         self.assertEqual(m["b"]["undated"] + m["a"]["undated"], 2)
         text = rz.render(m)
         self.assertIn("no filed_at: needs a manual look", text)
-        self.assertNotIn("refile by id", text)  # --refile has no such flag (Oracle r2 N5)
+        self.assertNotIn("by id", text)  # --refile has no such flag (Oracle r2 N5; CodeRabbit 5062651533)
 
     def test_l4_a_skewed_daemon_says_restart_first(self):
         d = Path(tempfile.mkdtemp())
@@ -479,9 +479,31 @@ class MainEntry(unittest.TestCase):
     def test_a_plain_run_writes_the_receipt_after_its_line(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
             os.environ, {"PALACE_CHECKS_DIR": tmp, "INVOCATION_ID": "inv-11"}
-        ), mock.patch.object(sys, "argv", ["refile_zero.py"]), mock.patch.object(rz, "run", return_value=0):
+        ), mock.patch.object(sys, "argv", ["refile_zero.py"]), mock.patch.object(
+            rz, "body", lambda: rz.emit(rz.NAME, rz.line(rz.NAME, "ok", "a fact", "a next"))
+        ):
             self.assertEqual(rz.main(), 0)
+            self.assertTrue((Path(tmp) / "palace-refile-zero.line").exists())
             self.assertEqual((Path(tmp) / "palace-refile-zero.receipt").read_text(), "inv-11")
+
+    def test_no_receipt_when_the_line_could_not_be_saved(self):
+        """CodeRabbit 5062651541: emit() swallows a failed save; a receipt then would make --stopped skip the
+        recovery and leave yesterday's line current."""
+        real_replace = os.replace
+
+        def replace_failing_for_the_line(src, dst, *a, **k):
+            if str(dst).endswith("palace-refile-zero.line"):
+                raise OSError(24, "EMFILE")
+            return real_replace(src, dst, *a, **k)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"PALACE_CHECKS_DIR": tmp, "INVOCATION_ID": "inv-12"}
+        ), mock.patch.object(sys, "argv", ["refile_zero.py"]), mock.patch.object(
+            rz, "body", lambda: rz.emit(rz.NAME, rz.line(rz.NAME, "ok", "a fact", "a next"))
+        ), mock.patch("os.replace", replace_failing_for_the_line):
+            self.assertEqual(rz.main(), 0)
+            self.assertFalse((Path(tmp) / "palace-refile-zero.line").exists())
+            self.assertFalse((Path(tmp) / "palace-refile-zero.receipt").exists())
 
 
 class StoppedLine(unittest.TestCase):
@@ -506,6 +528,63 @@ class StoppedLine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": tmp}):
             rz.write_receipt("inv-2")
             self.assertIsNone(rz.stopped_line("inv-2", "success", "exited", "0"))
+
+
+class CodeRabbitRepairCommand(unittest.TestCase):
+    """CodeRabbit 5062651526, 5062651533, 5062651538 on 245f2d92: the suggested command is complete, uncut, and
+    names only what --refile can do."""
+
+    def setUp(self):
+        for p in patched():
+            p.start()
+            self.addCleanup(p.stop)
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: [p.unlink() for p in d.iterdir()] or d.rmdir())
+        self.dir = d
+        env = mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(d)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _next(self, wings):
+        rows = [row(f"d{i}", wing=w, doc=NEEDLE) for i, w in enumerate(wings)]
+        text = rz.render(rz.measure(Conn(rows), NOW))
+        nxt = text.rsplit(" · ", 1)[1]
+        self.assertNotIn("…", nxt, "the next field was cut")
+        self.assertLessEqual(len(nxt), 200)
+        return nxt
+
+    def test_every_affected_plain_wing_is_named_or_none_is(self):
+        nxt = self._next(["w1", "w1", "w2", "w2", "w3", "w3", "w4"])
+        for w in ("w1", "w2", "w3", "w4"):
+            self.assertIn(f"--wing {w}", nxt)
+
+    def test_a_masked_wing_beside_a_plain_one_drops_every_wing_flag(self):
+        nxt = self._next(["money", "wing with spaces;rm"])
+        self.assertNotIn("--wing", nxt)
+        self.assertIn("--refile --since 2000-01-01`", nxt)
+
+    def test_a_single_plain_wing_keeps_its_flag(self):
+        self.assertIn("--wing money`", self._next(["money"]))
+
+    def test_three_long_wings_never_cut_the_command(self):
+        nxt = self._next(["a" * 48, "b" * 48, "c" * 48])
+        self.assertIn("`--commit`", nxt)
+        self.assertEqual(nxt.count("`"), 4)  # both commands whole
+
+    def test_the_restart_prefix_never_cuts_the_commit_step(self):
+        (self.dir / "palace-secret-drawers.skew").write_text("{}")
+        nxt = self._next(["m" * 48])
+        self.assertIn("restart palace-daemon", nxt)
+        self.assertIn("`--commit`", nxt)
+
+    def test_all_undated_hits_say_manual_inspection_not_a_refile_by_id(self):
+        today = rz.today_slice(NOW, 7)
+        uid = next(f"u{i}" for i in range(400) if psec.slice_of(f"u{i}", 7) == today)
+        m = rz.measure(Conn([(uid, "money", NEEDLE, {}, "a", "b", "c")]), NOW)  # in today's slice, no filed_at
+        self.assertEqual(m["b"]["found"], 1)
+        nxt = rz.render(m).rsplit(" · ", 1)[1]
+        self.assertNotIn("by id", nxt)
+        self.assertIn("manual", nxt)
 
 
 if __name__ == "__main__":
