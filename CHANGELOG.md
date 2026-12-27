@@ -33,6 +33,29 @@
 - Admission is now a phase. `close_admission()` runs from the lifespan once startup is done: it scans what is loaded one last time and shuts the table. A module that appears later is never tabled, and its classes answer their nearest tabled base (`Exception` for a late stdlib error). `close_admission()` imports the drivers itself (xreview r2 on #454: nothing in startup is promised to have), scans and closes in one critical section; the daemon's own exception-defining modules are all imported at the top of `main`. A test in a fresh interpreter pins the driver classes' names after a close that nothing else prepared.
 - Not closed: code that runs in the daemon's process before the close (at import, or in startup) is past this table's threat model. Cost: a lazily imported module's own exceptions show their base's name, and so do those of a module that is still importing at the close (the final scan skips it and does not retry). A scan already under way when the close runs holds the table's lock, which the close waits for (xreview r3 on #454).
 
+### Fixed — *palace-secret-drawers: the /health read holds its deadline, and a skew that lasts fails (pd#458 r3 lows)*
+
+- `_read_bounded` read with `stream.read(4096)`, which blocks until 4096 bytes or EOF, and urlopen's timeout is per
+  recv: a server sending 1 byte every 2 s (Content-Length 30) held the check 58 s past its 10 s deadline, on the 200 and
+  the 503 path. It now reads with `read1` (one recv per call) and checks the deadline between calls (Flow d1090708).
+  Tested with a real local socket server that drips, not a faked clock.
+- Under a known skew (the daemon's redactor sha is not the disk's) every hit reads "older", so a real skipped redaction
+  stayed a warn with nothing paging. The warn now says how long the skew has lasted, and the line fails after
+  `SKEW_FAIL_AFTER` (6 h) of the same pair of shas, hits or not. The age comes from a small state file
+  (`palace-secret-drawers.skew`: the two shas and a time, in the check's own line dir, so it survives a restart of the
+  check); a state that cannot be written reads "age unknown" and stays a warn. The dead `if skew:` branch of the failing
+  line, and its stale comment, are gone: the scanners put no hit in `raw` under skew.
+- Round 2 (Oracle r1 HOLD on #466): the deadline now bounds the WHOLE /health exchange. `urlopen` (connect, status line,
+  headers) and the chunked framing were bounded only per recv, so a drip in any of them held the check 6 s past a 1.5 s
+  deadline, and a server dripping forever until systemd killed the unit. The exchange runs on a daemon thread joined with
+  the time left (an abandoned thread lives as long as a drip does, which is harmless: one call per run, and exit ends it; it writes no line; a real bug in the read (not OSError/ValueError/HTTPException) is raised on the main thread, not read as unknown); real-socket tests
+  drip the status line, a header, the chunk-size line and a trailer. An unknown sha (a flaky /health) no longer deletes
+  the skew state, so the clock is not restarted; the state write uses its own temp name; the fail line says
+  "skew for over 6 h"; docs say it fails at the first run after 6 h (about a day with the 04:35 timer). Not fixed, by
+  choice: L3 (an unwritable state dir reads "age unknown" and warns forever): it is visible in the line and the dir is
+  the check's own, so a streak counter would need the very state that cannot be written.
+- Tests: `tests/test_secret_drawers_health_deadline.py`.
+
 ### Security — *a wing hold binds every writer* (Sen 2026-12-26 09:04, row b67aa239; follow-up to #459)
 
 #459 kept the diary path out of a held wing; every other writer still filed into it. Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary path and any upsert refuse a held wing with one named error, via bench_lock in ONE shared helper, not per endpoint; … the lead-run refile is the one flagged exception."
@@ -160,6 +183,17 @@ On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` 
   - round 7: a lock freed after the deadline is not taken, and no try follows a sleep that woke past it; a zero wait still tries once; a FIFO put in a recorded file's place before the fingerprint is refused without blocking; a file grown before the fingerprint is read only to its recorded size; a file added before it is refused unread.
   - round 8: a lock acquired past the deadline on a later try is let go, and a first try that takes long still holds; the walk stops at the entry bound without listing the rest; no more than one byte past a recorded size is read.
   - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose read outlives its limit ends instead of keeping its patches.
+### Fixed — *a burst read that outlasts its bound keeps the wall-time rest*
+
+- `_drain_settle_burst` checked the 30 s freshness bound before the read after a mine, an await of up to 4 s. A
+  measurement 29 s old when asked and 32 s old when answered was settled as if fresh; the bound is now checked again
+  after the read and the wall-time rest stands (Flow 12411088, palace-daemon#445 review r2).
+- The comment on the read thread said at most one exists; the marker is set when the thread's work ends, a moment
+  before its hand-off to the loop, so a new read may start while the old thread only finishes delivering. Reworded,
+  with the window-average note (Flow 48530569, 1558da25).
+- Tests: a read that advances the clock, a burst then quiet in one window, non-finite mine times, a pass ended by an
+  exception, a late pause, a raising mine, a cancelled read waiter, a closed loop (Flows 1558da25, 04810b9a,
+  8b43a74e), in `tests/test_drain_duty_cycle.py`.
 
 ### Fixed — *the mine drain after a rebuild runs alone*
 
@@ -228,6 +262,13 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
 - The test package sets the floor to 0 outright (it used `setdefault`), so a floor exported in the
   caller's shell no longer makes the suite depend on the test host's free memory. The late-hold test
   now proves both reads happen, the second with the mine slot held.
+
+### Changed — *CI builds its test venv from `requirements-dev.txt` (#269)*
+
+- The tests workflow now runs `pip install -r requirements-dev.txt`, the file a developer uses.
+  Its two workaround installs (`--no-deps chroma-hnswlib` and a `--no-deps --force-reinstall` of
+  the fork) are gone: `chroma-hnswlib` has been in `requirements.txt` since 461eddd, and
+  `requirements-dev.txt` names the fork. CI now tests the same install a developer gets.
 
 ### Fixed — *CHECK palace-redact-needles names the cause it measured*
 
@@ -327,6 +368,23 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
     #453). The
     snapshots alone do not see writes made and removed within a run, or writes outside HOME and the work tree;
     the write trace (see *Tests — `POST /mine?dry_run=true`* above) covers those, within its own limits.
+
+### Added — *`GET /session`: a session's drawers by an indexed `session_id` lookup (#240)*
+
+- `GET /session?session_id=<id>[&limit=n]` returns every drawer and diary entry whose metadata carries that
+  `session_id`, in filed order, in the `/source` envelope, with `page_full` when there may be more.
+- It answers only when `mempalace_drawers_meta_session_id_idx` exists and is valid. Without it the lookup is a
+  parallel sequential scan of every drawer (read-only `EXPLAIN`, 2026-12-20: cost 392,279), so the route answers
+  503 naming the index instead of scanning. The index is not built yet; run-book:
+  `docs/ops/mempalace-drawers-session-id-index.md`.
+- The lookup asks for the `session_id` both as the sanitising writers store it (`mempalace.config.sanitize_session_id`:
+  only `[A-Za-z0-9_-]`, cut at 128, with the same rules in a fallback when mempalace cannot be imported) and as
+  given, stripped, for the writers that store it raw (the session-mode miner, the sweeper, the adapters). So
+  `abc.def` finds both a stored `abcdef` and a stored `abc.def`, and an overlong id finds the cut one and the whole
+  one. An id with nothing usable left, or the `unknown` placeholder (which the sanitising writers store as no
+  key), is a 400 before the database, and so is a raw id longer than 1024 characters.
+- `/silent-save` already passes `session_id` through on main (#419, #259), so this change no longer touches it.
+- Tests: `tests/test_session_route.py`, `tests/test_session_route_oracle.py` (the 401s, the raw id, the index SQL).
 
 ### Fixed — *`/backfill-age/status` never waits for the unprocessed breakdown*
 
@@ -446,6 +504,14 @@ The Stop hook's checkpoint and the post-compact summary carried the session id o
 - These save paths never forward `"unknown"` as an id. It is the hook's filename fallback for a session with no usable id, and stored it would pool every such session under one name. So the hook omits the key, and `/silent-save` passes `""`. The entry text keeps its `AUTO-SAVE:unknown|` prefix, as before. Other `/mcp` callers' arguments are passed through as sent; this change does not filter them.
 - This relies on the fork of mempalace, which declares `session_id` in `tool_diary_write` and in `mempalace_diary_write`'s schema. Upstream mempalace does not. Two tests read the installed mempalace itself (no stand-in): that `tool_diary_write` has a `session_id` parameter and that the tool's schema names it. So running on upstream fails in the tests rather than at every save.
 - Tests: `tests/test_session_id_field.py` drives `hook_stop` and `hook_postcompact` to their diary write, and `_do_silent_save_write` with a stand-in `tool_diary_write`. They check what is forwarded, not the metadata mempalace stores; that part rests on the fork's own `tests/test_checkpoint_session_id.py`, which reads the stored id back.
+
+### Fixed — *a per-request rerank test no longer downloads the model*
+
+`tests/test_rerank_per_request.py::test_explicit_true_overrides_env_false` forces rerank on, so it went past the gate into the real ranker. With no model cached, FlashRank downloaded it from huggingface.co: on every CI run (an empty `/tmp`), and on any host without the model. That is a network call in a suite that promises none (#273), and the test was not gated by the live-model probe.
+
+- The test now uses a stand-in ranker and a stand-in `RerankRequest`.
+- It also checks what it only implied before: past the gate the ranker ran once, on the query, with `status: ok`.
+- The real model stays covered by the live tests, which run only where it is cached.
 
 ### Security — *an exception that escapes a route is answered and logged by class name only*
 

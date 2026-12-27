@@ -966,7 +966,13 @@ class TestAFailureNobodyWaitsForIsConsumedAndRedacted(_Fixture):
             await asyncio.sleep(0.1)
             caller.cancel()
             await asyncio.gather(caller, return_exceptions=True)
-            await asyncio.sleep(1.0)  # the read fails with nobody waiting
+            # The read fails with nobody waiting. Wait for the daemon's report of it, not a fixed time:
+            # a fixed 1.0 s lost the race on a loaded full suite (Flow 10c83b5c).
+            deadline = loop.time() + 30.0
+            while loop.time() < deadline and not any(
+                r.name == "palace-daemon" and "failed" in r.getMessage() for r in records
+            ):
+                await asyncio.sleep(0.05)
             _reset_caches()  # drop every reference the daemon kept
             gc.collect()
             await asyncio.sleep(0.05)
@@ -986,6 +992,16 @@ class TestAFailureNobodyWaitsForIsConsumedAndRedacted(_Fixture):
         self.assertEqual(handled, [], "a failure reached asyncio's exception handler")
         failures = [text(r) for r in records if r.name == "palace-daemon" and "failed" in r.getMessage()]
         self.assertTrue(failures, "the failed read was never reported by the daemon")
+
+
+class TestAFailureAfterASlowReadIsStillReported(TestAFailureNobodyWaitsForIsConsumedAndRedacted):
+    """The same, with a read slower than the old fixed 1.0 s wait (Flow 10c83b5c).
+
+    A loaded full suite on gpu1 made the read finish after the test had stopped listening, twice at
+    pd#463's head; the test must wait for the daemon's report, not for a fixed time.
+    """
+
+    delay = 1.3
 
 
 if __name__ == "__main__":
