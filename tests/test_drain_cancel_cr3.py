@@ -84,12 +84,14 @@ class TestRecoveryPutsProcessingBeforeTheLiveQueue(_Dir):
 class TestTheABCSequenceRunsC(_Dir):
     def test_cancel_then_recovery_runs_the_live_request_with_the_earned_count(self):
         _write(self.proc, _line("/t", "general"))  # B in the claim
-        _write(self.live, _line("/t", "projects", limit=7))  # C live
+        # C live, its limit inside the payload, where replay reads it (CodeRabbit 5064316602)
+        _write(self.live, json.dumps({"payload": {"dir": "/t", "wing": "w", "mode": "convos", "extract": "projects",
+                                                  "limit": 7}}))
         main._drain_write_owed_on_cancel(self.live, self.proc, [], [_line("/t", "exchange", deferrals=5)])  # A owed
         main._recover_orphaned_processing(self.live, self.proc)  # the next drain's first step
         won = self.winner("/t")
         self.assertEqual(won["payload"]["extract"], "projects")
-        self.assertEqual(won.get("limit"), 7)
+        self.assertEqual(won["payload"].get("limit"), 7)
         self.assertEqual(won["drain_deferrals"], 5)
 
 
