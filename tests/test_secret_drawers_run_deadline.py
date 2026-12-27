@@ -281,6 +281,27 @@ class RunDeadline(unittest.TestCase):
             "look at the split drawers' chunk indices and sizes\n"
         ), out
 
+    def test_the_window_stream_is_closed_at_the_deadline_not_read_on(self):
+        closed = []
+
+        class Stream:
+            def __init__(self, rows):
+                self.it = iter(rows)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self.it)
+
+            def close(self):
+                closed.append(True)
+
+        progress = sd.WindowProgress()
+        with mock.patch.object(sd.time, "monotonic", lambda: 11.0):
+            sd.scan_window(Stream([("w1", STAMP, "x", None)]), self.real_redact, None, deadline=10.0, progress=progress)
+        assert progress.late and closed == [True], (progress.late, closed)
+
     def test_scan_window_with_a_deadline_ahead_returns_what_it_returned_without_one(self):
         fake = psec.make_fakes()["aws"]
         rows = [("w1", STAMP, f"key {fake}", {"aaak_source": "x"}), ("w2", STAMP, "clean", None)]

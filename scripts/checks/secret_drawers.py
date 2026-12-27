@@ -1080,7 +1080,7 @@ def body() -> None:
             split,
             skew,
             age,
-            progress,
+            cut=progress,
         ),
     )
 
