@@ -271,6 +271,10 @@ class PositiveControl(unittest.TestCase):
         # The text changes but the key is still in it: that redactor is blind to the secret.
         self.assertFalse(rz.positive_control(lambda text: text.replace("aws_access_key_id", "[redacted label]")))
 
+    def test_a_redactor_that_only_changes_case_fails_the_control(self):
+        # The key is still readable in lower case: changing its case does not take it out.
+        self.assertFalse(rz.positive_control(str.lower))
+
     def test_the_fake_secret_is_built_at_run_time_and_differs_each_run(self):
         a, b = rz.fake_secret(), rz.fake_secret()
         self.assertNotEqual(a, b)
