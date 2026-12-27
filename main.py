@@ -2089,6 +2089,22 @@ async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None 
         _ACTIVE_MINE_STATE.clear()
 
 
+def _entry_pieces(entry: dict) -> int:
+    """An entry's ``pieces`` (a continuation's piece count) as an int; 0 for anything else, a bool included."""
+    value = entry.get("pieces", 0)
+    return value if type(value) is int and value > 0 else 0
+
+
+def _carry_pieces(kept: dict, dropped: dict) -> None:
+    """A dedup keeps the newest entry of a target; it keeps the group's highest ``pieces`` too, as it does
+    ``drain_deferrals`` (Oracle delta2 L1 on #447). Recovery puts ``.processing`` before the live queue, so a
+    continuation there is followed by a same-target repost, which wins; without this its ``pieces`` was lost, the
+    rest of the transcript waited out the fresh-request interval and the piece cap restarted."""
+    p = _entry_pieces(dropped)
+    if p > _entry_pieces(kept):
+        kept["pieces"] = p
+
+
 def _dedup_key(entry: dict) -> tuple:
     payload = entry.get("payload") or {}
     return (payload.get("dir"), payload.get("wing"), payload.get("mode", "convos"))
@@ -2172,6 +2188,7 @@ def _rebalance_claim(
             d = int(e.get("drain_deferrals", 0) or 0)
             if d > int(prior.get("drain_deferrals", 0) or 0):
                 prior["drain_deferrals"] = d
+            _carry_pieces(prior, e)
             continue
         by_key[k] = e
         unique_arrivals.append((ln, e))
@@ -2350,6 +2367,7 @@ async def _drain_pending_mines() -> int:
                     kept = seen[key]
                     if deferrals > int(kept.get("drain_deferrals", 0) or 0):
                         kept["drain_deferrals"] = deferrals
+                    _carry_pieces(kept, entry)
                     continue
                 seen[key] = entry
                 unique_entries.append((line, entry))
