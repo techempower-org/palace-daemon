@@ -589,6 +589,10 @@ class CodeRabbitRepairCommand(unittest.TestCase):
     def test_a_single_plain_wing_keeps_its_flag(self):
         self.assertIn("--wing money`", self._next(["money"]))
 
+    def test_a_wing_that_starts_with_a_hyphen_is_bound_to_its_flag(self):
+        # As a separate argument, argparse reads -x as an option and rejects the command.
+        self.assertIn("--wing=-x`", self._next(["-x"]))
+
     def test_three_long_wings_never_cut_the_command(self):
         nxt = self._next(["a" * 48, "b" * 48, "c" * 48])
         self.assertIn("`--commit`", nxt)
