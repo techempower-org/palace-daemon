@@ -17,8 +17,10 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -165,15 +167,76 @@ class LikeWrites(unittest.TestCase):
             {"passwd_id": long},
             {"auth_id": long},
             {"authorization_id": long},
+            # the names mempalace#835 added, camelCase among them
+            {"passphrase_id": long},
+            {"credential_id": long},
+            {"bearer_id": long},
+            {"private_key_id": long},
+            {"access_key_id": long},
+            {"authOrigin_id": long},
+            {"tokenIssued_id": long},
+            {"secretArn_id": long},
         ):
             for sent in (meta, json.dumps(meta)):
                 with self.subTest(meta=meta, sent=type(sent).__name__):
-                    self.assertEqual(self.stored(meta), meta)  # a write keeps it: only the check can tell
-                    text = self.check(sent)
+                    text = self.check(sent)  # a write before mempalace#835 keeps it: only the check can tell
                     self.assertTrue(text.startswith("CHECK palace-secret-drawers fail"), text)
                     self.assertIn("1 raw", text)
                     self.assertIn("other_metadata.hex", text)
                     self.assertNotIn(short, text)
+
+    def test_an_id_inside_a_key_that_names_a_credential_fails(self):
+        """mempalace#835's rule: an id at any depth inside one, a digest only directly inside."""
+        h = digest("a fake credential")
+        for meta in (
+            {"webhook": {"id": h}},
+            {"webhooks": {"living_room": {"id": h}}},
+            {"webhook": [{"id": h}]},
+            {"webhooks": [[{"living_room": [{"device_ids": h}]}]]},
+            {"ha": {"webhooks": {"a": {"b": {"ID": h}}}}},
+            {"api_key": {"sha256": h}},
+            {"api_keys": [{"sha256": h}]},
+        ):
+            for sent in (meta, json.dumps(meta)):
+                with self.subTest(meta=meta, sent=type(sent).__name__):
+                    text = self.check(sent)
+                    self.assertTrue(text.startswith("CHECK palace-secret-drawers fail"), text)
+                    self.assertIn("1 raw", text)
+                    self.assertIn("other_metadata.hex", text)
+                    self.assertNotIn(h, text)
+
+    def test_a_deeper_digest_and_an_id_outside_a_credential_stay_ok(self):
+        h = digest("some content")
+        for meta in (
+            {"webhook": {"event": {"content_hash": h}}},
+            {"webhooks": [{"event": [{"body_sha256": h, "etag": h}]}]},
+            {"webhook": {"id": h[:40]}},  # a git sha under any key, as in a write
+            {"ha": {"webhook": {"name": "door"}, "id": h, "room": {"id": h}}},  # beside it, not inside
+            {"items": [{"webhook": {"name": "door"}}, {"id": h}]},
+            {"recipe": {"inner_hash": h, "id": h}},
+        ):
+            for sent in (meta, json.dumps(meta)):
+                with self.subTest(meta=meta, sent=type(sent).__name__):
+                    self.assertEqual(self.stored(meta), meta)
+                    self.assertIn(" ok ", self.check(sent))
+
+    def test_the_names_are_the_redactors_own_when_it_has_them(self):
+        import mempalace.redact as redactor
+
+        h = digest("a fake credential")
+        with mock.patch.object(redactor, "_CREDENTIAL_KEY", re.compile("zebra"), create=True):
+            for meta in ({"zebra_id": h}, {"zebra": {"a": {"id": h}}}):
+                with self.subTest(meta=meta):
+                    self.assertIn("1 raw", self.check(meta))
+            for meta in ({"webhook_id": h}, {"webhook": {"id": h}}):
+                with self.subTest(meta=meta):
+                    self.assertIn(" ok ", self.check(meta))
+
+    def test_the_names_are_this_files_own_when_the_redactor_has_none(self):
+        self.assertIs(sd.credential_key(types.SimpleNamespace()), sd._CREDENTIAL_KEY)
+        self.assertIs(sd.credential_key(types.SimpleNamespace(_CREDENTIAL_KEY="webhook")), sd._CREDENTIAL_KEY)
+        theirs = re.compile("zebra")
+        self.assertIs(sd.credential_key(types.SimpleNamespace(_CREDENTIAL_KEY=theirs)), theirs)
 
     def test_a_token_under_a_key_that_names_a_credential_fails(self):
         for meta in ({"webhook_token": TOKEN}, {"ha": {"auth": TOKEN}}, {"api_key": FAKE_KEY}):
@@ -183,12 +246,15 @@ class LikeWrites(unittest.TestCase):
                 self.assertNotIn(TOKEN, text)
 
     def test_a_digest_of_a_credential_is_not_one(self):
-        """The key says what the value is: a hash of a secret shows that it is the same one, not what it is."""
+        """The key says what the value is, so a write's judgement stands: kept before mempalace#835, redacted after it
+        (a git sha's 40 characters are kept by both)."""
         for key in ("secret_hash", "token_sha256", "webhook_digest", "auth_checksum", "api_key_fingerprint"):
             for value in (digest("a fake credential"), digest("a fake credential")[:40]):
                 for meta in ({key: value}, {"nested": {key: value}}):
                     with self.subTest(meta=meta):
-                        self.assertIn(" ok ", self.check(meta))
+                        kept = self.stored(meta) == meta
+                        self.assertTrue(kept or len(value) == 64)
+                        self.assertIn(" ok " if kept else " fail ", self.check(meta))
         # A hash-named key vouches for a digest and nothing else.
         self.assertIn("1 raw", self.check({"secret_hash": FAKE_KEY}))
         self.assertIn(" fail ", self.check({"secret_hash": TOKEN}))
@@ -201,6 +267,11 @@ class LikeWrites(unittest.TestCase):
             {"session_id": digest("session")},
             {"author_id": digest("author")},
             {"co_author_ids": digest("author")},
+            {"secretary_id": digest("secretary")},
+            {"tokenization_id": digest("tokenization")},
+            {"tokenizer_id": digest("tokenizer")},
+            {"TOKENIZER_ID": digest("tokenizer")},
+            {"n": {"SECRETARY_ID": digest("secretary"), "AUTHOR_ID": digest("author")}},
             {"n": {"request_id": digest("request")}},
             {"tokens": "1234", "author": "someone", "secretary": "someone else"},
         ):
