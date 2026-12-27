@@ -104,10 +104,12 @@ class RunDeadline(unittest.TestCase):
         ``private_rows`` the same for mempalace_private_drawers. A cursor that reads only (wing, filed_at)
         gets the same rows cut to those two columns. ``split_rows`` are (parent, index, wing, filed_at,
         document). ``read`` counts the rows each named cursor handed out, and holds the names opened.
-        ``row_step`` maps a cursor name to the seconds each row it hands out advances the fake clock."""
+        ``row_step`` maps a cursor name to the seconds each row it hands out advances the fake clock.
+        Every named cursor opened must be closed by the time body() returns, cut run or not (CodeRabbit on #486:
+        a server-side cursor left open holds its portal and snapshot until the connection closes)."""
         read = collections.Counter()
         clock, steps = self.now, row_step or {}
-        opened = []
+        opened, closed = [], []
 
         class Cur:
             def __init__(self, name=None):
@@ -119,7 +121,13 @@ class RunDeadline(unittest.TestCase):
                 return self
 
             def __exit__(self, *a):
+                self.close()
                 return False
+
+            def close(self):
+                if self.name and not getattr(self, "_closed", False):
+                    self._closed = True
+                    closed.append(self.name)
 
             def fetchall(self):
                 return self.rows
@@ -176,6 +184,7 @@ class RunDeadline(unittest.TestCase):
         ):
             assert sd.main() == 0
         saved = (self.tmp / "palace-secret-drawers.line").read_text(encoding="utf-8")
+        assert sorted(closed) == sorted(opened), ("a cursor left open", opened, closed)
         read["opened"] = opened
         return buf.getvalue(), saved, read
 
