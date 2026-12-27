@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import resource
 import threading
 import unittest
 from pathlib import Path
@@ -219,6 +220,14 @@ class AFailedSyncMakesNoDuplicate(_Owed):
         self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
         self.assertFalse(self.requeue.exists())
 
+    def test_a_failed_recovery_with_a_line_in_both_files_waits_for_the_next_drain(self):
+        self.owe(self.requeue)
+        self.pending.write_text(self.lines[0] + "\n", encoding="utf-8")
+        with _Plan(self.pending, fsync_at=1):
+            self.drain()
+        self.drain()
+        self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
+
     def test_a_recovery_file_that_cannot_be_removed_is_not_filed_twice(self):
         self.owe(self.requeue)
         real = main.os.remove
@@ -243,6 +252,38 @@ class TwoFailedRequeuesInARow(_Owed):
         self.assertEqual(self.requeue.read_text(encoding="utf-8").splitlines(), self.lines)
         self.drain()
         self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
+
+
+class ARealShortWrite(_Owed):
+    """No mock: a file-size limit makes the kernel write half of the second line, then refuse."""
+
+    def test_the_half_the_kernel_wrote_is_cut_off_and_the_rest_is_kept(self):
+        size = len(self.lines[0]) + 1 + len(self.lines[1]) // 2
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (size, hard))
+        try:
+            done, cut, err = main._append_pending_writes(str(self.pending), [ln + "\n" for ln in self.lines])
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        self.assertEqual((done, cut), (1, True))
+        self.assertIsInstance(err, OSError)
+        self.assertEqual(self.pending.read_text(encoding="utf-8"), self.lines[0] + "\n")
+
+
+class EveryLineIsSynced(_Owed):
+    def test_a_requeue_syncs_each_line(self):
+        with _Plan(self.pending) as plan:
+            self.assertEqual(main._requeue_pending_writes(str(self.pending), self.lines), [])
+        self.assertEqual(plan.fsyncs, 3)
+
+
+class ARecoveryFileNobodyCanRead(_Owed):
+    def test_it_does_not_stop_the_drain_and_stays(self):
+        self.owe()
+        self.requeue.write_bytes(b"\xff\xfe not utf-8\n")
+        self.drain()
+        self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
+        self.assertTrue(self.requeue.exists())
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ import sqlite3
 import sys
 import threading
 import concurrent.futures as _futures
+import errno
 import fcntl
 import fnmatch
 import shutil
@@ -626,16 +627,53 @@ def _pending_writes_path() -> str:
     return os.path.join(parent, "palace-daemon-pending.jsonl")
 
 
+# Held across one append (and the cut that undoes a failed one): /silent-save appends from a worker thread, so without
+# it a cut could take a save accepted after the failed write.
+_PENDING_WRITES_LOCK = threading.Lock()
+
+
+def _append_pending_writes(path: str, chunks: list) -> "tuple[int, bool, OSError | None]":
+    """Append ``chunks`` (each one or more whole lines) to the pending-writes file, each synced before the next.
+
+    A chunk whose write or fsync fails is cut off again, so it is wholly in the file or not in it. Returns how many
+    chunks are in, whether the failed one was cut off (True when nothing failed), and the error. An append after
+    somebody's half line starts a new line, so only that half line is lost to the drain (F1 on pd#464)."""
+    done = 0
+    try:
+        # unbuffered: a buffered write that failed to flush would be written again by close(), after the cut
+        with _PENDING_WRITES_LOCK, open(path, "a+b", buffering=0) as f:
+            for chunk in chunks:
+                data = chunk.encode("utf-8")
+                pos = f.seek(0, os.SEEK_END)
+                if pos:
+                    f.seek(pos - 1)
+                    if f.read(1) != b"\n":
+                        data = b"\n" + data
+                try:
+                    if f.write(data) != len(data):
+                        raise OSError(errno.ENOSPC, "short write")
+                    os.fsync(f.fileno())
+                except OSError as e:
+                    try:
+                        f.truncate(pos)
+                    except OSError as cut:
+                        _log.warning("pending writes: a failed append could not be cut off (%s)", cut)
+                        return done, False, e
+                    return done, True, e
+                done += 1
+    except OSError as e:
+        return done, True, e
+    return done, True, None
+
+
 async def _enqueue_pending_write(payload: dict) -> None:
     """Append a silent-save payload to the pending-writes queue (off-loop)."""
     path = _pending_writes_path()
     line = json.dumps({"payload": payload, "enqueued_at": datetime.now().isoformat()})
 
-    def _append():
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-
-    await asyncio.to_thread(_append)
+    _, _, err = await asyncio.to_thread(_append_pending_writes, path, [line + "\n"])
+    if err is not None:
+        raise err
 
 
 # Ceiling on a single-file projects-mode mine. The point of mining one file
@@ -2642,22 +2680,18 @@ async def _drain_pending_mines_alone() -> int:
 
 
 def _requeue_pending_writes(path: str, lines: list) -> list:
-    """Append owed saves to the pending file one line at a time, each flushed and synced before the next, so a failure
-    part-way leaves a known confirmed prefix. The unconfirmed rest goes to ``<path>.requeue``, which the next drain
-    puts back (``_recover_pending_requeue``). Returns the lines that reached neither file, for the quarantine: never
-    the confirmed prefix, so nothing is in two places (CodeRabbit 5063201136 on #464)."""
+    """Append owed saves to the pending file one line at a time, so a failure part-way leaves a known confirmed prefix.
+    The rest goes to ``<path>.requeue``, behind what an earlier failure left there; the next drain puts it back
+    (``_recover_pending_requeue``). Returns the lines that could not be kept in either file, for the quarantine: never
+    the confirmed prefix (CodeRabbit 5063201136 on #464).
+
+    A line is in one of the two files, with one exception: when its append failed AND could not be cut off again, it
+    may be in both, and the recovery skips it there (F2 on pd#464)."""
     lines = [ln if ln.endswith("\n") else ln + "\n" for ln in lines]
-    done = 0
-    try:
-        # append: a /silent-save that queued during this drain already wrote to a fresh pending file
-        with open(path, "a", encoding="utf-8") as f:
-            for ln in lines:
-                f.write(ln)
-                f.flush()
-                os.fsync(f.fileno())
-                done += 1
-    except OSError as e:
-        _log.warning("drain: requeue stopped after %d of %d entries (%s)", done, len(lines), e)
+    # append: a /silent-save that queued during this drain already wrote to a fresh pending file
+    done, _, err = _append_pending_writes(path, lines)
+    if err is not None:
+        _log.warning("drain: requeue stopped after %d of %d entries (%s)", done, len(lines), err)
     rest = lines[done:]
     if not rest:
         return []
@@ -2675,22 +2709,44 @@ def _requeue_pending_writes(path: str, lines: list) -> list:
         return rest
 
 
-def _recover_pending_requeue(path: str) -> None:
-    """Put ``<path>.requeue`` (owed saves a failed requeue could not append) back on the pending file; the file is
-    removed only after the append is synced."""
+def _recover_pending_requeue(path: str) -> bool:
+    """Put ``<path>.requeue`` (owed saves a failed requeue could not append) back on the pending file, all of it or
+    none, and remove it once the append is synced. A line already in the pending file (byte for byte; each carries its
+    own ``enqueued_at``) is skipped, so a recovery cut short is not appended twice.
+
+    False: the drain must not run now, because the pending file may hold lines ``.requeue`` still owes. Filing them
+    would leave nothing for the next recovery to compare with, and it would file them again (F2 on pd#464)."""
     rpath = path + ".requeue"
     if not os.path.isfile(rpath):
-        return
+        return True
     try:
         with open(rpath, encoding="utf-8") as f:
-            lines = [ln for ln in f.readlines() if ln.strip()]
-        with open(path, "a", encoding="utf-8") as f:
-            f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
-            f.flush()
-            os.fsync(f.fileno())
+            lines = [ln.rstrip("\n") for ln in f if ln.strip()]
+    except (OSError, ValueError) as e:
+        # it stays for an operator; a file nobody can read must not stop every later drain
+        _log.warning("drain: %s could not be read (%s); the pending file is drained without it", rpath, e)
+        return True
+    present = set()
+    try:
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                present = set(f.read().split(b"\n"))
+    except OSError as e:
+        _log.warning("drain: the pending file could not be read (%s); nothing is drained now", e)
+        return False
+    missing = [ln + "\n" for ln in lines if ln.encode("utf-8") not in present]
+    if missing:
+        _, cut, err = _append_pending_writes(path, ["".join(missing)])
+        if err is not None:
+            _log.warning("drain: %s could not be put back on the pending file (%s); it stays for the next drain", rpath, err)
+            # cut off: the pending file holds none of the missing lines. A skipped one it does hold is still in both.
+            return cut and len(missing) == len(lines)
+    try:
         os.remove(rpath)
     except OSError as e:
-        _log.warning("drain: %s could not be put back on the pending file (%s); it stays for the next drain", rpath, e)
+        _log.warning("drain: %s was put back but not removed (%s); nothing is drained now", rpath, e)
+        return False
+    return True
 
 
 async def _drain_pending_writes() -> int:
@@ -2703,8 +2759,7 @@ async def _drain_pending_writes() -> int:
     pass doesn't replay successful saves.
     """
     path = _pending_writes_path()
-    _recover_pending_requeue(path)
-    if not os.path.isfile(path):
+    if not _recover_pending_requeue(path) or not os.path.isfile(path):
         return 0
     proc_path = path + ".processing"
     try:

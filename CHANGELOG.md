@@ -11,10 +11,14 @@
   runs only after a rebuild, so a requeued entry waits for the next one (no other retry trigger yet).
 - **/silent-save checks the hold again before the durable enqueue**, inside the write slot: a hold written while the
   save waited no longer leaves a queue copy.
-- **A requeue that fails part-way keeps what is owed (round 2).** The append goes line by line, each synced; the
-  lines it confirmed stay in the pending file once, and the rest go to `pending_writes.jsonl.requeue`, which the next
-  drain puts back before it renames the pending file. Only a rest that reached neither file is quarantined, never the
-  confirmed prefix.
+- **A requeue that fails part-way keeps what is owed (round 2, and the delta read's F1 and F2).** The append goes line
+  by line, each synced; the lines it confirmed stay in the pending file once, and the rest go to
+  `palace-daemon-pending.jsonl.requeue` (behind what an earlier failure left there), which the next drain puts back,
+  all or none, before it renames the pending file. A line whose write or fsync fails is cut off again, so no half line
+  is left for the next save to be glued onto, and none is in both files; if the cut fails too, the recovery skips a
+  line the pending file already holds, and a drain that could file a save twice waits for the next one. An append
+  after somebody's half line starts a new line. `/silent-save`'s own append goes through the same helper, now synced
+  and under one lock with the cut. Only a rest that reached neither file is quarantined, never the confirmed prefix.
 - **A named hold outranks an unreadable one for a queued save.** `refuse_if_held` returns the named refusal when a
   readable hold names the target wing, even while another hold file is unreadable (every other write is still
   refused, as `unreadable`): the drain drops the money save as before instead of putting its text back on disk.
