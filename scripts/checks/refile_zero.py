@@ -70,11 +70,11 @@ def fake_secret() -> str:
 
 def positive_control(redact) -> bool:
     """True when ``redact`` takes a fake secret out: a zero from a redactor that cannot see is not evidence, and one
-    that rewrites only the label beside the key has not seen it."""
+    that rewrites only the label beside the key, or only the key's case, has not taken it out."""
     key = fake_secret()
     text = f"aws_access_key_id = {key}"
     out = redact(text)  # a redactor that raises is the caller's: body() reports it by class (exc_reason)
-    return out != text and key not in out
+    return out != text and key.lower() not in out.lower()
 
 
 def _undated(r) -> bool:
@@ -226,7 +226,8 @@ def body() -> None:
         return
     try:
         with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
-            conn.execute("SET default_transaction_read_only = on")  # a dry run, enforced by the session
+            # a dry run; the session is set read-only (live PostgreSQL enforcement not verified here)
+            conn.execute("SET default_transaction_read_only = on")
             conn.execute("SET statement_timeout = '300s'")
             m = measure(conn, dt.datetime.now(dt.timezone.utc))
     except Exception as exc:  # noqa: BLE001 -- the class only: an exception's text may hold drawer text
