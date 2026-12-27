@@ -195,7 +195,7 @@ class RunDeadline(unittest.TestCase):
         assert saved.strip() == lines[0]
         assert "8 of 20 drawers filed since" in out, out
         assert "1 of 2 wings finished" in out, out
-        assert "run deadline (12 min)" in out, out
+        assert "run deadline (12 min)" in out and "the split drawers not joined" in out, out
         # The run stopped: it did not judge on past the deadline, and the split stream was never opened.
         assert self.redactions == 8, self.redactions
         assert read["secret_drawers_mempalace_drawers"] <= 9, read
@@ -212,7 +212,7 @@ class RunDeadline(unittest.TestCase):
     def test_a_run_cut_at_the_deadline_is_never_ok(self):
         out, _saved, _read = self.run_body(self.rows("w1", 30), redact=self.slow_redact(50.0))
         assert " ok · " not in out and out.startswith("CHECK palace-secret-drawers warn · "), out
-        assert "14 of 30 drawers" in out and "0 of 1 wings finished" in out, out
+        assert "15 of 30 drawers" in out and "0 of 1 wings finished" in out, out
 
     def test_the_deadline_counts_from_the_process_start_not_from_body(self):
         # The process started 700 s before body(): only 20 s of budget is left, so one row is judged.

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-secret-drawers keeps a 12 min whole-run deadline and always writes its line* (Flow da26f153)
+
+- The unit runs under `TimeoutStartSec=15min`, and a check systemd kills writes no line at all. Over a 24 h window of
+  192,742 drawers (2026-12-27, nice 15) the deployed check took 1727 s and the #478 version went past 1800 s twice.
+  `RUN_DEADLINE_S` (12 min), measured on the monotonic clock from the process's start, is now checked on every drawer the
+  window count and the window scan read. The split pass's `SPLIT_DEADLINE_S` is cut to it, so split time comes out of the
+  run's budget.
+- At the deadline the run stops reading and still writes one line. The line says how far the run got: drawers judged of
+  the drawers in the window, and wings finished (a cheap count of the window by wing runs first, without the text). It is
+  a warn at least, never ok; a raw hit found before the deadline still fails. When the window was cut, the split query is
+  not sent and the line says the split drawers were not joined. A run that finishes in time prints the same line as before.
+- #478 (metadata judged as a write does) is reverted off main for now: its deploy was held, and PR B re-lands it with
+  cheaper metadata judging.
+- Tests: `tests/test_secret_drawers_run_deadline.py` uses a fake clock that a fake redactor advances, and a stub psycopg.
+
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 
 - The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile
