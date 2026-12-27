@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
+
+- The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
+  space-free absolute `source_file`). A write goes through `mempalace.redact.redact_metadatas`, which also keeps a 64-hex
+  `source_key`, a bundle's comma-joined digests, any digest under a `*_hash`/`*_sha256`-like key and a `source_path`. So a
+  clean drawer with one of those was a **fail**: "raw secret-shaped run(s)" (`other_metadata.hex`). Each value is now judged
+  by `redact_metadatas`, under its own key. `_EXEMPT_META` is gone. Keys are still judged by `redact()`.
+- A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
+- Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
+
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
 - **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the

@@ -108,15 +108,10 @@ def new_secrets(
 
 # Metadata is scanned by default: every string anywhere in it (nested lists and maps included), so a
 # field that copies drawer text (aaak_source: the verbatim diary line; entities: names taken from the
-# text) is covered, and so is one a writer adds later. Two fields are exempt, and only while their
-# value has the shape that makes them noise: a content_hash that is 64 hex characters, and a
-# source_file that is an absolute path with no blank (a week of drawers, 2026-12-13: 11,371 paths and
-# 90 hashes match the shape rules by construction). A path that carries a credential is a blind spot
-# this check accepts; any other value in those fields is scanned like the rest.
-_EXEMPT_META = {
-    "content_hash": re.compile(r"[0-9a-f]{64}"),
-    "source_file": re.compile(r"/\S*"),
-}
+# text) is covered, and so is one a writer adds later. No field is exempt here: each value is judged by
+# the write path's own function (mempalace.redact.redact_metadatas), under the key it is stored under,
+# so a digest or an id a write keeps (source_key, a bundle's content_hash) is never a raw run, and a
+# rule a write gains is not one this file can forget. Keys, which a write leaves alone, are judged by redact().
 # Field names the line may print: fixed here, never taken from the data (a key is the writer's text
 # and can itself be secret-shaped; xreview r1 of #386). A hit anywhere else is "other_metadata".
 _NAMED_META = frozenset({"aaak_source", "entities"})
@@ -143,10 +138,12 @@ def _pairs(pairs):
     return _Pairs(pairs)
 
 
-def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
-    """([(label, text)], complete) for the strings in a drawer's metadata: values and keys, at any
+def _meta_leaves(meta) -> tuple[list[tuple[str, str, tuple | None]], bool]:
+    """([(label, text, place)], complete) for the strings in a drawer's metadata: values and keys, at any
     depth. ``label`` is the top-level field when it is in ``_NAMED_META``, else "other_metadata" (a
-    key is always "other_metadata"). Metadata given as text is decoded keeping every pair of a repeated
+    key is always "other_metadata"). ``place`` is (key, whether it is a top-level one) for a value that sits
+    directly under a key, else None (a key itself, a list's item): a write judges the first kind by its key.
+    Metadata given as text is decoded keeping every pair of a repeated
     key; text that is not JSON is scanned as it is, and JSON nested too deep to decode is UNSCANNED.
     The walk holds one iterator per level and spends budgets of nodes and characters, so its work and
     memory are bounded whatever the shape."""
@@ -162,32 +159,32 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
             # the redactor), so scanning the text would claim coverage it does not have.
             return [], False
         except json.JSONDecodeError:
-            return [("other_metadata", meta)], True  # not JSON: the text is the value
+            return [("other_metadata", meta, None)], True  # not JSON: the text is the value
         except ValueError:
             # valid JSON the decoder refuses (an integer past Python's digit limit, xreview r5):
             # still escaped, so not scanned as text either
             return [], False
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, tuple | None]] = []
     budget = _META_NODES
     chars = _META_TEXT_TOTAL
 
-    def take(field: str, text: str) -> bool:
+    def take(field: str, text: str, place: tuple | None = None) -> bool:
         """Keep one string to scan; False when it is over a character budget."""
         nonlocal chars
         chars -= len(text)
         if len(text) > _META_TEXT_MAX or chars < 0:
             return False
-        out.append((field, text))
+        out.append((field, text, place))
         return True
 
-    def visit(value, top: str | None, depth: int, stack: list) -> bool:
+    def visit(value, top: str | None, depth: int, stack: list, place: tuple | None = None) -> bool:
         """Take one node; False when the walk must stop (out of a budget or too deep)."""
         nonlocal budget
         budget -= 1
         if budget < 0:
             return False
         if isinstance(value, str):
-            return take(top if top in _NAMED_META else "other_metadata", value)
+            return take(top if top in _NAMED_META else "other_metadata", value, place)
         elif isinstance(value, (dict, list, tuple)):
             if depth >= _META_DEPTH:
                 return False
@@ -215,16 +212,7 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
             if budget < 0 or not take("other_metadata", key):
                 return out, False
         field = key if depth == 1 else top
-        if depth == 1:
-            rule = _EXEMPT_META.get(key)
-            if (
-                rule
-                and isinstance(child, str)
-                and len(child) <= 4096
-                and rule.fullmatch(child)
-            ):
-                continue
-        if not visit(child, field, depth, stack):
+        if not visit(child, field, depth, stack, (key, depth == 1)):
             return out, False
     return out, True
 
@@ -232,12 +220,26 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
 _END = object()
 
 
-def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None, skew: bool = False):
+def _as_written(text: str, place: tuple | None, redact, redact_metadatas) -> str:
+    """One metadata string as a write would store it at its place (see _meta_leaves)."""
+    if place is None or redact_metadatas is None:
+        return redact(text)
+    key, top = place
+    if top:
+        return redact_metadatas([{key: text}])[0][key]
+    return redact_metadatas([{"": {key: text}}])[0][""][key]  # nested: a write's top-level rules do not apply
+
+
+def scan_window(
+    rows: Iterable[tuple], redact, rules_since: dt.datetime | None, skew: bool = False, redact_metadatas=None
+):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
     from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
     ``<field>.<kind>`` (field from ``_NAMED_META`` or "other_metadata"), and a metadata walk cut short
-    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current. With ``skew``
-    (the daemon runs another redactor than the disk's) every hit is older, timed or not (CodeRabbit on #458)."""
+    as ``other_metadata.unscanned``. ``redact_metadatas`` is the write path's function for metadata values;
+    without it (a test of the walk alone) they are judged by ``redact``. With ``rules_since`` unknown every raw hit
+    counts as current. With ``skew`` (the daemon runs another redactor than the disk's) every hit is older, timed or
+    not (CodeRabbit on #458)."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
@@ -251,14 +253,14 @@ def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None, 
         unhashed += sum(
             1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
         )
-        texts = [("", doc)]
+        texts = [("", doc, None)]
         if len(row) > 3 and row[3] is not None:
             leaves, complete = _meta_leaves(row[3])
             texts += leaves
             if not complete:
                 bucket[(wing, UNSCANNED)] += 1
-        for field, text in texts:
-            cleaned = redact(text)
+        for field, text, place in texts:
+            cleaned = _as_written(text, place, redact, redact_metadatas)
             if cleaned == text:
                 continue
             # a change that adds no placeholder is still a change: "unknown", never a miss
@@ -848,7 +850,7 @@ def body() -> None:
     since = now - dt.timedelta(hours=WINDOW_HOURS)
     try:
         import psycopg
-        from mempalace.redact import redact
+        from mempalace.redact import redact, redact_metadatas
     except ImportError as exc:
         emit(
             NAME,
@@ -916,7 +918,9 @@ def body() -> None:
                             if (filed(when) or now) >= since:
                                 yield wing, when, doc, TOO_BIG if too_big else meta
 
-            raw, older, unhashed, n = scan_window(window(), redact, rules_since, skew=skew)
+            raw, older, unhashed, n = scan_window(
+                window(), redact, rules_since, skew=skew, redact_metadatas=redact_metadatas
+            )
 
             def split_rows():
                 # ONE stream over both tables, ordered by parent then index: a drawer's chunks can sit in
