@@ -1039,8 +1039,20 @@ class TestSkipUnchangedTranscriptRemines(unittest.IsolatedAsyncioTestCase):
 class TestProbeWingDrainsFirst(unittest.TestCase):
     """CHECK palace-secrets' miner control (wing palace_probe) is small: it must not wait behind transcripts."""
 
-    PROBE = {"payload": {"dir": "/s/p.jsonl", "wing": "palace_probe", "mode": "convos"}}
+    STATE = "/srv/state/palace-secrets"  # never created: the rank reads the path, not the disk
+    PDIR = STATE + "/probe"
+    PROBE_FILE = PDIR + "/0123456789abcdef0123456789abcdef.jsonl"  # probe_start: <pdir>/<token_hex(16)>.jsonl
     HOOK = {"payload": {"dir": "/t/a.jsonl", "wing": "jp", "mode": "convos"}}
+
+    def setUp(self):
+        p = patch.dict(os.environ, {"PALACE_SECRETS_STATE_DIR": self.STATE})
+        p.start()
+        self.addCleanup(p.stop)
+        self.PROBE = self._probe(self.PROBE_FILE)
+
+    @staticmethod
+    def _probe(d, wing="palace_probe", **extra):
+        return {"payload": {"dir": d, "wing": wing, "mode": "convos"}, **extra}
 
     def _escaped(self, i):
         return {"payload": {"dir": f"/t/{i}.jsonl", "wing": "jp", "mode": "convos"},
@@ -1048,7 +1060,7 @@ class TestProbeWingDrainsFirst(unittest.TestCase):
 
     def test_probe_wing_ranks_first_whatever_its_mode(self):
         for mode in ("convos", "projects", None):
-            probe = {"payload": {"dir": "/s/p.jsonl", "wing": "palace_probe", **({"mode": mode} if mode else {})}}
+            probe = {"payload": {"dir": self.PROBE_FILE, "wing": "palace_probe", **({"mode": mode} if mode else {})}}
             self.assertEqual(main._drain_entry_priority(probe), -1, mode)
         self.assertEqual(main._drain_entry_priority(self.HOOK), 2)
 
@@ -1086,6 +1098,49 @@ class TestProbeWingDrainsFirst(unittest.TestCase):
         self.assertEqual(keep[0][1]["payload"]["wing"], "palace_probe")
         self.assertEqual((absorbed, len(keep), len(displaced)), (1, 20, 1))
 
+    def test_only_the_exact_probe_wing_ranks_first(self):
+        # Oracle pd#482 r1 H3/H4: a wing that only starts with "palace", or the probe wing in another case, stayed green
+        for wing in ("palace", "palace_probe2", "PALACE_PROBE", "Palace_Probe", "palace-probe", "palace_probe ", "palace_"):
+            with self.subTest(wing=wing):
+                self.assertNotEqual(main._drain_entry_priority(self._probe(self.PROBE_FILE, wing=wing)), -1)
+
+    def test_a_remine_entry_outside_the_probe_wing_keeps_rank_3(self):
+        # Oracle pd#482 r1 H6: the re-mine tail ranked -1 stayed green
+        remine = {"payload": {"dir": "/t/r.jsonl", "wing": "jp", "mode": "convos"}, "origin": main._REMINE_ORIGIN}
+        self.assertEqual(main._drain_entry_priority(remine), 3)
+        remine_in_pdir = dict(remine, payload={"dir": self.PROBE_FILE, "wing": "jp", "mode": "convos"})
+        self.assertEqual(main._drain_entry_priority(remine_in_pdir), 3)
+
+    def test_a_palace_probe_entry_outside_the_probe_dir_keeps_its_old_rank(self):
+        # Oracle pd#482 r1 (Medium): any key holder can file wing palace_probe; only the check's own transcript, a
+        # single .jsonl directly under the probe state dir, ranks -1. Everything else in the wing is 1, as before.
+        for d in ("/t/big.jsonl", self.PDIR, self.PDIR + "/", self.PDIR + "/sub/x.jsonl", self.PDIR + "/x.txt",
+                  self.PDIR + "/../probe/x.jsonl", self.PDIR + "/./x.jsonl", self.STATE + "/x.jsonl",
+                  self.PDIR + "2/x.jsonl", "probe/x.jsonl", self.PDIR + "/.jsonl", None, 7):
+            with self.subTest(dir=d):
+                self.assertEqual(main._drain_entry_priority(self._probe(d)), 1)
+        escaped_elsewhere = self._probe("/t/big.jsonl", drain_deferrals=main._DRAIN_PRIORITY_ESCAPE_DEFERRALS)
+        self.assertEqual(main._drain_entry_priority(escaped_elsewhere), 0)
+
+    def test_the_probe_dir_follows_the_state_dir_setting_and_its_default(self):
+        with patch.dict(os.environ, {"PALACE_SECRETS_STATE_DIR": "/other/state"}):
+            self.assertEqual(main._drain_entry_priority(self.PROBE), 1)
+            self.assertEqual(main._drain_entry_priority(self._probe("/other/state/probe/a.jsonl")), -1)
+        with patch.dict(os.environ, {"PALACE_SECRETS_STATE_DIR": ""}):
+            home = os.path.expanduser("~/.local/state/palace-secrets/probe/a.jsonl")
+            self.assertEqual(main._drain_entry_priority(self._probe(home)), -1)
+
+    def test_a_flood_of_palace_probe_entries_cannot_starve_the_escape(self):
+        # Oracle's case: batch 20, 25 palace_probe entries (big transcripts outside the probe dir) and 5 escaped
+        with patch.object(main, "_drain_batch_size", return_value=20):
+            q = [(f"f{i}", self._probe(f"/t/big{i}.jsonl")) for i in range(25)]
+            q += [(f"e{i}", self._escaped(i)) for i in range(5)]
+            q.append(("probe", self.PROBE))
+            batch, _deferred = main._split_drain_batch(q)
+        names = [ln for ln, _ in batch]
+        self.assertEqual(names[0], "probe")
+        self.assertEqual(sum(n.startswith("e") for n in names), 5)
+
     def test_the_other_classes_keep_their_order(self):
         projects = {"payload": {"dir": "/s/memory", "wing": "jp", "mode": "projects"}}
         self.assertEqual([main._drain_entry_priority(e) for e in (self._escaped(0), projects, self.HOOK)], [0, 1, 2])
@@ -1103,12 +1158,13 @@ class TestQueueByPriority(unittest.TestCase):
         new = (_dt.datetime.now() - _dt.timedelta(seconds=30)).isoformat()
         with open(live, "w") as f:
             f.write(json.dumps({"payload": {"dir": "/t/a.jsonl", "wing": "jp", "mode": "convos"}, "enqueued_at": old}) + "\n")
-            f.write(json.dumps({"payload": {"dir": "/s/p.jsonl", "wing": "palace_probe", "mode": "convos"},
+            f.write(json.dumps({"payload": {"dir": "/srv/state/palace-secrets/probe/p.jsonl", "wing": "palace_probe", "mode": "convos"},
                                 "enqueued_at": new}) + "\n")
             f.write("not json\n")
         with open(proc, "w") as f:
             f.write(json.dumps({"payload": {"dir": "/t/b.jsonl", "wing": "jp", "mode": "convos"}, "enqueued_at": new}) + "\n")
-        counts, oldest, errors = main._queue_by_priority((live, proc))
+        with patch.dict(os.environ, {"PALACE_SECRETS_STATE_DIR": "/srv/state/palace-secrets"}):
+            counts, oldest, errors = main._queue_by_priority((live, proc))
         self.assertEqual(errors, 0)
         self.assertEqual(counts, {"2": 2, "-1": 1})
         self.assertGreaterEqual(oldest["2"], 899)
