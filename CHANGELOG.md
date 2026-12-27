@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed — *a queued save survives a drain that was cut off* (Flows 847f94a1, 0bae99f0)
+
+- **The next drain takes back what an interrupted one left.** The drain of queued saves renames the pending file to
+  `.processing`. After a crash or a cancel that file stayed there, and the next drain's rename replaced it, so saves
+  their callers had been told were queued were lost. Now it is put back on the pending file first, older saves ahead; a
+  line that is in both is filed once. If it cannot be put back, nothing is drained and both files stay.
+- **`.processing` holds only what is still owed.** It is rewritten after each save that is filed or dropped, so a drain
+  that is cut off does not file the whole batch again. A crash between a write and that rewrite files one save twice.
+- **One drain at a time.** The rebuild flag is cleared before the drain, so two drains could overlap and share a batch.
+- **A save appended during the rename is not lost.** The rename takes the appenders' lock; without it a `/silent-save`
+  that had just opened the pending file wrote its line into `.processing` after the drain had read it.
+- **A line that is not UTF-8 costs no other line.** The three files are handled as bytes and the drain quarantines that
+  line alone. Before, one in the pending file stopped its whole batch, and one in `.requeue` could lose a requeue.
+- Known limit, as before: the drain runs only after a rebuild, so a batch left behind by a crash waits for the next one.
+
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
 - **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the
@@ -22,8 +37,7 @@
 - **`.requeue` goes only after the pending file's copies are on disk, and the drain waits while it cannot be read**
   (review 6518714309). A line the pending file already holds may come from an append whose sync failed, so the recovery
   writes those bytes again in place and syncs them before it removes `.requeue`. A `.requeue` that cannot be read now
-  stops the drain (the saves stay in the pending file until it can be read); one that does not decode stops it only
-  when it shares a line with the pending file.
+  stops the drain (the saves stay in the pending file until it can be read).
 - **The lookup of a drawer's wing is bounded.** It runs inside the write slot, so it is given up after
   `PALACE_MCP_TOOL_TIMEOUT_SECONDS` (0 = no limit) and the write is refused as before when the wing cannot be read. It
   has its own threads (`palace-hold`, one per write slot): stalled lookups never use up the shared ones.

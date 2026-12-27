@@ -214,6 +214,22 @@ class AnInterruptedDrainFilesNothingTwice(_Orphan):
         self.drain()
         self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
 
+    def test_a_held_save_that_was_dropped_is_not_left_on_disk_by_a_cancel(self):
+        self.hold()
+        self.queued([self.entry("money", "held text"), *self.lines])
+        real, calls = main._do_silent_save_write, []
+
+        async def cut_off(payload):
+            calls.append(payload)
+            if len(calls) == 2:
+                raise asyncio.CancelledError
+            return await real(payload)
+
+        with mock.patch.object(main, "_do_silent_save_write", cut_off), self.assertRaises(asyncio.CancelledError):
+            self.drain()
+        self.assertNotIn("held text", self.processing.read_text(encoding="utf-8"))
+        self.assertEqual(self.processing.read_text(encoding="utf-8").splitlines(), self.lines)
+
     def test_a_progress_note_that_cannot_be_written_does_not_stop_the_drain(self):
         self.queued(self.lines)
         real = main.os.replace

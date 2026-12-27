@@ -635,8 +635,14 @@ def _pending_writes_path() -> str:
 
 
 # Held across one append (and the cut that undoes a failed one): /silent-save appends from a worker thread, so without
-# it a cut could take a save accepted after the failed write.
+# it a cut could take a save accepted after the failed write. The drain holds it to put a batch back and to rename.
 _PENDING_WRITES_LOCK = threading.Lock()
+# One drain of the queued saves at a time: two would share ``.processing``.
+_pending_writes_drain_lock = asyncio.Lock()
+
+
+def _line_bytes(line) -> bytes:
+    return line if isinstance(line, bytes) else line.encode("utf-8")
 
 
 def _append_pending_writes(path: str, chunks: list) -> "tuple[int, bool, OSError | None]":
@@ -650,7 +656,7 @@ def _append_pending_writes(path: str, chunks: list) -> "tuple[int, bool, OSError
         # unbuffered: a buffered write that failed to flush would be written again by close(), after the cut
         with _PENDING_WRITES_LOCK, open(path, "a+b", buffering=0) as f:
             for chunk in chunks:
-                data = chunk.encode("utf-8")
+                data = _line_bytes(chunk)
                 pos = f.seek(0, os.SEEK_END)
                 if pos:
                     f.seek(pos - 1)
@@ -2314,16 +2320,17 @@ def _defer_entries(entries: list, path: str) -> None:
 
 
 def _atomic_write_lines(path: str, lines) -> None:
-    """Write ``lines`` to ``path`` all or nothing: a temp file in the same directory, fsync, then rename.
+    """Write ``lines`` (str or bytes) to ``path`` all or nothing: a temp file in the same directory, fsync, then rename.
 
     The watchdog (#345) can abort the daemon at any instruction; an in-place ``open(path, "w")`` killed
     mid-write leaves a truncated file the next start reads as the whole truth. A rename is atomic on one
     filesystem, so a kill leaves either the old file or the new one (and at most a stray ``.tmp``)."""
     tmp = f"{path}.tmp-{os.getpid()}"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open(tmp, "wb") as f:
             for ln in lines:
-                f.write(ln if ln.endswith("\n") else ln + "\n")
+                data = _line_bytes(ln)
+                f.write(data if data.endswith(b"\n") else data + b"\n")
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -3147,7 +3154,7 @@ def _requeue_pending_writes(path: str, lines: list) -> list:
 
     A line is in one of the two files, with one exception: when its append failed AND could not be cut off again, it
     may be in both, and the recovery skips it there (F2 on pd#464)."""
-    lines = [ln if ln.endswith("\n") else ln + "\n" for ln in lines]
+    lines = [ln if ln.endswith(b"\n") else ln + b"\n" for ln in map(_line_bytes, lines)]
     # append: a /silent-save that queued during this drain already wrote to a fresh pending file
     done, _, err = _append_pending_writes(path, lines)
     if err is not None:
@@ -3159,8 +3166,9 @@ def _requeue_pending_writes(path: str, lines: list) -> list:
     try:
         earlier = []
         if os.path.isfile(rpath):
-            with open(rpath, encoding="utf-8") as f:
-                earlier = [ln for ln in f.readlines() if ln.strip()]
+            # bytes: a line that is not UTF-8 is kept as it is and costs no other line (oracle delta6 L1 on #464)
+            with open(rpath, "rb") as f:
+                earlier = [ln for ln in f.read().split(b"\n") if ln.strip()]
         _atomic_write_lines(rpath, earlier + rest)
         _log.warning("drain: %d owed saves kept in %s for the next drain", len(rest), rpath)
         return []
@@ -3218,18 +3226,10 @@ def _recover_pending_requeue(path: str) -> bool:
     except OSError as e:
         _log.warning("drain: the pending file could not be read and synced (%s); nothing is drained now", e)
         return False
-    try:
-        missing = [ln.decode("utf-8") + "\n" for ln in owed if ln not in present]
-    except ValueError as e:
-        # it stays for an operator; a file that will never decode must not stop every later drain, unless a line of it
-        # is in the pending file as well
-        _log.warning(
-            "drain: %s could not be decoded (%s); %s", rpath, type(e).__name__,
-            "nothing is drained now" if present else "the pending file is drained without it",
-        )
-        return not present
+    # bytes: a line that is not UTF-8 goes back with the others, and the drain quarantines it alone
+    missing = [ln + b"\n" for ln in owed if ln not in present]
     if missing:
-        _, cut, err = _append_pending_writes(path, ["".join(missing)])
+        _, cut, err = _append_pending_writes(path, [b"".join(missing)])
         if err is not None:
             _log.warning("drain: %s could not be put back on the pending file (%s); it stays for the next drain", rpath, err)
             # cut off: the pending file holds none of the missing lines. A skipped one it does hold is still in both.
@@ -3242,36 +3242,82 @@ def _recover_pending_requeue(path: str) -> bool:
     return True
 
 
+def _recover_orphaned_writes(path: str, proc_path: str) -> bool:
+    """Put a ``.processing`` that an interrupted drain left behind back on the pending file, ahead of what was queued
+    since (Flow 847f94a1). A line the pending file already holds (a drain cut off after its requeue) is not added again.
+
+    ``.processing`` stays: the pending file now holds all of it, and the rename that starts the drain replaces it.
+    False: it could not be put back, so the drain must not run, because that rename would lose it."""
+    if not os.path.isfile(proc_path):
+        return True
+    try:
+        # the lock: a save appended between the read and the replace would be lost
+        with _PENDING_WRITES_LOCK:
+            with open(proc_path, "rb") as f:
+                left = [ln for ln in f.read().split(b"\n") if ln.strip()]
+            queued = []
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    queued = [ln for ln in f.read().split(b"\n") if ln.strip()]
+            have = set(queued)
+            missing = [ln for ln in left if ln not in have]
+            if missing:
+                _atomic_write_lines(path, missing + queued)
+    except OSError as e:
+        _log.warning("drain: %s could not be put back on the pending file (%s); nothing is drained now", proc_path, e)
+        return False
+    if missing:
+        _log.warning("drain: put back %d queued saves an interrupted drain left in %s", len(missing), proc_path)
+    return True
+
+
 async def _drain_pending_writes() -> int:
-    """Replay queued silent-saves after a rebuild completes.
+    """Replay queued silent-saves after a rebuild completes, one drain at a time.
 
     Rename-then-read so a concurrent /silent-save appending after the rename
     lands in a fresh pending file, not the one we're draining. Each entry is
     replayed under _write_sem to honour _do_silent_save_write's contract.
     Failed entries are quarantined to a timestamped file so the next drain
     pass doesn't replay successful saves.
+
+    ``.processing`` holds what the drain still owes: it is rewritten after each entry that is settled, and a drain
+    that is cut off leaves it for the next one (``_recover_orphaned_writes``). A crash between a write and that
+    rewrite files the one entry twice, never loses one.
     """
+    async with _pending_writes_drain_lock:
+        return await _drain_pending_writes_once()
+
+
+async def _drain_pending_writes_once() -> int:
     path = _pending_writes_path()
+    proc_path = path + ".processing"
+    if not _recover_orphaned_writes(path, proc_path):
+        return 0
     if not _recover_pending_requeue(path) or not os.path.isfile(path):
         return 0
-    proc_path = path + ".processing"
     try:
-        os.rename(path, proc_path)
+        # the lock: an append that opened the file before the rename would land in .processing after the read below
+        # and go with it (Flow 0bae99f0)
+        with _PENDING_WRITES_LOCK:
+            os.rename(path, proc_path)
     except OSError:
         return 0
     count = 0
-    failed_lines: list[str] = []
-    requeue_lines: list[str] = []
+    failed_lines: list[bytes] = []
+    requeue_lines: list[bytes] = []
     try:
-        with open(proc_path, encoding="utf-8") as f:
-            lines = [ln for ln in f.readlines() if ln.strip()]
-        for line in lines:
+        with open(proc_path, "rb") as f:
+            lines = [ln for ln in f.read().split(b"\n") if ln.strip()]
+        owed = dict(enumerate(lines))
+        for i, line in enumerate(lines):
+            settled = False
             try:
-                entry = json.loads(line)
+                entry = json.loads(line.decode("utf-8"))
                 async with _write_sem:
                     result = await _do_silent_save_write(entry["payload"])
                 if result.get("success"):
                     count += 1
+                    settled = True
                 elif result.get("held") and result.get("unreadable"):
                     # a hold nobody could read refuses every wing, this one included: the save was accepted
                     # (queued: true) and is still owed, so it goes back to the pending file, not to the
@@ -3282,12 +3328,19 @@ async def _drain_pending_writes() -> int:
                     # dropped, not quarantined: a quarantine is one more copy of the text the hold keeps out;
                     # the transcript stays the source to re-mine once the hold is lifted
                     _log.warning("drain: queued save dropped: %s", result.get("error"))
+                    settled = True
                 else:
                     _log.warning("drain: replay failed: %s", result.get("error"))
                     failed_lines.append(line)
             except Exception:
                 _log.exception("drain: entry replay raised")
                 failed_lines.append(line)
+            if settled:
+                del owed[i]
+                try:
+                    _atomic_write_lines(proc_path, owed.values())
+                except OSError as e:
+                    _log.warning("drain: %s could not be rewritten (%s); a crash now files a save twice", proc_path, e)
         if requeue_lines:
             failed_lines.extend(_requeue_pending_writes(path, requeue_lines))
         if failed_lines:
