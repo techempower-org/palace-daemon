@@ -8,7 +8,9 @@
   space-free absolute `source_file`). A write goes through `mempalace.redact.redact_metadatas`, which also keeps a 64-hex
   `source_key`, a bundle's comma-joined digests, any digest under a `*_hash`/`*_sha256`-like key and a `source_path`. So a
   clean drawer with one of those was a **fail**: "raw secret-shaped run(s)" (`other_metadata.hex`). Each value is now judged
-  by `redact_metadatas`, under its own key. `_EXEMPT_META` is gone. Keys are still judged by `redact()`.
+  by `redact_metadatas`, under its own key. A string inside a list has no key of its own, so it is judged by the full
+  `redact()`, as a write judges it (`_redact_value` in mempalace.redact). `_EXEMPT_META` is gone. Keys are still judged
+  by `redact()`.
 - One place is stricter than a write: a write keeps any whole hex value under a `*_id` key, so a value it keeps under a key
   that names a credential (`webhook_id`, `api_key_id`, at any depth) is judged by the full `redact()` too. So is an id at
   any depth inside such a key (`{"webhooks": {"door": {"id": …}}}`) and a digest directly inside one; a deeper digest is
