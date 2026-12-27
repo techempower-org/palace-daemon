@@ -476,14 +476,17 @@ class PalaceChecks(unittest.TestCase):
         both = secrets.assess([], {("w1", secrets.UNSCANNED): 1, ("w2", "aws"): 1}, {}, 0, 5, NOW)
         assert both.startswith("CHECK palace-secret-drawers fail") and "1 raw" in both
 
-    def test_the_walk_itself_exempts_no_field(self):
-        # what a write keeps is the write path's to say: test_secret_drawers_judges_metadata_like_writes.py
-        meta = {
+    def test_only_a_hash_shaped_hash_and_a_path_shaped_path_are_exempt(self):
+        exempt = {
+            "content_hash": "0123456789abcdef" * 4,
             "source_file": "/home/x/.claude/projects/-home-x-Projects-y/SECRET.jsonl",
-            "topic": "a SECRET topic",
+            "topic": "a SECRET topic",  # prose-capable: scanned
             "chunk_index": 7,  # a number is never text
         }
-        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", meta)], self._stub, None)[0]
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", exempt)], self._stub, None)[0]
+        assert raw == {("w1", "other_metadata.litellm"): 1}
+        odd = {"content_hash": "not a hash SECRET", "source_file": "relative SECRET"}
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", odd)], self._stub, None)[0]
         assert raw == {("w1", "other_metadata.litellm"): 2}
 
     def _production_redact(self):
