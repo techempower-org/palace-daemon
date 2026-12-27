@@ -38,7 +38,7 @@
 - A zero now means something: each run builds a fake secret and fails ("blind") unless the redactor changes it (M1); a
   window that reads 0 rows warns "blind (window read 0 rows)". `body()` is tested (unreachable DB, no DSN, class name
   only, read-only session proven by running it) (M2).
-- Slice hits with no parsable `filed_at` are counted apart ("no filed_at: refile by id"): `--since` can never reach them (L1).
+- Slice hits with no parsable `filed_at` are counted apart ("no filed_at: needs a manual look"): `--since` can never reach them (L1).
   ExecStopPost `--stopped` writes a fail line after a kill; the reads stay budgeted by `statement_timeout` and
   `PALACE_REFILE_BUDGET_S` (L2). When `palace-secret-drawers.skew` exists the next step says restart the daemon first (L4).
   The suggested `--wing` flag is dropped for a wing name that is not plain (L5), and the installer names this check.
@@ -49,6 +49,11 @@
   ("restart palace-daemon first") takes effect with #466, which writes the state file it reads (N3).
 - Not changed, by choice: L3 (a refused split counted again on each page where one of its chunks appears): a count on a
   line that already says "not a failure", and not worth the weight of de-duplicating it now.
+- Round 3 (CodeRabbit on 245f2d92): the suggested command names every affected wing or none (a filter that left a wing
+  out left its hits behind after `--commit`); it is kept within `line()`'s 200-character next field by dropping the
+  filters, never cut mid-argument; all-undated hits say to inspect them manually, not to refile them by an id `--refile`
+  has no selector for; and the receipt is written only after the line was saved (`checklib.saved()` says whether the
+  last `emit()` saved it), so ExecStopPost replaces yesterday's line when today's could not be saved.
 
 ### Added — *CHECK palace-refile-zero: a nightly refile dry run that must read zero*
 

@@ -34,7 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import palace_secrets as psec
-from checklib import checks_dir, emit, exc_reason, label, line, read_var, run
+from checklib import MAX_NEXT, checks_dir, emit, exc_reason, label, line, read_var, run, saved
 
 NAME = "palace-refile-zero"
 
@@ -146,6 +146,29 @@ def _skewed() -> bool:
         return False
 
 
+def _repair_next(a: dict, b: dict, dated: int) -> str:
+    """The next field when a refile would change drawers: a command a lane can follow whole.
+
+    The ``--wing`` filters name EVERY affected wing or none (CodeRabbit 5062651526): a filter that leaves a wing
+    out leaves its hits behind after ``--commit``. A flag only for a wing whose printed label IS its name: a
+    masked or altered label would put the raw (maybe secret-shaped) name on the line (Oracle r2 N1). The field is
+    kept within ``MAX_NEXT`` by dropping the filters, never by cutting (CodeRabbit 5062651538). Undated hits are
+    for a manual look: ``--refile`` has no selector that reaches them (CodeRabbit 5062651533)."""
+    owner = "owner palace lane: "
+    prefix = "restart palace-daemon first (it runs an older redactor), then " if _skewed() else ""
+    if dated <= 0:
+        return owner + prefix + "inspect the undated drawers manually (--refile cannot select them)"
+    raw = {**a.get("raw", {}), **b.get("raw", {})}
+    wings = list(a["wings"] + b["wings"])
+    plain = [raw.get(lab, "") for lab in wings]
+    cmd = "palace_secrets.py --refile --since 2000-01-01"
+    if all(lab == w and w for lab, w in zip(wings, plain)):
+        nxt = f"{owner}{prefix}dry run `{cmd} {' '.join(f'--wing {w}' for w in sorted(plain))}`, then the same with `--commit`"
+        if len(nxt) <= MAX_NEXT:
+            return nxt
+    return f"{owner}{prefix}dry run `{cmd}`, then the same with `--commit`"  # 167 characters at most
+
+
 def render(m: dict) -> str:
     """The one CHECK line for ``measure``'s result."""
     a, b = m["a"], m["b"]
@@ -173,19 +196,7 @@ def render(m: dict) -> str:
     nxt = "owner palace lane"
     dated = a["found"] + b["found"] - undated
     if a["found"] or b["found"]:
-        raw = {**a.get("raw", {}), **b.get("raw", {})}
-        named = [(lab, raw.get(lab, "")) for lab, _n in (a["wings"] + b["wings"]).most_common(3)]
-        # the flag only for a wing whose printed label IS its name: a masked or altered label would put the
-        # raw (maybe secret-shaped) name on the line (Oracle r2 N1)
-        flags = " ".join(f"--wing {w}" for lab, w in named if lab == w and w)
-        step = (
-            "dry run `palace_secrets.py --refile --since 2000-01-01 " + (flags + " " if flags else "")
-        ).rstrip() + "`, then the same with `--commit`"
-        if dated <= 0:
-            step = "refile the undated drawers by id"
-        if _skewed():
-            step = "restart palace-daemon first (CHECK palace-secret-drawers: it runs an older redactor), then " + step
-        nxt = "owner palace lane: " + step
+        nxt = _repair_next(a, b, dated)
     elif a["read"] == 0:
         nxt = "owner palace lane: did the filed_at format or the window query change? read the table"
     elif not b["complete"]:
@@ -257,7 +268,8 @@ def main() -> int:
             emit(NAME, text)
         return 0
     rc = run(NAME, body)
-    write_receipt(invocation)
+    if saved(NAME):  # only a confirmed save: else ExecStopPost must replace yesterday's line (CodeRabbit 5062651541)
+        write_receipt(invocation)
     return rc
 
 
