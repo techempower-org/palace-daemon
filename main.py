@@ -5386,7 +5386,7 @@ async def search_fast(
     clean, report = search_sanitize.sanitize(q)
     # wing already canonicalized by dependency (palace-daemon#179).
     hits = await bm25_fast(clean, limit, wing, all_classes)
-    if report is not None:
+    if report is not None and response is not None:  # an in-process caller passes no response
         response.headers.update(search_sanitize.report_headers(report))
     return hits
 

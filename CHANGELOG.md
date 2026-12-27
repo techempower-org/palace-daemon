@@ -10,7 +10,8 @@
   `sanitizer`. If the tool's own second pass changes the query again, `sanitizer.clean_query` names the one it searched.
 - **`/search/fast` still answers a bare list in every case** and reports a changed query in headers:
   `X-Palace-Query-Sanitized: 1`, and `X-Palace-Sanitizer` with the report's numbers as compact JSON. No header carries
-  query text; counts that would take the headers over 1 KB are left out.
+  query text; counts that would take the headers over 1 KB are left out. An in-process caller that passes no `response`
+  gets the hits without the report.
 - **A missing sanitizer refuses the search** (503). The raw query is never searched in its place.
 - Not changed: `/search/keyword` searches the raw query; `/search/age-fused` uses it for its graph step and rerank, and
   `/search` for its rerank (their tool calls sanitize).
