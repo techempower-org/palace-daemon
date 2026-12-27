@@ -182,3 +182,18 @@ class AFailedRequeueAppendKeepsWhatIsOwed(_Drain):
         self.assertEqual(self.tool.call_count, 3)
         self.assertEqual(sorted(c.kwargs.get("entry") or c.args[-1] for c in self.tool.call_args_list)[:1], ["text 0"])
         self.assertEqual([f for f in self.files() if f != "pending_writes.jsonl"], [])
+
+    def test_when_the_recovery_file_cannot_be_written_only_the_unconfirmed_rest_is_quarantined(self):
+        real = main._atomic_write_lines
+
+        def no_recovery_file(path, lines):
+            if str(path).endswith(".requeue"):
+                raise OSError(28, "No space left on device")
+            return real(path, lines)
+
+        with mock.patch.object(main, "_atomic_write_lines", side_effect=no_recovery_file):
+            self.drain_with_a_failing_append()
+        quarantined = [p for p in Path(self.tmp.name).iterdir() if "failed" in p.name]
+        self.assertEqual(len(quarantined), 1, self.files())
+        self.assertEqual(sorted(quarantined[0].read_text().splitlines()), sorted(ln for ln in self.lines[1:]))
+        self.assertEqual(self.pending.read_text().splitlines(), [self.lines[0]])

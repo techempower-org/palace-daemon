@@ -349,13 +349,23 @@ def refuse_if_held(targets, held: dict | None = None) -> WingHeld | None:
     if not held:
         return None
     unreadable = held.get(ANY_WING)
-    if unreadable:
-        return WingHeld(ANY_WING, sorted(set(unreadable)), unreadable=True)
     from rooms import normalize_wing_slug
 
     by_wing: dict[str, set[str]] = {}
     for named, holds in held.items():
-        by_wing.setdefault(normalize_wing_slug(named), set()).update(holds)
+        if named != ANY_WING:
+            by_wing.setdefault(normalize_wing_slug(named), set()).update(holds)
+    if unreadable:
+        # every write that names a wing is refused; but one a readable hold also names is refused AS named, so a
+        # queued save is dropped (the transcript is the source to re-mine), not requeued as text on disk while
+        # that hold stands (CodeRabbit 5063201131 on #464). A wing that cannot be known stays unreadable.
+        for spellings in targets:
+            if ANY_WING in spellings:
+                continue
+            hit = sorted({h for s in spellings for h in by_wing.get(s, ())})
+            if hit:
+                return WingHeld(spellings[0], hit)
+        return WingHeld(ANY_WING, sorted(set(unreadable)), unreadable=True)
     for spellings in targets:
         if ANY_WING in spellings:
             return WingHeld(ANY_WING, sorted({h for holds in by_wing.values() for h in holds}))

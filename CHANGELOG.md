@@ -11,6 +11,16 @@
   runs only after a rebuild, so a requeued entry waits for the next one (no other retry trigger yet).
 - **/silent-save checks the hold again before the durable enqueue**, inside the write slot: a hold written while the
   save waited no longer leaves a queue copy.
+- **A requeue that fails part-way keeps what is owed (round 2).** The append goes line by line, each synced; the
+  lines it confirmed stay in the pending file once, and the rest go to `pending_writes.jsonl.requeue`, which the next
+  drain puts back before it renames the pending file. Only a rest that reached neither file is quarantined, never the
+  confirmed prefix.
+- **A named hold outranks an unreadable one for a queued save.** `refuse_if_held` returns the named refusal when a
+  readable hold names the target wing, even while another hold file is unreadable (every other write is still
+  refused, as `unreadable`): the drain drops the money save as before instead of putting its text back on disk.
+- **A drawer's wing is read inside the write slot.** The check before the slot no longer resolves a drawer id
+  through the live collection (a rebuild owns it until the slot is granted); the check inside the slot does, and
+  still refuses a drawer in a held wing.
 - **`bench-lock.sh status`** counts a broken symlink as a hold entry (the daemon cannot read it and refuses every wing
   write) in both hold loops, and labels its hold lines a local file check as the shell user (the daemon reads as its
   service user, the first 65536 characters).

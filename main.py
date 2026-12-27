@@ -2635,6 +2635,58 @@ async def _drain_pending_mines_alone() -> int:
             _kick_mine_drain()
 
 
+def _requeue_pending_writes(path: str, lines: list) -> list:
+    """Append owed saves to the pending file one line at a time, each flushed and synced before the next, so a failure
+    part-way leaves a known confirmed prefix. The unconfirmed rest goes to ``<path>.requeue``, which the next drain
+    puts back (``_recover_pending_requeue``). Returns the lines that reached neither file, for the quarantine: never
+    the confirmed prefix, so nothing is in two places (CodeRabbit 5063201136 on #464)."""
+    lines = [ln if ln.endswith("\n") else ln + "\n" for ln in lines]
+    done = 0
+    try:
+        # append: a /silent-save that queued during this drain already wrote to a fresh pending file
+        with open(path, "a", encoding="utf-8") as f:
+            for ln in lines:
+                f.write(ln)
+                f.flush()
+                os.fsync(f.fileno())
+                done += 1
+    except OSError as e:
+        _log.warning("drain: requeue stopped after %d of %d entries (%s)", done, len(lines), e)
+    rest = lines[done:]
+    if not rest:
+        return []
+    rpath = path + ".requeue"
+    try:
+        earlier = []
+        if os.path.isfile(rpath):
+            with open(rpath, encoding="utf-8") as f:
+                earlier = [ln for ln in f.readlines() if ln.strip()]
+        _atomic_write_lines(rpath, earlier + rest)
+        _log.warning("drain: %d owed saves kept in %s for the next drain", len(rest), rpath)
+        return []
+    except OSError as e:
+        _log.warning("drain: recovery file %s not written (%s); quarantining %d entries", rpath, e, len(rest))
+        return rest
+
+
+def _recover_pending_requeue(path: str) -> None:
+    """Put ``<path>.requeue`` (owed saves a failed requeue could not append) back on the pending file; the file is
+    removed only after the append is synced."""
+    rpath = path + ".requeue"
+    if not os.path.isfile(rpath):
+        return
+    try:
+        with open(rpath, encoding="utf-8") as f:
+            lines = [ln for ln in f.readlines() if ln.strip()]
+        with open(path, "a", encoding="utf-8") as f:
+            f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
+            f.flush()
+            os.fsync(f.fileno())
+        os.remove(rpath)
+    except OSError as e:
+        _log.warning("drain: %s could not be put back on the pending file (%s); it stays for the next drain", rpath, e)
+
+
 async def _drain_pending_writes() -> int:
     """Replay queued silent-saves after a rebuild completes.
 
@@ -2645,6 +2697,7 @@ async def _drain_pending_writes() -> int:
     pass doesn't replay successful saves.
     """
     path = _pending_writes_path()
+    _recover_pending_requeue(path)
     if not os.path.isfile(path):
         return 0
     proc_path = path + ".processing"
@@ -2682,13 +2735,7 @@ async def _drain_pending_writes() -> int:
                 _log.exception("drain: entry replay raised")
                 failed_lines.append(line)
         if requeue_lines:
-            try:
-                # append: a /silent-save that queued during this drain already wrote to a fresh pending file
-                with open(path, "a", encoding="utf-8") as f:
-                    f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in requeue_lines)
-            except OSError as e:
-                _log.warning("drain: requeue of %d entries failed (%s); quarantining them instead", len(requeue_lines), e)
-                failed_lines.extend(requeue_lines)
+            failed_lines.extend(_requeue_pending_writes(path, requeue_lines))
         if failed_lines:
             qpath = _quarantine_path(proc_path)
             _atomic_write_lines(qpath, failed_lines)
@@ -2975,11 +3022,15 @@ def _drawer_wing_of(drawer_id: str) -> "str | None":
     return wing if isinstance(wing, str) and wing.strip() else None
 
 
-async def _write_hold(tool, arguments) -> "WingHeld | None":
+async def _write_hold(tool, arguments, read_drawer: bool = True) -> "WingHeld | None":
     """The refusal for one write tool call, or None: the one gate every writer goes through (``_call`` for the MCP
     door, POST and PATCH /memory and every internal caller; /silent-save and the drain replay through
     ``_do_silent_save_write``). It names the wings the call files into or upserts in and asks
-    ``bench_lock.refuse_if_held``. Nothing is read beyond the hold files unless a hold names a wing."""
+    ``bench_lock.refuse_if_held``. Nothing is read beyond the hold files unless a hold names a wing.
+
+    ``read_drawer`` False: do not resolve a drawer id through the live collection (the check before the write slot:
+    a rebuild owns the collection until the slot is granted, CodeRabbit review 6517581923 on #464); the check inside
+    the slot reads it."""
     if tool not in _HOLD_GATED_TOOLS:
         return None
     args = arguments if isinstance(arguments, dict) else {}
@@ -2999,7 +3050,7 @@ async def _write_hold(tool, arguments) -> "WingHeld | None":
         if tool == "mempalace_update_drawer":
             targets.append(_wing_target(args.get("wing")))  # a move into a held wing
         drawer_id = args.get("drawer_id")
-        if isinstance(drawer_id, str) and drawer_id:
+        if read_drawer and isinstance(drawer_id, str) and drawer_id:
             # an upsert of a drawer already in a held wing; a wing that cannot be read is any wing
             try:
                 wing = await asyncio.get_running_loop().run_in_executor(None, _drawer_wing_of, drawer_id)
@@ -3060,7 +3111,7 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
             return _fast_result_envelope(request_dict.get("id"), _payload)
         # A hold that names a wing this write files into refuses it before the semaphore and the tool executor:
         # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239).
-        _held = await _write_hold(_tool, _params.get("arguments"))
+        _held = await _write_hold(_tool, _params.get("arguments"), read_drawer=False)
         if _held is not None:
             _log.warning("%s refused: %s", _tool, _held.message)
             return _fast_result_envelope(request_dict.get("id"), _held.payload())

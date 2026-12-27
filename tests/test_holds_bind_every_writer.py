@@ -193,15 +193,17 @@ class MemoryEndpoints(_LockDir):
 
     def _send(self, method, path, body, drawer_wing="palace_nemotron"):
         with (
-            mock.patch.object(main, "_sem_for", side_effect=_Reached(path)),
+            mock.patch.object(main, "_sem_for", return_value=_AsyncCM()),
+            mock.patch.object(main._mp, "handle_request", side_effect=_Reached(path)),
             mock.patch.object(main, "_drawer_wing_of", return_value=drawer_wing, create=True),
         ):
             return self.client.request(method, path, json=body)
 
     def assert_reached(self, resp):
         # the app's exception handler answers the executor's _Reached as a 500 naming its class
-        self.assertEqual(resp.status_code, 500, resp.text)
-        self.assertEqual(resp.json().get("error_class"), "_Reached")
+        # the slot is granted and the executor's _Reached comes back as a 500 naming it, or inside an error envelope
+        self.assertIn("_Reached", resp.text)
+        self.assertNotIn("wing_held", resp.text)
 
     def assert_409(self, resp, wing="money"):
         self.assertEqual(resp.status_code, 409, resp.text)
