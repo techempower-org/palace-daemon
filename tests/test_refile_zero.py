@@ -825,6 +825,24 @@ class CodeKind(unittest.TestCase):
         self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
         self.assertEqual((m["a"]["found"], m["a"]["skipped"]), (2, 0))  # the head goes with its tail's other kind
 
+    def test_a_split_half_written_across_tables_counts_though_its_rest_is_only_code(self):
+        """The refile never skips such a split (psec.PART_REDACTED), so the check must not call it left as filed."""
+        head, rest = self.split("a [redacted fake]", f"b {PIN}")
+
+        class TwoTables(Conn):
+            def execute(self, sql, params=None):
+                self.rows = [rest] if "FROM mempalace_private_drawers" in sql else [head]
+                return super().execute(sql, params)
+
+        with mock.patch.object(psec, "TABLES", ("mempalace_drawers", "mempalace_private_drawers")):
+            m = rz.measure(TwoTables([]), NOW)
+        self.assertEqual((m["a"]["found"], m["a"]["skipped"]), (1, 0))
+        text = rz.render(m)
+        self.assertTrue(text.startswith("CHECK palace-refile-zero fail"), text)
+        self.assertIn("part-redacted×1", text)
+        m, text = self.run_check([head, rest])  # control: in one table it is the ordinary code-only split
+        self.assertEqual((m["a"]["found"], m["a"]["skipped"]), (0, 1))
+
     def test_an_undated_code_only_drawer_is_not_an_undated_hit(self):
         m, text = self.run_check([(self.mine[0], "diary", PIN, {}, "a", "b", "c"), row("fresh")])
         self.assertEqual(m["b"]["undated"], 0)
