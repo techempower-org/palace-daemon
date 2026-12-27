@@ -6,11 +6,11 @@ given, and /search/hybrid reranked, and fell back to BM25, on the raw text. Fake
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import os
 import sys
 import unittest
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock, patch
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -20,6 +20,7 @@ if _ROOT not in sys.path:
 
 import main  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 from mempalace.query_sanitizer import sanitize_query  # noqa: E402
 from search_models import SearchHybridBody  # noqa: E402
 
@@ -41,27 +42,6 @@ class Fixture(unittest.TestCase):
 
 
 class SearchFast(unittest.IsolatedAsyncioTestCase):
-    async def _run(self, q):
-        bm25 = AsyncMock(return_value=list(HITS))
-        with patch.object(main, "_check_auth"), patch.object(main, "bm25_fast", bm25):
-            out = await main.search_fast(q=q, limit=5, wing=None, x_api_key=None)
-        return out, bm25
-
-    async def test_a_contaminated_query_is_searched_clean_and_reported(self):
-        out, bm25 = await self._run(RAW)
-        self.assertEqual(bm25.await_args.args[0], CLEAN)
-        self.assertIsInstance(out, dict, "the response carries no sanitizer report")
-        self.assertEqual(out["results"], HITS)
-        self.assertIs(out["query_sanitized"], True)
-        self.assertEqual(out["sanitizer"]["clean_query"], CLEAN)
-        self.assertEqual(out["sanitizer"]["original_length"], len(RAW))
-        self.assertNotIn("was_sanitized", out["sanitizer"])
-
-    async def test_an_unchanged_query_still_answers_a_bare_list(self):
-        out, bm25 = await self._run("pjsip registration")
-        self.assertEqual(bm25.await_args.args[0], "pjsip registration")
-        self.assertEqual(out, HITS)
-
     async def test_a_missing_sanitizer_refuses_and_never_searches_the_raw_query(self):
         with patch.dict(sys.modules, NO_SANITIZER), patch.object(main, "_check_auth"), \
                 patch.object(main, "bm25_fast", AsyncMock(return_value=[])) as bm25:
@@ -70,6 +50,60 @@ class SearchFast(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.status_code, 503)
         self.assertIn("sanitizer", ctx.exception.detail)
         bm25.assert_not_awaited()
+
+
+class SearchFastOverHttp(unittest.TestCase):
+    """The body is a bare list in every case (list readers depend on it); a changed query is reported in headers."""
+
+    FLAG, COUNTS = "X-Palace-Query-Sanitized", "X-Palace-Sanitizer"
+
+    def _get(self, q, report=None):
+        """The response and the query searched; ``report`` stands in for the sanitizer's own."""
+        fake = patch.object(main.search_sanitize, "sanitize", return_value=(CLEAN, report))
+        with patch.object(main, "_check_auth"), fake if report else nullcontext(), \
+                patch.object(main, "bm25_fast", AsyncMock(return_value=list(HITS))) as bm25:
+            resp = TestClient(main.app).get("/search/fast", params={"q": q})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp, bm25.await_args.args[0]
+
+    def test_a_changed_query_is_searched_clean_and_still_answers_a_bare_list(self):
+        resp, searched = self._get(RAW)
+        self.assertEqual(searched, CLEAN)
+        self.assertEqual(resp.json(), HITS)
+
+    def test_a_changed_query_is_reported_in_headers(self):
+        resp, _ = self._get(RAW)
+        self.assertEqual(resp.headers.get(self.FLAG), "1")
+        counts = json.loads(resp.headers[self.COUNTS])
+        self.assertEqual(counts["original_length"], len(RAW))
+        self.assertEqual(counts["clean_length"], len(CLEAN))
+
+    def test_an_unchanged_query_answers_the_list_and_no_header(self):
+        resp, searched = self._get("pjsip registration")
+        self.assertEqual(searched, "pjsip registration")
+        self.assertEqual(resp.json(), HITS)
+        self.assertNotIn(self.FLAG, resp.headers)
+        self.assertNotIn(self.COUNTS, resp.headers)
+
+    def test_no_header_carries_query_text(self):
+        resp, _ = self._get(RAW)
+        self.assertIn(self.COUNTS, resp.headers)
+        sent = " ".join(f"{k}: {v}" for k, v in resp.headers.items()).lower()
+        for word in ("where", "config", "helpful", "assistant"):
+            self.assertNotIn(word, sent)
+
+    def test_a_text_field_the_sanitizer_adds_later_stays_out_of_the_header(self):
+        resp, _ = self._get(RAW, {"clean_query": CLEAN, "dropped": "where was it", "parts": ["where"], "clean_length": 7})
+        self.assertEqual(json.loads(resp.headers[self.COUNTS]), {"clean_length": 7})
+
+    def test_a_report_too_big_for_the_headers_sends_only_the_flag(self):
+        for keys, counts_sent in ((20, True), (200, False)):
+            with self.subTest(keys=keys):
+                resp, _ = self._get(RAW, {f"count_{i}": i for i in range(keys)})
+                self.assertEqual(resp.headers.get(self.FLAG), "1")
+                self.assertEqual(self.COUNTS in resp.headers, counts_sent)
+                size = sum(len(f"{k}: {resp.headers[k]}\r\n") for k in (self.FLAG, self.COUNTS) if k in resp.headers)
+                self.assertLess(size, 1024)
 
 
 class SearchHybrid(unittest.IsolatedAsyncioTestCase):
@@ -137,28 +171,6 @@ class SearchHybrid(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sanitizer", ctx.exception.detail)
         self.assertEqual(self.sent, [])
         self.bm25.assert_not_awaited()
-
-
-class HookClient(unittest.TestCase):
-    """clients/hook.py reads /search/fast: the bare list, and the object a changed query answers."""
-
-    def _search(self, payload):
-        spec = importlib.util.spec_from_file_location("hook_sanitize", os.path.join(_ROOT, "clients", "hook.py"))
-        hook = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(hook)
-        resp = MagicMock(status=200)
-        resp.read.return_value = json.dumps(payload).encode()
-        resp.__enter__.return_value = resp
-        with patch.object(hook, "_request_headers", return_value={}), \
-                patch.object(hook.urllib.request, "urlopen", return_value=resp):
-            return hook._search_fast("http://127.0.0.1:1", "q")
-
-    def test_both_shapes_give_the_hits(self):
-        self.assertEqual(self._search(HITS), HITS)
-        self.assertEqual(self._search({"results": HITS, "query_sanitized": True, "sanitizer": {}}), HITS)
-
-    def test_an_object_without_a_results_list_is_a_failure(self):
-        self.assertIsNone(self._search({"error": "x"}))
 
 
 if __name__ == "__main__":
