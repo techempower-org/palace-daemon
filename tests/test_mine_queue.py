@@ -1039,17 +1039,56 @@ class TestSkipUnchangedTranscriptRemines(unittest.IsolatedAsyncioTestCase):
 class TestProbeWingDrainsFirst(unittest.TestCase):
     """CHECK palace-secrets' miner control (wing palace_probe) is small: it must not wait behind transcripts."""
 
-    def test_probe_wing_is_small_class_whatever_its_mode(self):
-        probe = {"payload": {"dir": "/s/p.jsonl", "wing": "palace_probe", "mode": "convos"}}
-        transcript = {"payload": {"dir": "/t/a.jsonl", "wing": "jp", "mode": "convos"}}
-        self.assertEqual(main._drain_entry_priority(probe), 1)
-        self.assertEqual(main._drain_entry_priority(transcript), 2)
+    PROBE = {"payload": {"dir": "/s/p.jsonl", "wing": "palace_probe", "mode": "convos"}}
+    HOOK = {"payload": {"dir": "/t/a.jsonl", "wing": "jp", "mode": "convos"}}
+
+    def _escaped(self, i):
+        return {"payload": {"dir": f"/t/{i}.jsonl", "wing": "jp", "mode": "convos"},
+                "drain_deferrals": main._DRAIN_PRIORITY_ESCAPE_DEFERRALS}
+
+    def test_probe_wing_ranks_first_whatever_its_mode(self):
+        for mode in ("convos", "projects", None):
+            probe = {"payload": {"dir": "/s/p.jsonl", "wing": "palace_probe", **({"mode": mode} if mode else {})}}
+            self.assertEqual(main._drain_entry_priority(probe), -1, mode)
+        self.assertEqual(main._drain_entry_priority(self.HOOK), 2)
 
     def test_the_probe_sorts_ahead_of_earlier_transcripts(self):
         entries = [("l1", {"payload": {"dir": f"/t/{i}.jsonl", "wing": "jp", "mode": "convos"}}) for i in range(5)]
-        entries.append(("l6", {"payload": {"dir": "/s/p.jsonl", "wing": "palace_probe", "mode": "convos"}}))
+        entries.append(("l6", self.PROBE))
         order = sorted(range(len(entries)), key=lambda i: (main._drain_entry_priority(entries[i][1]), i))
         self.assertEqual(order[0], 5)
+
+    def test_the_probe_outranks_an_escaped_entry(self):
+        # Flow 31d7d1dc: the 5-pass escape put a starved transcript at 0, level with or ahead of the probe (1),
+        # so a backlog of escaped entries could outlast the check's PROBE_WAIT_S.
+        self.assertLess(main._drain_entry_priority(self.PROBE), main._drain_entry_priority(self._escaped(0)))
+        deferred_probe = dict(self.PROBE, drain_deferrals=main._DRAIN_PRIORITY_ESCAPE_DEFERRALS + 3)
+        self.assertEqual(main._drain_entry_priority(deferred_probe), -1)
+
+    def test_the_probe_is_first_in_the_pass_behind_20_or_more_escaped_entries(self):
+        for escaped in (20, 21, 40, 64):
+            with self.subTest(escaped=escaped), patch.object(main, "_drain_batch_size", return_value=20):
+                q = [(f"e{i}", self._escaped(i)) for i in range(escaped)]
+                q += [(f"h{i}", dict(self.HOOK)) for i in range(64 - escaped)]
+                q.append(("probe", self.PROBE))  # the daily POST arrives last
+                batch, deferred = main._split_drain_batch(q)
+                self.assertEqual([ln for ln, _ in batch][0], "probe")
+                self.assertEqual(len(batch), 20)
+                self.assertNotIn("probe", [ln for ln, _ in deferred])
+
+    def test_a_probe_arriving_at_a_boundary_runs_next_behind_a_full_escaped_claim(self):
+        d = tempfile.mkdtemp()
+        queue = os.path.join(d, "pending-mines.jsonl")
+        owned = [(json.dumps(self._escaped(i)) + "\n", self._escaped(i)) for i in range(20)]
+        with open(queue, "w", encoding="utf-8") as f:
+            f.write(json.dumps(self.PROBE) + "\n")
+        keep, absorbed, displaced = main._rebalance_claim(owned, 20, queue, queue + ".processing")
+        self.assertEqual(keep[0][1]["payload"]["wing"], "palace_probe")
+        self.assertEqual((absorbed, len(keep), len(displaced)), (1, 20, 1))
+
+    def test_the_other_classes_keep_their_order(self):
+        projects = {"payload": {"dir": "/s/memory", "wing": "jp", "mode": "projects"}}
+        self.assertEqual([main._drain_entry_priority(e) for e in (self._escaped(0), projects, self.HOOK)], [0, 1, 2])
 
 
 class TestQueueByPriority(unittest.TestCase):
@@ -1071,9 +1110,9 @@ class TestQueueByPriority(unittest.TestCase):
             f.write(json.dumps({"payload": {"dir": "/t/b.jsonl", "wing": "jp", "mode": "convos"}, "enqueued_at": new}) + "\n")
         counts, oldest, errors = main._queue_by_priority((live, proc))
         self.assertEqual(errors, 0)
-        self.assertEqual(counts, {"2": 2, "1": 1})
+        self.assertEqual(counts, {"2": 2, "-1": 1})
         self.assertGreaterEqual(oldest["2"], 899)
-        self.assertLess(oldest["1"], 120)
+        self.assertLess(oldest["-1"], 120)
 
     def test_a_deeply_nested_line_is_skipped_like_bad_json(self):
         # Flow 8588c7cd: RecursionError is not a ValueError
