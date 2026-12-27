@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed — *`--refile` refuses an abbreviated option; `--com` no longer means `--commit`* (Flow e1243f38)
+
+- The `--refile` parser kept argparse's default `allow_abbrev=True`, so `--c`, `--com` or any prefix of `--commit` parsed as
+  `--commit` and a mistyped dry run became a real redact write (Oracle pd#481 r1, Low, pre-existing). It is now
+  `allow_abbrev=False`: every option must be spelled in full, and a prefix exits 2 before any DSN read or query.
+- The other argparse parser under `scripts/checks/` (`mine_lag_build_indexes.py`) is unchanged: its write is the default
+  and `--dry-run` the opt-in, so a prefix there can only reach the dry run or a bounded number.
+- Tests: `tests/test_palace_secrets_refile.py` (`RefileCli`).
+
 ### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
 
 - The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
