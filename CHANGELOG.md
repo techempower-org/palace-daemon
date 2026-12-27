@@ -20,6 +20,24 @@
   `/health` `db_errors`, once; before, only a connect failure was.
 - The pool has its own name: the first cut reused `_PROBE_EXECUTOR`, which replaced the memcg probe's one-thread pool.
 
+### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
+
+- The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
+  space-free absolute `source_file`). A write goes through `mempalace.redact.redact_metadatas`, which also keeps a 64-hex
+  `source_key`, a bundle's comma-joined digests, any digest under a `*_hash`/`*_sha256`-like key and a `source_path`. So a
+  clean drawer with one of those was a **fail**: "raw secret-shaped run(s)" (`other_metadata.hex`). Each value is now judged
+  by `redact_metadatas`, under its own key. A string inside a list has no key of its own, so it is judged by the full
+  `redact()`, as a write judges it (`_redact_value` in mempalace.redact). `_EXEMPT_META` is gone. Keys are still judged
+  by `redact()`.
+- One place is stricter than a write: a write keeps any whole hex value under a `*_id` key, so a value it keeps under a key
+  that names a credential (`webhook_id`, `api_key_id`, at any depth) is judged by the full `redact()` too. So is an id at
+  any depth inside such a key (`{"webhooks": {"door": {"id": …}}}`) and a digest directly inside one; a deeper digest is
+  not. The names are mempalace's own (`_CREDENTIAL_KEY`, techempower-org/mempalace#835), or a copy of them while the
+  installed mempalace has none. A digest named for one (`secret_hash`, `token_sha256`) is left to the write's judgement.
+- A token under `id`, `ids` or `drawer_id` stays clean on purpose: a write keeps it, since those hold generated ids.
+- A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
+- Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
+
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 
 - The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile
