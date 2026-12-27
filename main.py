@@ -1235,8 +1235,9 @@ def _drain_batch_size() -> int:
 _DRAIN_SMALL_MODES = frozenset({"projects"})
 # Wings whose mines are small whatever their mode: CHECK palace-secrets' miner control files a two-line
 # transcript into palace_probe and waits for it. Queued behind whole-transcript re-mines it was not filed
-# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result. They rank -1,
-# ahead of even the 5-pass escape (Flow 31d7d1dc): see _drain_entry_priority.
+# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result. The check's own
+# transcript in this wing ranks -1, ahead of even the 5-pass escape (Flow 31d7d1dc); other entries in it rank 1:
+# see _drain_entry_priority.
 _DRAIN_SMALL_WINGS = frozenset({"palace_probe"})
 
 # A low-priority entry deferred this many passes outranks everything.
@@ -1640,19 +1641,40 @@ async def _drain_settle_burst() -> None:
     _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 
 
+def _probe_state_dir() -> str:
+    """CHECK palace-secrets' probe dir, as the check computes it (palace_secrets.py state_dir("probe")): the
+    check runs as the daemon's user with the same HOME. Read per call, no disk access."""
+    root = os.environ.get("PALACE_SECRETS_STATE_DIR") or "~/.local/state/palace-secrets"
+    return os.path.normpath(os.path.join(os.path.expanduser(root), "probe"))
+
+
+def _is_probe_transcript(payload: dict) -> bool:
+    """The check's own miner control: wing palace_probe and a dir that is one ``.jsonl`` directly under the probe
+    dir, written as probe_start writes it (an absolute, normalised path: no ``..``, ``.`` or doubled slash)."""
+    if payload.get("wing") not in _DRAIN_SMALL_WINGS:
+        return False
+    d = payload.get("dir")
+    if not isinstance(d, str) or not os.path.isabs(d) or os.path.normpath(d) != d:
+        return False
+    head, name = os.path.split(d)
+    return name.endswith(".jsonl") and name != ".jsonl" and head == _probe_state_dir()
+
+
 def _drain_entry_priority(entry: dict) -> int:
     """Sort key for one queue entry; lower runs first.
 
-    -1 the probe wing, 0 an entry deferred _DRAIN_PRIORITY_ESCAPE_DEFERRALS passes, 1 a small mode,
-    2 the rest, 3 the re-mine tail.
+    -1 the check's probe transcript, 0 an entry deferred _DRAIN_PRIORITY_ESCAPE_DEFERRALS passes, 1 a small
+    mode or another palace_probe entry, 2 the rest, 3 the re-mine tail.
     """
     payload = entry.get("payload") or {}
     # Flow 31d7d1dc: ahead of the escape. At 1 the probe sorted behind every escaped entry (0), so 20 or more
-    # of them filled a pass ahead of it and a deep backlog could outlast the check's PROBE_WAIT_S. It is one
-    # two-line transcript a day, so it cannot starve the escape. The cost: anyone holding a key who files into
-    # palace_probe jumps the queue (and a palace_probe drawer whose source file is under the probe dir is
-    # deleted by CHECK palace-secrets' cleanup on its next run).
-    if payload.get("wing") in _DRAIN_SMALL_WINGS:
+    # of them filled a pass ahead of it and a deep backlog could outlast the check's PROBE_WAIT_S. Only the
+    # check's own transcript (a .jsonl directly under its probe dir) ranks -1: any key holder can file wing
+    # palace_probe, and when every such entry ranked -1 a flood of them kept escaped entries out of every pass
+    # (pd#482 Oracle r1: 25 of them + 5 escaped, batch 20, 0 escaped taken). The residual: a key holder who
+    # posts dirs under the probe dir still ranks -1; such a mine reads a file there or fails at once, and a
+    # palace_probe drawer whose source file is under the probe dir is deleted by the check's next cleanup.
+    if _is_probe_transcript(payload):
         return -1
     if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
         return 0
@@ -1660,6 +1682,8 @@ def _drain_entry_priority(entry: dict) -> int:
     # escape hatch above, so it cannot starve.
     if entry.get("origin") == _REMINE_ORIGIN:
         return 3
+    if payload.get("wing") in _DRAIN_SMALL_WINGS:
+        return 1
     return 1 if payload.get("mode", "convos") in _DRAIN_SMALL_MODES else 2
 
 

@@ -1116,7 +1116,8 @@ class TestProbeWingDrainsFirst(unittest.TestCase):
         # single .jsonl directly under the probe state dir, ranks -1. Everything else in the wing is 1, as before.
         for d in ("/t/big.jsonl", self.PDIR, self.PDIR + "/", self.PDIR + "/sub/x.jsonl", self.PDIR + "/x.txt",
                   self.PDIR + "/../probe/x.jsonl", self.PDIR + "/./x.jsonl", self.STATE + "/x.jsonl",
-                  self.PDIR + "2/x.jsonl", "probe/x.jsonl", self.PDIR + "/.jsonl", None, 7):
+                  self.PDIR + "2/x.jsonl", "probe/x.jsonl", self.PDIR + "/.jsonl", self.PDIR + "//x.jsonl",
+                  self.PDIR[:-len("/probe")] + "//probe/x.jsonl", None, 7):
             with self.subTest(dir=d):
                 self.assertEqual(main._drain_entry_priority(self._probe(d)), 1)
         escaped_elsewhere = self._probe("/t/big.jsonl", drain_deferrals=main._DRAIN_PRIORITY_ESCAPE_DEFERRALS)
@@ -1129,6 +1130,29 @@ class TestProbeWingDrainsFirst(unittest.TestCase):
         with patch.dict(os.environ, {"PALACE_SECRETS_STATE_DIR": ""}):
             home = os.path.expanduser("~/.local/state/palace-secrets/probe/a.jsonl")
             self.assertEqual(main._drain_entry_priority(self._probe(home)), -1)
+        with patch.dict(os.environ, {"PALACE_SECRETS_STATE_DIR": "rel/state"}):
+            # a relative path means the daemon's cwd, not the check's: never the probe
+            self.assertEqual(main._drain_entry_priority(self._probe("rel/state/probe/a.jsonl")), 1)
+
+    def test_the_path_the_check_posts_ranks_first(self):
+        # the daemon's _probe_state_dir and the check's state_dir("probe") must name the same dir
+        import importlib.util
+        import secrets
+        import shutil
+
+        checks = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "checks")
+        spec = importlib.util.spec_from_file_location("check_palace_secrets_rank", os.path.join(checks, "palace_secrets.py"))
+        psec = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, checks)
+        try:
+            spec.loader.exec_module(psec)
+        finally:
+            sys.path.remove(checks)
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        with patch.dict(os.environ, {"PALACE_SECRETS_STATE_DIR": state}):
+            posted = str(psec.state_dir("probe") / f"{secrets.token_hex(16)}.jsonl")  # as probe_start builds it
+            self.assertEqual(main._drain_entry_priority(self._probe(posted, wing=psec.PROBE_WING)), -1)
 
     def test_a_flood_of_palace_probe_entries_cannot_starve_the_escape(self):
         # Oracle's case: batch 20, 25 palace_probe entries (big transcripts outside the probe dir) and 5 escaped
