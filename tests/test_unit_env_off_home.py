@@ -1,0 +1,283 @@
+"""System units load their environment from root-owned /etc, never from the account's home (raven 103 b, Flow 01969745).
+
+A system unit's EnvironmentFile= (and LoadCredential=) is read by PID 1 as root before User= applies. A path under the
+account's home is one the account can replace with a symlink, and root then reads whatever it points at into the
+unit's environment, or logs a rejected line of it to the journal. Removing a sudo restart does not close it: with
+Restart=always the account kills its own daemon and systemd re-reads the file as root about 10 s later.
+
+- Every system unit in this repo names its EnvironmentFile under /etc and nothing under /home, %h, @HOME@ or ~.
+  The user units (installed into ~/.config/systemd/user, read by the account's own manager as the account) stay
+  allowed: outline-mine and slack-mine, and the checks install-checks.sh installs.
+- scripts/systemd/root_env.py makes the /etc copy from the account's file when it is absent, as both installers do:
+  never through a symlink, never from a file the account does not own, never over an existing file, never printing a
+  value.
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SYS = ROOT / "scripts" / "systemd"
+HELPER = SYS / "root_env.py"
+
+# Units read by the account's own user manager (installed into ~/.config/systemd/user): %h there is the account's
+# home and the account reads it, so it may name a file there. Every other unit file is treated as a system unit.
+USER_MINES = ("palace-outline-mine.service", "palace-slack-mine.service", "palace-calls-mine.service",
+              "palace-share-mine.service")
+CRED_KEYS = ("EnvironmentFile", "LoadCredential", "LoadCredentialEncrypted", "SetCredentialEncrypted",
+             "ImportCredential")
+HOME_LIKE = re.compile(r"(^|[\s=:-])(/home/|/root/|%h|@HOME@|~)")
+
+
+def unit_files() -> list[Path]:
+    found = sorted(ROOT.glob("*.service")) + sorted((ROOT / "scripts").rglob("*.service")) \
+        + sorted((ROOT / "scripts").rglob("*.service.in"))
+    return [p for p in found if ".venv" not in p.parts and "node_modules" not in p.parts]
+
+
+def user_units() -> set[Path]:
+    """install-checks.sh's rule (a palace-check-*.service with no .service.in is a user unit) and the four mines."""
+    out = {SYS / n for n in USER_MINES}
+    out |= {p for p in SYS.glob("palace-check-*.service") if not (SYS / f"{p.name}.in").exists()}
+    return out
+
+
+def system_units() -> list[Path]:
+    users = user_units()
+    return [p for p in unit_files() if p not in users]
+
+
+def keyed(path: Path, keys) -> list[tuple[str, str]]:
+    out = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        ln = raw.strip()
+        if not ln or ln[0] in "#;" or "=" not in ln:
+            continue
+        k, v = (p.strip() for p in ln.split("=", 1))
+        if k in keys:
+            out.append((k, v))
+    return out
+
+
+class SystemUnitsLoadNothingFromHome(unittest.TestCase):
+    def test_the_scan_sees_the_units_it_must(self):
+        names = {p.name for p in system_units()}
+        for must in ("palace-daemon.service", "palace-check-palace-secrets.service.in",
+                     "palace-check-secret-drawers.service.in", "palace-check-unit-drift.service.in",
+                     "palace-check-palace-backup.service.in", "palace-check-palace-backup-integrity.service.in",
+                     "palace-check-roadmap-sync.service.in", "palace-nvme-smart.service",
+                     "syncthing-keepalive.service"):
+            self.assertIn(must, names)
+        self.assertFalse({p.name for p in user_units()} & names)
+
+    def test_no_system_unit_loads_an_env_file_or_credential_from_a_home(self):
+        for p in system_units():
+            for k, v in keyed(p, CRED_KEYS):
+                with self.subTest(unit=p.name, key=k):
+                    self.assertIsNone(HOME_LIKE.search(v), f"{p.name}: {k}={v} is under a home")
+
+    def test_every_system_env_file_is_under_etc(self):
+        for p in system_units():
+            for _k, v in keyed(p, ("EnvironmentFile",)):
+                with self.subTest(unit=p.name):
+                    self.assertTrue(v.lstrip("-").startswith("/etc/"), f"{p.name}: EnvironmentFile={v}")
+
+    def test_the_daemon_and_the_six_checks_name_their_etc_files(self):
+        self.assertEqual(keyed(ROOT / "palace-daemon.service", ("EnvironmentFile",)),
+                         [("EnvironmentFile", "/etc/palace-daemon/env")])
+        for n in ("palace-backup", "palace-backup-integrity", "palace-secrets", "roadmap-sync", "secret-drawers",
+                  "unit-drift"):
+            with self.subTest(check=n):
+                self.assertEqual(keyed(SYS / f"palace-check-{n}.service.in", ("EnvironmentFile",)),
+                                 [("EnvironmentFile", "/etc/palace-checks/env")])
+
+    def test_a_home_path_is_caught(self):  # the scan's positive control
+        for v in ("/home/jp/.config/palace-daemon/env", "%h/.config/x/env", "@HOME@/.config/x", "-/home/jp/e",
+                  "key:/home/jp/k", "~/.config/e", "/root/env"):
+            with self.subTest(v=v):
+                self.assertIsNotNone(HOME_LIKE.search(v))
+        for v in ("/etc/palace-daemon/env", "-/etc/palace-checks/env", "key:/etc/credstore/k"):
+            with self.subTest(v=v):
+                self.assertIsNone(HOME_LIKE.search(v))
+
+    def test_a_user_unit_carries_no_user_line(self):
+        for p in sorted(user_units()):
+            with self.subTest(unit=p.name):
+                self.assertTrue(p.exists())
+                self.assertEqual(keyed(p, ("User",)), [], "a unit with User= is a system unit")
+
+
+def _load_helper():
+    spec = importlib.util.spec_from_file_location("root_env", HELPER)
+    mod = importlib.util.module_from_spec(spec)
+    dwb, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = dwb
+    return mod
+
+
+SECRET = "PALACE_API_KEY=fake-value-built-for-this-test-0123\nPALACE_CHECKS_DIR=/srv/checks\n"
+
+
+class RootEnvCopy(unittest.TestCase):
+    def setUp(self):
+        self.re = _load_helper()
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.src = self.tmp / "home" / ".config" / "palace-daemon" / "env"
+        self.src.parent.mkdir(parents=True)
+        self.src.write_text(SECRET)
+        self.etc = self.tmp / "etc"
+        self.etc.mkdir()
+        self.dest = self.etc / "palace-daemon" / "env"
+        self.me = (os.getuid(), os.getgid())
+
+    def ensure(self, src=None, uid=None):
+        return self.re.ensure(src or self.src, self.dest, os.getuid() if uid is None else uid, owner=self.me)
+
+    def test_an_absent_copy_is_made_0600_in_a_0700_dir_with_the_same_bytes(self):
+        self.assertEqual(self.ensure(), "created")
+        self.assertEqual(self.dest.read_text(), SECRET)
+        self.assertEqual(stat.S_IMODE(self.dest.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.dest.parent.stat().st_mode), 0o700)
+        self.assertEqual([p.name for p in self.dest.parent.iterdir()], ["env"])  # no temp file left
+
+    def test_an_existing_copy_is_never_overwritten(self):
+        self.ensure()
+        self.src.write_text("PALACE_API_KEY=rotated-only-in-home\n")
+        self.assertEqual(self.ensure(), "kept")
+        self.assertEqual(self.dest.read_text(), SECRET)
+
+    def test_a_symlinked_source_is_refused(self):
+        target = self.tmp / "elsewhere"
+        target.write_text("ROOT_ONLY=1\n")
+        link = self.src.with_name("link")
+        link.symlink_to(target)
+        with self.assertRaises(self.re.RootEnvError):
+            self.ensure(src=link)
+        self.assertFalse(self.dest.exists())
+
+    def test_a_source_that_is_not_a_regular_file_is_refused(self):
+        d = self.src.with_name("dir")
+        d.mkdir()
+        fifo = self.src.with_name("fifo")
+        os.mkfifo(fifo)
+        for bad in (d, fifo, self.src.with_name("missing")):
+            with self.subTest(src=bad.name), self.assertRaises(self.re.RootEnvError):
+                self.ensure(src=bad)
+        self.assertFalse(self.dest.exists())
+
+    def test_a_source_another_account_owns_is_refused(self):
+        with self.assertRaises(self.re.RootEnvError):
+            self.ensure(uid=os.getuid() + 1)
+        self.assertFalse(self.dest.exists())
+
+    def test_an_existing_copy_that_is_a_symlink_or_open_to_others_is_refused_untouched(self):
+        self.dest.parent.mkdir(mode=0o700)
+        target = self.tmp / "t"
+        target.write_text("X=1\n")
+        self.dest.symlink_to(target)
+        with self.assertRaises(self.re.RootEnvError):
+            self.ensure()
+        self.assertTrue(self.dest.is_symlink())
+        self.dest.unlink()
+        self.dest.write_text("X=1\n")
+        self.dest.chmod(0o644)
+        with self.assertRaises(self.re.RootEnvError):
+            self.ensure()
+        self.assertEqual(self.dest.read_text(), "X=1\n")
+
+    def test_a_dir_open_to_others_is_refused(self):
+        self.dest.parent.mkdir(mode=0o755)
+        self.dest.parent.chmod(0o755)
+        with self.assertRaises(self.re.RootEnvError):
+            self.ensure()
+        self.assertFalse(self.dest.exists())
+
+    def test_get_returns_only_an_allowlisted_key(self):
+        self.ensure()
+        self.assertEqual(self.re.get(self.dest, "PALACE_CHECKS_DIR"), "/srv/checks")
+        with self.assertRaises(self.re.RootEnvError):
+            self.re.get(self.dest, "PALACE_API_KEY")
+
+    def test_the_cli_never_prints_a_value(self):
+        for argv in (["ensure", "--src", str(self.src), "--dest", str(self.dest), "--src-uid", str(os.getuid()),
+                      "--owner", f"{os.getuid()}:{os.getgid()}"],
+                     ["ensure", "--src", str(self.src), "--dest", str(self.dest), "--src-uid", str(os.getuid()),
+                      "--owner", f"{os.getuid()}:{os.getgid()}"],
+                     ["get", "--dest", str(self.dest), "PALACE_API_KEY"]):
+            with self.subTest(argv=argv[0]):
+                r = subprocess.run([sys.executable, "-I", str(HELPER), *argv], capture_output=True, text=True,
+                                   timeout=60)
+                self.assertNotIn("fake-value", r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 4)
+
+
+class DaemonInstallerMakesTheRootCopy(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("install_daemon_unit", SYS / "install_daemon_unit.py")
+        self.idu = importlib.util.module_from_spec(spec)
+        dwb, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            spec.loader.exec_module(self.idu)
+        finally:
+            sys.dont_write_bytecode = dwb
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "root"
+        (self.root / "etc/systemd/system").mkdir(parents=True)
+        self.src = self.tmp / "home-env"
+        self.src.write_text(SECRET)
+        fake = self.tmp / "systemctl"
+        fake.write_text("#!/bin/sh\necho \"$@\" >> \"$0.calls\"\n[ \"$1\" = show ] && echo NeedDaemonReload=no\nexit 0\n")
+        fake.chmod(0o755)
+        self.fake = fake
+
+    def main(self, *extra):
+        argv = ["--root", str(self.root), "--systemctl", str(self.fake), "--backup-root", str(self.tmp / "b"),
+                "--env-source", str(self.src), "--env-src-uid", str(os.getuid()),
+                "--env-owner", f"{os.getuid()}:{os.getgid()}", *extra]
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = self.idu.main(argv)
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_install_makes_the_root_copy_before_the_unit(self):
+        rc, out = self.main()
+        dest = self.root / "etc/palace-daemon/env"
+        self.assertIn(rc, (0, 3), out)  # 3: the fake show reports no keys after, an effective change is fine here
+        self.assertEqual(dest.read_text(), SECRET)
+        self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+        self.assertNotIn("fake-value", out)
+
+    def test_a_symlinked_source_stops_the_install_before_anything_changes(self):
+        link = self.tmp / "link"
+        link.symlink_to(self.src)
+        self.src = link
+        rc, out = self.main()
+        self.assertEqual(rc, 7, out)
+        self.assertFalse((self.root / "etc/palace-daemon").exists())
+        self.assertFalse((self.root / "etc/systemd/system/palace-daemon.service").exists())
+
+    def test_an_already_installed_unit_still_gets_its_root_copy(self):
+        unit = self.root / "etc/systemd/system/palace-daemon.service"
+        unit.write_bytes(self.idu.REPO_UNIT.read_bytes())
+        rc, out = self.main()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.root / "etc/palace-daemon/env").read_text(), SECRET)
+
+
+if __name__ == "__main__":
+    unittest.main()
