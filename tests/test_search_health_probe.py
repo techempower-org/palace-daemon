@@ -95,10 +95,11 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             patch("psycopg2.connect", self.connect),
             patch.object(main._mp, "handle_request", self.handle),
         ]
-        os.environ.pop("PALACE_API_KEY", None)
         for p in self._patches:
             p.start()
             self.addCleanup(p.stop)
+        # CodeRabbit 5066515345: after the env patches start, so their cleanup restores a key the runner had set.
+        os.environ.pop("PALACE_API_KEY", None)
 
     def _statement_timeout_s(self):
         for sql in self.cur.sql:
@@ -246,6 +247,108 @@ class TestTheProbeIsNoWayAroundTheKey(_Base):
         out = await _search(x_api_key=self.key)
         self.assertTrue(out["health_probe"]["ok"])
         self.connect.assert_called_once()
+
+
+class TestTheProbeHasItsOwnThreads(unittest.TestCase):
+    # CodeRabbit 5066515336: a second module-level _PROBE_EXECUTOR replaced the memcg probe's one-thread pool.
+    def test_the_search_probe_pool_is_not_the_memcg_pool_or_the_fast_pool(self):
+        self.assertEqual(main._PROBE_EXECUTOR._max_workers, 1)
+        search_pool = getattr(main, "_SEARCH_PROBE_EXECUTOR", None)
+        self.assertIsNotNone(search_pool)
+        self.assertIsNot(search_pool, main._PROBE_EXECUTOR)
+        self.assertIsNot(search_pool, main._FAST_EXECUTOR)
+
+
+class _StalledPostgres:
+    """A local TCP server that finishes the postgres startup handshake, then never answers a query.
+
+    It stands for a backend that has accepted the connection and stopped responding, which statement_timeout
+    (enforced by that backend) cannot end. ``connections`` counts the probes that reached it."""
+
+    def __init__(self):
+        import socket
+        import threading
+
+        self._sock = socket.socket()
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self.port = self._sock.getsockname()[1]
+        self.dsn = f"host=127.0.0.1 port={self.port} user=probe dbname=probe sslmode=disable"
+        self.connections = 0
+        self._clients = []
+        self._closed = False
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    @staticmethod
+    def _msg(kind, body):
+        import struct
+
+        return kind + struct.pack("!I", len(body) + 4) + body
+
+    def _serve(self):
+        import struct
+
+        while not self._closed:
+            try:
+                c, _ = self._sock.accept()
+            except OSError:
+                return
+            self._clients.append(c)
+            self.connections += 1
+            try:
+                n = struct.unpack("!I", c.recv(4))[0]
+                c.recv(n - 4)
+                out = self._msg(b"R", struct.pack("!I", 0))
+                for k, v in (("client_encoding", "UTF8"), ("server_version", "16.0"),
+                             ("standard_conforming_strings", "on"), ("integer_datetimes", "on"),
+                             ("DateStyle", "ISO, MDY")):
+                    out += self._msg(b"S", k.encode() + b"\0" + v.encode() + b"\0")
+                out += self._msg(b"K", struct.pack("!II", 1, 2)) + self._msg(b"Z", b"I")
+                c.sendall(out)
+            except OSError:
+                continue  # the client side reads whatever comes next and gets nothing
+
+    def close(self):
+        self._closed = True
+        for c in [self._sock] + self._clients:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+
+class TestAStalledLookupFreesItsWorker(unittest.IsolatedAsyncioTestCase):
+    # CodeRabbit 5066515339: wait_for answered 503 but left the thread blocked in the lookup, so two stalls held
+    # both workers and every later probe timed out in the queue without reaching the database.
+    async def test_three_stalled_probes_each_reach_the_database_and_leave_the_pool_free(self):
+        srv = _StalledPostgres()
+        self.addCleanup(srv.close)
+        with patch.object(main._mp, "_config", _POSTGRES), \
+             patch.dict(os.environ, {"MEMPALACE_POSTGRES_DSN": srv.dsn}), \
+             patch.object(main, "PALACE_HEALTH_PROBE_TIMEOUT_S", 0.5):
+            for i in range(3):
+                t0 = time.monotonic()
+                with self.assertRaises(HTTPException) as cm:
+                    await asyncio.wait_for(main.search_health_probe(), 5.0)
+                self.assertEqual(cm.exception.status_code, 503)
+                self.assertLess(time.monotonic() - t0, 2.0, i)
+                await asyncio.sleep(0.3)  # the worker's own deadline is the probe's; give it a beat to unwind
+            self.assertEqual(srv.connections, 3, "a later probe never reached the database")
+            pool = getattr(main, "_SEARCH_PROBE_EXECUTOR", main._PROBE_EXECUTOR)
+            free = pool.submit(lambda: "free")
+            self.assertEqual(free.result(timeout=2.0), "free")
+
+
+class TestTheTimeoutSetting(unittest.TestCase):
+    # CodeRabbit body item (main.py:5469): 0, a negative number or nan made every probe a 503 or no cap at all.
+    def test_a_value_that_is_not_a_positive_finite_number_falls_back_to_5s(self):
+        parse = getattr(main, "_health_probe_timeout_s", None)
+        self.assertIsNotNone(parse)
+        for raw in ("0", "-1", "nan", "inf", "-inf", "abc", "", None):
+            with self.subTest(raw=raw):
+                self.assertEqual(parse(raw), 5.0)
+        self.assertEqual(parse("2.5"), 2.5)
+        self.assertEqual(parse(" 7 "), 7.0)
 
 
 if __name__ == "__main__":
