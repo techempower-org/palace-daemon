@@ -16,6 +16,56 @@
 - Not changed: `/search/keyword` searches the raw query; `/search/age-fused` uses it for its graph step and rerank, and
   `/search` for its rerank (their tool calls sanitize).
 
+### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
+
+- The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
+  space-free absolute `source_file`). A write goes through `mempalace.redact.redact_metadatas`, which also keeps a 64-hex
+  `source_key`, a bundle's comma-joined digests, any digest under a `*_hash`/`*_sha256`-like key and a `source_path`. So a
+  clean drawer with one of those was a **fail**: "raw secret-shaped run(s)" (`other_metadata.hex`). Each value is now judged
+  by `redact_metadatas`, under its own key. A string inside a list has no key of its own, so it is judged by the full
+  `redact()`, as a write judges it (`_redact_value` in mempalace.redact). `_EXEMPT_META` is gone. Keys are still judged
+  by `redact()`.
+- One place is stricter than a write: a write keeps any whole hex value under a `*_id` key, so a value it keeps under a key
+  that names a credential (`webhook_id`, `api_key_id`, at any depth) is judged by the full `redact()` too. So is an id at
+  any depth inside such a key (`{"webhooks": {"door": {"id": …}}}`) and a digest directly inside one; a deeper digest is
+  not. The names are mempalace's own (`_CREDENTIAL_KEY`, techempower-org/mempalace#835), or a copy of them while the
+  installed mempalace has none. A digest named for one (`secret_hash`, `token_sha256`) is left to the write's judgement.
+- A token under `id`, `ids` or `drawer_id` stays clean on purpose: a write keeps it, since those hold generated ids.
+- A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
+- Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
+
+### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
+
+- The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile
+  ran the full `redact()` on each metadata string, while a write goes through `mempalace.redact.redact_metadatas`, which
+  keeps a 64-hex `source_key` and skips the broad shapes on identity fields. `--refile --commit` would have replaced those
+  keys with a placeholder. `judge_refile` now judges metadata values with `redact_metadatas` itself. Metadata keys are
+  still judged (a write leaves them alone).
+- `REFILE_EXEMPT_META`, `_full_value` and `full_redact_value` are gone: the write path's rules cover both exemptions. One
+  change in effect: a space-free absolute `source_file` that holds a provider key is no longer passed over; the row is
+  refused as `link`, as one with a space already was.
+- Tests: `tests/test_refile_judges_metadata_like_writes.py` runs the real redactor with an empty HOME.
+
+### Added — *`--refile --slice K/N`, `--skip-kind code` and `--full-wing W`* (Flow 0346b107)
+
+- `palace_secrets.py --refile --slice K/N [--commit]` walks one slice of every drawer in keyset pages and writes page by page
+  (`refile_pages`, which `refile_slice` now collects for the check). `--refile --since` holds its whole scope in memory, so a
+  big wing or the whole palace was unbounded. K counts from 1, as the CHECK line prints it. Not with `--since`, `--until`,
+  `--wing` or `--room`.
+- `--skip-kind code` leaves alone a drawer that gains only `code` (the PIN pass); one that gains any other kind is written with
+  the full redaction. `--full-wing W` exempts a wing, its rows counted on their own line. A split is kept or skipped whole:
+  chunk by chunk, a PIN across a cut could lose one half and keep the other. Both work with `--since` too.
+- The counts of a `--commit` run are now printed after the writes, and a run that fails part way prints them as `STOPPED early`.
+- A second backup in the same second gets its own file (`-2`); it used to fail its batch.
+- `redact_rows` writes a page in one transaction across tables, with every backup on disk before the first update. It committed
+  table by table, so a failure could leave a split half written, and a rerun with `--skip-kind code` could skip the rest. A page
+  that fails is now counted whole as failed, also when the embedder raises. The nightly palace-secrets redaction uses the same
+  writer: its hits are one batch, so one changed row fails that night's batch in every table, not in its own only.
+- A split the old writer may have left half written (one table's chunks done, the other's raw) shows as `part-redacted` and is
+  never skipped as only code.
+- A split is taken once per run by drawer: a chunk that changed after its split's page failed is no longer written alone.
+- `of which code-only` is counted without `--skip-kind` too. Tests: `tests/test_refile_page_is_one_transaction.py`.
+
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
 - **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the
@@ -81,6 +131,43 @@
   choice: L3 (an unwritable state dir reads "age unknown" and warns forever): it is visible in the line and the dir is
   the check's own, so a streak counter would need the very state that cannot be written.
 - Tests: `tests/test_secret_drawers_health_deadline.py`.
+
+### Fixed — *refile-zero round 2 (pd#463 Oracle r1)*
+
+- A zero now means something: each run builds a fake secret and fails ("blind") unless the redactor takes it out (M1;
+  changing only the label beside it, or only its case, does not count); a window that reads 0 rows warns "blind (window read 0 rows)".
+  `body()` is tested with a mocked connection (unreachable DB, no DSN, class name only, the read-only setting sent
+  before any measurement) (M2); that a live PostgreSQL session enforces the setting is not verified.
+- Slice hits with no parsable `filed_at` are counted apart ("no filed_at: needs a manual look"): `--since` can never reach them (L1).
+  ExecStopPost `--stopped` writes a fail line after a kill; the reads stay budgeted by `statement_timeout` and
+  `PALACE_REFILE_BUDGET_S` (L2). When `palace-secret-drawers.skew` exists the next step says restart the daemon first (L4).
+  The suggested `--wing` flag is dropped for a wing name that is not plain (L5), and the installer names this check.
+- Round 2 (Oracle r2): the suggested `--wing` flag is offered only for a wing whose printed label is its name, so a
+  secret-shaped wing name is never printed raw (N1); a redactor that cannot load (a locked vault) reports its class and
+  vault hint, not "stopped matching" (N2); `main()` is tested with and without `--stopped` (N4); undated drawers say they
+  need a manual look, since `--refile` has no flag that reaches them (N5); import order fixed (N6). The skew step
+  ("restart palace-daemon first") takes effect with #466, which writes the state file it reads (N3).
+- Not changed, by choice: L3 (a refused split counted again on each page where one of its chunks appears): a count on a
+  line that already says "not a failure", and not worth the weight of de-duplicating it now.
+- Round 3 (CodeRabbit on 245f2d92): the suggested command names every affected wing or none (a filter that left a wing
+  out left its hits behind after `--commit`); it is kept within `line()`'s 200-character next field by dropping the
+  filters, never cut mid-argument; all-undated hits say to inspect them manually, not to refile them by an id `--refile`
+  has no selector for; and the receipt is written only after the line was saved (`checklib.saved()` says whether the
+  last `emit()` saved it), so ExecStopPost replaces yesterday's line when today's could not be saved.
+- CodeRabbit on f4fdbd6d: the suggested command binds each wing to its flag (`--wing=<name>`), so a wing that starts
+  with a hyphen is not read as an option; the `body()` tests use a fake redactor, never the host's (a locked vault).
+
+### Added — *CHECK palace-refile-zero: a nightly refile dry run that must read zero*
+
+- `scripts/checks/refile_zero.py` (system unit + timer, daily 05:10): `palace_secrets.py --refile` as a dry run, judged by the same
+  functions (`refile_scope`, the new `refile_slice`, `judge_refile`, `full_redactor`), in a read-only session. Every drawer filed in the
+  trailing 26 h must read zero (**fail** otherwise); a rotating slice (md5(id) first byte mod 7 = the UTC day mod 7, the whole palace
+  weekly, read in pages until a 2400 s budget) that does not is a **warn** with the `--refile` command to run, as is a slice
+  not read to its end. Counts per wing and per kind only; refused splits are counted apart and are not a failure. Settings:
+  `PALACE_REFILE_WINDOW_H`, `_SLICES`, `_BUDGET_S`. Why: 2026-12-26, a lane refiled 418 of 138,447 drawers that an older redactor had
+  written, and nothing noticed when the rules grew (Flow 0346b107).
+- `palace_secrets.py`: `refile_add_split_chunks` (taken out of `refile_scope`, unchanged), `slice_of`, `refile_slice`.
+- Tests: `tests/test_refile_zero.py`; `tests/test_check_system_units.py` counts the new unit.
 
 ### Security — *a wing hold binds every writer* (Sen 2026-12-26 09:04, row b67aa239; follow-up to #459)
 
