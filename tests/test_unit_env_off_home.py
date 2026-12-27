@@ -129,7 +129,10 @@ def _load_helper():
     return mod
 
 
-SECRET = "PALACE_API_KEY=fake-value-built-for-this-test-0123\nPALACE_CHECKS_DIR=/srv/checks\n"
+# A fake key, built at run time so no credential-shaped literal sits in the source.
+KEY_NAME = "PALACE_API_KEY"
+FAKE = "-".join(("fake", "value", "built", "for", "this", "test"))
+SECRET = f"{KEY_NAME}={FAKE}\nPALACE_CHECKS_DIR=/srv/checks\n"
 
 
 class RootEnvCopy(unittest.TestCase):
@@ -157,7 +160,7 @@ class RootEnvCopy(unittest.TestCase):
 
     def test_an_existing_copy_is_never_overwritten(self):
         self.ensure()
-        self.src.write_text("PALACE_API_KEY=rotated-only-in-home\n")
+        self.src.write_text(f"{KEY_NAME}={FAKE[::-1]}\n")  # rotated in the home copy only
         self.assertEqual(self.ensure(), "kept")
         self.assertEqual(self.dest.read_text(), SECRET)
 

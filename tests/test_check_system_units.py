@@ -784,6 +784,18 @@ class InstallerRun(unittest.TestCase):
         self.assertFalse(copy.exists())
         self.assertTrue(self.no_install())
 
+    def test_the_line_dir_is_read_from_the_root_copy_which_is_never_overwritten(self):
+        etc = self.tmp / "etc/palace-checks"
+        etc.mkdir(parents=True, mode=0o700)
+        copy = etc / "env"
+        copy.write_text("PALACE_CHECKS_DIR=/elsewhere\n")
+        copy.chmod(0o600)
+        r = self.run_installer("unit-drift")  # the account's copy names the right dir; root's copy is what counts
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("PALACE_CHECKS_DIR must be", r.stderr)
+        self.assertEqual(copy.read_text(), "PALACE_CHECKS_DIR=/elsewhere\n")
+        self.assertTrue(self.no_install())
+
     def test_a_user_manager_that_does_not_answer_changes_nothing(self):
         r = self.run_installer(*MIGRATED, STUB_USERMGR="down")
         self.assertEqual(r.returncode, 1)
