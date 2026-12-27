@@ -178,6 +178,19 @@ class OneDrawerFailsAlone(Nightly):
         self.night(conn, during_wait=bump(conn, SHARED, a))
         self.assertEqual(self.raw(conn), [a, b, c])
 
+    def test_a_merge_of_two_units_draws_in_no_other_row(self):
+        def hit(did, **meta):
+            return (SHARED, did, "w", "x", meta, {}, ())
+
+        split, link = {"parent_drawer_id": "p"}, {"source_file": f"/x/{MARK}.md"}
+        found = [hit("a", **split), hit("b", **link), hit("c"), hit("d", **split, **link), hit("e"), hit("f", **split)]
+        units = psec._write_units(found)
+        self.assertEqual(sorted(sorted(r[1] for r in u) for u in units), [["a", "b", "d", "f"], ["c"], ["e"]])
+        # the unit merged away had a second key: a later row with that key still finds its unit
+        other = {"parent_drawer_id": "q"}
+        found = [hit("a", **split), hit("b", **other, **link), hit("c", **split, **link), hit("d", **other)]
+        self.assertEqual([sorted(r[1] for r in u) for u in psec._write_units(found)], [["a", "b", "c", "d"]])
+
     def test_an_update_that_fails_every_time_fails_its_drawer_only(self):
         a, b = ids_in(0, 2)
         conn = Conn(**{SHARED: self.rows([a, b])})
@@ -303,13 +316,13 @@ class CarriedToTheNextRun(Nightly):
         self.assertEqual(self.owed(), [(SHARED, a)])
 
     def test_a_report_only_run_counts_the_carried_row_and_keeps_it(self):
-        (a,) = ids_in(0, 1)
-        conn = Conn(**{SHARED: self.rows([a])})
+        (a,), (b,) = ids_in(0, 1), ids_in(1, 1)
+        conn = Conn(**{SHARED: self.rows([a, b])})
         self.owe((SHARED, a))
         with mock.patch.dict(os.environ, {"PALACE_SECRETS_REDACT": ""}):
             out, _err = self.night(conn, shard=1)
-        self.assertIn("1 hits in drawers", out)
-        self.assertEqual(self.raw(conn), [a])
+        self.assertIn("2 hits in drawers", out)
+        self.assertEqual(self.raw(conn), sorted([a, b]))
         self.assertEqual(self.owed(), [(SHARED, a)])
 
     def test_the_file_holds_ids_only_and_is_private(self):

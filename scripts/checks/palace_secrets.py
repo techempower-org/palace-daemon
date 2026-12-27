@@ -57,6 +57,8 @@ PROBE_WING = "palace_probe"
 PROBE_WAIT_S = int(os.environ.get("PALACE_SECRETS_PROBE_WAIT_S", "1200"))
 PROBE_MIN_READS = 2  # probe_wait's stability rule needs two reads; it takes them even when the scan used up PROBE_WAIT_S
 BACKUP_DAYS = 7
+# The nightly write's second try, drawer by drawer: the unit's 120 min hold a 90 min scan, a 20 min probe wait and this.
+RETRY_BUDGET_S = 300
 PAGE = 2000
 
 
@@ -1193,8 +1195,8 @@ def _backup_file(bdir: Path, name: str):
 
 
 def redact_rows(conn, found, bdir: Path) -> tuple:
-    """(redacted, failed): every row of ``found`` is written, or none is. ``found`` is one page (the whole scan, for the
-    nightly check and ``--refile --since``) and may span tables: a split's chunks do, and one side written alone would
+    """(redacted, failed): every row of ``found`` is written, or none is. ``found`` is one page (the whole scan, for
+    ``--refile --since`` and the nightly check's first try, see redact_nightly) and may span tables: a split's chunks do, and one side written alone would
     leave the other looking complete.
 
     Every row is embedded first, outside the transaction. Then ONE transaction locks each table's rows, checks each is
@@ -1242,6 +1244,102 @@ def redact_rows(conn, found, bdir: Path) -> tuple:
         print(f"redact_rows: {len(found)} rows not written ({exc_reason(exc)})", file=sys.stderr)
         return 0, len(found)
     return len(found), 0
+
+
+def _write_units(found: list) -> list:
+    """``found`` in the smallest groups that must be written together: a split's chunks (``_drawer_key``), and the rows
+    linked by a source_file that holds a placeholder (a closet finds its drawers by it, so both sides change at once)."""
+    owner, units = {}, {}  # key -> the unit it belongs to; unit -> its rows
+    for new, hit in enumerate(found):
+        source = _source(hit[4])
+        keys = [_drawer_key(hit)] + ([("source", source)] if source and "[redacted" in source else [])
+        joined = sorted({owner[k] for k in keys if k in owner}) or [new]
+        rows = units.setdefault(joined[0], [])
+        for other in joined[1:]:
+            rows += units.pop(other)
+            owner.update({k: joined[0] for k, u in owner.items() if u == other})
+        owner.update(dict.fromkeys(keys, joined[0]))
+        rows.append(hit)
+    return list(units.values())
+
+
+def redact_nightly(conn, found, bdir: Path) -> tuple:
+    """(redacted, the rows not written): the whole scan as one page and, when that fails, each unit in a transaction of
+    its own. One row that changed during the probe wait then costs its own drawer, not the night. The second try ends
+    at RETRY_BUDGET_S or with the connection; what it did not reach is not written either."""
+    done, _bad = redact_rows(conn, found, bdir)
+    if done or not found:
+        return done, []
+    units, failed = _write_units(found), []
+    if len(units) == 1:
+        return 0, found
+    stop_at = time.monotonic() + RETRY_BUDGET_S
+    for i, rows in enumerate(units):
+        if time.monotonic() >= stop_at or getattr(conn, "closed", False):
+            rest = [hit for unit in units[i:] for hit in unit]
+            print(f"redact_nightly: {len(rest)} rows not tried again (time limit or lost connection)", file=sys.stderr)
+            return done, failed + rest
+        n, _bad = redact_rows(conn, rows, bdir)
+        done += n
+        if not n:
+            failed += rows
+    return done, failed
+
+
+def _owed_file() -> Path:
+    return state_dir("run") / "not-redacted.json"
+
+
+def owed_load() -> dict:
+    """{table: [ids]} of the rows the last run found and did not write. The table goes into SQL, so only a known one is
+    taken. An unusable entry is said on stderr; its row is read again with its own shard."""
+    owed = collections.defaultdict(list)
+    path = _owed_file()
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        print(f"{path.name}: not read ({exc_reason(exc)})", file=sys.stderr)
+        return {}
+    bad = 0
+    for e in entries if isinstance(entries, list) else [None]:
+        if isinstance(e, list) and len(e) == 2 and e[0] in TABLES and isinstance(e[1], str):
+            owed[e[0]].append(e[1])
+        else:
+            bad += 1
+    if bad:
+        print(f"{path.name}: {bad} unusable entries ignored", file=sys.stderr)
+    return dict(owed)
+
+
+def owed_save(rows: list) -> None:
+    """Table and id of each row, nothing else, 0600. A failure is said, and never stops the redaction."""
+    path = _owed_file()
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump([[r[0], r[1]] for r in rows], f)
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f"{path.name}: not written ({exc_reason(exc)})", file=sys.stderr)
+
+
+def owed_rows(conn, found, owed: dict, passes, placeholder, links=None) -> list:
+    """The owed rows, read by id whatever their shard, that are not in ``found`` and still hold a secret."""
+    seen = {(r[0], r[1]) for r in found}
+    out = []
+    for table, ids in owed.items():
+        ids = sorted({i for i in ids if (table, i) not in seen})
+        for at in range(0, len(ids), PAGE):
+            rows = conn.execute(
+                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id = ANY(%s) ORDER BY id",
+                (ids[at : at + PAGE],),
+            ).fetchall()
+            out += [hit for row in rows if (hit := _judge(table, row, passes, placeholder, links))]
+    return out
 
 
 def entity_scan(conn, passes, placeholder, redact_on, bdir: Path) -> tuple:
@@ -1343,11 +1441,16 @@ def body() -> None:
         links: set = set()
         stop_at = time.monotonic() + SCAN_BUDGET_S
         found = list(scan(conn, passes, placeholder, shard, stop_at, progress, links))
+        found += owed_rows(conn, found, owed_load(), passes, placeholder, links)
         found += linked_rows(conn, found, links, passes, placeholder, stop_at, progress)
         scanned = progress["rows"]
         for _t, _d, wing, _nd, _nm, kinds, _m in found:
             for kind, k in kinds.items():
                 hits[(wing, kind)] += k
+        # probe rows are deleted in the cleanup below, never redacted
+        mine = [r for r in found if not _is_probe_row(r, pdir, path)]
+        if redact_on:  # owed from here on: a run stopped in the probe wait or the write leaves them to the next
+            owed_save(mine)
         # Judge the probe BEFORE any redaction: redacting its raw drawers first
         # would repair the very control it measures.
         verdict = early or probe_wait(conn, path, fakes, placeholder, deadline)
@@ -1356,10 +1459,10 @@ def body() -> None:
         ents, ent_hits, e_done, e_bad = entity_scan(
             conn, passes, placeholder, redact_on, bdir
         )
-        # probe rows are deleted in the cleanup below, never redacted
-        mine = [r for r in found if not _is_probe_row(r, pdir, path)]
         if redact_on and mine:
-            redacted, failed = redact_rows(conn, mine, bdir)
+            redacted, not_written = redact_nightly(conn, mine, bdir)
+            failed = len(not_written)
+            owed_save(not_written)
         redacted, failed = redacted + e_done, failed + e_bad
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         error = exc_reason(exc)

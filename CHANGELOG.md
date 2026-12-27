@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed — *One changed drawer no longer leaves a whole night's hits raw* (Flow 5f5264de)
+
+- The nightly palace-secrets redaction wrote all its hits in one transaction. A row that changed during the probe wait (up to
+  20 minutes) failed all of them, and with two shards the same rows were read again two days later. When that transaction fails,
+  each drawer is now tried in one of its own, for 5 minutes at most. A split's chunks stay together, and so do a closet and the
+  drawers it links to by a redacted `source_file`.
+- The table and id of each hit not written are kept in `run/not-redacted.json` (0600, never any text). The next run reads those
+  rows by id, whatever its shard. They are saved before the probe wait, so a run stopped there or in the write leaves its hits
+  to the next one too. A report-only run counts them and leaves the file alone.
+- The line is still a **fail** when a hit was not written. `--refile` is unchanged: a page is written whole or not at all.
+- Tests: `tests/test_palace_secrets_nightly_retry.py`, an embedder that raises something other than `RuntimeError` included.
+
 ### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
 
 - The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
@@ -45,8 +57,7 @@
 - A second backup in the same second gets its own file (`-2`); it used to fail its batch.
 - `redact_rows` writes a page in one transaction across tables, with every backup on disk before the first update. It committed
   table by table, so a failure could leave a split half written, and a rerun with `--skip-kind code` could skip the rest. A page
-  that fails is now counted whole as failed, also when the embedder raises. The nightly palace-secrets redaction uses the same
-  writer: its hits are one batch, so one changed row fails that night's batch in every table, not in its own only.
+  that fails is now counted whole as failed, also when the embedder raises.
 - A split the old writer may have left half written (one table's chunks done, the other's raw) shows as `part-redacted` and is
   never skipped as only code.
 - A split is taken once per run by drawer: a chunk that changed after its split's page failed is no longer written alone.
