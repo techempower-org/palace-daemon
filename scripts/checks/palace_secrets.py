@@ -240,12 +240,6 @@ def strong_redact_value(value, passes, placeholder) -> tuple:
 # of a window with redact() and re-files the changed ones in place through redact_rows (lock, md5
 # compare-and-set, 0600 backup, re-embed). It prints counts only, and writes nothing without --commit.
 
-# Metadata values exempt from the full redaction, only while they have the shape that makes them noise: the
-# same two secret_drawers exempts (a source_file links drawers and closets by its exact text).
-REFILE_EXEMPT_META = {
-    "content_hash": re.compile(r"[0-9a-f]{64}"),
-    "source_file": re.compile(r"/\S*"),
-}
 REFILE_LOOKBACK_H = 14  # filed_at is ISO text, "...Z" or naive local: fetch this much wider, then cut exactly
 
 
@@ -254,6 +248,15 @@ def full_redactor():
     from mempalace.redact import redact
 
     return redact
+
+
+def meta_redactor():
+    """mempalace.redact.redact_metadatas: a write's own rules for metadata VALUES (a 64-hex source_key kept, the broad
+    shapes skipped on identity fields). The refile judges with it, never with rules of its own: a rule kept here
+    called every drawer written since #815 changed, and --commit would have overwritten its source_key."""
+    from mempalace.redact import redact_metadatas
+
+    return redact_metadatas
 
 
 def _sd():
@@ -273,18 +276,15 @@ def _added(old: str, new: str, other: str = "unknown") -> collections.Counter:
     return got or collections.Counter({other: 1})
 
 
-def _full_value(value, redact, top: bool = True) -> tuple:
-    """(value with every string at any depth, dict KEYS included, run through ``redact``, Counter of kinds)."""
+def _keyed(old, new, redact) -> tuple:
+    """(``new`` with its dict KEYS run through ``redact`` at any depth, Counter of the kinds ``new`` and its keys hold
+    beyond ``old``). ``new`` is ``old`` with its strings redacted: the same shape, the same keys."""
     hit = collections.Counter()
-    if isinstance(value, str):
-        out = redact(value)
-        return out, _added(value, out)
-    if isinstance(value, dict):
+    if isinstance(new, str):
+        return new, _added(old, new)
+    if isinstance(new, dict):
         out = {}
-        for key, v in value.items():
-            if top and isinstance(v, str) and key in REFILE_EXEMPT_META and REFILE_EXEMPT_META[key].fullmatch(v):
-                out[key] = v
-                continue
+        for key, v in new.items():
             nk = redact(key) if isinstance(key, str) else key
             if isinstance(key, str):
                 hit += _added(key, nk)
@@ -293,23 +293,28 @@ def _full_value(value, redact, top: bool = True) -> tuple:
                 while f"{nk}#{n}" in out:
                     n += 1
                 nk = f"{nk}#{n}"
-            out[nk], k = _full_value(v, redact, False)
+            out[nk], k = _keyed(old[key], v, redact)
             hit += k
         return out, hit
-    if isinstance(value, list):
+    if isinstance(new, list):
         out = []
-        for v in value:
-            nv, k = _full_value(v, redact, False)
+        for was, v in zip(old, new):
+            nv, k = _keyed(was, v, redact)
             out.append(nv)
             hit += k
         return out, hit
-    return value, hit
+    return new, hit
 
 
-def full_redact_value(value, redact) -> tuple:
-    """(value redacted by ``redact`` at any depth, keys included, the two exempt shapes kept; placeholders added)."""
-    out, hit = _full_value(value, redact)
-    return out, sum(hit.values())
+def refile_meta(meta, redact) -> tuple:
+    """(a row's metadata as a write would store it today, Counter of kinds). Values are judged by the write path's own
+    function (meta_redactor). Keys are run through ``redact`` too: a write leaves them alone, so a secret in one is
+    only ever taken out here or by the nightly scan. Metadata that is not an object (no writer stores one) is judged
+    as one plain value."""
+    whole = meta if isinstance(meta, dict) else {"": meta}
+    new = meta_redactor()([whole])[0]
+    out, hit = _keyed(whole, new, redact)
+    return (out if isinstance(meta, dict) else out[""]), hit
 
 
 def refile_split(docs: list, redact):
@@ -385,7 +390,7 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
             continue
         did, wing, doc, meta0, *md5 = row
         nd = redact(doc or "")
-        nm, km = _full_value(meta0, redact)
+        nm, km = refile_meta(meta0, redact)
         kinds = _added(doc or "", nd) + km
         if not kinds:
             continue
@@ -414,7 +419,7 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
             continue
         out, link = [], False
         for (t, (did, wing, doc, meta0, *md5)), nd in zip(chunks, new):
-            nm, km = _full_value(meta0, redact)
+            nm, km = refile_meta(meta0, redact)
             link = link or _source(meta0) != _source(nm)
             kinds = _added(doc or "", nd, "straddle") + km
             if kinds:

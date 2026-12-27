@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
+
+- The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile
+  ran the full `redact()` on each metadata string, while a write goes through `mempalace.redact.redact_metadatas`, which
+  keeps a 64-hex `source_key` and skips the broad shapes on identity fields. `--refile --commit` would have replaced those
+  keys with a placeholder. `judge_refile` now judges metadata values with `redact_metadatas` itself. Metadata keys are
+  still judged (a write leaves them alone).
+- `REFILE_EXEMPT_META`, `_full_value` and `full_redact_value` are gone: the write path's rules cover both exemptions. One
+  change in effect: a space-free absolute `source_file` that holds a provider key is no longer passed over; the row is
+  refused as `link`, as one with a space already was.
+- Tests: `tests/test_refile_judges_metadata_like_writes.py` runs the real redactor with an empty HOME.
+
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
 - **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the
