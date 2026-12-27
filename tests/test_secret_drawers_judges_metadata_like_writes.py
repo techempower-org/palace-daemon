@@ -11,6 +11,7 @@ here, and the database is a fake.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import importlib.util
@@ -35,6 +36,8 @@ def digest(text: str) -> str:
 
 
 FAKE_KEY = "AK" + "IA" + "FAKE2345FAKE6789"
+# Made at run time, in the shape the broad token rule takes: letters of both cases and digits.
+TOKEN = base64.b64encode(hashlib.sha256(b"a made-up value").digest()).decode().translate({43: "x", 47: "y", 61: None})[:32]
 PATH = "/home/fakeuser/.claude/projects/-home-fakeuser-Projects-Fake7Palace2Notes/0a1b2c3d-fake.jsonl"
 KEPT = {
     "source_key": digest("path"),
@@ -142,6 +145,68 @@ class LikeWrites(unittest.TestCase):
             with self.subTest(meta=meta):
                 self.assertNotEqual(self.stored(meta), meta)
                 self.assertIn("other_metadata.hex", self.check(meta))
+
+    # Oracle r1 M1: a write keeps any whole hex value under an id-like key, a webhook id or a key id among them.
+
+    def test_an_id_under_a_key_that_names_a_credential_fails(self):
+        long, short = digest("a fake credential"), digest("a fake credential")[:32]
+        for meta in (
+            {"webhook_id": long},
+            {"ha_webhook_id": long},
+            {"HA_WEBHOOK_id": long},
+            {"ha": {"webhook_id": long}},
+            {"list": [{"deep": {"webhook_id": long}}]},
+            {"api_key_id": short},
+            {"api-key_id": short},
+            {"apikey_id": short},
+            {"client_secret_id": long},
+            {"token_ids": long},
+            {"password_id": long},
+            {"passwd_id": long},
+            {"auth_id": long},
+            {"authorization_id": long},
+        ):
+            for sent in (meta, json.dumps(meta)):
+                with self.subTest(meta=meta, sent=type(sent).__name__):
+                    self.assertEqual(self.stored(meta), meta)  # a write keeps it: only the check can tell
+                    text = self.check(sent)
+                    self.assertTrue(text.startswith("CHECK palace-secret-drawers fail"), text)
+                    self.assertIn("1 raw", text)
+                    self.assertIn("other_metadata.hex", text)
+                    self.assertNotIn(short, text)
+
+    def test_a_token_under_a_key_that_names_a_credential_fails(self):
+        for meta in ({"webhook_token": TOKEN}, {"ha": {"auth": TOKEN}}, {"api_key": FAKE_KEY}):
+            with self.subTest(meta=list(meta)):
+                text = self.check(meta)
+                self.assertTrue(text.startswith("CHECK palace-secret-drawers fail"), text)
+                self.assertNotIn(TOKEN, text)
+
+    def test_a_digest_of_a_credential_is_not_one(self):
+        """The key says what the value is: a hash of a secret shows that it is the same one, not what it is."""
+        for key in ("secret_hash", "token_sha256", "webhook_digest", "auth_checksum", "api_key_fingerprint"):
+            for value in (digest("a fake credential"), digest("a fake credential")[:40]):
+                for meta in ({key: value}, {"nested": {key: value}}):
+                    with self.subTest(meta=meta):
+                        self.assertIn(" ok ", self.check(meta))
+        # A hash-named key vouches for a digest and nothing else.
+        self.assertIn("1 raw", self.check({"secret_hash": FAKE_KEY}))
+        self.assertIn(" fail ", self.check({"secret_hash": TOKEN}))
+
+    def test_ids_that_name_no_credential_stay_ok(self):
+        for meta in (
+            {"id": TOKEN},
+            {"ids": TOKEN},
+            {"drawer_id": TOKEN},
+            {"session_id": digest("session")},
+            {"author_id": digest("author")},
+            {"co_author_ids": digest("author")},
+            {"n": {"request_id": digest("request")}},
+            {"tokens": "1234", "author": "someone", "secretary": "someone else"},
+        ):
+            with self.subTest(meta=meta):
+                self.assertEqual(self.stored(meta), meta)
+                self.assertIn(" ok ", self.check(meta))
 
 
 if __name__ == "__main__":
