@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-secret-drawers judges a repeated metadata string once per run* (Flow da26f153)
+
+- Judging metadata as a write does (#478) took the check past its unit's 15 min: on a real 24 h window (192,742 drawers) it
+  ran over 1800 s. Each call of the write path's functions costs about 0.2 ms however short the text, and a drawer holds
+  some thirty strings, most of them the same as the last drawer's.
+- `scan_window` now keeps the judgement of a string for the run, under its text and its whole place (its key, whether that
+  is a top-level one, the keys above it), since the same value can be clean in one place and a hit in another. Every drawer
+  that holds a hit is still counted. The last 65,536 are kept; a string over 512 characters is judged each time.
+- No rule is skipped: a write runs every rule on metadata, the PIN one too (`redact_metadatas` calls `redact()`), so the
+  check does as well.
+- A vault value that changes during a run is not looked for in the metadata strings already judged in that run.
+- Measured on made-up drawers with 800-character texts: 11.7 → 1.4 ms each, so about 270 s for that window, not 2250.
+- Tests: `tests/test_secret_drawers_window_time.py`; 50,000 drawers must be judged within 90 s (29 s measured).
+
 ### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
 
 - The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a

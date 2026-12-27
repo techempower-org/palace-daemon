@@ -30,6 +30,7 @@ import bisect
 import collections
 import contextlib
 import datetime as dt
+import functools
 import hashlib
 import http.client
 import json
@@ -269,6 +270,32 @@ def _as_judged(text: str, place: tuple | None, redact, redact_metadatas, names: 
     return out
 
 
+# One run judges a metadata string once for each place it stands in (_judge_once). Every call of the write path's
+# functions costs about 0.2 ms however short the text (they look at the rules' files first), and a drawer holds some
+# thirty strings, nearly all of them the last drawer's: judged one by one they cost nine times what an 800-character
+# drawer's own text does, and took the check past its unit's 15 min (Flow da26f153). The most recent _KEEP_ENTRIES are
+# kept; a longer string than _KEEP_CHARS is judged each time, so what is kept stays small.
+_KEEP_ENTRIES = 1 << 16
+_KEEP_CHARS = 512
+
+
+def _judge_once(redact, redact_metadatas, names: re.Pattern):
+    """``_as_judged`` for one run, as ``judge(text, place)``. The whole place is part of what is looked up: the same
+    value can be clean under one key and a hit under another. A value is judged by the rules of the moment it is
+    first seen, so a vault value that changes during the run is not looked for in the strings already judged."""
+
+    @functools.lru_cache(maxsize=_KEEP_ENTRIES)
+    def kept(text: str, place: tuple | None) -> str:
+        return _as_judged(text, place, redact, redact_metadatas, names)
+
+    def judge(text: str, place: tuple | None) -> str:
+        if len(text) > _KEEP_CHARS:
+            return _as_judged(text, place, redact, redact_metadatas, names)
+        return kept(text, place)
+
+    return judge
+
+
 def scan_window(
     rows: Iterable[tuple],
     redact,
@@ -289,6 +316,7 @@ def scan_window(
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
     n = 0
+    judge = _judge_once(redact, redact_metadatas, names)
     for row in rows:
         wing, stamp, doc = row[:3]
         n += 1
@@ -298,14 +326,13 @@ def scan_window(
         unhashed += sum(
             1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
         )
-        texts = [("", doc, None)]
+        texts = [("", doc, redact(doc))]
         if len(row) > 3 and row[3] is not None:
             leaves, complete = _meta_leaves(row[3], names)
-            texts += leaves
+            texts += [(field, text, judge(text, place)) for field, text, place in leaves]
             if not complete:
                 bucket[(wing, UNSCANNED)] += 1
-        for field, text, place in texts:
-            cleaned = _as_judged(text, place, redact, redact_metadatas, names)
+        for field, text, cleaned in texts:
             if cleaned == text:
                 continue
             # a change that adds no placeholder is still a change: "unknown", never a miss

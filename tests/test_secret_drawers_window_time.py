@@ -104,6 +104,11 @@ class Window(unittest.TestCase):
         self.assertEqual(self.metas(*[{"note": FAKE_KEY}] * 3), {("fake", "other_metadata.aws"): 3})
         self.assertEqual(self.metas(*[{FAKE_KEY: "clean"}] * 3), {("fake", "other_metadata.aws"): 3})
 
+    def test_every_drawer_whose_text_holds_a_secret_is_counted(self):
+        stamp = dt.datetime.now(dt.timezone.utc).isoformat()
+        rows = [("fake", stamp, f"key {FAKE_KEY}", {"room": "code"})] * 3
+        self.assertEqual(dict(self.scan(rows)[0]), {("fake", "aws"): 3})
+
     def test_the_same_value_is_judged_again_at_another_place(self):
         """What a value may hold depends on its key, on whether that is a top-level one, and on the keys above it."""
         h = digest("a fake credential")
@@ -134,11 +139,17 @@ class Window(unittest.TestCase):
             self.metas(*[{"note": f"plain {i}"} for i in (*range(20), 0)])
         self.assertEqual(self.asked[repr([{"note": "plain 0"}])], 2)  # pushed out by the ones after it
 
-    # Measured on gpu0 (MEASURED). The drawers' text is kept short: it is judged as before, at 1.2 ms for 800 characters.
     DRAWERS = 50_000
-    BUDGET_S = 60.0
+    BUDGET_S = 90.0
 
     def test_fifty_thousand_drawers_are_judged_in_the_budget(self):
+        """Measured on a lane host (gpu0, 2026-12-27, 1 process): 29 s for these 50,000 drawers, 0.58 ms each. Before
+        the change 5,280 were judged in 60 s, 11.4 ms each.
+
+        The budget is 90 s, three times the measurement, so a loaded or slower host does not fail it. For the real
+        window it stands for: 192,742 drawers at the budget's 1.8 ms are 347 s, and their own text, short here and
+        1.2 ms at 800 characters, adds 231 s: 578 s, under the 12 min the whole run may take. With texts of 800
+        characters the measured cost is 1.4 ms a drawer (11.7 before), 271 s for that window (2251 before)."""
         from mempalace.redact import redact, redact_metadatas
 
         read = 0
