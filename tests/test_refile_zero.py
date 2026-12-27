@@ -9,6 +9,7 @@ from __future__ import annotations
 import collections
 import datetime as dt
 import importlib.util
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -36,6 +37,11 @@ SHAPE = r"^CHECK palace-refile-zero (ok|warn|fail) · .+ · .+$"
 
 def fake_redact(text):
     return text.replace(NEEDLE, "[redacted fake]")
+
+
+def fake_redact_and_key(text):
+    """``fake_redact`` that also takes out the positive control's fake key, so ``body()`` gets past the control."""
+    return re.sub(r"AKIA[A-Z0-9]{16}", "[redacted fake key]", fake_redact(text))
 
 
 def row(did, wing="w", doc="plain", filed="2026-12-26T08:00:00+00:00", **meta):
@@ -302,6 +308,10 @@ class Body(unittest.TestCase):
                                            "PALACE_CHECKS_DIR": self.tmp.name})
         env.start()
         self.addCleanup(env.stop)
+        # Never this host's redactor: with a locked vault it raises, and body() stops before the connection.
+        redactor = mock.patch.object(psec, "full_redactor", lambda: fake_redact_and_key)
+        redactor.start()
+        self.addCleanup(redactor.stop)
         em = mock.patch.object(rz, "emit", lambda _n, t: self.lines.append(t))
         em.start()
         self.addCleanup(em.stop)
