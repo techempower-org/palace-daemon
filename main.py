@@ -5504,6 +5504,61 @@ def is_health_probe(q, limit, kind, wing, room, all_classes) -> bool:
     )
 
 
+def _health_probe_lookup(dsn: str, deadline: float) -> bool:
+    """The probe's one keyword lookup, on a search-probe thread, given up at ``deadline`` (time.monotonic()).
+
+    The deadline is the request's, fixed before submit (pd#480 Oracle r1): a job queued behind busy workers is
+    cancelled when wait_for gives up, but one a worker takes just before that cancel lands used to start a full cap
+    of its own after its request had been answered 503. Past its deadline it now never connects."""
+    import select
+
+    import psycopg2
+    import psycopg2.extensions as _ext
+
+    if _time.monotonic() >= deadline:
+        raise _HealthProbeDeadline()
+
+    def _settle(conn) -> None:
+        # The async connection's poll loop, every wait bounded by the deadline (poll(2), so no fd-number limit).
+        while True:
+            state = conn.poll()
+            if state == _ext.POLL_OK:
+                return
+            left = deadline - _time.monotonic()
+            if left <= 0:
+                raise _HealthProbeDeadline()
+            waiter = select.poll()
+            waiter.register(conn.fileno(), select.POLLIN if state == _ext.POLL_READ else select.POLLOUT)
+            waiter.poll(max(1, int(left * 1000)))
+
+    conn = None
+    try:
+        conn = psycopg2.connect(dsn, connect_timeout=_HEALTH_PROBE_CONNECT_TIMEOUT_S, async_=1)
+        _settle(conn)
+    except psycopg2.OperationalError as e:
+        _record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
+        if conn is not None:
+            conn.close()
+        raise
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
+    try:
+        cur = conn.cursor()
+        # A session setting on a connection closed below (an async connection has no transaction for SET LOCAL).
+        cur.execute(f"SET statement_timeout = '{_HEALTH_PROBE_STATEMENT_TIMEOUT}'")
+        _settle(conn)
+        cur.execute(
+            "SELECT id FROM mempalace_drawers WHERE doc_tsv @@ plainto_tsquery('english', %s) LIMIT 1",
+            [HEALTH_PROBE_QUERY],
+        )
+        _settle(conn)
+        return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
 async def search_health_probe() -> dict:
     """Answer the probe from one capped keyword lookup; 503 when the database cannot answer it in time."""
     dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(_mp._config, "postgres_dsn", None)
@@ -5511,59 +5566,13 @@ async def search_health_probe() -> dict:
         raise HTTPException(status_code=503, detail="search probe: postgres backend not configured")
 
     cap = PALACE_HEALTH_PROBE_TIMEOUT_S
-
-    def _lookup() -> bool:
-        import select
-
-        import psycopg2
-        import psycopg2.extensions as _ext
-
-        deadline = _time.monotonic() + cap
-
-        def _settle(conn) -> None:
-            # The async connection's poll loop, every wait bounded by the deadline (poll(2), so no fd-number limit).
-            while True:
-                state = conn.poll()
-                if state == _ext.POLL_OK:
-                    return
-                left = deadline - _time.monotonic()
-                if left <= 0:
-                    raise _HealthProbeDeadline()
-                waiter = select.poll()
-                waiter.register(conn.fileno(), select.POLLIN if state == _ext.POLL_READ else select.POLLOUT)
-                waiter.poll(max(1, int(left * 1000)))
-
-        conn = None
-        try:
-            conn = psycopg2.connect(dsn, connect_timeout=_HEALTH_PROBE_CONNECT_TIMEOUT_S, async_=1)
-            _settle(conn)
-        except psycopg2.OperationalError as e:
-            _record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
-            if conn is not None:
-                conn.close()
-            raise
-        except BaseException:
-            if conn is not None:
-                conn.close()
-            raise
-        try:
-            cur = conn.cursor()
-            # A session setting on a connection closed below (an async connection has no transaction for SET LOCAL).
-            cur.execute(f"SET statement_timeout = '{_HEALTH_PROBE_STATEMENT_TIMEOUT}'")
-            _settle(conn)
-            cur.execute(
-                "SELECT id FROM mempalace_drawers WHERE doc_tsv @@ plainto_tsquery('english', %s) LIMIT 1",
-                [HEALTH_PROBE_QUERY],
-            )
-            _settle(conn)
-            return cur.fetchone() is not None
-        finally:
-            conn.close()
-
     loop = asyncio.get_running_loop()
     t0 = _time.monotonic()
+    deadline = t0 + cap
     try:
-        matched = await asyncio.wait_for(loop.run_in_executor(_SEARCH_PROBE_EXECUTOR, _lookup), cap)
+        matched = await asyncio.wait_for(
+            loop.run_in_executor(_SEARCH_PROBE_EXECUTOR, _health_probe_lookup, dsn, deadline), cap
+        )
     except (asyncio.TimeoutError, _HealthProbeDeadline):
         _log.warning("search probe: no answer in %.1fs", cap)
         raise HTTPException(status_code=503, detail=f"search probe: no answer in {cap:g}s")

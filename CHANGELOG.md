@@ -19,6 +19,9 @@
 - A driver failure after connect (a statement cancelled at its cap, a lost connection, a missing table) is recorded in
   `/health` `db_errors`, once; before, only a connect failure was.
 - The pool has its own name: the first cut reused `_PROBE_EXECUTOR`, which replaced the memcg probe's one-thread pool.
+- The lookup (`_health_probe_lookup`) runs against the request's own deadline, fixed before submit: one a worker takes after
+  its request was answered 503 returns at once instead of running a cap of its own (pd#480 Oracle r1). A test pins it
+  to a `palace-search-probe` thread.
 
 ### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
 
