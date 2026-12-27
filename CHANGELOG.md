@@ -14,6 +14,26 @@
   refused as `link`, as one with a space already was.
 - Tests: `tests/test_refile_judges_metadata_like_writes.py` runs the real redactor with an empty HOME.
 
+### Added — *`--refile --slice K/N`, `--skip-kind code` and `--full-wing W`* (Flow 0346b107)
+
+- `palace_secrets.py --refile --slice K/N [--commit]` walks one slice of every drawer in keyset pages and writes page by page
+  (`refile_pages`, which `refile_slice` now collects for the check). `--refile --since` holds its whole scope in memory, so a
+  big wing or the whole palace was unbounded. K counts from 1, as the CHECK line prints it. Not with `--since`, `--until`,
+  `--wing` or `--room`.
+- `--skip-kind code` leaves alone a drawer that gains only `code` (the PIN pass); one that gains any other kind is written with
+  the full redaction. `--full-wing W` exempts a wing, its rows counted on their own line. A split is kept or skipped whole:
+  chunk by chunk, a PIN across a cut could lose one half and keep the other. Both work with `--since` too.
+- The counts of a `--commit` run are now printed after the writes, and a run that fails part way prints them as `STOPPED early`.
+- A second backup in the same second gets its own file (`-2`); it used to fail its batch.
+- `redact_rows` writes a page in one transaction across tables, with every backup on disk before the first update. It committed
+  table by table, so a failure could leave a split half written, and a rerun with `--skip-kind code` could skip the rest. A page
+  that fails is now counted whole as failed, also when the embedder raises. The nightly palace-secrets redaction uses the same
+  writer: its hits are one batch, so one changed row fails that night's batch in every table, not in its own only.
+- A split the old writer may have left half written (one table's chunks done, the other's raw) shows as `part-redacted` and is
+  never skipped as only code.
+- A split is taken once per run by drawer: a chunk that changed after its split's page failed is no longer written alone.
+- `of which code-only` is counted without `--skip-kind` too. Tests: `tests/test_refile_page_is_one_transaction.py`.
+
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
 - **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the
