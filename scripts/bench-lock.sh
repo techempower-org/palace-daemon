@@ -223,6 +223,18 @@ release() {
     fi
 }
 
+# The part of a hold the daemon reads (bench_lock.held_wings): its first 65536 characters, not bytes, so python3
+# decodes it the same way; `head -c` would cut non-ASCII text earlier and hide wings the daemon does hold. Keep the
+# number equal to bench_lock._HOLD_READ_MAX (tests/test_bench_lock_status_prefix.py compares the two readers).
+_hold_prefix() {
+    python3 -I -c '
+import sys
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    text = f.read(65536)
+sys.stdout.buffer.write(text.replace("\0", " ").encode("utf-8"))
+' "$1" 2>/dev/null
+}
+
 status() {
     if [ ! -e "$LOCK_PATH" ]; then
         printf 'bench-lock: absent at %s (refcount 0)\n' "$LOCK_PATH"
@@ -242,7 +254,7 @@ status() {
         for m in "$LOCK_PATH"/*.hold; do
             [ -e "$m" ] || [ -L "$m" ] || continue
             holds_shown=1
-            local wings
+            local wings text
             if ! { [ -f "$m" ] && [ -r "$m" ]; }; then
                 # A hold that cannot be read: its wings cannot be known, so a daemon that cannot read it refuses
                 # every wing write (fail closed, Sen 2026-12-26 10:51). Reading it here killed status (sed, exit 4).
@@ -251,14 +263,20 @@ status() {
                 continue
             fi
             # A "wings: a, b" line keeps every writer out of those wings too (bench_lock.refuse_if_held).
-            wings=$(sed -nE 's/^[[:space:]]*[Ww][Ii][Nn][Gg][Ss][[:space:]]*[:=][[:space:]]*(.*)$/\1/p' "$m" 2>/dev/null \
+            if ! text=$(_hold_prefix "$m"); then
+                printf '  - hold %s (never ages; remove the file to lift it); wings not read (needs python3)\n' \
+                    "$(basename "${m%.hold}")"
+                continue
+            fi
+            wings=$(printf '%s\n' "$text" \
+                | sed -nE 's/^[[:space:]]*[Ww][Ii][Nn][Gg][Ss][[:space:]]*[:=][[:space:]]*(.*)$/\1/p' \
                 | tr -s ' \t,' '\n' | sed '/^$/d' | tr 'A-Z' 'a-z' | paste -sd, - | sed 's/,/, /g')
             printf '  - hold %s (never ages; remove the file to lift it)%s\n' "$(basename "${m%.hold}")" \
                 "${wings:+; writes held: $wings}"
         done
         if [ "$holds_shown" -eq 1 ]; then
-            # the daemon decides for itself: as its service user, and from the first 65536 characters of a hold
-            printf '  (hold lines are a local file check as %s; palace-daemon reads each hold as its service user, first 65536 characters only)\n' \
+            # the daemon decides for itself, as its service user; the part of the file read is the same
+            printf '  (hold lines are a local file check as %s; palace-daemon reads each hold as its service user; both read the first 65536 characters only)\n' \
                 "$(id -un)"
         fi
     else

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed — *`bench-lock.sh status` reads the part of a hold the daemon reads* (Flow 00657d97)
+
+- The daemon reads the first 65536 characters of a hold; status read the whole file, so a `wings:` line past that point
+  showed as "writes held" while the daemon paused mining only. Status now reads the same characters, with `python3`
+  (a cut in bytes would hide wings the daemon does hold in a file that is not plain ASCII). Without `python3` it says
+  "wings not read" instead of showing the hold as mining-only. Status only reports; what the daemon refuses is unchanged.
+
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
 - **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the

@@ -65,8 +65,8 @@ class StatusReadsWhatTheDaemonReads(unittest.TestCase):
     def test_the_same_in_the_c_locale(self):
         self.check("é".encode() * (N - 100) + b"\nwings: money\n", ["money"], LC_ALL="C")
 
-    def test_bytes_that_are_not_utf8_and_cr_line_ends(self):
-        self.check(b"\xff\xfe why\r\nWings = Money, sdp_spending\r\n", ["money", "sdp_spending"])
+    def test_bytes_that_are_not_text_and_cr_line_ends(self):
+        self.check(b"\xff\xfe\x00 why\r\nWings = Money, sdp_spending\r\n", ["money", "sdp_spending"])
 
     def test_a_short_hold_is_as_before(self):
         self.check(b"why\nwings: money, other\n", ["money", "other"])
