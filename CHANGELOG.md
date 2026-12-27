@@ -2,18 +2,6 @@
 
 ## Unreleased
 
-### Added — *`--refile --slice K/N`, `--skip-kind code` and `--full-wing W`* (Flow 0346b107)
-
-- `palace_secrets.py --refile --slice K/N [--commit]` walks one slice of every drawer in keyset pages and writes page by page
-  (`refile_pages`, which `refile_slice` now collects for the check). `--refile --since` holds its whole scope in memory, so a
-  big wing or the whole palace was unbounded. K counts from 1, as the CHECK line prints it. Not with `--since`, `--until`,
-  `--wing` or `--room`.
-- `--skip-kind code` leaves alone a drawer that gains only `code` (the PIN pass); one that gains any other kind is written with
-  the full redaction. `--full-wing W` exempts a wing, its rows counted on their own line. A split is kept or skipped whole:
-  chunk by chunk, a PIN across a cut could lose one half and keep the other. Both work with `--since` too.
-- The counts of a `--commit` run are now printed after the writes, and a run that fails part way prints them as `STOPPED early`.
-- A second backup in the same second gets its own file (`-2`); it used to fail its batch.
-
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 
 - The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile
@@ -25,6 +13,18 @@
   change in effect: a space-free absolute `source_file` that holds a provider key is no longer passed over; the row is
   refused as `link`, as one with a space already was.
 - Tests: `tests/test_refile_judges_metadata_like_writes.py` runs the real redactor with an empty HOME.
+
+### Added — *`--refile --slice K/N`, `--skip-kind code` and `--full-wing W`* (Flow 0346b107)
+
+- `palace_secrets.py --refile --slice K/N [--commit]` walks one slice of every drawer in keyset pages and writes page by page
+  (`refile_pages`, which `refile_slice` now collects for the check). `--refile --since` holds its whole scope in memory, so a
+  big wing or the whole palace was unbounded. K counts from 1, as the CHECK line prints it. Not with `--since`, `--until`,
+  `--wing` or `--room`.
+- `--skip-kind code` leaves alone a drawer that gains only `code` (the PIN pass); one that gains any other kind is written with
+  the full redaction. `--full-wing W` exempts a wing, its rows counted on their own line. A split is kept or skipped whole:
+  chunk by chunk, a PIN across a cut could lose one half and keep the other. Both work with `--since` too.
+- The counts of a `--commit` run are now printed after the writes, and a run that fails part way prints them as `STOPPED early`.
+- A second backup in the same second gets its own file (`-2`); it used to fail its batch.
 
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
