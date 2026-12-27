@@ -16,6 +16,9 @@ lane's refile, the write path's. It never writes, never calls ``--commit``, and 
    ``--refile --slice K/N`` command a lane runs; a slice not read to its end is **warn** too (not a pass).
 3. Counts only: per wing (``safe_label``) and per kind. Rows refused by the refile ("no split_total", "incomplete",
    "unplaced", "link") are counted apart and are not a failure.
+4. A drawer that gains only ``code`` (the PIN pass) is information, counted on its own part of the line and never a
+   warn, except in the full wings (``psec.FULL_WINGS``), where it counts like any other (Sen 2026-12-27). It is
+   ``refile_select``, the refile's own rule: the suggested commands carry ``--as-check``, which reads the same list.
 
 **ok**: both read to their end, 0 would change. The DSN is read in-process from the daemon env file, never argv.
 """
@@ -98,6 +101,12 @@ def _tally(found, passes, placeholder) -> tuple:
     return wings, kinds, undated, raw
 
 
+def _select(hits) -> tuple:
+    """(the hits that count, how many gain only ``code`` and are left as filed), by the refile's own rule."""
+    keep, _full, _only, skipped = psec.refile_select(list(hits), psec.SKIP_KIND, set(psec.FULL_WINGS))
+    return keep, skipped
+
+
 def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=None) -> dict:
     """Both measurements on ``conn``; no write. A dict of counts and labels only."""
     window_h = window_hours() if window_h is None else window_h
@@ -114,24 +123,27 @@ def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=
     args.room = None
     refused_a, progress_a = collections.Counter(), {}
     found_a, read_a = psec.refile_scope(conn, args, refused_a, progress_a)
-    out["a"] = {"read": read_a, "found": len(found_a), "refused": refused_a}
+    found_a, skipped_a = _select(found_a)
+    out["a"] = {"read": read_a, "found": len(found_a), "skipped": skipped_a, "refused": refused_a}
     out["a"]["wings"], out["a"]["kinds"], out["a"]["undated"], out["a"]["raw"] = _tally(found_a, passes, placeholder)
 
     refused_b, progress_b = collections.Counter(), {}
     kwargs = {} if page is None else {"page": page}
-    found_b = psec.refile_slice(
+    hits_b = psec.refile_slice(
         conn, out["slice"], n, refused_b, progress_b, stop_at=time.monotonic() + budget, **kwargs
     )
+    found_b, skipped_b = _select(hits_b.values())
     out["b"] = {
         "read": progress_b.get("rows", 0),
         "found": len(found_b),
-        "beyond": len(found_b.keys() - {(r[0], r[1]) for r in found_a}),  # hits the window does not hold too
+        "skipped": skipped_b,
+        "beyond": len({(r[0], r[1]) for r in found_b} - {(r[0], r[1]) for r in found_a}),  # the window has not
         "refused": refused_b,
         "stopped": bool(progress_b.get("stopped")),
         "complete": bool(progress_b.get("complete")),
     }
     out["b"]["wings"], out["b"]["kinds"], out["b"]["undated"], out["b"]["raw"] = _tally(
-        found_b.values(), passes, placeholder
+        found_b, passes, placeholder
     )
     return out
 
@@ -162,11 +174,13 @@ def _repair_next(m: dict) -> str:
     filter that leaves a wing out leaves its hits behind after ``--commit``. A flag only for a wing whose printed
     label IS its name: a masked or altered label would put the raw (maybe secret-shaped) name on the line (Oracle r2
     N1). The name is bound with ``=``: a wing that starts with a hyphen would else be read as an option. The field is
-    kept within ``MAX_NEXT`` by dropping the filters, never by cutting (CodeRabbit 5062651538)."""
+    kept within ``MAX_NEXT`` by dropping the filters, never by cutting (CodeRabbit 5062651538).
+
+    ``--as-check``: without it the refile would also write the code-only drawers this check leaves as filed."""
     a, b = m["a"], m["b"]
-    head = "owner palace lane: " + ("restart palace-daemon first (older redactor), then " if _skewed() else "")
-    window = f"palace_secrets.py --refile --since {m['since']}"
-    piece = f"palace_secrets.py --refile --slice {m['slice'] + 1}/{m['slices']}"
+    head = "owner palace lane: " + ("restart palace-daemon, then " if _skewed() else "")
+    window = f"palace_secrets.py --refile --as-check --since {m['since']}"
+    piece = f"palace_secrets.py --refile --as-check --slice {m['slice'] + 1}/{m['slices']}"
     if a["found"] and b.get("beyond"):
         return f"{head}dry run `{window}` and `{piece}`, then each with `--commit`"  # 198 characters at most
     if not a["found"]:
@@ -194,6 +208,11 @@ def render(m: dict) -> str:
         parts.append(f"wings {_counts(b['wings'])}; kinds {_counts(b['kinds'])}")
     if not b["complete"] and state == "ok":
         state = "warn"
+    if a.get("skipped") or b.get("skipped"):
+        parts.append(
+            f"code-only, left as filed (not a failure): {a.get('skipped', 0)} in the window, "
+            f"{b.get('skipped', 0)} in the slice"
+        )
     undated = a.get("undated", 0) + b.get("undated", 0)
     if undated:
         parts.append(f"{undated} of them have no filed_at (--since cannot select them, --slice does)")

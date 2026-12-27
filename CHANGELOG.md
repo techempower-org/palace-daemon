@@ -32,6 +32,9 @@
   (`--refile --slice K/N`: just what the check counted), a window hit the window's first day (`--since <date>`, with the
   `--wing` filters as before), and both when both are needed.
 - Undated drawers no longer ask for a manual look: `--slice` reaches them.
+- A drawer that gains only `code` no longer fails or warns: it is counted apart, as information, except in money, squire and
+  ha. The check uses the refile's own rule, and its commands carry the new `--as-check`: `--skip-kind code` with that same
+  wing list, which the check and the refile now read from one place (`FULL_WINGS`).
 - The tests run the suggested commands over the same fake rows and compare what they would write with what was counted.
 
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
