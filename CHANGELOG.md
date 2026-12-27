@@ -16,6 +16,8 @@
   thread polls to `PALACE_HEALTH_PROBE_TIMEOUT_S` and then closes, so a backend that stops answering cannot hold both
   threads and make later probes time out without reaching the database. Not bounded: resolving a host name in the DSN.
 - `PALACE_HEALTH_PROBE_TIMEOUT_S` that is 0, negative, nan, inf or not a number falls back to 5.
+- A driver failure after connect (a statement cancelled at its cap, a lost connection, a missing table) is recorded in
+  `/health` `db_errors`, once; before, only a connect failure was.
 - The pool has its own name: the first cut reused `_PROBE_EXECUTOR`, which replaced the memcg probe's one-thread pool.
 
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)

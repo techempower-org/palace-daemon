@@ -5569,6 +5569,10 @@ async def search_health_probe() -> dict:
         raise HTTPException(status_code=503, detail=f"search probe: no answer in {cap:g}s")
     except Exception as e:
         _log.warning("search probe failed: %s", type(e).__name__)
+        # CodeRabbit 5067999971: client_detail records nothing, so a failure after connect (a statement cancelled at
+        # its cap, a lost connection, a missing table) is recorded here for /health db_errors; a connect failure,
+        # already recorded where it was caught, is not counted twice.
+        _class_only_errors.record_driver_error(e, lambda: dsn)
         raise HTTPException(status_code=503, detail=_class_only_errors.client_detail(e, "GET", "/search"))
     ms = round((_time.monotonic() - t0) * 1000, 1)
     return {
