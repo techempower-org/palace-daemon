@@ -3645,6 +3645,33 @@ async def _write_hold(tool, arguments, read_drawer: bool = True) -> "WingHeld | 
     return _refuse_if_held(targets, held=held)
 
 
+async def _mcp_refusal(tool, arguments, read_drawer: bool = True) -> "dict | None":
+    """What a refused tools/call answers instead of running, or None when it may run.
+
+    First the wing holds (``_write_hold``: ``error_code`` wing_held). Then an MCP mine pauses on whatever pauses POST
+    /mine, the drain and the watcher: any hold, a bench lock, or PALACE_DISABLE_AUTOMINE (``mining_paused``, Flow
+    dd1b5e86). A dry-run mine pauses too, as POST /mine's does. Nothing is queued: the caller mines again later.
+    ``skipped`` is the field POST /mine answers with."""
+    held = await _write_hold(tool, arguments, read_drawer=read_drawer)
+    if tool != "mempalace_mine":
+        return held.payload() if held is not None else None
+    if held is not None:
+        return {**held.payload(), "skipped": True}
+    problem = _mine_pause_problem()
+    if problem is None:
+        return None
+    message = f"mining is paused: {problem}. Nothing was mined or queued"
+    return {
+        "success": False,
+        "held": True,
+        "skipped": True,
+        "error_code": "mining_paused",
+        "error": message,
+        "warnings": [],
+        "errors": [message],
+    }
+
+
 async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None) -> dict:
     """Run one JSON-RPC request through the fast intercept or the bounded slow path.
 
@@ -3669,11 +3696,12 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
                 return _fast_failure_envelope(request_dict.get("id"), _tool, _payload)
             return _fast_result_envelope(request_dict.get("id"), _payload)
         # A hold that names a wing this write files into refuses it before the semaphore and the tool executor:
-        # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239).
-        _held = await _write_hold(_tool, _params.get("arguments"), read_drawer=False)
-        if _held is not None:
-            _log.warning("%s refused: %s", _tool, _held.message)
-            return _fast_result_envelope(request_dict.get("id"), _held.payload())
+        # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239). Any hold at
+        # all pauses a mine (Flow dd1b5e86).
+        _refused = await _mcp_refusal(_tool, _params.get("arguments"), read_drawer=False)
+        if _refused is not None:
+            _log.warning("%s refused: %s", _tool, _refused["error"])
+            return _fast_result_envelope(request_dict.get("id"), _refused)
     if box is None:
         box = {}
     box["entered"] = _time.monotonic()
@@ -3681,10 +3709,10 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
         # again inside the slot: a hold written while this call waited for it still refuses the write, as
         # /silent-save re-checks in _do_silent_save_write under its slot (Oracle r1 L6 on #464)
         if request_dict.get("method") == "tools/call" and isinstance(_params, dict):
-            _held = await _write_hold(_params.get("name"), _params.get("arguments"))
-            if _held is not None:
-                _log.warning("%s refused in its slot: %s", _params.get("name"), _held.message)
-                return _fast_result_envelope(request_dict.get("id"), _held.payload())
+            _refused = await _mcp_refusal(_params.get("name"), _params.get("arguments"))
+            if _refused is not None:
+                _log.warning("%s refused in its slot: %s", _params.get("name"), _refused["error"])
+                return _fast_result_envelope(request_dict.get("id"), _refused)
         loop = asyncio.get_running_loop()
         # JSON-RPC params can be a dict, an array, or null; only the dict
         # form has a tool name. Be defensive so malformed requests turn

@@ -7,7 +7,7 @@ held while a hold stands. The decision (DESIGN-dd1b5e86.md): the MCP mine pauses
 the semaphore and the executor like the held diary write does, with ``success: false, held: true, skipped: true``
 and the reason, nothing queued.
 
-Expected RED on main today: the tool is reached.
+Since #464 a wing hold refuses a mine into its own wing; the rest of this file is what that left out.
 """
 
 from __future__ import annotations
@@ -75,10 +75,16 @@ class McpMineOnAHold(unittest.TestCase):
         self.assertTrue(payload["held"])
         self.assertEqual(payload["error_code"], "mining_paused")
 
-    def test_the_bench_lock_file_pauses_it(self):
-        (self.dir / "owner").write_text("bench", encoding="utf-8")
+    def test_a_bench_marker_pauses_it(self):
+        (self.dir / "4242.marker").write_text("bench", encoding="utf-8")
         payload = json.loads(self._mine({"dir": "/srv/x", "wing": "money"})["result"]["content"][0]["text"])
         self.assertTrue(payload["held"])
+        self.assertEqual(payload["error_code"], "mining_paused")
+
+    def test_the_single_file_bench_lock_pauses_it(self):
+        self.dir.rmdir()
+        self.dir.write_text("", encoding="utf-8")
+        payload = json.loads(self._mine({"dir": "/srv/x", "wing": "money"})["result"]["content"][0]["text"])
         self.assertEqual(payload["error_code"], "mining_paused")
 
     def test_a_refusal_carries_both_lists_as_every_write_response_does(self):
