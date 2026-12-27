@@ -1386,12 +1386,30 @@ def body() -> None:
     )
 
 
+USAGE = """\
+usage: palace_secrets.py                 the nightly check (miner probe, today's shard scan, redact if
+                                         PALACE_SECRETS_REDACT=1); writes one CHECK line
+       palace_secrets.py --refile ...    re-file a window of drawers (--refile --help for its arguments)
+       palace_secrets.py --stopped       ExecStopPost: a fail line if this invocation wrote none
+       palace_secrets.py --help | -h     this text
+"""
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     invocation = os.environ.get("INVOCATION_ID", "")
     if argv[:1] == ["--refile"]:  # a lane's re-file of a window, never the nightly check (Flow da26f153)
         return refile_main(argv[1:])
-    if argv[:1] == ["--stopped"]:  # ExecStopPost: did this invocation write its line?
+    # Flow 31d7d1dc: anything else this file does not know is refused before the check can start; --help ran the
+    # full nightly check by hand on 2026-12-27 07:44, since only --refile and --stopped were branched on.
+    if argv in (["--help"], ["-h"]):
+        sys.stdout.write(USAGE)
+        return 0
+    if argv and argv != ["--stopped"]:
+        bad = next((a for a in argv if a != "--stopped"), argv[-1])
+        sys.stderr.write(f"palace_secrets.py: unknown argument {bad!r}\n{USAGE}")
+        return 2
+    if argv == ["--stopped"]:  # ExecStopPost: did this invocation write its line?
         text = stopped_line(
             invocation, *(os.environ.get(v, "") for v in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
         )

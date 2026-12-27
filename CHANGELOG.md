@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed — *`palace_secrets.py --help` printed nothing and ran the full nightly check* (Flow 31d7d1dc)
+
+- `main()` branched only on `--refile` and `--stopped`, so `--help`, `-h` or any typo ran the whole check (miner probe, shard
+  scan, and the redact pass under `PALACE_SECRETS_REDACT=1`); it was run by hand with `--help` on 2026-12-27 07:44.
+  `--help`/`-h` now print usage on stdout and exit 0. Any other argument the check does not know, `--stopped` followed by
+  anything included, prints the argument and the usage on stderr and exits 2, before anything starts. `--refile …` still goes
+  to its own parser, and the bare run and the unit's `--stopped` are unchanged.
+- Tests: `tests/test_palace_secrets_args.py`, in-process, with the check's entry points patched to fail if reached.
+
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 
 - The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile
