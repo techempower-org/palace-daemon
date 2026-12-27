@@ -5455,6 +5455,80 @@ async def bm25_fast(
         raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/search/fast"))
 
 
+# ── The companion's health probe (Flow a9c8ec64) ─────────────────────
+#
+# The companion checks search with GET /search?q=_health_probe&limit=1 every 1-5 min. That request took the whole
+# search path: _read_sem (PALACE_MAX_READ_CONCURRENCY slots shared with every read), the tool executor, the embedder,
+# pgvector, BM25 and the graph, then the reranker, all under the 60 s tool timeout. Under load it passed the companion's
+# 10 s budget and the companion served 503 for 70 s. The exact probe request is answered here instead: one indexed
+# keyword lookup on doc_tsv under SET LOCAL statement_timeout, on its own two threads, never queued behind _read_sem
+# and never embedded. It stays honest: a database that cannot connect, a table that is gone, a statement cancelled at
+# its cap or a lookup that outlives PALACE_HEALTH_PROBE_TIMEOUT_S is a 503, never a 200. What it does not prove: that
+# the embedder or the graph answer (a real search does both).
+HEALTH_PROBE_QUERY = "_health_probe"
+PALACE_HEALTH_PROBE_TIMEOUT_S = float(os.getenv("PALACE_HEALTH_PROBE_TIMEOUT_S", "5"))
+_HEALTH_PROBE_STATEMENT_TIMEOUT = "3s"
+_HEALTH_PROBE_CONNECT_TIMEOUT_S = 3
+_PROBE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="palace-probe")
+
+
+def is_health_probe(q, limit, kind, wing, room, all_classes) -> bool:
+    """The companion's exact probe request and nothing else: a near-miss (case, spaces, another limit or any filter)
+    takes the normal search path, so the bounded path never answers a request a user could mean as a search."""
+    return (
+        q == HEALTH_PROBE_QUERY and limit == 1 and kind == "content" and not wing and not room and not all_classes
+        and getattr(_mp._config, "backend", None) == "postgres"
+    )
+
+
+async def search_health_probe() -> dict:
+    """Answer the probe from one capped keyword lookup; 503 when the database cannot answer it in time."""
+    dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(_mp._config, "postgres_dsn", None)
+    if not dsn:
+        raise HTTPException(status_code=503, detail="search probe: postgres backend not configured")
+
+    def _lookup() -> bool:
+        import psycopg2
+
+        try:
+            conn = psycopg2.connect(dsn, connect_timeout=_HEALTH_PROBE_CONNECT_TIMEOUT_S)
+        except psycopg2.OperationalError as e:
+            _record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
+            raise
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(f"SET LOCAL statement_timeout = '{_HEALTH_PROBE_STATEMENT_TIMEOUT}'")
+                    cur.execute(
+                        "SELECT id FROM mempalace_drawers WHERE doc_tsv @@ plainto_tsquery('english', %s) LIMIT 1",
+                        [HEALTH_PROBE_QUERY],
+                    )
+                    return cur.fetchone() is not None
+        finally:
+            conn.close()
+
+    loop = asyncio.get_running_loop()
+    t0 = _time.monotonic()
+    try:
+        matched = await asyncio.wait_for(
+            loop.run_in_executor(_PROBE_EXECUTOR, _lookup), PALACE_HEALTH_PROBE_TIMEOUT_S
+        )
+    except asyncio.TimeoutError:
+        _log.warning("search probe: no answer in %.1fs", PALACE_HEALTH_PROBE_TIMEOUT_S)
+        raise HTTPException(
+            status_code=503, detail=f"search probe: no answer in {PALACE_HEALTH_PROBE_TIMEOUT_S:g}s"
+        )
+    except Exception as e:
+        _log.warning("search probe failed: %s", type(e).__name__)
+        raise HTTPException(status_code=503, detail=_class_only_errors.client_detail(e, "GET", "/search"))
+    ms = round((_time.monotonic() - t0) * 1000, 1)
+    return {
+        "query": HEALTH_PROBE_QUERY,
+        "results": [],
+        "health_probe": {"ok": True, "path": "bounded", "matched": bool(matched), "ms": ms},
+    }
+
+
 # ── Postgres-native helper endpoints ────────────────────────────────
 #
 # These two endpoints expose Postgres-backend value-adds that don't have

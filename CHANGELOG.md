@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed — *the companion's search health probe gets a bounded path (Flow a9c8ec64)*
+
+- `GET /search?q=_health_probe&limit=1` (the companion's probe, every 1–5 min) took the whole search path: `_read_sem`,
+  the tool executor, the embedder, pgvector, BM25 and the graph, then the reranker. Under load it passed the
+  companion's 10 s budget, and the companion served 503 for 70 s. That exact request (no filters, `kind=content`,
+  postgres backend) is now one indexed keyword lookup on `doc_tsv` under `SET LOCAL statement_timeout = '3s'`, on two
+  threads of its own, never queued behind `_read_sem` and never embedded. The API key is checked first.
+- It still fails honestly: a database that cannot connect, a missing table, a statement cancelled at its cap, or no
+  answer within `PALACE_HEALTH_PROBE_TIMEOUT_S` (default 5) is a 503, never a 200. It does not prove that the embedder
+  or the graph answer. Any near-miss (case, spaces, another limit, a filter) takes the normal search path unchanged.
+
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 
 - The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile
