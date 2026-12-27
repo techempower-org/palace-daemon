@@ -1375,9 +1375,16 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
     puts back). The next pass's dedup keeps the line later in the file, so appending the older one would let
     it win. A file or line that cannot be read supersedes nothing: a double, never a loss.
 
+    ``files`` are read oldest first: ``.processing`` before the live queue, whose lines were posted after the claim
+    that filled ``.processing`` (CodeRabbit 5063513799 on #447: read the other way, an older claimed request B
+    replaced a newer live request C, and the carrier ran B's payload).
+
     A dropped line's earned priority is not lost (CodeRabbit on #447): when its ``drain_deferrals`` is higher than
     the newer request's, a copy of the NEWER request carrying that count is appended in its place. The next pass's
     dedup keeps the last line's payload and the group's highest count, so the newer request runs, with the count.
+    A continuation's ``pieces`` is carried the same way (review 6518012864): the rest of a transcript mined in pieces
+    resumes at once on the newer request instead of waiting out the fresh-request interval, and the piece cap
+    counts on from where it was. Recovery puts ``.processing`` back before the live queue, so the carrier stays last.
 
     A re-mine pass line (``origin`` ``"remine"``, pd#403) on disk never supersedes an owed line someone requested:
     the owed line is compared with the last NON-remine line for its key, and is kept only when every disk line for
@@ -1398,7 +1405,7 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
                 if _line_origin(ln) != _INFERRED_ORIGIN:
                     requested[key] = ln
     kept = []
-    carried: dict = {}
+    carried: dict = {}  # key -> (deferrals, pieces, carrier line)
     for ln in lines:
         key = _owed_line_key(ln)
         if key is None or key not in queued:  # a line it cannot key is kept: a raise would skip the write
@@ -1408,12 +1415,17 @@ def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
             kept.append(ln)  # appended after the re-mine lines, and #403's dedup prefers it either way round
             continue
         newer_line = requested.get(key, queued[key])
-        newer = json.loads(newer_line)
-        earned = max(_line_deferrals(ln), _line_deferrals(newer_line), carried.get(key, (0,))[0])
-        if earned > _line_deferrals(newer_line):
-            newer["drain_deferrals"] = earned
-            carried[key] = (earned, json.dumps(newer))
-    kept.extend(line for _earned, line in carried.values())
+        before = carried.get(key, (0, 0, None))
+        earned = max(_line_deferrals(ln), _line_deferrals(newer_line), before[0])
+        pieces = max(_line_pieces(ln), _line_pieces(newer_line), before[1])
+        if earned > _line_deferrals(newer_line) or pieces > _line_pieces(newer_line):
+            newer = json.loads(newer_line)
+            if earned > _line_deferrals(newer_line):
+                newer["drain_deferrals"] = earned
+            if pieces > _line_pieces(newer_line):
+                newer["pieces"] = pieces
+            carried[key] = (earned, pieces, json.dumps(newer))
+    kept.extend(line for _earned, _pieces, line in carried.values())
     return kept
 
 
@@ -1432,8 +1444,17 @@ def _line_origin(line: str):
 
 def _line_deferrals(line: str) -> int:
     """A queue line's ``drain_deferrals`` as an int; 0 for anything else."""
+    return _line_count(line, "drain_deferrals")
+
+
+def _line_pieces(line: str) -> int:
+    """A queue line's ``pieces`` (a continuation's piece count) as an int; 0 for anything else."""
+    return _line_count(line, "pieces")
+
+
+def _line_count(line: str, field: str) -> int:
     try:
-        value = json.loads(line).get("drain_deferrals", 0)
+        value = json.loads(line).get(field, 0)
         return value if type(value) is int and value > 0 else 0
     except Exception:  # noqa: BLE001 - a count it cannot read is no count
         return 0
@@ -1472,7 +1493,8 @@ def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, r
             except Exception:  # noqa: BLE001
                 _log.exception("drain-mine: pending-mines lock unavailable on cancel; writing without it")
             try:
-                requeue_lines[:] = _drain_lines_not_superseded((path, proc_path), requeue_lines)
+                # Oldest file first: a live-queue line is newer than its .processing copy (CodeRabbit 5063513799).
+                requeue_lines[:] = _drain_lines_not_superseded((proc_path, path), requeue_lines)
             except Exception:  # noqa: BLE001 -- the filter only drops doubles: on any error write them all
                 _log.exception("drain-mine: superseded filter failed on cancel; every owed line is written")
             try:
@@ -2238,14 +2260,35 @@ def _recover_orphaned_processing(path: str, proc_path: str) -> int:
     deferred entries in both files, and recovery folds back the copies that
     are already queued. The next pass's dedup collapses them — duplication,
     never loss, which is the direction this has to fail in.
+
+    The batch goes back BEFORE the live queue, not after it (CodeRabbit 5063513799 on #447): a live line was posted
+    after the claim that filled ``.processing``, and the next pass's dedup keeps the LAST line of a target, so
+    appending let an older claimed request (and a cancel's carrier ahead of it) lose to its own stale copy. The
+    rewrite is atomic and runs under the appenders' lock, so a POST lands before it or after it, never inside. A lock
+    that cannot be taken falls back to appending: the order may then be wrong, but no line is lost.
     """
     if not os.path.isfile(proc_path):
         return 0
     try:
         with open(proc_path, encoding="utf-8") as f:
             lines = [ln for ln in f.readlines() if ln.strip()]
-        with open(path, "a", encoding="utf-8") as f:
-            f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(_pending_mines_lock(path))
+                locked = True
+            except Exception:  # noqa: BLE001 -- without the lock a rewrite could drop a racing POST: append
+                _log.exception("drain-mine: pending-mines lock unavailable on recovery; appending the batch")
+                locked = False
+            if not locked:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
+            elif lines:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        live = [ln for ln in f.readlines() if ln.strip()]
+                except FileNotFoundError:
+                    live = []
+                _atomic_write_lines(path, lines + live)
         os.remove(proc_path)
         if lines:
             _log.info("drain-mine: recovered %d orphaned entr%s from %s", len(lines),

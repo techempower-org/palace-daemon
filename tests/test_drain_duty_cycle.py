@@ -957,7 +957,10 @@ class TestDrainRests(unittest.IsolatedAsyncioTestCase):
         request for that target that arrived while a later entry waited."""
         queued = await self._cancel_in_slot_wait_after_posting([self._newer(self.srcs[0])], acquire=2)
         self.assertEqual(self.events[0][1], self.srcs[0])
-        self.assertEqual(self._limits(queued, self.srcs[0]), [7], queued)
+        # Every line for the target is the newer request's (limit 7); the last, which the next pass's dedup runs,
+        # carries the owed piece's count (CodeRabbit review 6518012864 on #447).
+        self.assertEqual(set(self._limits(queued, self.srcs[0])), {7}, queued)
+        self.assertEqual([q.get("pieces") for q in queued if q["payload"]["dir"] == self.srcs[0]][-1], 1, queued)
         self.assertEqual(self._limits(queued, self.srcs[1]), [None], queued)
 
     async def test_a_line_too_deep_to_parse_on_the_live_queue_loses_nothing_on_cancel(self):
