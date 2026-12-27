@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed — *the CHECK palace-secrets probe outranks the 5-pass escape, so a deep queue cannot outlast its wait* (Flow 31d7d1dc)
+
+- `_drain_entry_priority` ranks the `palace_probe` wing -1, checked before the escape. At 1 the probe sorted behind every
+  entry deferred 5 passes (0): with 20 or more of those queued (the pass cap is 20) it was not in the pass at all, and a
+  deep backlog could outlast `PROBE_WAIT_S`. It is now first in the pass behind 20/21/40/64 escaped entries, and first
+  at a mine boundary behind a full escaped claim. The other classes keep their order (0 escape, 1 small mode, 2 hook
+  convos, 3 re-mine tail).
+- `/mine/status` `queued_by_priority` and `oldest_waiting_s` now carry a `"-1"` key for the probe; the check's lane text
+  says `probe lane p-1`.
+- Risk, accepted: anyone holding a key who files into `palace_probe` jumps the whole queue. Such a drawer whose source
+  file is under the probe dir is deleted by the check's cleanup on its next run.
+- Tests: `tests/test_mine_queue.py` (`TestProbeWingDrainsFirst`, `TestQueueByPriority`),
+  `tests/test_palace_checks.py` (lane text).
+
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 
 - The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile

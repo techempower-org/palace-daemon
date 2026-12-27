@@ -1235,7 +1235,8 @@ def _drain_batch_size() -> int:
 _DRAIN_SMALL_MODES = frozenset({"projects"})
 # Wings whose mines are small whatever their mode: CHECK palace-secrets' miner control files a two-line
 # transcript into palace_probe and waits for it. Queued behind whole-transcript re-mines it was not filed
-# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result.
+# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result. They rank -1,
+# ahead of even the 5-pass escape (Flow 31d7d1dc): see _drain_entry_priority.
 _DRAIN_SMALL_WINGS = frozenset({"palace_probe"})
 
 # A low-priority entry deferred this many passes outranks everything.
@@ -1640,16 +1641,25 @@ async def _drain_settle_burst() -> None:
 
 
 def _drain_entry_priority(entry: dict) -> int:
-    """Sort key for one queue entry; lower runs first."""
+    """Sort key for one queue entry; lower runs first.
+
+    -1 the probe wing, 0 an entry deferred _DRAIN_PRIORITY_ESCAPE_DEFERRALS passes, 1 a small mode,
+    2 the rest, 3 the re-mine tail.
+    """
+    payload = entry.get("payload") or {}
+    # Flow 31d7d1dc: ahead of the escape. At 1 the probe sorted behind every escaped entry (0), so 20 or more
+    # of them filled a pass ahead of it and a deep backlog could outlast the check's PROBE_WAIT_S. It is one
+    # two-line transcript a day, so it cannot starve the escape. The cost: anyone holding a key who files into
+    # palace_probe jumps the queue (and a palace_probe drawer whose source file is under the probe dir is
+    # deleted by CHECK palace-secrets' cleanup on its next run).
+    if payload.get("wing") in _DRAIN_SMALL_WINGS:
+        return -1
     if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
         return 0
     # The re-mine tail pass (Flow b459078a) fills idle time: behind every hook entry, still under the
     # escape hatch above, so it cannot starve.
     if entry.get("origin") == _REMINE_ORIGIN:
         return 3
-    payload = entry.get("payload") or {}
-    if payload.get("wing") in _DRAIN_SMALL_WINGS:
-        return 1
     return 1 if payload.get("mode", "convos") in _DRAIN_SMALL_MODES else 2
 
 
@@ -5252,8 +5262,9 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         # Flow b459078a: the last re-mine tail pass (counts and skip reasons; no paths).
         "remine": dict(_REMINE_STATUS) or {"enabled": False},
         "next": _peek(path) + _peek(proc_path),
-        # #344 r1: the probe drains at priority 1, so its timing no longer shows the transcript backlog;
-        # these do (entries per drain priority, and the oldest waiting entry's age per priority, seconds).
+        # #344 r1: the probe drains first (priority -1, Flow 31d7d1dc), so its timing no longer shows the
+        # transcript backlog; these do (entries per drain priority, and the oldest waiting entry's age per
+        # priority, seconds).
         "queued_by_priority": by_prio,
         "oldest_waiting_s": oldest,
         # #344 r4: queue files that exist but could not be read; > 0 means the two maps above are partial.
