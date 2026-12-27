@@ -290,6 +290,45 @@ class TestTheProbeHasItsOwnThreads(unittest.TestCase):
         self.assertIsNot(search_pool, main._FAST_EXECUTOR)
 
 
+class TestTheLookupRunsOnTheSearchPool(_Base):
+    # Oracle pd#480 r1 row G2: the pool test above compares two objects; a lookup submitted to _PROBE_EXECUTOR
+    # (the memcg probe's one thread) stayed green. The connect runs inside _lookup, so its thread is the lookup's.
+    async def test_the_lookup_runs_on_a_palace_search_probe_thread(self):
+        import threading
+
+        names = []
+        self.connect.side_effect = lambda *a, **k: names.append(threading.current_thread().name) or self.conn
+        out = await _search()
+        self.assertTrue(out["health_probe"]["ok"])
+        self.assertEqual(len(names), 1)
+        self.assertTrue(names[0].startswith("palace-search-probe"), names)
+
+    # Oracle pd#480 r1 (1), optional: the worker's deadline started when a thread picked the job up. A queued job is
+    # cancelled when wait_for gives up, but one a worker takes in the moment before that cancel lands ran a full cap
+    # more after its request had been answered 503. The deadline is now the request's, fixed before submit.
+    def test_a_lookup_whose_request_deadline_has_passed_never_connects(self):
+        lookup = getattr(main, "_health_probe_lookup", None)
+        self.assertIsNotNone(lookup)
+        with self.assertRaises(main._HealthProbeDeadline):
+            lookup("postgresql:///fake", time.monotonic() - 0.01)
+        self.connect.assert_not_called()
+
+    async def test_the_lookup_gets_the_request_deadline_fixed_before_submit(self):
+        seen = []
+        real = getattr(main, "_health_probe_lookup", None)
+        self.assertIsNotNone(real)
+
+        def spy(dsn, deadline):
+            seen.append(deadline - time.monotonic())
+            return real(dsn, deadline)
+
+        with patch.object(main, "_health_probe_lookup", spy), patch.object(main, "PALACE_HEALTH_PROBE_TIMEOUT_S", 2.0):
+            await _search()
+        self.assertEqual(len(seen), 1)
+        self.assertLessEqual(seen[0], 2.0)
+        self.assertGreater(seen[0], 1.0)
+
+
 class _StalledPostgres:
     """A local TCP server that finishes the postgres startup handshake, then never answers a query.
 
