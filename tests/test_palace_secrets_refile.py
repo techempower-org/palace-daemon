@@ -187,6 +187,26 @@ class RefileCli(unittest.TestCase):
         self.assertEqual([r[1] for r in self.calls[0]], ["d1"])
         self.assertIn("redacted 1 failed 0", out)
 
+    def test_an_abbreviated_option_is_refused_before_anything_is_read_or_written(self):
+        # Flow e1243f38 (Oracle pd#481 r1 8129301194): argparse's allow_abbrev took --c / --com as --commit, so a
+        # mistyped dry run was a real redact write. Every prefix of a long option is refused (exit 2), the
+        # write-enabling one first, and nothing reaches refile_scope or redact_rows.
+        scoped = []
+        with mock.patch.object(psec, "refile_scope", lambda *a: scoped.append(1) or ([], 0)):
+            for opt in ("--c", "--co", "--com", "--comm", "--commi", "--wi", "--ro", "--unt", "--full", "--skip"):
+                extra = [opt] if opt.startswith("--c") else [opt, "money"]
+                with self.subTest(opt=opt), redirect_stdout(io.StringIO()), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    with self.assertRaises(SystemExit) as cm:
+                        self._run(*extra)
+                    self.assertEqual(cm.exception.code, 2)
+                    self.assertIn(opt, err.getvalue())
+        self.assertEqual((self.calls, scoped), ([], []))
+        with self.assertRaises(SystemExit) as cm, redirect_stdout(io.StringIO()), \
+                mock.patch("sys.stderr", new_callable=io.StringIO):
+            psec.main(["--refile", "--sin", "2026-12-25T20:44"])
+        self.assertEqual(cm.exception.code, 2)
+
     def test_the_output_carries_no_drawer_text(self):
         _rc, out = self._run("--commit")
         self.assertNotIn(NEEDLE, out)
