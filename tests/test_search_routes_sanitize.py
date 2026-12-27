@@ -51,6 +51,14 @@ class SearchFast(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sanitizer", ctx.exception.detail)
         bm25.assert_not_awaited()
 
+    async def test_a_direct_call_without_a_response_still_gets_its_hits(self):
+        """In-process callers pass no ``response``, so there is nowhere to put the report (CodeRabbit 5065803964)."""
+        with patch.object(main, "_check_auth"), \
+                patch.object(main, "bm25_fast", AsyncMock(return_value=list(HITS))) as bm25:
+            hits = await main.search_fast(q=RAW, limit=5, wing=None, x_api_key=None)
+        self.assertEqual(hits, HITS)
+        self.assertEqual(bm25.await_args.args[0], CLEAN)
+
 
 class SearchFastOverHttp(unittest.TestCase):
     """The body is a bare list in every case (list readers depend on it); a changed query is reported in headers."""
