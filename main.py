@@ -1253,9 +1253,12 @@ _DRAIN_BURST_QUIET_BLOCKS_PER_S = 5_000.0
 _DRAIN_BURST_MIN_BLOCKS = 100_000
 _DRAIN_BURST_SETTLE_MAX_S = 30.0
 # One read: connect_timeout and statement_timeout bound the usual stalls, the await is bounded by
-# _DRAIN_BLKS_READ_TIMEOUT_S, and the thread it runs on is a daemon thread of which at most one
-# exists: a read still running (a stall no timeout reached) makes the next read unmeasured
-# instead of starting another thread, and never holds up the process's exit.
+# _DRAIN_BLKS_READ_TIMEOUT_S, and the thread it runs on is a daemon thread: a read still running
+# (a stall no timeout reached) makes the next read unmeasured instead of starting another thread,
+# and never holds up the process's exit. "Still running" ends when the thread's work ends, a moment
+# before its hand-off to the loop: a new read may start while the old thread only finishes that
+# hand-off, which does nothing more than deliver (or drop, to a cancelled or closed waiter).
+# The window is an average: a burst then quiet inside one window is judged as the whole window.
 _DRAIN_BLKS_READ_TIMEOUT_S = 4.0
 _DRAIN_BLKS_READ_SQL = (
     "SELECT blks_read, stats_reset::text FROM pg_stat_database WHERE datname = current_database()"
@@ -1454,6 +1457,9 @@ async def _drain_settle_burst() -> None:
     if _drain_now() - ended > _DRAIN_BURST_SETTLE_MAX_S:
         return
     blks_after = await _drain_blks_read()
+    # the bound again: the read above can last _DRAIN_BLKS_READ_TIMEOUT_S, past the check before it (Flow 12411088)
+    if _drain_now() - ended > _DRAIN_BURST_SETTLE_MAX_S:
+        return
     window = mine_seconds + (_drain_now() - ended)  # the before read sat just before the spawn
     _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 

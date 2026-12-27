@@ -135,6 +135,17 @@ On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` 
   - round 7: a lock freed after the deadline is not taken, and no try follows a sleep that woke past it; a zero wait still tries once; a FIFO put in a recorded file's place before the fingerprint is refused without blocking; a file grown before the fingerprint is read only to its recorded size; a file added before it is refused unread.
   - round 8: a lock acquired past the deadline on a later try is let go, and a first try that takes long still holds; the walk stops at the entry bound without listing the rest; no more than one byte past a recorded size is read.
   - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose read outlives its limit ends instead of keeping its patches.
+### Fixed — *a burst read that outlasts its bound keeps the wall-time rest*
+
+- `_drain_settle_burst` checked the 30 s freshness bound before the read after a mine, an await of up to 4 s. A
+  measurement 29 s old when asked and 32 s old when answered was settled as if fresh; the bound is now checked again
+  after the read and the wall-time rest stands (Flow 12411088, palace-daemon#445 review r2).
+- The comment on the read thread said at most one exists; the marker is set when the thread's work ends, a moment
+  before its hand-off to the loop, so a new read may start while the old thread only finishes delivering. Reworded,
+  with the window-average note (Flow 48530569, 1558da25).
+- Tests: a read that advances the clock, a burst then quiet in one window, non-finite mine times, a pass ended by an
+  exception, a late pause, a raising mine, a cancelled read waiter, a closed loop (Flows 1558da25, 04810b9a,
+  8b43a74e), in `tests/test_drain_duty_cycle.py`.
 
 ### Fixed — *the mine drain after a rebuild runs alone*
 
