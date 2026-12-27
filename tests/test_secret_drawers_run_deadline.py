@@ -97,14 +97,16 @@ class RunDeadline(unittest.TestCase):
 
         return redact
 
-    def run_body(self, window_rows, split_rows=(), redact=None, private_rows=()):
+    def run_body(self, window_rows, split_rows=(), redact=None, private_rows=(), row_step=None):
         """body() through a stub psycopg, on the fake clock. Returns (stdout, the saved .line, what was read).
 
         ``window_rows`` are (wing, filed_at, document, metadata, too_big) for mempalace_drawers and
         ``private_rows`` the same for mempalace_private_drawers. A cursor that reads only (wing, filed_at)
         gets the same rows cut to those two columns. ``split_rows`` are (parent, index, wing, filed_at,
-        document). ``read`` counts the rows each named cursor handed out, and holds the names opened."""
+        document). ``read`` counts the rows each named cursor handed out, and holds the names opened.
+        ``row_step`` maps a cursor name to the seconds each row it hands out advances the fake clock."""
         read = collections.Counter()
+        clock, steps = self.now, row_step or {}
         opened = []
 
         class Cur:
@@ -136,6 +138,7 @@ class RunDeadline(unittest.TestCase):
             def __iter__(self):
                 for r in self.rows:
                     read[self.name] += 1
+                    clock[0] += steps.get(self.name, 0.0)
                     yield r
 
         class Conn:
@@ -228,6 +231,31 @@ class RunDeadline(unittest.TestCase):
         assert out.startswith("CHECK palace-secret-drawers warn · "), out
         assert "0 of ? drawers" in out and "wings finished unknown" in out, out
         assert self.redactions == 0 and sum(v for k, v in read.items() if k != "opened") <= 2, read
+        # The scan is not started once the count expired (CodeRabbit 5068661978 on #486).
+        assert "secret_drawers_mempalace_drawers" not in read["opened"], read["opened"]
+
+    # --- rows the SQL lets in but the window cut rejects still meet the clock (CodeRabbit 5068661972 on #486)
+
+    @staticmethod
+    def outside(k):
+        # Inside the 14 h wider fetch, before the window's start (FIXED_NOW - 24 h = 12-26 20:00).
+        return [("w1", "2026-12-26T10:00:00Z", f"old {i}", None, False) for i in range(k)]
+
+    def test_a_count_of_only_rejected_rows_stops_at_the_deadline(self):
+        out, _saved, read = self.run_body(
+            self.outside(1000), row_step={"secret_drawers_count_mempalace_drawers": 1.0}
+        )
+        assert out.startswith("CHECK palace-secret-drawers warn · "), out
+        assert "0 of ? drawers" in out and "wings finished unknown" in out, out
+        assert read["secret_drawers_count_mempalace_drawers"] <= 722, read
+        assert "secret_drawers_mempalace_drawers" not in read["opened"], read["opened"]
+
+    def test_a_scan_of_only_rejected_rows_stops_at_the_deadline(self):
+        out, _saved, read = self.run_body(self.outside(1000), row_step={"secret_drawers_mempalace_drawers": 1.0})
+        assert out.startswith("CHECK palace-secret-drawers warn · "), out
+        assert "0 of 0 drawers" in out and "run deadline (12 min) reached" in out, out
+        assert read["secret_drawers_mempalace_drawers"] <= 722, read
+        assert "secret_drawers_split" not in read["opened"], read["opened"]
 
     # --- the split pass's deadline fits inside the run's
 
