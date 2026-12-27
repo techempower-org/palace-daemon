@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import uvicorn
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 # Hard fail if hnswlib isn't importable. ChromaDB has no error path for
@@ -5372,6 +5372,7 @@ async def search_fast(
     # judged classes: include drawers flagged chatter/stale (left out by default).
     all_classes: bool = False,
     x_api_key: str | None = Header(default=None),
+    response: Response = None,  # FastAPI passes it; carries the sanitizer headers
 ):
     """Fast BM25 text search via direct SQL — no vector, no AGE locks.
 
@@ -5379,13 +5380,15 @@ async def search_fast(
     ``all_classes=true``; the response is a bare list, so it carries no ``judged_excluded``
     count (use /search or /search/keyword for the count).
 
-    The sanitized query is searched. When sanitizing changed it, the answer is an object instead
-    of the list: ``{"results": [...], "query_sanitized": true, "sanitizer": {...}}``."""
+    The sanitized query is searched. When sanitizing changed it, the headers say so
+    (``X-Palace-Query-Sanitized``, ``X-Palace-Sanitizer``); the body stays the bare list."""
     _check_auth(x_api_key)
     clean, report = search_sanitize.sanitize(q)
     # wing already canonicalized by dependency (palace-daemon#179).
     hits = await bm25_fast(clean, limit, wing, all_classes)
-    return hits if report is None else search_sanitize.attach_report({"results": hits}, report)
+    if report is not None:
+        response.headers.update(search_sanitize.report_headers(report))
+    return hits
 
 
 async def bm25_fast(

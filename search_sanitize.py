@@ -6,7 +6,13 @@ the raw query is never searched in its place.
 """
 from __future__ import annotations
 
+import json
+
 from fastapi import HTTPException
+
+FLAG_HEADER = "X-Palace-Query-Sanitized"
+COUNTS_HEADER = "X-Palace-Sanitizer"
+MAX_COUNTS_CHARS = 900  # keeps both headers, names included, under 1 KB
 
 
 def sanitize(query: str) -> tuple[str, dict | None]:
@@ -24,6 +30,18 @@ def sanitize(query: str) -> tuple[str, dict | None]:
     result = sanitize_query(query)
     report = {k: v for k, v in result.items() if k != "was_sanitized"} if result["was_sanitized"] else None
     return result["clean_query"], report
+
+
+def report_headers(report: dict) -> dict[str, str]:
+    """``report`` as response headers, for a route whose body has no place for it.
+
+    Only the report's numbers and flags are sent: a text value can hold the query, and headers get logged.
+    Counts too long for a header are left out; the flag header is always there."""
+    counts = json.dumps({k: v for k, v in report.items() if isinstance(v, int)}, separators=(",", ":"))
+    headers = {FLAG_HEADER: "1"}
+    if len(counts) <= MAX_COUNTS_CHARS:
+        headers[COUNTS_HEADER] = counts
+    return headers
 
 
 def attach_report(response, report: dict | None):
