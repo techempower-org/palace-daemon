@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Security — *`/search/fast` and `/search/hybrid` search the sanitized query and say so* (Flow 6a099671; Oracle M1 on mempalace#783)
+
+- `GET /search/fast` put `q` in its SQL as given, and `POST /search/hybrid` reranked, and fell back to BM25, on the raw
+  text (its tool call did sanitize). Both now run mempalace's `sanitize_query` first and use only the cleaned query.
+- **A changed query is reported** as the `mempalace_search` tool does: `query_sanitized: true` and `sanitizer`. If the
+  tool's own second pass changes the query again, `sanitizer.clean_query` names the one it searched.
+- **`/search/fast` answers an object when it changed the query**, `{"results": [...], "query_sanitized": true,
+  "sanitizer": {...}}`: a bare list has no place for the report. An unchanged query still answers the bare list.
+  `clients/hook.py` reads both; the mempalace CLI and auto-query already did.
+- **A missing sanitizer refuses the search** (503). The raw query is never searched in its place.
+- Not changed: `/search/keyword` searches the raw query; `/search/age-fused` uses it for its graph step and rerank, and
+  `/search` for its rerank (their tool calls sanitize).
+
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
 - **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the

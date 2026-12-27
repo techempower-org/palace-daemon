@@ -36,6 +36,7 @@ import os
 from fastapi import APIRouter, Depends, Header, HTTPException
 
 import rooms
+import search_sanitize
 from search_models import (  # noqa: F401
     SearchAgeFusedBody,
     SearchHybridBody,
@@ -312,6 +313,10 @@ async def search_hybrid(
     field naming the source (vector, bm25_postgres, graph_seeded,
     graph_ner) which the trace flag surfaces.
 
+    The sanitized query is searched, reranked and used for the BM25 fallback;
+    when sanitizing changed it, the response carries ``query_sanitized`` and
+    ``sanitizer``, as the mempalace_search tool's does.
+
     Requires postgres backend.
     """
     import main
@@ -321,6 +326,8 @@ async def search_hybrid(
             status_code=503,
             detail="/search/hybrid requires MEMPALACE_BACKEND=postgres; daemon is on chroma.",
         )
+    clean, report = search_sanitize.sanitize(body.query)
+    body = body.model_copy(update={"query": clean})  # nothing below sees the raw query
     # palace-daemon#179: body fields (query, wing, room, limit,
     # include_trace, fusion_mode, candidate_strategy, search_endpoint)
     # already validated + canonicalized by SearchHybridBody at parse time.
@@ -390,7 +397,8 @@ async def search_hybrid(
     split = _stage_split(box, t_hybrid)
 
     if degraded_reason is not None:
-        return await _hybrid_degraded_to_fast(body, degraded_reason, hybrid_ms, split, t0)
+        degraded = await _hybrid_degraded_to_fast(body, degraded_reason, hybrid_ms, split, t0)
+        return search_sanitize.attach_report(degraded, report)
 
     t1 = time.monotonic()
     response = main._rerank.rerank_response(body.query, main._unwrap(result), enabled=body.rerank)
@@ -402,7 +410,7 @@ async def search_hybrid(
     )
     if isinstance(response, dict):
         response["timings_ms"] = {"hybrid": hybrid_ms, **split, "rerank": rerank_ms, "total": total_ms}
-    return response
+    return search_sanitize.attach_report(response, report)
 
 
 def _ms(seconds: float) -> float:

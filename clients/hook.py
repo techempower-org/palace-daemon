@@ -2021,8 +2021,9 @@ def _search_fast(daemon_url: str, query: str, limit: int = 3,
 
     Returns a list of result dicts (possibly empty), or ``None`` on a
     transport/parse failure. The endpoint returns a bare JSON array of
-    ``{id, wing, room, rank, snippet, source_file, tags}`` rows and requires
-    auth (carried by ``_request_headers`` → ``X-API-Key``).
+    ``{id, wing, room, rank, snippet, source_file, tags}`` rows, or an object
+    with that array in ``results`` when it changed the query (``sanitizer``),
+    and requires auth (carried by ``_request_headers`` → ``X-API-Key``).
     """
     try:
         qs = urllib.parse.urlencode({"q": query, "limit": limit})
@@ -2035,6 +2036,8 @@ def _search_fast(daemon_url: str, query: str, limit: int = 3,
             if resp.status != 200:
                 return None
             body = json.loads(resp.read().decode("utf-8"))
+        if isinstance(body, dict):
+            body = body.get("results")
         return body if isinstance(body, list) else None
     except Exception as e:
         _log(f"compact-resume: /search/fast failed for {query!r}: {e}")

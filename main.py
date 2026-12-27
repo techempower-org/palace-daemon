@@ -99,6 +99,7 @@ import rerank as _rerank
 # its documentary intent.
 import rooms as _rooms
 import remine_tail as _remine_tail
+import search_sanitize
 
 # ── Config (env vars override CLI defaults) ───────────────────────────────────
 
@@ -5376,10 +5377,15 @@ async def search_fast(
 
     Drawers flagged ``judged_class`` chatter/stale are left out in the SQL itself unless
     ``all_classes=true``; the response is a bare list, so it carries no ``judged_excluded``
-    count (use /search or /search/keyword for the count)."""
+    count (use /search or /search/keyword for the count).
+
+    The sanitized query is searched. When sanitizing changed it, the answer is an object instead
+    of the list: ``{"results": [...], "query_sanitized": true, "sanitizer": {...}}``."""
     _check_auth(x_api_key)
+    clean, report = search_sanitize.sanitize(q)
     # wing already canonicalized by dependency (palace-daemon#179).
-    return await bm25_fast(q, limit, wing, all_classes)
+    hits = await bm25_fast(clean, limit, wing, all_classes)
+    return hits if report is None else search_sanitize.attach_report({"results": hits}, report)
 
 
 async def bm25_fast(
