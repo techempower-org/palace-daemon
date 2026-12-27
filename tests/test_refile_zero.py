@@ -109,7 +109,7 @@ class Measured(unittest.TestCase):
         self.assertEqual(m["a"]["found"], 1)
         self.assertIn("money×1", text)
         self.assertIn("--refile", text)
-        self.assertIn("--wing money", text)
+        self.assertIn("--wing=money", text)
 
     def test_an_old_drawer_in_todays_slice_is_a_warn_and_names_the_command(self):
         today = rz.today_slice(NOW, 7)
@@ -412,12 +412,12 @@ class UndatedAndNextStep(unittest.TestCase):
     def test_l5_an_altered_or_unsafe_wing_drops_the_wing_flag(self):
         m = rz.measure(Conn([row("d1", wing="wing with spaces;rm", doc=NEEDLE, filed="2026-12-26T08:00:00+00:00")]), NOW)
         text = rz.render(m)
-        self.assertNotIn("--wing wing", text)
+        self.assertNotIn("--wing", text)
         self.assertIn("--refile", text)
 
     def test_l5_a_plain_wing_keeps_its_flag(self):
         m = rz.measure(Conn([row("d1", wing="money", doc=NEEDLE, filed="2026-12-26T08:00:00+00:00")]), NOW)
-        self.assertIn("--wing money", rz.render(m))
+        self.assertIn("--wing=money", rz.render(m))
 
 
 class SecretShapedWing(unittest.TestCase):
@@ -579,7 +579,7 @@ class CodeRabbitRepairCommand(unittest.TestCase):
     def test_every_affected_plain_wing_is_named_or_none_is(self):
         nxt = self._next(["w1", "w1", "w2", "w2", "w3", "w3", "w4"])
         for w in ("w1", "w2", "w3", "w4"):
-            self.assertIn(f"--wing {w}", nxt)
+            self.assertIn(f"--wing={w}", nxt)
 
     def test_a_masked_wing_beside_a_plain_one_drops_every_wing_flag(self):
         nxt = self._next(["money", "wing with spaces;rm"])
@@ -587,7 +587,7 @@ class CodeRabbitRepairCommand(unittest.TestCase):
         self.assertIn("--refile --since 2000-01-01`", nxt)
 
     def test_a_single_plain_wing_keeps_its_flag(self):
-        self.assertIn("--wing money`", self._next(["money"]))
+        self.assertIn("--wing=money`", self._next(["money"]))
 
     def test_a_wing_that_starts_with_a_hyphen_is_bound_to_its_flag(self):
         # As a separate argument, argparse reads -x as an option and rejects the command.
@@ -602,7 +602,7 @@ class CodeRabbitRepairCommand(unittest.TestCase):
         (self.dir / "palace-secret-drawers.skew").write_text("{}")
         nxt = self._next(["money"])
         self.assertIn("restart palace-daemon", nxt)
-        self.assertIn("--wing money`", nxt)
+        self.assertIn("--wing=money`", nxt)
 
     def test_the_restart_prefix_never_cuts_the_commit_step(self):
         (self.dir / "palace-secret-drawers.skew").write_text("{}")

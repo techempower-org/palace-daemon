@@ -153,7 +153,8 @@ def _repair_next(a: dict, b: dict, dated: int) -> str:
 
     The ``--wing`` filters name EVERY affected wing or none (CodeRabbit 5062651526): a filter that leaves a wing
     out leaves its hits behind after ``--commit``. A flag only for a wing whose printed label IS its name: a
-    masked or altered label would put the raw (maybe secret-shaped) name on the line (Oracle r2 N1). The field is
+    masked or altered label would put the raw (maybe secret-shaped) name on the line (Oracle r2 N1). The name is
+    bound with ``=``: a wing that starts with a hyphen would else be read as an option. The field is
     kept within ``MAX_NEXT`` by dropping the filters, never by cutting (CodeRabbit 5062651538). Undated hits are
     for a manual look: ``--refile`` has no selector that reaches them (CodeRabbit 5062651533)."""
     owner = "owner palace lane: "
@@ -165,7 +166,7 @@ def _repair_next(a: dict, b: dict, dated: int) -> str:
     plain = [raw.get(lab, "") for lab in wings]
     cmd = "palace_secrets.py --refile --since 2000-01-01"
     if all(lab == w and w for lab, w in zip(wings, plain)):
-        nxt = f"{owner}{prefix}dry run `{cmd} {' '.join(f'--wing {w}' for w in sorted(plain))}`, then the same with `--commit`"
+        nxt = f"{owner}{prefix}dry run `{cmd} {' '.join(f'--wing={w}' for w in sorted(plain))}`, then the same with `--commit`"
         if len(nxt) <= MAX_NEXT:
             return nxt
     return f"{owner}{prefix}dry run `{cmd}`, then the same with `--commit`"  # 167 characters at most

@@ -90,6 +90,8 @@
   filters, never cut mid-argument; all-undated hits say to inspect them manually, not to refile them by an id `--refile`
   has no selector for; and the receipt is written only after the line was saved (`checklib.saved()` says whether the
   last `emit()` saved it), so ExecStopPost replaces yesterday's line when today's could not be saved.
+- CodeRabbit on f4fdbd6d: the suggested command binds each wing to its flag (`--wing=<name>`), so a wing that starts
+  with a hyphen is not read as an option; the `body()` tests use a fake redactor, never the host's (a locked vault).
 
 ### Added — *CHECK palace-refile-zero: a nightly refile dry run that must read zero*
 
