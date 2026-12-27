@@ -2254,10 +2254,24 @@ def _atomic_write_lines(path: str, lines) -> None:
         raise
 
 
+def _processing_line(line: str, entry: dict) -> str:
+    """The line ``.processing`` holds for an entry: the entry as the dedup left it (CodeRabbit 5064316594 on #447).
+
+    Both dedups carry the group's highest ``pieces`` and ``drain_deferrals`` into the kept entry; writing its
+    original line dropped them, and a cancel or restart before the target ran lost the counts. An entry the dedup did
+    not change keeps its original bytes."""
+    try:
+        if json.loads(line) == entry:
+            return line
+    except (ValueError, RecursionError):
+        pass
+    return json.dumps(entry)
+
+
 def _write_processing(proc_path: str, entries: list) -> None:
     """``.processing`` must describe exactly what the pass still owes (#244)."""
     try:
-        _atomic_write_lines(proc_path, [ln for ln, _entry in entries])
+        _atomic_write_lines(proc_path, [_processing_line(ln, entry) for ln, entry in entries])
     except OSError:
         _log.warning("drain-mine: could not rewrite %s", proc_path)
 
@@ -2329,6 +2343,12 @@ async def _drain_pending_mines() -> int:
     path = _pending_mines_path()
     proc_path = path + ".processing"
     _recover_orphaned_processing(path, proc_path)
+    if os.path.lexists(proc_path):
+        # Recovery failed (EMFILE opening the live queue once the lock was open, an unreadable batch): the claim
+        # below would rename the live queue over the orphaned batch and lose it (CodeRabbit 5064316599 on #447).
+        # Claim nothing; the next drain recovers it.
+        _log.warning("drain-mine: %s is still there after recovery; no claim this pass", proc_path)
+        return 0
     if not os.path.isfile(path):
         return 0
     try:
