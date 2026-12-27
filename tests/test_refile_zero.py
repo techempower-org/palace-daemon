@@ -128,7 +128,7 @@ class Measured(unittest.TestCase):
         self.assertRegex(text, r"no.split_total 1")
         self.assertEqual(m["a"]["found"], 0)
 
-    def test_the_session_is_read_only_the_check_never_writes(self):
+    def test_the_check_never_calls_redact_rows_and_its_source_sets_read_only(self):
         with mock.patch.object(psec, "redact_rows", side_effect=AssertionError("a write")):
             _m, _t, conn = self.run_check([row("d1", doc=NEEDLE)])
         self.assertTrue(conn.sql)
