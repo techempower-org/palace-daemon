@@ -10,8 +10,11 @@
   clean drawer with one of those was a **fail**: "raw secret-shaped run(s)" (`other_metadata.hex`). Each value is now judged
   by `redact_metadatas`, under its own key. `_EXEMPT_META` is gone. Keys are still judged by `redact()`.
 - One place is stricter than a write: a write keeps any whole hex value under a `*_id` key, so a value it keeps under a key
-  that names a credential (`webhook_id`, `api_key_id`, at any depth) is judged by the full `redact()` too. A digest of one
-  (`secret_hash`, `token_sha256`) is not a credential and stays clean.
+  that names a credential (`webhook_id`, `api_key_id`, at any depth) is judged by the full `redact()` too. So is an id at
+  any depth inside such a key (`{"webhooks": {"door": {"id": …}}}`) and a digest directly inside one; a deeper digest is
+  not. The names are mempalace's own (`_CREDENTIAL_KEY`, techempower-org/mempalace#835), or a copy of them while the
+  installed mempalace has none. A digest named for one (`secret_hash`, `token_sha256`) is left to the write's judgement.
+- A token under `id`, `ids` or `drawer_id` stays clean on purpose: a write keeps it, since those hold generated ids.
 - A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
 - Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
 
