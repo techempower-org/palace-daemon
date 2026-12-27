@@ -83,8 +83,11 @@ class TestAnUnreadableBatchIsSetAside(_WedgeHarness):
         self.assertEqual(self.cmds, [], "the drain claimed before the batch had been stuck for K passes")
         self.assertTrue(os.path.lexists(self.proc))
         self.assertEqual(_orphans(self.proc), [], "set aside before K passes")
-        with self.assertLogs(main._log, level=logging.ERROR):
+        with self.assertLogs(main._log, level=logging.ERROR) as logs:
             await self._drain(enqueue=False)
+        # recovery logs its own failure at ERROR every pass; the line that says the batch was set aside must be one
+        self.assertTrue(any(r.levelno >= logging.ERROR and "set aside" in r.getMessage() for r in logs.records),
+                        "setting the batch aside was not logged at ERROR")
         self.assertNotEqual(self._ran(), [], "request B never ran: the drain is still wedged")
         orphans = _orphans(self.proc)
         self.assertEqual(len(orphans), 1, orphans)

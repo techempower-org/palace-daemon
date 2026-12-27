@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixed — *a batch the mine drain cannot recover no longer stops it; carried counts survive by type (Flow 9f55e3a0)*
+
+- Since #447 a drain whose recovery leaves `pending-mines.jsonl.processing` behind claims nothing (the claim would
+  rename the live queue over it). A failure that clears (EMFILE) costs one pass; one that persists (EACCES, EIO, an
+  outside change) stopped every mine, one warning every 20 s (Oracle delta4 L1 on #447, a mode-000 probe). After
+  `_ORPHAN_PROCESSING_PASSES` (3) passes in a row that find it still there, the batch is renamed aside to
+  `.processing.orphan-<ts>` (kept, never replayed or deleted: an operator reads it), the drain logs at ERROR and
+  claims. A rename that fails claims nothing, as before. `/mine/status` gains `processing_wedge`: `stuck_passes`,
+  `stuck_since`, `threshold`, `last_orphan`, `last_orphaned_at`.
+- `.processing` kept an entry's original line when `json.loads(line) == entry`, which treats `true == 1` and
+  `1.0 == 1`: a count the carry raised from `true` to 1 was written back as `true`, which reads as 0. The carried
+  fields (`pieces`, `drain_deferrals`) are compared by type too (Oracle delta4 Info, CodeRabbit 5064671443).
+- A `RecursionError` from the fallback `json.dumps(entry)` (a line nested near the limit parses in the dedup and fails
+  a few frames deeper) escaped `_write_processing` after `_rebalance_claim` had removed `.merge`; the original line is
+  now kept (CodeRabbit 5064671445).
+
 ### Security — *the exception-class name table closes once the daemon has started* (pd#428 WARN; Flow 0a796ee3)
 
 `class_only_errors` tables the exception classes of the modules it trusts, so an exception's class name shown in a 500 body or log line comes from the table, never from the class. A module made at run time whose `__file__` named a real trusted file passed the file test, and could plant a class name before its first scan.

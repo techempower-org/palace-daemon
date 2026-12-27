@@ -1302,7 +1302,13 @@ def _quarantine_path(proc_path: str) -> str:
     (``-1000`` is still a new name, but sorts before ``-101``: xreview r1 on #444). Each drain
     is one coroutine of this one process and quarantines its own ``proc_path``, so no other writer can take
     the name between this check and the rename."""
-    base = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")
+    return _aside_path(proc_path + ".failed-")
+
+
+def _aside_path(prefix: str) -> str:
+    """``prefix`` plus the second, and ``-001``, ``-002`` … when an earlier file holds that name (see
+    ``_quarantine_path``)."""
+    base = prefix + datetime.now().strftime("%Y%m%d%H%M%S")
     qpath, n = base, 0
     while os.path.lexists(qpath):
         n += 1
@@ -2289,18 +2295,33 @@ def _atomic_write_lines(path: str, lines) -> None:
         raise
 
 
+# The fields both dedups carry into the kept entry (``_carry_pieces``, the deferral max).
+_CARRIED_COUNTS = ("pieces", "drain_deferrals")
+
+
 def _processing_line(line: str, entry: dict) -> str:
     """The line ``.processing`` holds for an entry: the entry as the dedup left it (CodeRabbit 5064316594 on #447).
 
     Both dedups carry the group's highest ``pieces`` and ``drain_deferrals`` into the kept entry; writing its
     original line dropped them, and a cancel or restart before the target ran lost the counts. An entry the dedup did
-    not change keeps its original bytes."""
+    not change keeps its original bytes.
+
+    The carried fields are compared by type too (Oracle delta4 Info, CodeRabbit 5064671443): ``true == 1`` and
+    ``1.0 == 1``, so a count the carry raised from ``true`` to 1 compared equal and its old line, which reads back as
+    0, was written. When the fallback serialization fails (a line nested near the limit parses in the dedup and fails
+    ``json.dumps`` a few frames deeper: CodeRabbit 5064671445), the original line is kept: a ``RecursionError`` here
+    escaped ``_write_processing`` after ``_rebalance_claim`` had removed ``.merge``."""
     try:
-        if json.loads(line) == entry:
+        old = json.loads(line)
+        if old == entry and all(type(old.get(k)) is type(entry.get(k)) for k in _CARRIED_COUNTS):
             return line
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, AttributeError):
         pass
-    return json.dumps(entry)
+    try:
+        return json.dumps(entry)
+    except (ValueError, TypeError, RecursionError):
+        _log.warning("drain-mine: an entry could not be serialized; .processing keeps its original line")
+        return line
 
 
 def _write_processing(proc_path: str, entries: list) -> None:
@@ -2365,6 +2386,48 @@ def _recover_orphaned_processing(path: str, proc_path: str) -> int:
         return 0
 
 
+# Flow 9f55e3a0 (Oracle delta4 L1 on #447): a drain whose recovery leaves ``.processing`` behind claims nothing,
+# since the claim would rename the live queue over the orphaned batch. A failure that clears (EMFILE) costs one pass;
+# one that persists (EACCES, EIO, an outside change) stopped every mine, one warning every 20 s for up to ~55 h.
+# After this many passes in a row the batch is renamed aside to ``.processing.orphan-<ts>``, kept like a quarantine,
+# and the drain claims. /mine/status shows the count while it climbs, and the last file set aside.
+_ORPHAN_PROCESSING_PASSES = 3
+_MINE_PROCESSING_WEDGE: dict = {
+    "stuck_passes": 0,
+    "stuck_since": None,
+    "last_orphan": None,
+    "last_orphaned_at": None,
+}
+
+
+def _set_aside_stuck_processing(proc_path: str) -> bool:
+    """Count one more pass that found ``proc_path`` after recovery; True once it has been renamed aside.
+
+    Below the threshold, or when the rename fails, the drain claims nothing this pass."""
+    wedge = _MINE_PROCESSING_WEDGE
+    wedge["stuck_passes"] += 1
+    if wedge["stuck_since"] is None:
+        wedge["stuck_since"] = datetime.now().isoformat(timespec="seconds")
+    if wedge["stuck_passes"] < _ORPHAN_PROCESSING_PASSES:
+        # Recovery failed (EMFILE opening the live queue once the lock was open, an unreadable batch): the claim
+        # would rename the live queue over the orphaned batch and lose it (CodeRabbit 5064316599 on #447).
+        _log.warning("drain-mine: %s is still there after recovery (%d of %d passes); no claim this pass",
+                     proc_path, wedge["stuck_passes"], _ORPHAN_PROCESSING_PASSES)
+        return False
+    orphan = _aside_path(proc_path + ".orphan-")
+    try:
+        os.rename(proc_path, orphan)
+    except OSError:
+        _log.exception("drain-mine: %s could not be recovered for %d passes nor set aside; no claim this pass",
+                       proc_path, wedge["stuck_passes"])
+        return False
+    _log.error("drain-mine: %s could not be recovered for %d passes; set aside at %s (kept, not replayed): "
+               "the queue moves on", proc_path, wedge["stuck_passes"], orphan)
+    wedge["last_orphan"] = os.path.basename(orphan)
+    wedge["last_orphaned_at"] = datetime.now().isoformat(timespec="seconds")
+    return True
+
+
 async def _drain_pending_mines() -> int:
     """Replay queued /mine requests after a rebuild completes.
 
@@ -2378,12 +2441,10 @@ async def _drain_pending_mines() -> int:
     path = _pending_mines_path()
     proc_path = path + ".processing"
     _recover_orphaned_processing(path, proc_path)
-    if os.path.lexists(proc_path):
-        # Recovery failed (EMFILE opening the live queue once the lock was open, an unreadable batch): the claim
-        # below would rename the live queue over the orphaned batch and lose it (CodeRabbit 5064316599 on #447).
-        # Claim nothing; the next drain recovers it.
-        _log.warning("drain-mine: %s is still there after recovery; no claim this pass", proc_path)
+    if os.path.lexists(proc_path) and not _set_aside_stuck_processing(proc_path):
         return 0
+    _MINE_PROCESSING_WEDGE["stuck_passes"] = 0
+    _MINE_PROCESSING_WEDGE["stuck_since"] = None
     if not os.path.isfile(path):
         return 0
     try:
@@ -5003,6 +5064,9 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         "oldest_waiting_s": oldest,
         # #344 r4: queue files that exist but could not be read; > 0 means the two maps above are partial.
         "queue_read_errors": read_errors,
+        # Flow 9f55e3a0: passes in a row that found .processing after recovery (no claim while it climbs; the batch
+        # is set aside at `threshold`), and the last batch set aside as .processing.orphan-<ts>.
+        "processing_wedge": {**_MINE_PROCESSING_WEDGE, "threshold": _ORPHAN_PROCESSING_PASSES},
     }
 
 
