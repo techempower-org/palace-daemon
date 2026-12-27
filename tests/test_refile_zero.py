@@ -39,6 +39,13 @@ def fake_redact(text):
     return text.replace(NEEDLE, "[redacted fake]")
 
 
+def setUpModule():
+    # the refile judges metadata with the write path's redactor: never this host's (its config, a locked vault)
+    patch = mock.patch.object(psec, "meta_redactor", lambda: list)  # metadata as it is: the text carries the needle
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
+
+
 def fake_redact_and_key(text):
     """``fake_redact`` that also takes out the positive control's fake key, so ``body()`` gets past the control."""
     return re.sub(r"AKIA[A-Z0-9]{16}", "[redacted fake key]", fake_redact(text))

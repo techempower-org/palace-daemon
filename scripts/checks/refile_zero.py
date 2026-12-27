@@ -6,8 +6,8 @@ A drawer filed before a redaction rule existed keeps what that rule would take (
 grew). The write path already runs the full ``redact()``; this measures the drawers filed BEFORE a rule was added.
 
 It is ``palace_secrets.py --refile`` as a dry run, nightly, judged by the SAME functions (``refile_scope``,
-``refile_slice``, ``judge_refile``, ``full_redactor``): one rule set for this check and for the lane's refile. It
-never writes, never calls ``--commit``, and runs its session read-only.
+``refile_slice``, ``judge_refile``, ``full_redactor``, ``meta_redactor``): one rule set for this check and for the
+lane's refile, the write path's. It never writes, never calls ``--commit``, and runs its session read-only.
 
 1. **Window (a)**: every drawer filed in the trailing ``PALACE_REFILE_WINDOW_H`` hours (26). Any change is **fail**.
 2. **Rotating slice (b)**: the drawers whose md5(id) first byte mod ``PALACE_REFILE_SLICES`` (7) is the UTC day
