@@ -19,6 +19,14 @@
   line the pending file already holds, and a drain that could file a save twice waits for the next one. An append
   after somebody's half line starts a new line. `/silent-save`'s own append goes through the same helper, now synced
   and under one lock with the cut. Only a rest that reached neither file is quarantined, never the confirmed prefix.
+- **`.requeue` goes only after the pending file's copies are on disk, and the drain waits while it cannot be read**
+  (review 6518714309). A line the pending file already holds may come from an append whose sync failed, so the recovery
+  writes those bytes again in place and syncs them before it removes `.requeue`. A `.requeue` that cannot be read now
+  stops the drain (the saves stay in the pending file until it can be read); one that does not decode stops it only
+  when it shares a line with the pending file.
+- **The lookup of a drawer's wing is bounded.** It runs inside the write slot, so it is given up after
+  `PALACE_MCP_TOOL_TIMEOUT_SECONDS` (0 = no limit) and the write is refused as before when the wing cannot be read. It
+  has its own threads (`palace-hold`, one per write slot): stalled lookups never use up the shared ones.
 - **A named hold outranks an unreadable one for a queued save.** `refuse_if_held` returns the named refusal when a
   readable hold names the target wing, even while another hold file is unreadable (every other write is still
   refused, as `unreadable`): the drain drops the money save as before instead of putting its text back on disk.

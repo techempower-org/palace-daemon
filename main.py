@@ -280,6 +280,12 @@ _TOOL_EXECUTOR = _futures.ThreadPoolExecutor(
     max_workers=max(1, PALACE_TOOL_EXECUTOR_WORKERS),
     thread_name_prefix="palace-tool",
 )
+# The hold gate's lookup of a drawer's wing (_write_hold) has its own threads: it is given up after the tool timeout but
+# its thread runs on, and on the default executor each retry would park one more of the threads everything else uses.
+_HOLD_EXECUTOR = _futures.ThreadPoolExecutor(
+    max_workers=max(1, PALACE_MAX_WRITE_CONCURRENCY),
+    thread_name_prefix="palace-hold",
+)
 # The save lane's own threads (see _SAVE_TOOLS): parked reads in _TOOL_EXECUTOR
 # can never leave a diary_write waiting for a thread.
 _SAVE_EXECUTOR = _futures.ThreadPoolExecutor(
@@ -2974,38 +2980,71 @@ def _requeue_pending_writes(path: str, lines: list) -> list:
         return rest
 
 
+def _confirm_pending_lines(path: str, owed: set) -> set:
+    """Which of the ``owed`` lines (bytes, no newline) the pending file holds, once they are on disk. Raises OSError.
+
+    They may be there from an append whose fsync failed, and after a failed fsync the next one can answer success
+    without writing anything (the kernel has marked the pages clean). So the bytes up to the last owed line are written
+    again in place, then synced; what a /silent-save appended behind them is not touched (CodeRabbit 5064066203 on
+    #464)."""
+    if not os.path.isfile(path):
+        return set()
+    with _PENDING_WRITES_LOCK, open(path, "r+b", buffering=0) as f:
+        data = f.read()
+        found, end, pos = set(), 0, 0
+        for ln in data.split(b"\n"):
+            pos += len(ln) + 1
+            if ln in owed:
+                found.add(ln)
+                end = pos
+        if found:
+            f.seek(0)
+            head = data[:end]
+            if f.write(head) != len(head):
+                raise OSError(errno.EIO, "short write")
+            os.fsync(f.fileno())
+    return found
+
+
 def _recover_pending_requeue(path: str) -> bool:
     """Put ``<path>.requeue`` (owed saves a failed requeue could not append) back on the pending file, all of it or
     none, and remove it once the append is synced. A line already in the pending file (byte for byte; each carries its
-    own ``enqueued_at``) is skipped, so a recovery cut short is not appended twice.
+    own ``enqueued_at``) is skipped once it is confirmed on disk, so a recovery cut short is not appended twice.
 
     False: the drain must not run now, because the pending file may hold lines ``.requeue`` still owes. Filing them
-    would leave nothing for the next recovery to compare with, and it would file them again (F2 on pd#464)."""
+    would leave nothing for the next recovery to compare with, and it would file them again (F2 on pd#464). That is
+    also the answer when ``.requeue`` cannot be read: what it owes is unknown (CodeRabbit 5064066202). The saves stay
+    in the pending file until it can be read."""
     rpath = path + ".requeue"
     if not os.path.isfile(rpath):
         return True
     try:
-        with open(rpath, encoding="utf-8") as f:
-            lines = [ln.rstrip("\n") for ln in f if ln.strip()]
-    except (OSError, ValueError) as e:
-        # it stays for an operator; a file nobody can read must not stop every later drain
-        _log.warning("drain: %s could not be read (%s); the pending file is drained without it", rpath, e)
-        return True
-    present = set()
-    try:
-        if os.path.isfile(path):
-            with open(path, "rb") as f:
-                present = set(f.read().split(b"\n"))
+        with open(rpath, "rb") as f:
+            owed = [ln for ln in f.read().split(b"\n") if ln.strip()]
     except OSError as e:
-        _log.warning("drain: the pending file could not be read (%s); nothing is drained now", e)
+        _log.warning("drain: %s could not be read (%s); nothing is drained now", rpath, e)
         return False
-    missing = [ln + "\n" for ln in lines if ln.encode("utf-8") not in present]
+    try:
+        present = _confirm_pending_lines(path, set(owed))
+    except OSError as e:
+        _log.warning("drain: the pending file could not be read and synced (%s); nothing is drained now", e)
+        return False
+    try:
+        missing = [ln.decode("utf-8") + "\n" for ln in owed if ln not in present]
+    except ValueError as e:
+        # it stays for an operator; a file that will never decode must not stop every later drain, unless a line of it
+        # is in the pending file as well
+        _log.warning(
+            "drain: %s could not be decoded (%s); %s", rpath, type(e).__name__,
+            "nothing is drained now" if present else "the pending file is drained without it",
+        )
+        return not present
     if missing:
         _, cut, err = _append_pending_writes(path, ["".join(missing)])
         if err is not None:
             _log.warning("drain: %s could not be put back on the pending file (%s); it stays for the next drain", rpath, err)
             # cut off: the pending file holds none of the missing lines. A skipped one it does hold is still in both.
-            return cut and len(missing) == len(lines)
+            return cut and not present
     try:
         os.remove(rpath)
     except OSError as e:
@@ -3377,9 +3416,14 @@ async def _write_hold(tool, arguments, read_drawer: bool = True) -> "WingHeld | 
             targets.append(_wing_target(args.get("wing")))  # a move into a held wing
         drawer_id = args.get("drawer_id")
         if read_drawer and isinstance(drawer_id, str) and drawer_id:
-            # an upsert of a drawer already in a held wing; a wing that cannot be read is any wing
+            # an upsert of a drawer already in a held wing; a wing that cannot be read is any wing. The call holds its
+            # write slot here and _call's own timeout starts later, so a stalled lookup is given up after the same
+            # time (CodeRabbit 5064066204 on #464).
+            timeout = PALACE_MCP_TOOL_TIMEOUT_SECONDS if PALACE_MCP_TOOL_TIMEOUT_SECONDS > 0 else None
             try:
-                wing = await asyncio.get_running_loop().run_in_executor(None, _drawer_wing_of, drawer_id)
+                wing = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(_HOLD_EXECUTOR, _drawer_wing_of, drawer_id), timeout
+                )
             except Exception as exc:  # noqa: BLE001
                 _log.warning("%s: the drawer's wing could not be read (%s)", tool, type(exc).__name__)
                 wing = None

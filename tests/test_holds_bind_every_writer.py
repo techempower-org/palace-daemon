@@ -65,13 +65,16 @@ class _LockDir(unittest.TestCase):
         # tool executor is where _Reached is raised
         with (
             mock.patch.object(main, "_sem_for", return_value=_AsyncCM()),
-            mock.patch.object(main._mp, "handle_request", side_effect=_Reached(tool)),
+            mock.patch.object(main._mp, "handle_request", side_effect=_Reached(tool)) as executor,
             mock.patch.object(main, "_drawer_wing_of", return_value=drawer_wing, create=True),
         ):
             out = asyncio.run(main._call(req))
         self.assertEqual(out["id"], 5)
         if "result" not in out:  # the executor's _Reached came back as an error envelope: not refused
+            # another error envelope (the in-flight limit's -32003) is no proof that the write got through
+            self.assertTrue(executor.called, out)
             raise _Reached(tool)
+        self.assertFalse(executor.called, "refused, but the executor ran")
         return json.loads(out["result"]["content"][0]["text"])
 
     def assert_held(self, payload, wing="money"):
