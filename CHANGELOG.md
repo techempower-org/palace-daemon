@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
+
+- **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the
+  fail-closed refusal (an unreadable hold refuses every wing). `_drain_pending_writes` appends such an entry back to
+  the pending file (not the quarantine, which is never replayed), so the next drain files it once the hold is
+  readable; a named-wing hold still drops its entry, as before (the transcript is the source to re-mine). The drain
+  runs only after a rebuild, so a requeued entry waits for the next one (no other retry trigger yet).
+- **/silent-save checks the hold again before the durable enqueue**, inside the write slot: a hold written while the
+  save waited no longer leaves a queue copy.
+- **A requeue that fails part-way keeps what is owed (round 2, and the delta read's F1 and F2).** The append goes line
+  by line, each synced; the lines it confirmed stay in the pending file once, and the rest go to
+  `palace-daemon-pending.jsonl.requeue` (behind what an earlier failure left there), which the next drain puts back,
+  all or none, before it renames the pending file. A line whose write or fsync fails is cut off again, so no half line
+  is left for the next save to be glued onto, and none is in both files; if the cut fails too, the recovery skips a
+  line the pending file already holds, and a drain that could file a save twice waits for the next one. An append
+  after somebody's half line starts a new line. `/silent-save`'s own append goes through the same helper, now synced
+  and under one lock with the cut. Only a rest that reached neither file is quarantined, never the confirmed prefix.
+- **`.requeue` goes only after the pending file's copies are on disk, and the drain waits while it cannot be read**
+  (review 6518714309). A line the pending file already holds may come from an append whose sync failed, so the recovery
+  writes those bytes again in place and syncs them before it removes `.requeue`. A `.requeue` that cannot be read now
+  stops the drain (the saves stay in the pending file until it can be read); one that does not decode stops it only
+  when it shares a line with the pending file.
+- **The lookup of a drawer's wing is bounded.** It runs inside the write slot, so it is given up after
+  `PALACE_MCP_TOOL_TIMEOUT_SECONDS` (0 = no limit) and the write is refused as before when the wing cannot be read. It
+  has its own threads (`palace-hold`, one per write slot): stalled lookups never use up the shared ones.
+- **A named hold outranks an unreadable one for a queued save.** `refuse_if_held` returns the named refusal when a
+  readable hold names the target wing, even while another hold file is unreadable (every other write is still
+  refused, as `unreadable`): the drain drops the money save as before instead of putting its text back on disk.
+- **A drawer's wing is read inside the write slot.** The check before the slot no longer resolves a drawer id
+  through the live collection (a rebuild owns it until the slot is granted); the check inside the slot does, and
+  still refuses a drawer in a held wing.
+- **`bench-lock.sh status`** counts a broken symlink as a hold entry (the daemon cannot read it and refuses every wing
+  write) in both hold loops, and labels its hold lines a local file check as the shell user (the daemon reads as its
+  service user, the first 65536 characters).
+
 ### Security — *the exception-class name table closes once the daemon has started* (pd#428 WARN; Flow 0a796ee3)
 
 `class_only_errors` tables the exception classes of the modules it trusts, so an exception's class name shown in a 500 body or log line comes from the table, never from the class. A module made at run time whose `__file__` named a real trusted file passed the file test, and could plant a class name before its first scan.
@@ -32,6 +67,31 @@
   choice: L3 (an unwritable state dir reads "age unknown" and warns forever): it is visible in the line and the dir is
   the check's own, so a streak counter would need the very state that cannot be written.
 - Tests: `tests/test_secret_drawers_health_deadline.py`.
+
+### Security — *a wing hold binds every writer* (Sen 2026-12-26 09:04, row b67aa239; follow-up to #459)
+
+#459 kept the diary path out of a held wing; every other writer still filed into it. Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary path and any upsert refuse a held wing with one named error, via bench_lock in ONE shared helper, not per endpoint; … the lead-run refile is the one flagged exception."
+
+- **One helper**: `bench_lock.refuse_if_held(targets)` decides, given one list of spellings per wing a write files into or upserts in, and answers a `WingHeld` (one fixed message, `wing <w> is held (<holds>): not written`, naming the hold and never any text) or nothing. `bench_lock.wing_spellings` is now the one copy of #459's sanitize-then-slug rule (main.py kept it before).
+- **One gate in main.py**, `_write_hold(tool, arguments)`, names the wings each write tool touches and is called in `_call` (the MCP door, POST and PATCH /memory, every internal caller) and in `/silent-save` and `_do_silent_save_write` (which the rebuild drain replays through). Gated tools:
+  - `mempalace_add_drawer` and `mempalace_diary_write` (the wing given; a diary with none is filed in `wing_<agent>`);
+  - `mempalace_update_drawer` (a move into a held wing, and any update of a drawer already in one) and `mempalace_rate_memory` (a metadata upsert). The drawer's wing is read through the update tool's own resolver, only while a hold names a wing; a drawer whose wing cannot be read is refused while any wing is held;
+  - `mempalace_checkpoint` (every item's wing and its diary's, `wing_cursor-ide` by default);
+  - `mempalace_rename_wing` (both sides);
+  - `mempalace_mine` through MCP, which no mining pause reaches (the daemon's POST /mine, its drain and the watcher already pause for any hold). With no wing it takes its wings from the mining config, so it is refused while any wing is held.
+- **One named error everywhere**: `held: true`, `error_code: "wing_held"` and the message. Each path keeps its status convention: the diary paths answer 200 (`/silent-save` with `held: true` and the error in `warnings`), an MCP tool a `success: false` result, and **POST and PATCH /memory 409** (the daemon's status for a request refused because of the bench lock or a conflicting state; 400 there means a malformed request).
+- **Not gated, and why**: the delete tools and `mempalace_sync` remove drawers and file no text; the KG tools name no wing; the coordination tools (event, task, patch, artifact) write the logstream; `mempalace_rooms_remove` refuses while any drawer uses the room, so it changes no drawer.
+- **The flagged exception**: `scripts/checks/palace_secrets.py --refile` writes through its own database connection (`redact_rows`) to take secrets out of drawers already filed, which are in the held wing; it never goes through the daemon or the helper, and a test holds it to that.
+- A hold with no wings line still pauses mining only and blocks no writer; with no wing held, the gate reads nothing beyond the hold files.
+- `scripts/bench-lock.sh status` shows a hold's wings as `writes held: …` (was `diary held: …`).
+- A diary with no wing is checked under the wing the tool files it in, prefix included: agent `Wing Ops` is filed in `wing_wing_ops` (normalized `wing_ops`), and the gate checked `ops` (since #459).
+- An unreadable hold is warned about again after a good read: the once-per-name set (#461) never cleared, so a hold that went unreadable a second time was silent (Oracle on #461). A hold that is gone leaves the set too (Oracle r1 L3 on #464).
+- **Fail closed: while any hold file is unreadable, every wing write is refused with `wing_held` until the file is readable or removed (Sen 2026-12-26 10:51).** Its wings cannot be known, and it already pauses mining (the refcount counts it by name), so writes match mining. The error says a hold is unreadable and names it. A lock directory that cannot be read at all still lets writes through, as it lets mining through. `bench-lock.sh status` marks such a hold `unreadable: every wing write refused`; reading it there killed `status` before (sed exit 4 under `set -e`).
+- **The wing checked is the wing as finally stored** (Oracle r1 M1 on #464): `/silent-save` and the drain replay gate the wing handed to `tool_diary_write`, after its last normalization. `SilentSaveBody` slugs the wing once and the write again, and `rooms.normalize_wing_slug` strips one `wing_` per pass, so `Wing Wing Money` passed a gate on `wing_wing_money` and was filed in `wing_money`.
+- **More writers gated** (Oracle r1 on #464): `mempalace_create_tunnel` (it stores a free-text label on both endpoints: both wings are checked), and the daemon-native `mempalace_rooms_rename`, reached through `/mcp` outside `_call` (it cascades to every drawer in the room, in any wing, so it is refused while any wing is held).
+- **Checked again inside the slot**: `_call` (the MCP door and POST/PATCH `/memory`) asks the gate a second time once it holds its concurrency slot, so a hold written while a call waited still refuses it, as `/silent-save` already did. A `/silent-save` refused that way inside its slot answers the same held response, not a 500 (CodeRabbit on #464).
+- The refusal payload carries `warnings: []` and `errors: [<message>]`, as every write response does (CodeRabbit on #464).
+- **Limit:** a hold refuses the writes that reach the gate after it is written. A write already past its in-slot check when the hold appears still completes (at most one tool call per slot, bounded by the tool timeout). Wait for in-flight writes before relying on a fresh hold.
 
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
