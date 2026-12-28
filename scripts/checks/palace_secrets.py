@@ -569,7 +569,11 @@ def _slice_arg(text: str) -> tuple:
     return k - 1, n
 
 
-SKIP_KIND = "code"  # the PIN pass: the one kind --skip-kind may leave as filed
+# What CHECK palace-refile-zero counts, and what ``--refile --as-check`` writes (Sen 2026-12-27): a drawer that gains
+# only SKIP_KIND is left as filed, except in FULL_WINGS. Both read it here, so a command the check prints writes just
+# what the check counted.
+SKIP_KIND = "code"
+FULL_WINGS = ("money", "squire", "ha")
 
 
 def _drawer_key(hit) -> tuple:
@@ -604,7 +608,7 @@ def refile_select(hits: list, skip_kind, full_wings) -> tuple:
 
 def refile_main(argv) -> int:
     """palace_secrets.py --refile (--since ISO [--until ISO] [--wing W]... [--room R]... | --slice K/N)
-    [--skip-kind code [--full-wing W]...] [--commit]"""
+    [--as-check | --skip-kind code [--full-wing W]...] [--commit]"""
     import argparse
 
     ap = argparse.ArgumentParser(prog="palace_secrets.py --refile")
@@ -618,8 +622,14 @@ def refile_main(argv) -> int:
     ap.add_argument("--skip-kind", choices=(SKIP_KIND,), help="leave alone a drawer that gains only this kind")
     ap.add_argument("--full-wing", action="append", default=[], metavar="W",
                     help="this wing ignores --skip-kind; its rows are counted apart (repeatable)")
+    ap.add_argument("--as-check", action="store_true",
+                    help=f"what CHECK palace-refile-zero counts: --skip-kind {SKIP_KIND}, full wings {', '.join(FULL_WINGS)}")
     ap.add_argument("--commit", action="store_true", help="write through redact_rows (default: a dry run)")
     args = ap.parse_args(argv)
+    if args.as_check:
+        if args.skip_kind or args.full_wing:
+            ap.error("--as-check takes no --skip-kind or --full-wing")
+        args.skip_kind, args.full_wing = SKIP_KIND, list(FULL_WINGS)
     if args.slice and (args.until or args.wing or args.room):
         ap.error("--slice takes no --until, --wing or --room")  # it reads every wing: never look filtered and not be
     import psycopg
@@ -928,18 +938,19 @@ def queue_gap(status) -> str | None:
 def lane_text(status: dict | None, why: str | None = None) -> str:
     """The probe's lane and the backlog it skipped (#344 r1), from /mine/status; counts and seconds only.
 
-    The probe drains at priority 1, so its timing says nothing about priority-2 transcript work or about
-    the request path: the backlog is named here, and the request path is the daemon watchdog's (#345)."""
+    The probe drains first (priority -1, Flow 31d7d1dc), so its timing says nothing about priority-2
+    transcript work or about the request path: the backlog is named here, and the request path is the daemon
+    watchdog's (#345)."""
     why = why or queue_gap(status)
     if why:
         # review #344 r2/r3/r4: an unavailable, incomplete or partly read snapshot is never an empty queue
-        return f"probe lane p1 · {QUEUE_UNAVAILABLE} ({why}) · request path: daemon watchdog"
+        return f"probe lane p-1 · {QUEUE_UNAVAILABLE} ({why}) · request path: daemon watchdog"
     by = status.get("queued_by_priority") or {}
     old = status.get("oldest_waiting_s") or {}
     depth = int(sum(by.values()))
     p2 = old.get("2")
     p2_txt = f"oldest p2 item waiting {int(p2)}s" if p2 is not None else "no p2 item waiting"
-    return f"probe lane p1 · queue depth {depth} · {p2_txt} · request path: daemon watchdog"
+    return f"probe lane p-1 · queue depth {depth} · {p2_txt} · request path: daemon watchdog"
 
 
 def probe_files_cleanup(pdir: Path) -> int:
