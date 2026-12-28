@@ -40,6 +40,7 @@ class _Harness(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(_clear)
         self.calls = []
         self.answer_error = False
+        self.tool_error = None  # "payload" or "isError": the tool reports its failure as a result
         self.gate = None  # a threading.Event the handler waits on, when set
 
         def _handle(request_dict):
@@ -49,6 +50,12 @@ class _Harness(unittest.IsolatedAsyncioTestCase):
             if self.answer_error:
                 return {"jsonrpc": "2.0", "id": request_dict.get("id"),
                         "error": {"code": -32000, "message": "fake failure built for the test"}}
+            if self.tool_error == "payload":
+                return {"jsonrpc": "2.0", "id": request_dict.get("id"), "result": {"content": [
+                    {"type": "text", "text": json.dumps({"error": "No palace found", "hint": "mempalace init"})}]}}
+            if self.tool_error == "isError":
+                return {"jsonrpc": "2.0", "id": request_dict.get("id"), "result": {"isError": True, "content": [
+                    {"type": "text", "text": json.dumps({"total_rooms": 0})}]}}  # only isError marks it
             n = len(self.calls)
             return {"jsonrpc": "2.0", "id": request_dict.get("id"),
                     "result": {"content": [{"type": "text", "text": json.dumps({"total_rooms": n})}]}}
@@ -93,6 +100,29 @@ class TestGraphStatsCache(_Harness):
         self.assertEqual(len(self.calls), 2, "the failure was served from the cache")
         self.assertIn("result", good)
 
+    async def test_a_tool_level_error_is_not_cached(self):
+        """Oracle N1 on #491 (8148932080): a tool reports its own failure as a result, not as a JSON-RPC error, with an
+        ``error`` key in its payload (``{"error": "No palace found", ...}``) or ``isError`` true. Neither form is served
+        to the next caller: after the palace comes back, the next call reads it again."""
+        for form in ("payload", "isError"):
+            with self.subTest(form=form):
+                main._graph_stats_cache_clear()
+                self.calls.clear()
+                self.tool_error = form
+                await main._call(_req(rid=1))
+                self.tool_error = None
+                good = await main._call(_req(rid=2))
+                self.assertEqual(len(self.calls), 2, f"the tool-level failure ({form}) was served from the cache")
+                self.assertEqual(self._rooms(good), 2)
+
+    async def test_a_caller_editing_its_answer_leaves_the_next_callers_alone(self):
+        """Each caller gets a deep copy: an edit inside one answer's content is not in the cached envelope."""
+        first = await main._call(_req(rid=1))
+        first["result"]["content"][0]["text"] = "edited by caller 1"
+        second = await main._call(_req(rid=2))
+        self.assertEqual(self.calls, ["mempalace_graph_stats"])
+        self.assertNotEqual(second["result"]["content"][0]["text"], "edited by caller 1")
+
     async def test_an_expired_entry_is_recomputed(self):
         await main._call(_req(rid=1))
         main._graph_stats_cache["at"] -= 121  # past the 120 s TTL
@@ -105,6 +135,19 @@ class TestGraphStatsCache(_Harness):
             await main._call(_req(rid=1))
             await main._call(_req(rid=2))
         self.assertEqual(len(self.calls), 2)
+
+    async def test_control_ttl_zero_also_turns_off_the_single_flight(self):
+        """With the cache off, callers that arrive together each run the tool, as before the cache."""
+        with patch.dict(os.environ, {"PALACE_GRAPH_STATS_TTL": "0"}):
+            self.gate = threading.Event()
+            tasks = [asyncio.ensure_future(main._call(_req(rid=i))) for i in range(3)]
+            for _ in range(200):  # until every caller that will run the tool is in it
+                if len(self.calls) >= 3:
+                    break
+                await asyncio.sleep(0.01)
+            self.gate.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 10)
+        self.assertEqual(len(self.calls), 3, "callers at TTL 0 shared one computation")
 
     async def test_control_a_call_with_arguments_is_not_cached(self):
         await main._call(_req(rid=1, arguments={"wing": "w"}))
