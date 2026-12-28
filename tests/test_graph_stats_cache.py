@@ -40,7 +40,8 @@ class _Harness(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(_clear)
         self.calls = []
         self.answer_error = False
-        self.tool_error = None  # "payload" or "isError": the tool reports its failure as a result
+        self.tool_error = None  # "payload", "isError" or "success": the tool reports its failure as a result
+        self.success_key = False  # a good answer that also says "success": true
         self.gate = None  # a threading.Event the handler waits on, when set
 
         def _handle(request_dict):
@@ -53,12 +54,16 @@ class _Harness(unittest.IsolatedAsyncioTestCase):
             if self.tool_error == "payload":
                 return {"jsonrpc": "2.0", "id": request_dict.get("id"), "result": {"content": [
                     {"type": "text", "text": json.dumps({"error": "No palace found", "hint": "mempalace init"})}]}}
+            if self.tool_error == "success":
+                return {"jsonrpc": "2.0", "id": request_dict.get("id"), "result": {"content": [
+                    {"type": "text", "text": json.dumps({"success": False, "total_rooms": 0})}]}}  # only success marks it
             if self.tool_error == "isError":
                 return {"jsonrpc": "2.0", "id": request_dict.get("id"), "result": {"isError": True, "content": [
                     {"type": "text", "text": json.dumps({"total_rooms": 0})}]}}  # only isError marks it
             n = len(self.calls)
+            good = {"success": True, "total_rooms": n} if self.success_key else {"total_rooms": n}
             return {"jsonrpc": "2.0", "id": request_dict.get("id"),
-                    "result": {"content": [{"type": "text", "text": json.dumps({"total_rooms": n})}]}}
+                    "result": {"content": [{"type": "text", "text": json.dumps(good)}]}}
 
         for p in (patch.object(main._mp, "handle_request", side_effect=_handle),
                   patch.dict(os.environ, {"PALACE_GRAPH_STATS_TTL": "120"})):
@@ -102,9 +107,10 @@ class TestGraphStatsCache(_Harness):
 
     async def test_a_tool_level_error_is_not_cached(self):
         """Oracle N1 on #491 (8148932080): a tool reports its own failure as a result, not as a JSON-RPC error, with an
-        ``error`` key in its payload (``{"error": "No palace found", ...}``) or ``isError`` true. Neither form is served
-        to the next caller: after the palace comes back, the next call reads it again."""
-        for form in ("payload", "isError"):
+        ``error`` key in its payload (``{"error": "No palace found", ...}``), ``isError`` true, or ``"success": false``
+        in its payload (CodeRabbit 5072883655). No form is served to the next caller: after the palace comes back, the
+        next call reads it again."""
+        for form in ("payload", "isError", "success"):
             with self.subTest(form=form):
                 main._graph_stats_cache_clear()
                 self.calls.clear()
@@ -114,6 +120,14 @@ class TestGraphStatsCache(_Harness):
                 good = await main._call(_req(rid=2))
                 self.assertEqual(len(self.calls), 2, f"the tool-level failure ({form}) was served from the cache")
                 self.assertEqual(self._rooms(good), 2)
+
+    async def test_control_an_answer_saying_success_true_is_cached(self):
+        """The success check reads the value: ``"success": true`` is a success and is cached like any other."""
+        self.success_key = True
+        await main._call(_req(rid=1))
+        again = await main._call(_req(rid=2))
+        self.assertEqual(self.calls, ["mempalace_graph_stats"])
+        self.assertEqual(self._rooms(again), 1)
 
     async def test_a_caller_editing_its_answer_leaves_the_next_callers_alone(self):
         """Each caller gets a deep copy: an edit inside one answer's content is not in the cached envelope."""
