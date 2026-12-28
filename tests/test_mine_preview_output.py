@@ -1,13 +1,19 @@
-"""A real ``/mine`` preview prints nothing beyond what a real mine of the same directory prints, apart from the
-documented additions (palace-daemon#418 WARN, Flow 370a9f55).
+"""A real chroma ``/mine`` preview prints nothing beyond what a real mine of the same directory prints, apart from
+the documented additions (palace-daemon#418 WARN, Flow 370a9f55).
 
 docs/MINE-PREVIEW-AUDIT.md section 1 was read from the miner's source. This test captures the side-by-side run it
 lacked: for each file mode, one fixture directory with one file already filed by a real mine and one new file, then a
 real preview (the command ``/mine`` builds, with a fresh private checkpoint store as the route gives it) and a real
-mine of the same directory in the same throwaway HOME and palace. ``/mine`` returns stdout and stderr verbatim, so
-every non-blank line of the preview's two streams must be a line the real mine printed (on either stream; counts may
-differ) or one of the additions the audit documents (``_DOCUMENTED``), and a file it names must be one of the fixture's.
-The positive control (``test_the_comparison_sees_an_extra_line``) proves the comparison flags a line it does not know.
+mine of the same directory in the same throwaway HOME and palace, each with the argv the route builds for a directory
+with ``tunnels`` false (``--no-tunnels``) and with it omitted (no flag). ``/mine`` returns stdout and stderr verbatim, so
+every non-blank line of the preview's two streams must be a line the real mine printed (counts may differ) or one of the
+additions the audit documents (``_DOCUMENTED``), and a file it names must be one of the fixture's. Neither run may print
+the files' own text. The positive controls (``TestTheComparison``) prove the comparison flags a line it does not know.
+
+What it does not cover: the backend is chroma (the route copies the daemon's ``MEMPALACE_*`` settings into the child,
+so a postgres daemon runs a postgres preview, not compared here); and a line is judged against the mine's stdout and
+stderr together, so a line that moved from one stream to the other is not reported (the session banner does: stderr
+in a mine, stdout in a preview; ``/mine`` returns both streams).
 
 Run with::
 
@@ -21,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
@@ -44,12 +51,17 @@ _DOCUMENTED = (
 )
 
 
+# A count is a number standing alone: "Files: 2", "(4 drawers)", "+2", "[   2/2]", "skipped 0.". Digits inside a path, a
+# file name or an id ("customer1", "/2024/", "run-2", "drawer_ab12") are not counts: they are compared as printed.
+_COUNT = re.compile(r"(?<![\w./-])\d+(?:/\d+)?(?![\w/-]|\.\w)")
+
+
 def _norm(line):
-    return re.sub(r"\d+", "N", line.strip())
+    return _COUNT.sub("N", line.strip())
 
 
 def _lines_beyond(preview_text, mine_text, names):
-    """The non-blank lines of ``preview_text`` that are neither a line of ``mine_text`` (digits aside: the preview's
+    """The non-blank lines of ``preview_text`` that are neither a line of ``mine_text`` (counts aside: the preview's
     counts are its own) nor a documented addition naming a file in ``names``."""
     known = {_norm(line) for line in mine_text.splitlines() if line.strip()}
     extra = []
@@ -62,6 +74,17 @@ def _lines_beyond(preview_text, mine_text, names):
             continue
         extra.append(s)
     return extra
+
+
+# The fixture files' own text: the user questions and assistant answers of ``_convo``, the heading and body of ``_notes``.
+_FIXTURE_TEXT = re.compile(r"\b(?:filed|fresh) (?:question \d+ built for the test|answer \d+|notes built for the test)"
+                           r"|\ba (?:filed|fresh) line of text")
+
+
+def _fixture_text(preview_text, mine_text):
+    """The fixture files' text that either run printed, as ``"<run>: <text>"``. Neither run prints any."""
+    return [f"{run}: {m.group(0)}" for run, text in (("preview", preview_text), ("mine", mine_text))
+            for m in _FIXTURE_TEXT.finditer(text)]
 
 
 _FILED = re.compile(r"Drawers filed: [1-9]|Wrote [1-9]\d* session manifest drawers")
@@ -135,7 +158,7 @@ class TestPreviewOutputAgainstARealMine(unittest.TestCase):
         self.assertEqual(r.returncode, 0, f"{what}: {r.stderr[-400:]}")
         return r.stdout + "\n" + r.stderr
 
-    def _side_by_side(self, mode, make, ext):
+    def _side_by_side(self, mode, make, ext, tunnels):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
             os.makedirs(os.path.join(home, ".cache"))
             os.symlink(self._models.name, os.path.join(home, ".cache", "chroma"))
@@ -143,9 +166,12 @@ class TestPreviewOutputAgainstARealMine(unittest.TestCase):
             os.makedirs(src)
             env = {"HOME": home, "PATH": "/usr/bin:/bin", "MEMPALACE_BACKEND": "chroma"}
 
+            no_tunnels = not main._tunnels_for_target(Path(src), tunnels)  # as /mine decides it
+            self.assertEqual(no_tunnels, tunnels is False)
+
             def cmd(dry):
                 return main._mine_command(_MP_BIN, src, source=None, mode=mode, wing="w", extract=None, limit=None,
-                                          no_tunnels=True, dry_run=dry)
+                                          no_tunnels=no_tunnels, dry_run=dry)
 
             names = [f"filed{ext}", f"fresh{ext}"]
             make(os.path.join(src, names[0]), "filed")
@@ -162,16 +188,16 @@ class TestPreviewOutputAgainstARealMine(unittest.TestCase):
             mine = self._run(cmd(False), env, work, f"{mode}: the real mine")
             self.assertIn("DRY RUN", preview, f"{mode}: the preview printed no dry-run banner")
             self.assertRegex(mine, _FILED, f"{mode}: the real mine filed nothing")
-            for tag in ("filed", "fresh"):  # neither run prints the files' text
-                self.assertNotIn(f"{tag} answer" if ext == ".jsonl" else f"a {tag} line", preview)
+            self.assertEqual(_fixture_text(preview, mine), [], f"{mode}: a run printed the files' text")
             self.assertEqual(_lines_beyond(preview, mine, names), [],
                              f"{mode}: the preview printed lines the real mine did not, beyond the documented additions")
 
     def test_a_preview_prints_nothing_beyond_a_real_mine_and_the_documented_additions(self):
-        for mode, make, ext in (("projects", _notes, ".md"), ("convos", _convo, ".jsonl"),
-                                ("session", _convo, ".jsonl")):
-            with self.subTest(mode=mode):
-                self._side_by_side(mode, make, ext)
+        for tunnels in (False, None):  # a directory's two argv forms: --no-tunnels, and none (tunnels omitted)
+            for mode, make, ext in (("projects", _notes, ".md"), ("convos", _convo, ".jsonl"),
+                                    ("session", _convo, ".jsonl")):
+                with self.subTest(mode=mode, tunnels=tunnels):
+                    self._side_by_side(mode, make, ext, tunnels)
 
 
 if __name__ == "__main__":
