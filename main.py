@@ -1235,7 +1235,9 @@ def _drain_batch_size() -> int:
 _DRAIN_SMALL_MODES = frozenset({"projects"})
 # Wings whose mines are small whatever their mode: CHECK palace-secrets' miner control files a two-line
 # transcript into palace_probe and waits for it. Queued behind whole-transcript re-mines it was not filed
-# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result.
+# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result. The check's own
+# transcript in this wing ranks -1, ahead of even the 5-pass escape (Flow 31d7d1dc); other entries in it rank 1:
+# see _drain_entry_priority.
 _DRAIN_SMALL_WINGS = frozenset({"palace_probe"})
 
 # A low-priority entry deferred this many passes outranks everything.
@@ -1639,15 +1641,47 @@ async def _drain_settle_burst() -> None:
     _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 
 
+def _probe_state_dir() -> str:
+    """CHECK palace-secrets' probe dir, as the check computes it (palace_secrets.py state_dir("probe")): the
+    check runs as the daemon's user with the same HOME. Read per call, no disk access."""
+    root = os.environ.get("PALACE_SECRETS_STATE_DIR") or "~/.local/state/palace-secrets"
+    return os.path.normpath(os.path.join(os.path.expanduser(root), "probe"))
+
+
+def _is_probe_transcript(payload: dict) -> bool:
+    """The check's own miner control: wing palace_probe and a dir that is one ``.jsonl`` directly under the probe
+    dir, written as probe_start writes it (an absolute, normalised path: no ``..``, ``.`` or doubled slash)."""
+    if payload.get("wing") not in _DRAIN_SMALL_WINGS:
+        return False
+    d = payload.get("dir")
+    if not isinstance(d, str) or not os.path.isabs(d) or os.path.normpath(d) != d:
+        return False
+    head, name = os.path.split(d)
+    return name.endswith(".jsonl") and name != ".jsonl" and head == _probe_state_dir()
+
+
 def _drain_entry_priority(entry: dict) -> int:
-    """Sort key for one queue entry; lower runs first."""
+    """Sort key for one queue entry; lower runs first.
+
+    -1 the check's probe transcript, 0 an entry deferred _DRAIN_PRIORITY_ESCAPE_DEFERRALS passes, 1 a small
+    mode or another palace_probe entry, 2 the rest, 3 the re-mine tail.
+    """
+    payload = entry.get("payload") or {}
+    # Flow 31d7d1dc: ahead of the escape. At 1 the probe sorted behind every escaped entry (0), so 20 or more
+    # of them filled a pass ahead of it and a deep backlog could outlast the check's PROBE_WAIT_S. Only the
+    # check's own transcript (a .jsonl directly under its probe dir) ranks -1: any key holder can file wing
+    # palace_probe, and when every such entry ranked -1 a flood of them kept escaped entries out of every pass
+    # (pd#482 Oracle r1: 25 of them + 5 escaped, batch 20, 0 escaped taken). The residual: a key holder who
+    # posts dirs under the probe dir still ranks -1; such a mine reads a file there or fails at once, and a
+    # palace_probe drawer whose source file is under the probe dir is deleted by the check's next cleanup.
+    if _is_probe_transcript(payload):
+        return -1
     if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
         return 0
     # The re-mine tail pass (Flow b459078a) fills idle time: behind every hook entry, still under the
     # escape hatch above, so it cannot starve.
     if entry.get("origin") == _REMINE_ORIGIN:
         return 3
-    payload = entry.get("payload") or {}
     if payload.get("wing") in _DRAIN_SMALL_WINGS:
         return 1
     return 1 if payload.get("mode", "convos") in _DRAIN_SMALL_MODES else 2
@@ -3645,6 +3679,33 @@ async def _write_hold(tool, arguments, read_drawer: bool = True) -> "WingHeld | 
     return _refuse_if_held(targets, held=held)
 
 
+async def _mcp_refusal(tool, arguments, read_drawer: bool = True) -> "dict | None":
+    """What a refused tools/call answers instead of running, or None when it may run.
+
+    First the wing holds (``_write_hold``: ``error_code`` wing_held). Then an MCP mine pauses on whatever pauses POST
+    /mine, the drain and the watcher: any hold, a bench lock, or PALACE_DISABLE_AUTOMINE (``mining_paused``, Flow
+    dd1b5e86). A dry-run mine pauses too, as POST /mine's does. Nothing is queued: the caller mines again later.
+    ``skipped`` is the field POST /mine answers with."""
+    held = await _write_hold(tool, arguments, read_drawer=read_drawer)
+    if tool != "mempalace_mine":
+        return held.payload() if held is not None else None
+    if held is not None:
+        return {**held.payload(), "skipped": True}
+    problem = _mine_pause_problem()
+    if problem is None:
+        return None
+    message = f"mining is paused: {problem}. Nothing was mined or queued"
+    return {
+        "success": False,
+        "held": True,
+        "skipped": True,
+        "error_code": "mining_paused",
+        "error": message,
+        "warnings": [],
+        "errors": [message],
+    }
+
+
 async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None) -> dict:
     """Run one JSON-RPC request through the fast intercept or the bounded slow path.
 
@@ -3669,11 +3730,12 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
                 return _fast_failure_envelope(request_dict.get("id"), _tool, _payload)
             return _fast_result_envelope(request_dict.get("id"), _payload)
         # A hold that names a wing this write files into refuses it before the semaphore and the tool executor:
-        # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239).
-        _held = await _write_hold(_tool, _params.get("arguments"), read_drawer=False)
-        if _held is not None:
-            _log.warning("%s refused: %s", _tool, _held.message)
-            return _fast_result_envelope(request_dict.get("id"), _held.payload())
+        # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239). Any hold at
+        # all pauses a mine (Flow dd1b5e86).
+        _refused = await _mcp_refusal(_tool, _params.get("arguments"), read_drawer=False)
+        if _refused is not None:
+            _log.warning("%s refused: %s", _tool, _refused["error"])
+            return _fast_result_envelope(request_dict.get("id"), _refused)
     if box is None:
         box = {}
     box["entered"] = _time.monotonic()
@@ -3681,10 +3743,10 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
         # again inside the slot: a hold written while this call waited for it still refuses the write, as
         # /silent-save re-checks in _do_silent_save_write under its slot (Oracle r1 L6 on #464)
         if request_dict.get("method") == "tools/call" and isinstance(_params, dict):
-            _held = await _write_hold(_params.get("name"), _params.get("arguments"))
-            if _held is not None:
-                _log.warning("%s refused in its slot: %s", _params.get("name"), _held.message)
-                return _fast_result_envelope(request_dict.get("id"), _held.payload())
+            _refused = await _mcp_refusal(_params.get("name"), _params.get("arguments"))
+            if _refused is not None:
+                _log.warning("%s refused in its slot: %s", _params.get("name"), _refused["error"])
+                return _fast_result_envelope(request_dict.get("id"), _refused)
         loop = asyncio.get_running_loop()
         # JSON-RPC params can be a dict, an array, or null; only the dict
         # form has a tool name. Be defensive so malformed requests turn
@@ -5252,8 +5314,9 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         # Flow b459078a: the last re-mine tail pass (counts and skip reasons; no paths).
         "remine": dict(_REMINE_STATUS) or {"enabled": False},
         "next": _peek(path) + _peek(proc_path),
-        # #344 r1: the probe drains at priority 1, so its timing no longer shows the transcript backlog;
-        # these do (entries per drain priority, and the oldest waiting entry's age per priority, seconds).
+        # #344 r1: the probe drains first (priority -1, Flow 31d7d1dc), so its timing no longer shows the
+        # transcript backlog; these do (entries per drain priority, and the oldest waiting entry's age per
+        # priority, seconds).
         "queued_by_priority": by_prio,
         "oldest_waiting_s": oldest,
         # #344 r4: queue files that exist but could not be read; > 0 means the two maps above are partial.
@@ -5453,6 +5516,142 @@ async def bm25_fast(
         return await loop.run_in_executor(_FAST_EXECUTOR, _query)
     except Exception as e:
         raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/search/fast"))
+
+
+# ── The companion's health probe (Flow a9c8ec64) ─────────────────────
+#
+# The companion checks search with GET /search?q=_health_probe&limit=1 every 1-5 min. That request took the whole
+# search path: _read_sem (PALACE_MAX_READ_CONCURRENCY slots shared with every read), the tool executor, the embedder,
+# pgvector, BM25 and the graph, then the reranker, all under the 60 s tool timeout. Under load it passed the companion's
+# 10 s budget and the companion served 503 for 70 s. The exact probe request is answered here instead: one indexed
+# keyword lookup on doc_tsv under statement_timeout, on its own two threads, never queued behind _read_sem and never
+# embedded. It stays honest: a database that cannot connect, a table that is gone, a statement cancelled at its cap or
+# a lookup that outlives PALACE_HEALTH_PROBE_TIMEOUT_S is a 503, never a 200. What it does not prove: that the
+# embedder or the graph answer (a real search does both).
+#
+# The worker ends at the same deadline as the request (pd#480 CodeRabbit 5066515339): the lookup runs on an async
+# psycopg2 connection that this thread polls with that deadline, and closes it when the deadline passes. A blocking
+# lookup outlived asyncio.wait_for, so two stalled backends held both threads and every later probe timed out in the
+# queue without reaching the database. Not bounded by the deadline: resolving a host NAME in the DSN (libpq does that
+# synchronously before the first poll).
+HEALTH_PROBE_QUERY = "_health_probe"
+
+
+def _health_probe_timeout_s(raw) -> float:
+    """PALACE_HEALTH_PROBE_TIMEOUT_S: a positive finite number of seconds; anything else is 5 (0, a negative number,
+    nan, inf or text would make every probe a 503 or take its cap away)."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 5.0
+    return value if math.isfinite(value) and value > 0 else 5.0
+
+
+PALACE_HEALTH_PROBE_TIMEOUT_S = _health_probe_timeout_s(os.getenv("PALACE_HEALTH_PROBE_TIMEOUT_S", "5"))
+_HEALTH_PROBE_STATEMENT_TIMEOUT = "3s"
+_HEALTH_PROBE_CONNECT_TIMEOUT_S = 3
+# Its own name: _PROBE_EXECUTOR is the memcg probe's one-thread pool (pd#480 CodeRabbit 5066515336).
+_SEARCH_PROBE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="palace-search-probe")
+
+
+class _HealthProbeDeadline(Exception):
+    """The probe's worker gave up at its deadline and closed its connection."""
+
+
+def is_health_probe(q, limit, kind, wing, room, all_classes) -> bool:
+    """The companion's exact probe request and nothing else: a near-miss (case, spaces, another limit or any filter)
+    takes the normal search path, so the bounded path never answers a request a user could mean as a search."""
+    return (
+        q == HEALTH_PROBE_QUERY and limit == 1 and kind == "content" and not wing and not room and not all_classes
+        and getattr(_mp._config, "backend", None) == "postgres"
+    )
+
+
+def _health_probe_lookup(dsn: str, deadline: float) -> bool:
+    """The probe's one keyword lookup, on a search-probe thread, given up at ``deadline`` (time.monotonic()).
+
+    The deadline is the request's, fixed before submit (pd#480 Oracle r1): a job queued behind busy workers is
+    cancelled when wait_for gives up, but one a worker takes just before that cancel lands used to start a full cap
+    of its own after its request had been answered 503. Past its deadline it now never connects."""
+    import select
+
+    import psycopg2
+    import psycopg2.extensions as _ext
+
+    if _time.monotonic() >= deadline:
+        raise _HealthProbeDeadline()
+
+    def _settle(conn) -> None:
+        # The async connection's poll loop, every wait bounded by the deadline (poll(2), so no fd-number limit).
+        while True:
+            state = conn.poll()
+            if state == _ext.POLL_OK:
+                return
+            left = deadline - _time.monotonic()
+            if left <= 0:
+                raise _HealthProbeDeadline()
+            waiter = select.poll()
+            waiter.register(conn.fileno(), select.POLLIN if state == _ext.POLL_READ else select.POLLOUT)
+            waiter.poll(max(1, int(left * 1000)))
+
+    conn = None
+    try:
+        conn = psycopg2.connect(dsn, connect_timeout=_HEALTH_PROBE_CONNECT_TIMEOUT_S, async_=1)
+        _settle(conn)
+    except psycopg2.OperationalError as e:
+        _record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
+        if conn is not None:
+            conn.close()
+        raise
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
+    try:
+        cur = conn.cursor()
+        # A session setting on a connection closed below (an async connection has no transaction for SET LOCAL).
+        cur.execute(f"SET statement_timeout = '{_HEALTH_PROBE_STATEMENT_TIMEOUT}'")
+        _settle(conn)
+        cur.execute(
+            "SELECT id FROM mempalace_drawers WHERE doc_tsv @@ plainto_tsquery('english', %s) LIMIT 1",
+            [HEALTH_PROBE_QUERY],
+        )
+        _settle(conn)
+        return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+async def search_health_probe() -> dict:
+    """Answer the probe from one capped keyword lookup; 503 when the database cannot answer it in time."""
+    dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(_mp._config, "postgres_dsn", None)
+    if not dsn:
+        raise HTTPException(status_code=503, detail="search probe: postgres backend not configured")
+
+    cap = PALACE_HEALTH_PROBE_TIMEOUT_S
+    loop = asyncio.get_running_loop()
+    t0 = _time.monotonic()
+    deadline = t0 + cap
+    try:
+        matched = await asyncio.wait_for(
+            loop.run_in_executor(_SEARCH_PROBE_EXECUTOR, _health_probe_lookup, dsn, deadline), cap
+        )
+    except (asyncio.TimeoutError, _HealthProbeDeadline):
+        _log.warning("search probe: no answer in %.1fs", cap)
+        raise HTTPException(status_code=503, detail=f"search probe: no answer in {cap:g}s")
+    except Exception as e:
+        _log.warning("search probe failed: %s", type(e).__name__)
+        # CodeRabbit 5067999971: client_detail records nothing, so a failure after connect (a statement cancelled at
+        # its cap, a lost connection, a missing table) is recorded here for /health db_errors; a connect failure,
+        # already recorded where it was caught, is not counted twice.
+        _class_only_errors.record_driver_error(e, lambda: dsn)
+        raise HTTPException(status_code=503, detail=_class_only_errors.client_detail(e, "GET", "/search"))
+    ms = round((_time.monotonic() - t0) * 1000, 1)
+    return {
+        "query": HEALTH_PROBE_QUERY,
+        "results": [],
+        "health_probe": {"ok": True, "path": "bounded", "matched": bool(matched), "ms": ms},
+    }
 
 
 # ── Postgres-native helper endpoints ────────────────────────────────

@@ -235,6 +235,9 @@ async def search(
             status_code=400,
             detail=f"kind must be one of {_VALID_KINDS}; got {kind!r}",
         )
+    if main.is_health_probe(q, limit, kind, wing, room, all_classes):
+        # Flow a9c8ec64: the companion's probe, after the key check, on a bounded path (main.search_health_probe).
+        return await main.search_health_probe()
     # `wing` and `room` already canonicalized by the FastAPI dependencies
     # in the signature above (palace-daemon#179). Handler body just uses
     # them as filters.
