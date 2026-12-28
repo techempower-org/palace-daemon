@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import importlib
 import json
 import logging
 import math
@@ -1880,6 +1881,19 @@ def _miner_takes_max_new_bytes() -> bool:
     except Exception:
         return False
     return callable(getattr(_jc, "read_bounded", None))
+
+
+def _miner_confines_preview_checkpoints() -> bool:
+    """Whether the installed mempalace keeps a preview's checkpoints where ``MEMPALACE_MINE_CHECKPOINT_DIR`` says
+    (Flow b2dc41c2): the fork's ``mempalace.jsonl_checkpoint.checkpoint_dir()`` reads it, and no PyPI release has
+    the module (docs/mine-preview-wheel-matrix.md). The preview child runs this same venv's mempalace, as for
+    ``_miner_takes_max_new_bytes``. ``importlib`` so the module is looked up by its full name."""
+    try:
+        _jc = importlib.import_module("mempalace.jsonl_checkpoint")
+    except Exception as e:  # the 409 is the caller's report; the cause goes to the journal (palace-daemon#169)
+        _log.warning("mine preview refused: mempalace.jsonl_checkpoint did not import: %s: %s", type(e).__name__, e)
+        return False
+    return callable(getattr(_jc, "checkpoint_dir", None))
 
 
 _STAT_HERE = object()  # _oversized_for_drain's default: no witness was captured, stat the file now
@@ -6640,6 +6654,16 @@ async def mine(
         # Only the file modes' --dry-run is proven to write nothing (tests: TestRealDryRunMineWritesNothing);
         # a source mine is not covered, so it gets no preview (review round 1).
         raise HTTPException(status_code=400, detail="'dry_run' is for file mines only: drop 'source'")
+    if dry_run and not _miner_confines_preview_checkpoints():
+        # The throwaway store below is only an environment variable; a miner that does not read it would keep the
+        # preview's checkpoints in its real store (Flow b2dc41c2). Refused before anything runs or is made.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "a preview needs a mempalace whose miner keeps its checkpoints in a throwaway directory "
+                "(mempalace.jsonl_checkpoint with checkpoint_dir); the installed one has none, so nothing was run"
+            ),
+        )
 
     _amd, _amd_why = _automine_disabled()
     _blk, _blk_why = _bench_lock_active()

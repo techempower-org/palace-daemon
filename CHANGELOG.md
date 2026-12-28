@@ -12,6 +12,15 @@
 - Tests: `tests/test_graph_stats_cache.py`. `tests/test_save_lane.py` runs with the TTL at 0 (graph_stats is its parking
   read, one slot per call) and `tests/test_stats_intercept.py` clears the cache per test.
 
+### Fixed — *a `/mine` preview is refused on a mempalace that cannot keep its checkpoints aside* (Flow b2dc41c2)
+
+- `POST /mine?dry_run=true` hands the miner a throwaway checkpoint store through `MEMPALACE_MINE_CHECKPOINT_DIR`, and only
+  the fork's `mempalace.jsonl_checkpoint.checkpoint_dir()` reads it; no PyPI release has the module, and
+  `requirements.txt` still allows them. A preview now answers **409** with the reason, before anything runs or any store
+  is made, when that module does not import or has no `checkpoint_dir`; the import failure is logged. A plain mine is
+  unchanged.
+- Tests: `TestMineDryRun` in `tests/test_dry_run_routes.py` (module missing, module without the function, and two controls).
+
 ### Fixed — *an MCP `mempalace_mine` pauses on any hold, as every other mine does* (Flow dd1b5e86; Oracle r1 L8 on #464)
 
 - `mempalace_mine` through `/mcp` was refused only when its own wing was held (#464). A mine into another wing still ran
