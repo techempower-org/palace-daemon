@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Fixed — *the CHECK palace-secrets probe outranks the 5-pass escape, so a deep queue cannot outlast its wait* (Flow 31d7d1dc)
+
+- `_drain_entry_priority` ranks the check's probe transcript -1, checked before the escape: wing `palace_probe` and a
+  `dir` that is one `.jsonl` directly under the check's probe dir (`$PALACE_SECRETS_STATE_DIR/probe`, by default
+  `~/.local/state/palace-secrets/probe`, as the check computes it; absolute and normalised). Any other `palace_probe`
+  entry keeps its old rank 1. At 1 the probe sorted behind every
+  entry deferred 5 passes (0): with 20 or more of those queued (the pass cap is 20) it was not in the pass at all, and a
+  deep backlog could outlast `PROBE_WAIT_S`. It is now first in the pass behind 20/21/40/64 escaped entries, and first
+  at a mine boundary behind a full escaped claim. The other classes keep their order (0 escape, 1 small mode, 2 hook
+  convos, 3 re-mine tail).
+- `/mine/status` `queued_by_priority` and `oldest_waiting_s` now carry a `"-1"` key for the probe; the check's lane text
+  says `probe lane p-1`.
+- Why the dir rule (Oracle on pd#482): any key holder can file wing `palace_probe`. When the wing alone ranked -1, 25
+  such entries and 5 escaped ones with a batch of 20 took 0 of the 5 escaped; now all 5 are in the pass and the real
+  probe is first. Near-miss wings (`palace`, `palace_probe2`, `PALACE_PROBE`) and the re-mine tail never rank -1.
+- Residual, accepted: a key holder who posts dirs under the probe dir still ranks -1 (such a mine reads a file there or
+  fails at once). A `palace_probe` drawer whose source file is under the probe dir is deleted by the check's cleanup on
+  its next run.
+- Tests: `tests/test_mine_queue.py` (`TestProbeWingDrainsFirst`, `TestQueueByPriority`),
+  `tests/test_palace_checks.py` (lane text).
+
 ### Fixed — *the companion's search health probe gets a bounded path (Flow a9c8ec64)*
 
 - `GET /search?q=_health_probe&limit=1` (the companion's probe, every 1–5 min) took the whole search path: `_read_sem`,
