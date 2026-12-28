@@ -13,11 +13,17 @@
 - A string over 512 characters is judged once too, while it is clean: only its sha256 is kept, with its place. A split
   diary entry's whole text is copied onto each of its chunks (`aaak_source`), and on a real window judging it every time
   was 252 s of a 614 s scan. One with a hit is judged for each drawer.
+- The redactions run in 4 worker processes (`WORKERS`), for the window scan and the split pass: one process judged 6 of 46
+  wings of a 255,916-drawer window in the 12 min. The parent alone reads the database, keeps the deadline and counts. The
+  workers are forked before the database connection and before any thread. A worker that dies or raises is a **fail**
+  ("so not every drawer was judged"), and a page still out at the deadline counts as not judged. The line is the one a
+  single process writes. Cost: up to 4 cores at nice 10 while it runs, about 7 MB of memory a worker on made-up drawers.
 - No rule is skipped: a write runs every rule on metadata, the PIN one too (`redact_metadatas` calls `redact()`), so the
   check does as well.
 - A vault value that changes during a run is not looked for in the metadata strings already judged in that run.
 - Measured on made-up drawers with 800-character texts: 11.7 → 1.4 ms each, so about 270 s for that window, not 2250.
 - Tests: `tests/test_secret_drawers_window_time.py`; 50,000 drawers must be judged within 90 s (29 s measured).
+  `tests/test_secret_drawers_workers.py`: the same answer as one process, a dead worker, the deadline inside a page.
 
 ### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
 
