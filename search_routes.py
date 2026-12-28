@@ -49,14 +49,17 @@ router = APIRouter()
 # the burst before it 158 age-fused searches ran, some on stop words. The builtin extractor lowercases every
 # capitalized word ("The", "What"), and each query entity ran one unbounded MATCH over its MENTIONS edges: an entity
 # on a large share of the palace walked every one of them, to rank nothing. A stop word now never reaches the graph,
-# and each lookup stops at the hub cap plus one row: an entity that fills it is a hub and adds no graph hits.
+# and each lookup stops at the hub cap plus one row: an entity that fills it is a hub and adds no graph hits. The cap
+# counts mention rows (one per MENTIONS edge), not drawers: a drawer that names an entity on two edges counts twice.
+# The stop list is this module's own (the repo has no other). It leaves out may, will and us: lowercased by the
+# extractor they are also May, Will (people) and US (the country), which must still reach the graph.
 AGE_FUSED_STOP_WORDS = frozenset("""
 a about above after again against all also am an and any are as at be because been before being below between both
 but by can could did do does doing done down during each else even ever every few for from further get got had has
-have having he her here hers him his how however i if in into is it its just let like may me might more most much
+have having he her here hers him his how however i if in into is it its just let like me might more most much
 must my no nor not now of off on once only or other our ours out over own per please same she should since so some
 still such than that the their theirs them then there these they this those though through thus to too under until
-up upon us very via was we were what whatever when where whether which while who whom whose why will with within
+up upon very via was we were what whatever when where whether which while who whom whose why with within
 without would yes yet you your yours
 monday tuesday wednesday thursday friday saturday sunday today tomorrow yesterday
 """.split())
@@ -64,8 +67,9 @@ AGE_FUSED_HUB_CAP_DEFAULT = 1000
 
 
 def _age_fused_hub_cap() -> int:
-    """``PALACE_AGE_FUSED_HUB_CAP``: the most drawers one query entity may name and still count (default 1000);
-    0 turns the cap off (the old unbounded lookup). Anything but a whole number >= 0 is the default."""
+    """``PALACE_AGE_FUSED_HUB_CAP``: the most mention rows (MENTIONS edges, not drawers) one query entity may have
+    and still count (default 1000). 0 turns the cap off: the lookup is unbounded as before, while stop words are still
+    skipped and the trace still names them. Anything but a whole number >= 0 is the default."""
     raw = os.environ.get("PALACE_AGE_FUSED_HUB_CAP", "").strip()
     return int(raw) if raw.isdigit() else AGE_FUSED_HUB_CAP_DEFAULT
 
@@ -731,7 +735,7 @@ async def search_age_fused(
                     continue
                 if hub_cap > 0 and len(rows) > hub_cap:
                     skipped_entities["hub"].append(name)
-                    _log.info("/search/age-fused: entity %r names over %d drawers: a hub, skipped", name, hub_cap)
+                    _log.info("/search/age-fused: entity %r has over %d mention rows: a hub, skipped", name, hub_cap)
                     continue
                 for r in rows:
                     drawer_id = kg._unwrap_agtype(r[0])
