@@ -3761,8 +3761,9 @@ def _graph_stats_cacheable(request_dict: dict) -> bool:
 
 def _graph_stats_result_cacheable(result) -> bool:
     """Only a success is cached. A JSON-RPC error has a top-level ``error``; a tool reports its own failure as a
-    result, with ``isError`` true or an ``error`` key in its JSON text (``{"error": "No palace found", ...}``, Oracle
-    N1 on #491). A text that is not a JSON object cannot be told from a failure, so it is not cached either."""
+    result, with ``isError`` true, an ``error`` key in its JSON text (``{"error": "No palace found", ...}``, Oracle
+    N1 on #491), or ``"success": false`` there (CodeRabbit 5072883655). A text that is not a JSON object cannot be told
+    from a failure, so it is not cached either."""
     if not isinstance(result, dict) or "error" in result or not isinstance(result.get("result"), dict):
         return False
     body = result["result"]
@@ -3772,7 +3773,7 @@ def _graph_stats_result_cacheable(result) -> bool:
         payload = json.loads(body["content"][0]["text"])
     except (KeyError, IndexError, TypeError, ValueError):
         return False
-    return isinstance(payload, dict) and "error" not in payload
+    return isinstance(payload, dict) and "error" not in payload and payload.get("success") is not False
 
 
 def _with_id(envelope: dict, request_dict: dict) -> dict:

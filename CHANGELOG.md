@@ -9,7 +9,7 @@
   and no cache. An argument-free `mempalace_graph_stats` through `_call` (`/mcp`'s fall-through, `GET /stats`, `/graph`)
   is now computed once per `PALACE_GRAPH_STATS_TTL` seconds (default 120, `0` turns the cache off). Callers that arrive
   while it runs await the same computation; a failure is never cached (a JSON-RPC error, or a tool's own error result:
-  `isError`, or an `error` key in its payload); each caller gets its own deep copy with its own id.
+  `isError`, an `error` key in its payload, or `"success": false` there); each caller gets its own deep copy with its own id.
 - Tests: `tests/test_graph_stats_cache.py`. `tests/test_save_lane.py` runs with the TTL at 0 (graph_stats is its parking
   read, one slot per call) and `tests/test_stats_intercept.py` clears the cache per test.
 
