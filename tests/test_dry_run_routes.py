@@ -14,6 +14,7 @@ Run with::
     python -m unittest tests.test_dry_run_routes -v
 """
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -43,6 +44,32 @@ from search_models import MineBody  # noqa: E402
 def _envelope(payload: dict) -> dict:
     """Shape _unwrap expects: result.content[0].text is a JSON string."""
     return {"result": {"content": [{"text": json.dumps(payload)}]}}
+
+
+_CKPT_MODULE = "mempalace.jsonl_checkpoint"
+
+
+@contextlib.contextmanager
+def _checkpoint_module(value):
+    """``sys.modules`` holds ``value`` as the miner's checkpoint module for the block, and the old entry after.
+    None makes its import fail (as on a mempalace release without it, Flow b2dc41c2)."""
+    missing = object()
+    old = sys.modules.get(_CKPT_MODULE, missing)
+    sys.modules[_CKPT_MODULE] = value
+    try:
+        yield
+    finally:
+        if old is missing:
+            sys.modules.pop(_CKPT_MODULE, None)
+        else:
+            sys.modules[_CKPT_MODULE] = old
+
+
+def _fake_checkpoint_module(**attrs):
+    mod = types.ModuleType(_CKPT_MODULE)
+    for k, v in attrs.items():
+        setattr(mod, k, v)
+    return mod
 
 
 _DRAWER = {"drawer_id": "drawer_fake_1", "wing": "w", "room": "r", "content": "sample text built for the test"}
@@ -665,6 +692,51 @@ class TestMineDryRun(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.argv), 1)
         self.assertNotIn("--dry-run", self.argv[0])
         self.assertNotIn("dry_run", result)
+
+    async def _refused_preview(self, module):
+        """A preview with ``module`` as the miner's checkpoint module: the 409 it raises, after asserting that nothing
+        ran and no throwaway store was made."""
+        from fastapi import HTTPException
+
+        stores = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def _spy(*a, **k):
+            stores.append(k.get("prefix"))
+            return real_mkdtemp(*a, **k)
+
+        with _checkpoint_module(module), patch.object(main.tempfile, "mkdtemp", side_effect=_spy), \
+                self.assertRaises(HTTPException) as cm:
+            await self._mine(True)
+        self.assertEqual(self.argv, [], "a refused preview still started the miner")
+        self.assertNotIn("mine-preview-ckpt-", stores, "a refused preview still made a throwaway store")
+        self.assertEqual(cm.exception.status_code, 409)
+        return cm.exception
+
+    async def test_a_preview_whose_miner_has_no_checkpoint_module_is_refused(self):
+        """Flow b2dc41c2: the throwaway store is only an environment variable, read by the fork's
+        mempalace.jsonl_checkpoint alone (no PyPI release has the module, docs/mine-preview-wheel-matrix.md). With
+        no such module there is nothing to confine the preview's checkpoints, so it is refused, plainly."""
+        exc = await self._refused_preview(None)
+        self.assertIn("mempalace.jsonl_checkpoint", exc.detail)
+        self.assertIn("nothing was run", exc.detail)
+
+    async def test_a_checkpoint_module_without_the_store_function_is_refused(self):
+        """The variable is read by ``checkpoint_dir()``: a module of that name without it confines nothing."""
+        await self._refused_preview(_fake_checkpoint_module())
+
+    async def test_control_with_the_checkpoint_module_the_preview_runs(self):
+        with _checkpoint_module(_fake_checkpoint_module(checkpoint_dir=lambda: "")):
+            result = await self._mine(True)
+        self.assertEqual(self.argv[-1][-1], "--dry-run")
+        self.assertIs(result["dry_run"], True)
+
+    async def test_control_a_plain_mine_with_no_checkpoint_module_still_mines(self):
+        """The refusal is the preview's alone: a real mine keeps no throwaway store and needs none."""
+        with _checkpoint_module(None):
+            result = await self._mine(None)
+        self.assertEqual(len(self.argv), 1, result)
+        self.assertNotIn("--dry-run", self.argv[0])
 
     async def test_control_rebuild_queues_a_plain_mine(self):
         main._repair_state.update({"in_progress": True, "mode": "rebuild"})
