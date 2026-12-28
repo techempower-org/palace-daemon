@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Fixed — *the companion's search health probe gets a bounded path (Flow a9c8ec64)*
+
+- `GET /search?q=_health_probe&limit=1` (the companion's probe, every 1–5 min) took the whole search path: `_read_sem`,
+  the tool executor, the embedder, pgvector, BM25 and the graph, then the reranker. Under load it passed the
+  companion's 10 s budget, and the companion served 503 for 70 s. That exact request (no filters, `kind=content`,
+  postgres backend) is now one indexed keyword lookup on `doc_tsv` under `statement_timeout = '3s'`, on two
+  threads of its own (`_SEARCH_PROBE_EXECUTOR`), never queued behind `_read_sem` and never embedded. The API key is checked first.
+- It still fails honestly: a database that cannot connect, a missing table, a statement cancelled at its cap, or no
+  answer within `PALACE_HEALTH_PROBE_TIMEOUT_S` (default 5) is a 503, never a 200. It does not prove that the embedder
+  or the graph answer. Any near-miss (case, spaces, another limit, a filter) takes the normal search path unchanged.
+- The worker ends at the request's deadline (CodeRabbit on pd#480): the lookup runs on an async psycopg2 connection the
+  thread polls to `PALACE_HEALTH_PROBE_TIMEOUT_S` and then closes, so a backend that stops answering cannot hold both
+  threads and make later probes time out without reaching the database. Not bounded: resolving a host name in the DSN.
+- `PALACE_HEALTH_PROBE_TIMEOUT_S` that is 0, negative, nan, inf or not a number falls back to 5.
+- A driver failure after connect (a statement cancelled at its cap, a lost connection, a missing table) is recorded in
+  `/health` `db_errors`, once; before, only a connect failure was.
+- The pool has its own name: the first cut reused `_PROBE_EXECUTOR`, which replaced the memcg probe's one-thread pool.
+- The lookup (`_health_probe_lookup`) runs against the request's own deadline, fixed before submit: one a worker takes after
+  its request was answered 503 returns at once instead of running a cap of its own (pd#480 Oracle r1). A test pins it
+  to a `palace-search-probe` thread.
+
 ### Fixed — *CHECK palace-secret-drawers keeps a best-effort 12 min run deadline, so it writes its line inside the unit's 15 min* (Flow da26f153)
 
 - The unit runs under `TimeoutStartSec=15min`, and a check systemd kills writes no line at all. Over a 24 h window of
@@ -51,6 +72,17 @@
   never skipped as only code.
 - A split is taken once per run by drawer: a chunk that changed after its split's page failed is no longer written alone.
 - `of which code-only` is counted without `--skip-kind` too. Tests: `tests/test_refile_page_is_one_transaction.py`.
+
+### Fixed — *CHECK palace-refile-zero suggests a bounded refile* (Flow 0346b107)
+
+- Its next step was `--refile --since 2000-01-01`, which reads the whole palace into memory. A warn now names today's own slice
+  (`--refile --slice K/N`: just what the check counted), a window hit the window's first day (`--since <date>`, with the
+  `--wing` filters as before), and both when both are needed.
+- Undated drawers no longer ask for a manual look: `--slice` reaches them.
+- A drawer that gains only `code` no longer fails or warns: it is counted apart, as information, except in money, squire and
+  ha. The check uses the refile's own rule, and its commands carry the new `--as-check`: `--skip-kind code` with that same
+  wing list, which the check and the refile now read from one place (`FULL_WINGS`).
+- The tests run the suggested commands over the same fake rows and compare what they would write with what was counted.
 
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 

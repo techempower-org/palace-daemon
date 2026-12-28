@@ -569,7 +569,11 @@ def _slice_arg(text: str) -> tuple:
     return k - 1, n
 
 
-SKIP_KIND = "code"  # the PIN pass: the one kind --skip-kind may leave as filed
+# What CHECK palace-refile-zero counts, and what ``--refile --as-check`` writes (Sen 2026-12-27): a drawer that gains
+# only SKIP_KIND is left as filed, except in FULL_WINGS. Both read it here, so a command the check prints writes just
+# what the check counted.
+SKIP_KIND = "code"
+FULL_WINGS = ("money", "squire", "ha")
 
 
 def _drawer_key(hit) -> tuple:
@@ -604,7 +608,7 @@ def refile_select(hits: list, skip_kind, full_wings) -> tuple:
 
 def refile_main(argv) -> int:
     """palace_secrets.py --refile (--since ISO [--until ISO] [--wing W]... [--room R]... | --slice K/N)
-    [--skip-kind code [--full-wing W]...] [--commit]"""
+    [--as-check | --skip-kind code [--full-wing W]...] [--commit]"""
     import argparse
 
     ap = argparse.ArgumentParser(prog="palace_secrets.py --refile")
@@ -618,8 +622,14 @@ def refile_main(argv) -> int:
     ap.add_argument("--skip-kind", choices=(SKIP_KIND,), help="leave alone a drawer that gains only this kind")
     ap.add_argument("--full-wing", action="append", default=[], metavar="W",
                     help="this wing ignores --skip-kind; its rows are counted apart (repeatable)")
+    ap.add_argument("--as-check", action="store_true",
+                    help=f"what CHECK palace-refile-zero counts: --skip-kind {SKIP_KIND}, full wings {', '.join(FULL_WINGS)}")
     ap.add_argument("--commit", action="store_true", help="write through redact_rows (default: a dry run)")
     args = ap.parse_args(argv)
+    if args.as_check:
+        if args.skip_kind or args.full_wing:
+            ap.error("--as-check takes no --skip-kind or --full-wing")
+        args.skip_kind, args.full_wing = SKIP_KIND, list(FULL_WINGS)
     if args.slice and (args.until or args.wing or args.room):
         ap.error("--slice takes no --until, --wing or --room")  # it reads every wing: never look filtered and not be
     import psycopg
