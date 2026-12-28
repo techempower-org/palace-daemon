@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed — *an MCP `mempalace_mine` pauses on any hold, as every other mine does* (Flow dd1b5e86; Oracle r1 L8 on #464)
+
+- `mempalace_mine` through `/mcp` was refused only when its own wing was held (#464). A mine into another wing still ran
+  under a hold, a mining-only hold, a bench lock or `PALACE_DISABLE_AUTOMINE`, all of which pause POST /mine, the drain
+  and the watcher. It now asks the same `_mine_pause_problem()`, before its slot and again inside it.
+- The answer is `success: false, held: true, skipped: true` with the reason and an `error_code`: `mining_paused`, or
+  `wing_held` as before when the mine's wing is held (or it names none while a wing is held). Nothing is queued: mine again
+  once the hold is gone. A dry run pauses too, as it does on POST /mine.
+- **Limit:** a mine that is already running when a hold appears finishes, as on the other paths.
+- Tests: `tests/test_mcp_mine_honours_holds.py`; `tests/test_holds_bind_every_writer.py` no longer expects such a mine to run.
+
 ### Fixed — *the CHECK palace-secrets probe outranks the 5-pass escape, so a deep queue cannot outlast its wait* (Flow 31d7d1dc)
 
 - `_drain_entry_priority` ranks the check's probe transcript -1, checked before the escape: wing `palace_probe` and a
