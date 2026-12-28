@@ -21,6 +21,8 @@
 - No rule is skipped: a write runs every rule on metadata, the PIN one too (`redact_metadatas` calls `redact()`), so the
   check does as well.
 - A vault value that changes during a run is not looked for in the metadata strings already judged in that run.
+- The warn line's step for an `ambiguous` chunk boundary is now "redact those drawers whole". It said to look at the
+  chunk indices and sizes, which are in order there; that step stays for the other reasons.
 - Measured on made-up drawers with 800-character texts: 11.7 → 1.4 ms each, so about 270 s for that window, not 2250.
 - Tests: `tests/test_secret_drawers_window_time.py`; 50,000 drawers must be judged within 90 s (29 s measured).
   `tests/test_secret_drawers_workers.py`: the same answer as one process, a dead worker, the deadline inside a page.

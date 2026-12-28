@@ -1028,7 +1028,9 @@ def assess(
             steps.append("palace lane: redact the split drawers whole")
         if unscanned:
             steps.append("palace lane: look at those drawers' metadata and its writer")
-        if not_joined:
+        if unjoined["ambiguous"]:  # its chunks are in order and complete: nothing to find in the indices
+            steps.append("palace lane: for the ambiguous boundaries, redact those drawers whole")
+        if unread or counted > unjoined["ambiguous"]:
             steps.append("palace lane: look at the split drawers' chunk indices and sizes")
         return line(NAME, "fail" if skew_failed else "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
     return line(
