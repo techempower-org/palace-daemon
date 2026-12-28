@@ -129,6 +129,25 @@ class TestTheComparison(unittest.TestCase):
                          ["Warning: /private/customer2/token", "Source:  /w/run-2/src", "Source:  /w/2024/src",
                           "Id:  drawer_ab13"])
 
+    def test_onnxruntime_warnings_are_not_output_and_nothing_else_hides_behind_them(self):
+        """CI job 161700115353 at 7eede6f8: the runner's onnxruntime printed its own device-discovery warning, colored
+        and timestamped, so the two runs' copies differ. A whole line in onnxruntime's warning format is dropped from
+        both runs; a line that only quotes the prefix, an onnxruntime error, and any other extra line are still
+        reported."""
+        ort = ('\x1b[0;93m2026-12-28 11:38:55.767279712 [W:onnxruntime:Default, device_discovery.cc:133 GetPciBusId] '
+               'Skipping pci_bus_id for PCI path at "/sys/devices/x"\x1b[m')
+        mine = "  Files processed: 1\n" + ort.replace("11:38:55.767279712", "11:38:51.002000001") + "\n"
+        preview = "  Files processed: 2\n" + ort + "\n"
+        self.assertEqual(_lines_beyond(preview, mine, ["fresh.md"]), [])
+        self.assertEqual(_lines_beyond(preview, "  Files processed: 1\n", ["fresh.md"]), [])
+        others = ["a fresh line of text [W:onnxruntime:Default, x.cc:1 F] y",
+                  "Mined 2026-12-28 11:38:55.767279712 [W:onnxruntime:Default, x.cc:1 F] y",
+                  "\x1b[0;91m2026-12-28 11:38:55.767279712 [E:onnxruntime:Default, x.cc:1 F] failed\x1b[m",
+                  "Warning: /private/customer2/token"]
+        for line in others:
+            with self.subTest(line=line):
+                self.assertEqual(_lines_beyond(preview + line + "\n", mine, ["fresh.md"]), [line.strip()])
+
     def test_the_files_text_is_reported_from_either_role_or_part_in_either_run(self):
         """CodeRabbit 5070684708: a user question, an assistant answer, a notes heading or a body line is reported
         whether the preview printed it, the real mine did, or both did (the subset comparison passes that last case)."""
@@ -139,6 +158,28 @@ class TestTheComparison(unittest.TestCase):
                     self.assertTrue(_fixture_text(preview, mine), "the files' text went unreported")
         self.assertEqual(_fixture_text("  Files processed: 2\n    [DRY RUN] fresh.md -> room:general (2 drawers)",
                                        "  + [   2/2] fresh.md     +2\n  Source:  /w/src/filed.md"), [])
+
+
+class TestTheCapabilityGate(unittest.TestCase):
+    """CodeRabbit on 7eede6f8: /mine refuses a preview (409) on a mempalace without
+    ``jsonl_checkpoint.checkpoint_dir``, so the side-by-side has nothing to compare there: skipped locally, a failure
+    in CI."""
+
+    def test_without_the_capability_the_side_by_side_is_skipped_locally_and_fails_in_ci(self):
+        import unittest.mock as um
+
+        with um.patch.object(main, "_miner_confines_preview_checkpoints", return_value=False):
+            with um.patch(f"{__name__}._MP_REQUIRED", False), self.assertRaises(unittest.SkipTest):
+                TestPreviewOutputAgainstARealMine.setUpClass()
+            with um.patch(f"{__name__}._MP_REQUIRED", True):
+                try:
+                    TestPreviewOutputAgainstARealMine.setUpClass()
+                except AssertionError:
+                    pass
+                except unittest.SkipTest:  # a SkipTest would escape assertRaises and pass this test as skipped
+                    self.fail("in CI a mempalace without the capability must fail the class, not skip it")
+                else:
+                    self.fail("in CI a mempalace without the capability must fail the class")
 
 
 @unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
