@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
+
+- 2026-12-27 21:43/21:48: two Stop-hook diary saves were logged FAILED during a statement-timeout burst. The hook
+  waited 30 s on `/mcp`; the daemon gives a tool call 60 s (`PALACE_MCP_TOOL_TIMEOUT_SECONDS`). A real failure was
+  only logged, never retried.
+- `clients/hook.py`: both diary writes (the Stop checkpoint and the post-compact summary) go through
+  `_save_diary_entry`. It waits `DIARY_WRITE_TIMEOUT_S` (75 s; the save runs in a detached child). It sends an
+  `idempotency_key` (session, trigger, the hook's own timestamp); a mempalace that does not take the parameter
+  (-32602) gets the write again without it. A transport error or timeout, a 5xx or `success: false` is spooled under
+  `hook_state/diary_spool/` with its key. The save child's journal drain (and session start's spawned drain) replays
+  it: a write that landed meanwhile is filed once, by the key, on a mempalace that takes it. After
+  `DIARY_SPOOL_MAX_ATTEMPTS` (20) replays an entry is moved to `diary_spool/failed/`, never deleted.
+- Tests: `tests/test_hook_diary_spool.py` (stub daemon, no network). The diary fakes in
+  `tests/test_hook_postcompact.py` and `tests/test_session_id_field.py` accept the `timeout=` keyword.
+
 ### Fixed — *an MCP `mempalace_mine` pauses on any hold, as every other mine does* (Flow dd1b5e86; Oracle r1 L8 on #464)
 
 - `mempalace_mine` through `/mcp` was refused only when its own wing was held (#464). A mine into another wing still ran

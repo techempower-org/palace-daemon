@@ -51,7 +51,7 @@ class TestPostCompact(unittest.TestCase):
         logged = []
         post_calls = []
 
-        def fake_post(daemon_url, tool, params):
+        def fake_post(daemon_url, tool, params, **kw):  # a diary write passes timeout= (Flow 60c93fdc)
             post_calls.append((tool, params))
             return post_return if post_return is not None else _diary_ok()
 
@@ -60,6 +60,7 @@ class TestPostCompact(unittest.TestCase):
              patch.object(hook, "_detach_for_async_work", return_value=True), \
              patch.object(hook, "_project_wing", return_value="memorypalace"), \
              patch.object(hook, "_post_mcp", side_effect=fake_post), \
+             patch.object(hook, "_spool_diary", return_value=None), \
              patch.object(hook, "_desktop_notify"):
             hook.hook_postcompact(data, "claude-code")
         return logged, output, post_calls
