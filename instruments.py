@@ -177,6 +177,11 @@ def invalidate_source(target: str) -> None:
             del _SOURCE_CACHE[key]
 
 
+def drawer_count(path: str, connect) -> int:
+    """Drawers filed under ``path`` exactly, through the same cache as ``source_status`` (GET /mine/drain-state)."""
+    return _drawer_side(path, connect)[0]
+
+
 def _drawer_side(path: str, connect) -> "tuple[int, float | None, bool]":
     """``(drawers, newest_ts, cached)`` for ``path``, from the cache when fresh."""
     now = time.monotonic()

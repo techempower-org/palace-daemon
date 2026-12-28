@@ -2457,6 +2457,75 @@ def _recover_orphaned_processing(path: str, proc_path: str) -> int:
         return 0
 
 
+# Flow 26367afd: the running pass's lines owed back to the queue in memory only, {"requeue": [...]} (the pass's own
+# list, JSON lines). Empty between passes. Read by _drain_state_for, on the event loop like the pass itself.
+_DRAIN_PASS_LINES: dict = {}
+
+
+def _queue_entry_targets(entry, target: str, mode: str) -> bool:
+    """Whether a queue entry would mine ``target`` (a daemon-side path) in ``mode``. Its ``dir`` is read as the pass
+    reads it: a re-mine line already holds the daemon-side path, every other line the client's, translated."""
+    if not isinstance(entry, dict):
+        return False
+    payload = entry.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    raw = payload.get("dir")
+    if not isinstance(raw, str) or not raw:
+        return False
+    directory = raw if entry.get("origin") == _REMINE_ORIGIN else _translate_client_path(raw)
+    return directory == target and payload.get("mode", "convos") == mode
+
+
+def _queue_lines_target(lines, target: str, mode: str) -> bool:
+    for ln in lines:
+        try:
+            entry = json.loads(ln)
+        except (TypeError, ValueError, RecursionError):  # a line nested past the parser's depth: Flow 8588c7cd
+            continue
+        if _queue_entry_targets(entry, target, mode):
+            return True
+    return False
+
+
+def _queue_file_targets(p: str, target: str, mode: str) -> "bool | None":
+    """Whether a queue file holds a line for ``target``; None when the file is there and cannot be read (an
+    unreadable queue is never an empty one: #344 r4)."""
+    try:
+        with open(p, encoding="utf-8") as f:
+            return _queue_lines_target((ln for ln in f if ln.strip()), target, mode)
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeDecodeError) as e:  # the answer says unknown; the cause goes to the journal (#169)
+        _log.warning("drain state: %s could not be read: %s", p, type(e).__name__)
+        return None
+
+
+def _drain_state_for(target: str, mode: str) -> str:
+    """The drain's state for one daemon-side path (Flow 26367afd): ``active`` (a line in ``.processing``, the mine in
+    flight included), ``pending`` (on the live queue, or owed back to it by the running pass), ``unknown`` (a queue
+    file that is there could not be read, so neither can be ruled out), ``done`` (a successful mine on record), else
+    ``dropped`` (the drain owes it nothing: a failed mine's line is quarantined, a gone file's line is skipped without
+    a trace, and a path never queued reads the same).
+
+    Call it on the event loop, not in a thread: the pass moves lines between the two files and its memory only
+    between awaits on this loop (the boundary's rename, read and rewrite have no await between them), so a read here
+    sees each line in one place."""
+    path = _pending_mines_path()
+    in_proc = _queue_file_targets(path + ".processing", target, mode)
+    if in_proc:
+        return "active"
+    in_live = _queue_file_targets(path, target, mode)
+    if in_live or _queue_lines_target(_DRAIN_PASS_LINES.get("requeue", ()), target, mode):
+        return "pending"
+    if in_proc is None or in_live is None:
+        return "unknown"
+    recorded = _load_mined_state().get(_mined_state_key(target, mode))
+    if isinstance(recorded, dict) and type(recorded.get("mined_at")) in (int, float):
+        return "done"
+    return "dropped"
+
+
 async def _drain_pending_mines() -> int:
     """Replay queued /mine requests after a rebuild completes.
 
@@ -2491,6 +2560,10 @@ async def _drain_pending_mines() -> int:
     # its own retry; each write is flushed immediately (see below).
     mined_state = _load_mined_state()
     try:
+        # Flow 26367afd: the lines this pass owes back to the queue in memory only (a line leaves .processing at its
+        # boundary and is written at the pass's end), for GET /mine/drain-state. The pass's own list; cleared when
+        # it ends. A failed line needs no entry: quarantined or not, it reads as done or dropped by its witness.
+        _DRAIN_PASS_LINES["requeue"] = requeue_lines
         with open(proc_path, encoding="utf-8") as f:
             lines = [ln for ln in f.readlines() if ln.strip()]
         # Dedup queued mines by (dir, wing, mode) — re-mining the same dir
@@ -2903,6 +2976,7 @@ async def _drain_pending_mines() -> int:
     except Exception:
         _log.exception("drain-mine: read failed; leaving %s in place", proc_path)
     finally:
+        _DRAIN_PASS_LINES.clear()
         _DRAIN_BOUNDARY_STATE["arrivals_absorbed_last_pass"] = _DRAIN_BOUNDARY_STATE[
             "arrivals_absorbed_this_pass"
         ]
@@ -5336,6 +5410,41 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         # #344 r4: queue files that exist but could not be read; > 0 means the two maps above are partial.
         "queue_read_errors": read_errors,
     }
+
+
+@app.get("/mine/drain-state")
+async def mine_drain_state(path: str, mode: str = "convos", x_api_key: str | None = Header(default=None)):
+    """The drain's state for ONE source path, and the drawers filed under it (Flow 26367afd).
+
+    For scripts/mine_share.py: a share copy the daemon answered 202 (queued for its drain) whose file has gone is
+    reconciled with this answer instead of its absence (pd#437 r1 #3, CodeRabbit on 1f3745ff). ``state`` is
+    ``active``, ``pending``, ``done``, ``dropped`` or ``unknown`` (``_drain_state_for``); ``drawers`` is the count
+    under the path as the drain mines it (translated as a queue line's ``dir``), ``null`` without a postgres backend
+    or when the count fails. ``done`` comes from the mined-state witness, which a long map prunes (gone files
+    first), so the drawer count is what says whether anything was filed.
+    """
+    _check_auth(x_api_key)
+    p = Path(path)
+    if not path or not p.is_absolute() or ".." in p.parts:
+        raise HTTPException(status_code=422, detail="path must be absolute, with no '..'")
+    if mode not in _MINE_VALID_MODES:
+        raise HTTPException(status_code=422, detail=f"mode must be one of {sorted(_MINE_VALID_MODES)}")
+    target = _translate_client_path(path)
+    state = _drain_state_for(target, mode)  # on the loop, on purpose: see its docstring
+    drawers = None
+    if _postgres_dsn():
+        import psycopg2
+
+        def _connect():
+            return psycopg2.connect(_postgres_dsn(), connect_timeout=3)
+
+        try:
+            drawers = await asyncio.get_running_loop().run_in_executor(
+                _SOURCE_EXECUTOR, _instruments.drawer_count, target, _connect
+            )
+        except Exception as e:  # null says "cannot say"; the class goes to the journal (#169), never the DSN
+            _log.warning("GET /mine/drain-state: the drawer count failed: %s", type(e).__name__)
+    return {"state": state, "drawers": drawers}
 
 
 def _queue_by_priority(paths) -> tuple[dict, dict, int]:
