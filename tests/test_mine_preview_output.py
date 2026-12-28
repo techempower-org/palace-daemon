@@ -9,6 +9,12 @@ with ``tunnels`` false (``--no-tunnels``) and with it omitted (no flag). ``/mine
 every non-blank line of the preview's two streams must be a line the real mine printed (counts may differ) or one of the
 additions the audit documents (``_DOCUMENTED``), and a file it names must be one of the fixture's. Neither run may print
 the files' own text. The positive controls (``TestTheComparison``) prove the comparison flags a line it does not know.
+A whole line in onnxruntime's own warning format (its logger, not the miner's output: a CI runner prints a
+device-discovery warning in each child) is dropped from both runs. onnxruntime has no environment setting for its log
+severity, so it cannot be quieted in the children instead.
+
+It runs only where ``/mine`` runs a preview at all: ``main._miner_confines_preview_checkpoints()`` (CodeRabbit on
+7eede6f8). Locally it is skipped without it; in CI, where the fork is installed, its absence fails the class.
 
 What it does not cover: the backend is chroma (the route copies the daemon's ``MEMPALACE_*`` settings into the child,
 so a postgres daemon runs a postgres preview, not compared here); and a line is judged against the mine's stdout and
@@ -60,14 +66,24 @@ def _norm(line):
     return _COUNT.sub("N", line.strip())
 
 
+# onnxruntime's warning line: optional color, its timestamp, "[W:onnxruntime:<logger>, <file>:<line> <function>]", the
+# message, optional color reset. The whole line must have this form; the prefix quoted inside other text does not.
+_ORT_WARNING = re.compile(r"(?:\x1b\[[0-9;]*m)?\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \[W:onnxruntime:[^\]\n]*\] [^\n]*?(?:\x1b\[m)?")
+
+
+def _output_lines(text):
+    """The non-blank stripped lines of a run's output, onnxruntime's own warnings left out."""
+    return [s for s in (line.strip() for line in text.splitlines()) if s and not _ORT_WARNING.fullmatch(s)]
+
+
 def _lines_beyond(preview_text, mine_text, names):
     """The non-blank lines of ``preview_text`` that are neither a line of ``mine_text`` (counts aside: the preview's
-    counts are its own) nor a documented addition naming a file in ``names``."""
-    known = {_norm(line) for line in mine_text.splitlines() if line.strip()}
+    counts are its own) nor a documented addition naming a file in ``names``. onnxruntime's warnings are neither run's
+    output (``_output_lines``)."""
+    known = {_norm(line) for line in _output_lines(mine_text)}
     extra = []
-    for line in preview_text.splitlines():
-        s = line.strip()
-        if not s or _norm(s) in known:
+    for s in _output_lines(preview_text):
+        if _norm(s) in known:
             continue
         hit = next((m for m in (p.fullmatch(s) for p in _DOCUMENTED) if m), None)
         if hit is not None and hit.groupdict().get("name", names[0]) in names:
@@ -186,6 +202,12 @@ class TestTheCapabilityGate(unittest.TestCase):
 class TestPreviewOutputAgainstARealMine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # /mine refuses a preview (409) on a mempalace that cannot keep its checkpoints aside: there is no preview
+        # output to compare (CodeRabbit on 7eede6f8). Skipped locally; in CI the fork has it, so its absence fails.
+        if not main._miner_confines_preview_checkpoints():
+            if _MP_REQUIRED:
+                raise AssertionError("the installed mempalace has no jsonl_checkpoint.checkpoint_dir: /mine would 409")
+            raise unittest.SkipTest("/mine refuses a preview on this mempalace (no jsonl_checkpoint.checkpoint_dir)")
         # the real mine embeds, and the embedding model lives under HOME: one copy for the class (from this user's
         # cache when it has one, else the first mine downloads it), linked into each throwaway HOME
         cls._models = tempfile.TemporaryDirectory()
