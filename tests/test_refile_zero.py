@@ -19,6 +19,10 @@ from unittest import mock
 CHECKS = Path(__file__).resolve().parent.parent / "scripts" / "checks"
 sys.path.insert(0, str(CHECKS))
 
+# palace_secrets imports this lazily, and it reads time.monotonic() at import: imported here, that never happens
+# under a test's fake clock, whatever ran before this file.
+import secret_drawers  # noqa: E402,F401
+
 
 def _load(name):
     spec = importlib.util.spec_from_file_location(f"check_{name}", CHECKS / f"{name}.py")
