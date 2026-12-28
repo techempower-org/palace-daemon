@@ -14,23 +14,76 @@
 - The line is still a **fail** when a hit was not written. `--refile` is unchanged: a page is written whole or not at all.
 - Tests: `tests/test_palace_secrets_nightly_retry.py`, an embedder that raises something other than `RuntimeError` included.
 
-### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
+### Fixed — *an MCP `mempalace_mine` pauses on any hold, as every other mine does* (Flow dd1b5e86; Oracle r1 L8 on #464)
 
-- The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
-  space-free absolute `source_file`). A write goes through `mempalace.redact.redact_metadatas`, which also keeps a 64-hex
-  `source_key`, a bundle's comma-joined digests, any digest under a `*_hash`/`*_sha256`-like key and a `source_path`. So a
-  clean drawer with one of those was a **fail**: "raw secret-shaped run(s)" (`other_metadata.hex`). Each value is now judged
-  by `redact_metadatas`, under its own key. A string inside a list has no key of its own, so it is judged by the full
-  `redact()`, as a write judges it (`_redact_value` in mempalace.redact). `_EXEMPT_META` is gone. Keys are still judged
-  by `redact()`.
-- One place is stricter than a write: a write keeps any whole hex value under a `*_id` key, so a value it keeps under a key
-  that names a credential (`webhook_id`, `api_key_id`, at any depth) is judged by the full `redact()` too. So is an id at
-  any depth inside such a key (`{"webhooks": {"door": {"id": …}}}`) and a digest directly inside one; a deeper digest is
-  not. The names are mempalace's own (`_CREDENTIAL_KEY`, techempower-org/mempalace#835), or a copy of them while the
-  installed mempalace has none. A digest named for one (`secret_hash`, `token_sha256`) is left to the write's judgement.
-- A token under `id`, `ids` or `drawer_id` stays clean on purpose: a write keeps it, since those hold generated ids.
-- A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
-- Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
+- `mempalace_mine` through `/mcp` was refused only when its own wing was held (#464). A mine into another wing still ran
+  under a hold, a mining-only hold, a bench lock or `PALACE_DISABLE_AUTOMINE`, all of which pause POST /mine, the drain
+  and the watcher. It now asks the same `_mine_pause_problem()`, before its slot and again inside it.
+- The answer is `success: false, held: true, skipped: true` with the reason and an `error_code`: `mining_paused`, or
+  `wing_held` as before when the mine's wing is held (or it names none while a wing is held). Nothing is queued: mine again
+  once the hold is gone. A dry run pauses too, as it does on POST /mine.
+- **Limit:** a mine that is already running when a hold appears finishes, as on the other paths.
+- Tests: `tests/test_mcp_mine_honours_holds.py`; `tests/test_holds_bind_every_writer.py` no longer expects such a mine to run.
+
+### Fixed — *the CHECK palace-secrets probe outranks the 5-pass escape, so a deep queue cannot outlast its wait* (Flow 31d7d1dc)
+
+- `_drain_entry_priority` ranks the check's probe transcript -1, checked before the escape: wing `palace_probe` and a
+  `dir` that is one `.jsonl` directly under the check's probe dir (`$PALACE_SECRETS_STATE_DIR/probe`, by default
+  `~/.local/state/palace-secrets/probe`, as the check computes it; absolute and normalised). Any other `palace_probe`
+  entry keeps its old rank 1. At 1 the probe sorted behind every
+  entry deferred 5 passes (0): with 20 or more of those queued (the pass cap is 20) it was not in the pass at all, and a
+  deep backlog could outlast `PROBE_WAIT_S`. It is now first in the pass behind 20/21/40/64 escaped entries, and first
+  at a mine boundary behind a full escaped claim. The other classes keep their order (0 escape, 1 small mode, 2 hook
+  convos, 3 re-mine tail).
+- `/mine/status` `queued_by_priority` and `oldest_waiting_s` now carry a `"-1"` key for the probe; the check's lane text
+  says `probe lane p-1`.
+- Why the dir rule (Oracle on pd#482): any key holder can file wing `palace_probe`. When the wing alone ranked -1, 25
+  such entries and 5 escaped ones with a batch of 20 took 0 of the 5 escaped; now all 5 are in the pass and the real
+  probe is first. Near-miss wings (`palace`, `palace_probe2`, `PALACE_PROBE`) and the re-mine tail never rank -1.
+- Residual, accepted: a key holder who posts dirs under the probe dir still ranks -1 (such a mine reads a file there or
+  fails at once). A `palace_probe` drawer whose source file is under the probe dir is deleted by the check's cleanup on
+  its next run.
+- Tests: `tests/test_mine_queue.py` (`TestProbeWingDrainsFirst`, `TestQueueByPriority`),
+  `tests/test_palace_checks.py` (lane text).
+
+### Fixed — *the companion's search health probe gets a bounded path (Flow a9c8ec64)*
+
+- `GET /search?q=_health_probe&limit=1` (the companion's probe, every 1–5 min) took the whole search path: `_read_sem`,
+  the tool executor, the embedder, pgvector, BM25 and the graph, then the reranker. Under load it passed the
+  companion's 10 s budget, and the companion served 503 for 70 s. That exact request (no filters, `kind=content`,
+  postgres backend) is now one indexed keyword lookup on `doc_tsv` under `statement_timeout = '3s'`, on two
+  threads of its own (`_SEARCH_PROBE_EXECUTOR`), never queued behind `_read_sem` and never embedded. The API key is checked first.
+- It still fails honestly: a database that cannot connect, a missing table, a statement cancelled at its cap, or no
+  answer within `PALACE_HEALTH_PROBE_TIMEOUT_S` (default 5) is a 503, never a 200. It does not prove that the embedder
+  or the graph answer. Any near-miss (case, spaces, another limit, a filter) takes the normal search path unchanged.
+- The worker ends at the request's deadline (CodeRabbit on pd#480): the lookup runs on an async psycopg2 connection the
+  thread polls to `PALACE_HEALTH_PROBE_TIMEOUT_S` and then closes, so a backend that stops answering cannot hold both
+  threads and make later probes time out without reaching the database. Not bounded: resolving a host name in the DSN.
+- `PALACE_HEALTH_PROBE_TIMEOUT_S` that is 0, negative, nan, inf or not a number falls back to 5.
+- A driver failure after connect (a statement cancelled at its cap, a lost connection, a missing table) is recorded in
+  `/health` `db_errors`, once; before, only a connect failure was.
+- The pool has its own name: the first cut reused `_PROBE_EXECUTOR`, which replaced the memcg probe's one-thread pool.
+- The lookup (`_health_probe_lookup`) runs against the request's own deadline, fixed before submit: one a worker takes after
+  its request was answered 503 returns at once instead of running a cap of its own (pd#480 Oracle r1). A test pins it
+  to a `palace-search-probe` thread.
+
+### Fixed — *CHECK palace-secret-drawers keeps a best-effort 12 min run deadline, so it writes its line inside the unit's 15 min* (Flow da26f153)
+
+- The unit runs under `TimeoutStartSec=15min`, and a check systemd kills writes no line at all. Over a 24 h window of
+  192,742 drawers (2026-12-27, nice 15) the deployed check took 1727 s and the #478 version went past 1800 s twice.
+  `RUN_DEADLINE_S` (12 min), measured on the monotonic clock from the process's start, is now checked between rows: on
+  every row the window count and the window scan fetch, before the window cut drops any. The split pass's
+  `SPLIT_DEADLINE_S` is cut to it, so split time comes out of the run's budget. The deadline is best-effort: it cannot
+  interrupt a fetch already in flight or one redaction; the 3 min left of the unit's 15 cover one 150 s statement timeout.
+- At the first check between rows after the deadline, the run stops reading and still writes one line; a fetch or a
+  redaction already in flight can delay that check (the 3 min slack to the 15 min unit covers one statement timeout). The
+  line says how far the run got: drawers judged of the drawers in the window, and wings finished (a cheap count of the
+  window by wing runs first, without the text). It is a warn at least, never ok; a raw hit found before the deadline still
+  fails. When the count is cut, the scan is not started; when the window was cut, the split query is not sent and the
+  line says the split drawers were not joined. A run that finishes in time prints the same line as before.
+- #478 (metadata judged as a write does) is reverted off main for now: its deploy was held, and PR B re-lands it with
+  cheaper metadata judging.
+- Tests: `tests/test_secret_drawers_run_deadline.py` uses a fake clock that a fake redactor advances, and a stub psycopg.
 
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 

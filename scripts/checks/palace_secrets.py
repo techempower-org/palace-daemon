@@ -940,18 +940,19 @@ def queue_gap(status) -> str | None:
 def lane_text(status: dict | None, why: str | None = None) -> str:
     """The probe's lane and the backlog it skipped (#344 r1), from /mine/status; counts and seconds only.
 
-    The probe drains at priority 1, so its timing says nothing about priority-2 transcript work or about
-    the request path: the backlog is named here, and the request path is the daemon watchdog's (#345)."""
+    The probe drains first (priority -1, Flow 31d7d1dc), so its timing says nothing about priority-2
+    transcript work or about the request path: the backlog is named here, and the request path is the daemon
+    watchdog's (#345)."""
     why = why or queue_gap(status)
     if why:
         # review #344 r2/r3/r4: an unavailable, incomplete or partly read snapshot is never an empty queue
-        return f"probe lane p1 · {QUEUE_UNAVAILABLE} ({why}) · request path: daemon watchdog"
+        return f"probe lane p-1 · {QUEUE_UNAVAILABLE} ({why}) · request path: daemon watchdog"
     by = status.get("queued_by_priority") or {}
     old = status.get("oldest_waiting_s") or {}
     depth = int(sum(by.values()))
     p2 = old.get("2")
     p2_txt = f"oldest p2 item waiting {int(p2)}s" if p2 is not None else "no p2 item waiting"
-    return f"probe lane p1 · queue depth {depth} · {p2_txt} · request path: daemon watchdog"
+    return f"probe lane p-1 · queue depth {depth} · {p2_txt} · request path: daemon watchdog"
 
 
 def probe_files_cleanup(pdir: Path) -> int:
