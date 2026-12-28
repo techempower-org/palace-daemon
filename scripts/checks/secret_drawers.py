@@ -108,10 +108,15 @@ def new_secrets(
 
 # Metadata is scanned by default: every string anywhere in it (nested lists and maps included), so a
 # field that copies drawer text (aaak_source: the verbatim diary line; entities: names taken from the
-# text) is covered, and so is one a writer adds later. No field is exempt here: each value is judged by
-# the write path's own function (mempalace.redact.redact_metadatas), under the key it is stored under,
-# so a digest or an id a write keeps (source_key, a bundle's content_hash) is never a raw run, and a
-# rule a write gains is not one this file can forget. Keys, which a write leaves alone, are judged by redact().
+# text) is covered, and so is one a writer adds later. Two fields are exempt, and only while their
+# value has the shape that makes them noise: a content_hash that is 64 hex characters, and a
+# source_file that is an absolute path with no blank (a week of drawers, 2026-12-13: 11,371 paths and
+# 90 hashes match the shape rules by construction). A path that carries a credential is a blind spot
+# this check accepts; any other value in those fields is scanned like the rest.
+_EXEMPT_META = {
+    "content_hash": re.compile(r"[0-9a-f]{64}"),
+    "source_file": re.compile(r"/\S*"),
+}
 # Field names the line may print: fixed here, never taken from the data (a key is the writer's text
 # and can itself be secret-shaped; xreview r1 of #386). A hit anywhere else is "other_metadata".
 _NAMED_META = frozenset({"aaak_source", "entities"})
@@ -138,36 +143,10 @@ def _pairs(pairs):
     return _Pairs(pairs)
 
 
-# A write keeps a whole hex value under any ``*_id`` key. Under one of these names that value can be the credential
-# itself (a webhook id is a bearer credential, #692), so the check does not take the write's word for it. The names are
-# the redactor's own (mempalace#835); this copy stands in while the installed one has none. "author", "tokenizer" and
-# "secretary" only start like one.
-_CREDENTIAL_KEY = re.compile(
-    r"(?i:webhook|passw|passphrase|credential|bearer|(?:api|private|access)[-_]?key)"
-    r"|(?i:secret)(?!ar|(?<=SECRET)AR)"
-    r"|(?i:token)(?!i[sz]|(?<=TOKEN)I[SZ])"
-    r"|(?i:auth)(?!or(?!i[sz])|(?<=AUTH)OR(?!I[SZ]))"
-)
-# A digest OF a credential is not one: under these names the write's judgement stands.
-_DIGEST_KEY = re.compile(r"(?i)(?:^|[_-])(?:hash|sha\d*|digest|checksum|etag|fingerprint)\Z")
-# At any depth inside a key that names a credential, an id is taken for one of its ids; a deeper digest is not.
-_ID_KEY = re.compile(r"(?i)(?:^|_)ids?\Z")
-
-
-def credential_key(redactor) -> re.Pattern:
-    """The pattern of keys that name a credential: the ``redactor`` module's, else this file's copy."""
-    theirs = getattr(redactor, "_CREDENTIAL_KEY", None)
-    return theirs if isinstance(theirs, re.Pattern) else _CREDENTIAL_KEY
-
-
-def _meta_leaves(meta, names: re.Pattern = _CREDENTIAL_KEY) -> tuple[list[tuple[str, str, tuple | None]], bool]:
-    """([(label, text, place)], complete) for the strings in a drawer's metadata: values and keys, at any
+def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
+    """([(label, text)], complete) for the strings in a drawer's metadata: values and keys, at any
     depth. ``label`` is the top-level field when it is in ``_NAMED_META``, else "other_metadata" (a
-    key is always "other_metadata"). ``place`` is (key, whether it is a top-level one, whether the key
-    that holds its map names a credential, whether any key above it does) for a value that sits directly under a
-    key, else None (a key itself, a list's item): a write judges the first kind by its key. ``names`` tells a
-    credential's key; a list hands on what is above it.
-    Metadata given as text is decoded keeping every pair of a repeated
+    key is always "other_metadata"). Metadata given as text is decoded keeping every pair of a repeated
     key; text that is not JSON is scanned as it is, and JSON nested too deep to decode is UNSCANNED.
     The walk holds one iterator per level and spends budgets of nodes and characters, so its work and
     memory are bounded whatever the shape."""
@@ -183,54 +162,51 @@ def _meta_leaves(meta, names: re.Pattern = _CREDENTIAL_KEY) -> tuple[list[tuple[
             # the redactor), so scanning the text would claim coverage it does not have.
             return [], False
         except json.JSONDecodeError:
-            return [("other_metadata", meta, None)], True  # not JSON: the text is the value
+            return [("other_metadata", meta)], True  # not JSON: the text is the value
         except ValueError:
             # valid JSON the decoder refuses (an integer past Python's digit limit, xreview r5):
             # still escaped, so not scanned as text either
             return [], False
-    out: list[tuple[str, str, tuple | None]] = []
+    out: list[tuple[str, str]] = []
     budget = _META_NODES
     chars = _META_TEXT_TOTAL
 
-    def take(field: str, text: str, place: tuple | None = None) -> bool:
+    def take(field: str, text: str) -> bool:
         """Keep one string to scan; False when it is over a character budget."""
         nonlocal chars
         chars -= len(text)
         if len(text) > _META_TEXT_MAX or chars < 0:
             return False
-        out.append((field, text, place))
+        out.append((field, text))
         return True
 
-    def visit(
-        value, top: str | None, depth: int, stack: list, above: tuple[bool, bool], place: tuple | None = None
-    ) -> bool:
-        """Take one node; False when the walk must stop (out of a budget or too deep). ``above``: whether the
-        nearest key above what the node holds names a credential, and whether any does."""
+    def visit(value, top: str | None, depth: int, stack: list) -> bool:
+        """Take one node; False when the walk must stop (out of a budget or too deep)."""
         nonlocal budget
         budget -= 1
         if budget < 0:
             return False
         if isinstance(value, str):
-            return take(top if top in _NAMED_META else "other_metadata", value, place)
+            return take(top if top in _NAMED_META else "other_metadata", value)
         elif isinstance(value, (dict, list, tuple)):
             if depth >= _META_DEPTH:
                 return False
             is_map = isinstance(value, (dict, _Pairs))
             it = iter(value.items()) if isinstance(value, dict) else iter(value)
-            stack.append((it, is_map, top, depth + 1, above))
+            stack.append((it, is_map, top, depth + 1))
         return True
 
     stack: list = []
-    if not visit(meta, None, 0, stack, (False, False)):
+    if not visit(meta, None, 0, stack):
         return out, False
     while stack:
-        it, is_map, top, depth, above = stack[-1]
+        it, is_map, top, depth = stack[-1]
         nxt = next(it, _END)
         if nxt is _END:
             stack.pop()
             continue
         if not is_map:
-            if not visit(nxt, top, depth, stack, above):
+            if not visit(nxt, top, depth, stack):
                 return out, False
             continue
         key, child = nxt
@@ -239,34 +215,68 @@ def _meta_leaves(meta, names: re.Pattern = _CREDENTIAL_KEY) -> tuple[list[tuple[
             if budget < 0 or not take("other_metadata", key):
                 return out, False
         field = key if depth == 1 else top
-        named = isinstance(key, str) and not isinstance(child, str) and names.search(key) is not None
-        if not visit(child, field, depth, stack, (named, named or above[1]), (key, depth == 1, *above)):
+        if depth == 1:
+            rule = _EXEMPT_META.get(key)
+            if (
+                rule
+                and isinstance(child, str)
+                and len(child) <= 4096
+                and rule.fullmatch(child)
+            ):
+                continue
+        if not visit(child, field, depth, stack):
             return out, False
     return out, True
 
 
 _END = object()
 
+# The whole run stops this long after the process started (Flow da26f153). The unit's TimeoutStartSec is
+# 15 min, and a killed check writes no line at all: over a 24 h window of 192,742 drawers the check took 1727 s
+# (12-27). The deadline is checked between rows: on every row the window count and the window scan fetch,
+# before the window cut, and before each drawer is judged; the split pass's own deadline is cut to it
+# (_deadlines). Past it the run stops reading, still writes its line, and says how far it got (WindowProgress):
+# a warn at least, never ok. It is best-effort, a rule for the verdict and not a hard bound: it cannot interrupt
+# a fetch already in flight (the server's next page, bounded by the 150 s statement_timeout) or one redaction.
+# The 3 min left of the unit's 15 cover one statement timeout and the queries before the scan.
+RUN_DEADLINE_S = 12 * 60
+PROCESS_STARTED = time.monotonic()  # at import: the unit runs this file as __main__, so the process's start
+DEADLINE_STEP = "palace lane: the window outgrew the run deadline; judge the rest of it"
 
-def _as_judged(text: str, place: tuple | None, redact, redact_metadatas, names: re.Pattern = _CREDENTIAL_KEY) -> str:
-    """One metadata string as a write would store it at its place (see _meta_leaves), or as the full ``redact``
-    leaves it when the write keeps it under a key that names a credential, directly inside one, or as an id at any
-    depth inside one (the write is asked without the keys above, so it cannot say)."""
-    if place is None or redact_metadatas is None:
-        return redact(text)
-    key, top, parent, inside = place
-    if top:
-        out = redact_metadatas([{key: text}])[0][key]
-    else:
-        out = redact_metadatas([{"": {key: text}}])[0][""][key]  # nested: a write's top-level rules do not apply
-    if out != text:
-        return out
-    if parent or (
-        isinstance(key, str)
-        and ((names.search(key) and not _DIGEST_KEY.search(key)) or (inside and _ID_KEY.search(key)))
-    ):
-        return redact(text)
-    return out
+
+def _deadlines(process_started: float, body_started: float) -> tuple[float, float]:
+    """(run deadline, split-pass deadline) as ``time.monotonic()`` values. The split pass's time comes out of
+    the run's budget: its deadline never passes the run's."""
+    run_deadline = process_started + RUN_DEADLINE_S
+    return run_deadline, min(body_started + SPLIT_DEADLINE_S, run_deadline)
+
+
+class WindowProgress:
+    """How far the window got. ``late``: the scan stopped at the deadline. ``judged``: drawers judged, by wing.
+    ``totals``: the window's drawers by wing, counted before the scan (None when the count itself was cut)."""
+
+    def __init__(self) -> None:
+        self.late = False
+        self.judged: collections.Counter = collections.Counter()
+        self.totals: collections.Counter | None = None
+
+
+def _close(rows) -> None:
+    close = getattr(rows, "close", None)
+    if close:
+        close()
+
+
+def count_window(rows: Iterable[tuple], deadline: float | None):
+    """The window's drawers by wing, from (wing, filed_at) rows already cut to the window; None when the
+    deadline passed before the count was done (the stream is then closed)."""
+    totals: collections.Counter = collections.Counter()
+    for row in rows:
+        if deadline is not None and time.monotonic() > deadline:
+            _close(rows)
+            return None
+        totals[row[0]] += 1
+    return totals
 
 
 def scan_window(
@@ -274,38 +284,44 @@ def scan_window(
     redact,
     rules_since: dt.datetime | None,
     skew: bool = False,
-    redact_metadatas=None,
-    names: re.Pattern = _CREDENTIAL_KEY,
+    deadline: float | None = None,
+    progress: WindowProgress | None = None,
 ):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
     from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
     ``<field>.<kind>`` (field from ``_NAMED_META`` or "other_metadata"), and a metadata walk cut short
-    as ``other_metadata.unscanned``. ``redact_metadatas`` is the write path's function for metadata values;
-    without it (a test of the walk alone) they are judged by ``redact``. ``names`` tells a key that names a
-    credential (see credential_key). With ``rules_since`` unknown every raw hit
-    counts as current. With ``skew`` (the daemon runs another redactor than the disk's) every hit is older, timed or
-    not (CodeRabbit on #458)."""
+    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current. With ``skew``
+    (the daemon runs another redactor than the disk's) every hit is older, timed or not (CodeRabbit on #458).
+    Past ``deadline`` (a ``time.monotonic()`` value, checked before each drawer is judged) the stream is closed
+    and ``progress.late`` set; ``progress.judged`` counts the drawers judged, by wing."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
     n = 0
     for row in rows:
+        if deadline is not None and time.monotonic() > deadline:
+            if progress is not None:
+                progress.late = True
+            _close(rows)
+            break
         wing, stamp, doc = row[:3]
         n += 1
+        if progress is not None:
+            progress.judged[wing] += 1
         when = filed(stamp)
         bucket = older if skew or (rules_since and when and when < rules_since) else raw
         doc = doc or ""
         unhashed += sum(
             1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
         )
-        texts = [("", doc, None)]
+        texts = [("", doc)]
         if len(row) > 3 and row[3] is not None:
-            leaves, complete = _meta_leaves(row[3], names)
+            leaves, complete = _meta_leaves(row[3])
             texts += leaves
             if not complete:
                 bucket[(wing, UNSCANNED)] += 1
-        for field, text, place in texts:
-            cleaned = _as_judged(text, place, redact, redact_metadatas, names)
+        for field, text in texts:
+            cleaned = redact(text)
             if cleaned == text:
                 continue
             # a change that adds no placeholder is still a change: "unknown", never a miss
@@ -334,7 +350,8 @@ UNJOINED = ("bad_index", "gap", "too_big", "ambiguous", "out_of_time", "lone")
 # verdict, not a bound on the time: the work between two clock reads (a redaction of up to SPLIT_MAX_CHARS,
 # or a placement and comparison) is not interrupted. Waiting for the server's next row is bounded by the statement_timeout
 # the query sets, not by this. Past it the stream is closed, not read to its end: the boundaries reached are
-# counted as out_of_time and the rest is said unread.
+# counted as out_of_time and the rest is said unread. The run deadline cuts it (_deadlines): split time
+# comes out of the run's budget.
 SPLIT_DEADLINE_S = 12 * 60
 SPLIT_UNREAD = "unread"  # key in the not-joined counter: 1 when the stream was closed at the deadline
 
@@ -659,13 +676,29 @@ def assess(
     split: tuple | None = None,
     skew: bool = False,
     skew_age: dt.timedelta | None = None,
+    cut: WindowProgress | None = None,
 ) -> str:
     """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
     ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first, with its age
     (``skew_age``: since the check first saw this pair of shas; None when that cannot be known). Under skew every
     scanner puts its hits in ``older``, so ``raw`` is empty and the line could never fail: a skew older than
-    SKEW_FAIL_AFTER fails instead, hits or not."""
-    window = f"{n} drawers filed since {since:%a %H:%M}"
+    SKEW_FAIL_AFTER fails instead, hits or not. ``cut``: how far the window got; when the run stopped at its
+    deadline the line says so first and is a warn at least, never ok."""
+    late = cut is not None and cut.late
+    deadline = ""
+    if late:
+        totals = cut.totals
+        window = f"{n} of {'?' if totals is None else sum(totals.values())} drawers filed since {since:%a %H:%M}"
+        wings = (
+            "wings finished unknown"
+            if totals is None
+            else f"{sum(1 for w, k in totals.items() if cut.judged[w] >= k)} of {len(totals)} wings finished"
+        )
+        deadline = f"run deadline ({RUN_DEADLINE_S // 60} min) reached: {wings}, the rest of the window not judged"
+        if split is None:
+            deadline += " and the split drawers not joined"
+    else:
+        window = f"{n} drawers filed since {since:%a %H:%M}"
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
         drawers, joined, unjoined = split
@@ -704,9 +737,11 @@ def assess(
     if raw:
         # Coverage that was incomplete is said even when the line fails, and before the per-wing details,
         # so a long wing list cannot push it past the line's length (CodeRabbit on b070e32a).
-        coverage = "".join(f" [{also}]" for also in (not_joined, partial) if also)
+        coverage = "".join(f" [{also}]" for also in (deadline, not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
+        if late:
+            nxt = f"{DEADLINE_STEP}; {nxt}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -715,7 +750,7 @@ def assess(
         if partial:
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
-    warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
+    warns = [also for also in (deadline, not_joined, partial) if also]  # coverage first, before the per-wing lists
     skew_failed = skew and skew_age is not None and skew_age >= SKEW_FAIL_AFTER
     if skew:
         why = f"; failing: skew for over {SKEW_FAIL_AFTER.total_seconds() / 3600:g} h" if skew_failed else ""
@@ -739,6 +774,8 @@ def assess(
         )
     if warns:
         steps = [SKEW_STEP] if skew else []
+        if late:
+            steps.append(DEADLINE_STEP)
         if (
             new or older or older_split
         ):  # the wording the line had before unscanned drawers were reported
@@ -890,12 +927,12 @@ def daemon_start() -> dt.datetime | None:
 
 
 def body() -> None:
-    started = time.monotonic()
+    run_deadline, split_deadline = _deadlines(PROCESS_STARTED, time.monotonic())
     now = dt.datetime.now(dt.timezone.utc)
     since = now - dt.timedelta(hours=WINDOW_HOURS)
     try:
         import psycopg
-        from mempalace.redact import redact, redact_metadatas
+        from mempalace.redact import redact
     except ImportError as exc:
         emit(
             NAME,
@@ -946,6 +983,38 @@ def body() -> None:
                 )
                 hashed += cur.fetchall()
 
+            def in_window(when) -> bool:
+                return (filed(when) or now) >= since
+
+            progress = WindowProgress()
+
+            def expired() -> bool:
+                # Checked on every row a cursor hands out, BEFORE the window cut: the SQL fetches 14 h wider,
+                # and rows the cut rejects would otherwise never meet the clock (CodeRabbit on #486). Expiry
+                # ends the stream (the with-block closes the cursor) and is seen through progress.late.
+                if time.monotonic() > run_deadline:
+                    progress.late = True
+                return progress.late
+
+            def window_wings():
+                # The window's drawers by wing, without their text, so a run cut at the deadline can say
+                # how far it got. The same rows the window scan reads, cut by the same rule.
+                for table in TABLES:
+                    with conn.cursor(name=f"secret_drawers_count_{table}") as cur:
+                        cur.itersize = 5000
+                        cur.execute(
+                            f"select wing, metadata->>'filed_at' from {table} where metadata->>'filed_at' >= %s",
+                            (stamp,),
+                        )
+                        for row in cur:
+                            if expired():
+                                return
+                            if in_window(row[1]):
+                                yield row[0], row[1]
+
+            totals = count_window(window_wings(), run_deadline)
+            progress.totals = None if progress.late else totals
+
             def window():
                 # Streamed (a server-side cursor), and a metadata value over _META_TEXT_MAX is sent
                 # as NULL with a flag rather than fetched: memory holds a page, not the window.
@@ -960,17 +1029,19 @@ def body() -> None:
                             (_META_TEXT_MAX, _META_TEXT_MAX, stamp),
                         )
                         for wing, when, doc, meta, too_big in cur:
-                            if (filed(when) or now) >= since:
+                            if expired():
+                                return
+                            if in_window(when):
                                 yield wing, when, doc, TOO_BIG if too_big else meta
 
-            raw, older, unhashed, n = scan_window(
-                window(),
-                redact,
-                rules_since,
-                skew=skew,
-                redact_metadatas=redact_metadatas,
-                names=credential_key(_redact_mod),
-            )
+            if progress.totals is None:
+                # The count itself ran into the deadline: the scan is not started (CodeRabbit on #486).
+                progress.late = True
+                raw, older, unhashed, n = collections.Counter(), collections.Counter(), 0, 0
+            else:
+                raw, older, unhashed, n = scan_window(
+                    window(), redact, rules_since, skew=skew, deadline=run_deadline, progress=progress
+                )
 
             def split_rows():
                 # ONE stream over both tables, ordered by parent then index: a drawer's chunks can sit in
@@ -996,9 +1067,14 @@ def body() -> None:
                     for parent, idx, wing, stamp, doc, big in cur:
                         yield parent, idx, wing, stamp, TOO_BIG if big else doc
 
-            split = scan_split_drawers(
-                split_rows(), redact, rules_since, raw, older, deadline=started + SPLIT_DEADLINE_S, skew=skew
-            )
+            if progress.late:
+                # Past the run deadline already: the split query (a sort over every chunk) is not even sent,
+                # and the line says so (assess).
+                split = None
+            else:
+                split = scan_split_drawers(
+                    split_rows(), redact, rules_since, raw, older, deadline=split_deadline, skew=skew
+                )
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         emit(
             NAME,
@@ -1024,6 +1100,7 @@ def body() -> None:
             split,
             skew,
             age,
+            cut=progress,
         ),
     )
 
