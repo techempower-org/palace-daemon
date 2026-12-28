@@ -1,0 +1,142 @@
+"""graph_stats: a single-flight TTL cache in front of the slow path (Flow fd306ee7).
+
+pg-timeouts 2026-12-27 22:07 FAILed (60 kg-cypher timeouts, 2 diary inserts). In the 21:20-21:49 burst from
+127.0.0.1, per-turn hook calls asked ``mempalace_graph_stats`` 124 times. Unlike ``kg_stats`` (#290, cached in
+fast_intercept) it had no fast path and no cache: every call took a tool slot and ran the tool's full read. Now an
+argument-free ``mempalace_graph_stats`` through ``_call`` (``/mcp``'s fall-through, ``/stats`` and ``/graph``) is
+answered from one computation per ``PALACE_GRAPH_STATS_TTL`` seconds (default 120, 0 turns it off); callers that
+arrive while it runs share it; an error is never cached.
+
+Run with::
+
+    python -m unittest tests.test_graph_stats_cache -v
+"""
+import asyncio
+import json
+import os
+import sys
+import threading
+import unittest
+from unittest.mock import patch
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+import main  # noqa: E402
+
+
+def _req(rid=1, arguments=None, tool="mempalace_graph_stats"):
+    return {"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+            "params": {"name": tool, "arguments": {} if arguments is None else arguments}}
+
+
+class _Harness(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # getattr: on a daemon without the cache the behaviour tests below fail on their counts, not in setUp
+        _clear = getattr(main, "_graph_stats_cache_clear", lambda: None)
+        _clear()
+        self.addCleanup(_clear)
+        self.calls = []
+        self.answer_error = False
+        self.gate = None  # a threading.Event the handler waits on, when set
+
+        def _handle(request_dict):
+            self.calls.append(request_dict["params"]["name"])
+            if self.gate is not None:
+                self.gate.wait(10)
+            if self.answer_error:
+                return {"jsonrpc": "2.0", "id": request_dict.get("id"),
+                        "error": {"code": -32000, "message": "fake failure built for the test"}}
+            n = len(self.calls)
+            return {"jsonrpc": "2.0", "id": request_dict.get("id"),
+                    "result": {"content": [{"type": "text", "text": json.dumps({"total_rooms": n})}]}}
+
+        for p in (patch.object(main._mp, "handle_request", side_effect=_handle),
+                  patch.dict(os.environ, {"PALACE_GRAPH_STATS_TTL": "120"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _rooms(self, envelope):
+        return json.loads(envelope["result"]["content"][0]["text"])["total_rooms"]
+
+
+class TestGraphStatsCache(_Harness):
+    async def test_a_repeat_within_the_ttl_runs_the_tool_once(self):
+        first = await main._call(_req(rid=1))
+        second = await main._call(_req(rid=2))
+        self.assertEqual(self.calls, ["mempalace_graph_stats"], "the second call ran the tool again")
+        self.assertEqual(self._rooms(second), self._rooms(first))
+        self.assertEqual(second["id"], 2, "a cached answer carries the caller's own request id")
+
+    async def test_concurrent_callers_share_one_computation(self):
+        self.gate = threading.Event()
+        tasks = [asyncio.ensure_future(main._call(_req(rid=i))) for i in range(6)]
+        for _ in range(200):  # until the leader's worker is in the tool
+            if self.calls:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        self.gate.set()
+        answers = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+        self.assertEqual(self.calls, ["mempalace_graph_stats"], f"{len(self.calls)} computations for 6 callers")
+        self.assertEqual([a["id"] for a in answers], list(range(6)))
+        self.assertEqual({self._rooms(a) for a in answers}, {1})
+
+    async def test_an_error_is_not_cached(self):
+        self.answer_error = True
+        bad = await main._call(_req(rid=1))
+        self.assertIn("error", bad)
+        self.answer_error = False
+        good = await main._call(_req(rid=2))
+        self.assertEqual(len(self.calls), 2, "the failure was served from the cache")
+        self.assertIn("result", good)
+
+    async def test_an_expired_entry_is_recomputed(self):
+        await main._call(_req(rid=1))
+        main._graph_stats_cache["at"] -= 121  # past the 120 s TTL
+        again = await main._call(_req(rid=2))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self._rooms(again), 2)
+
+    async def test_control_ttl_zero_turns_the_cache_off(self):
+        with patch.dict(os.environ, {"PALACE_GRAPH_STATS_TTL": "0"}):
+            await main._call(_req(rid=1))
+            await main._call(_req(rid=2))
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_control_a_call_with_arguments_is_not_cached(self):
+        await main._call(_req(rid=1, arguments={"wing": "w"}))
+        await main._call(_req(rid=2, arguments={"wing": "w"}))
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_control_another_read_tool_is_not_cached(self):
+        await main._call(_req(rid=1, tool="mempalace_list_tunnels"))
+        await main._call(_req(rid=2, tool="mempalace_list_tunnels"))
+        self.assertEqual(len(self.calls), 2)
+
+
+class TestGraphStatsCacheThroughMcp(_Harness):
+    async def test_the_hook_shape_over_http_is_cached(self):
+        """The burst's own door: ``POST /mcp`` tools/call, as the per-turn hooks send it."""
+        from fastapi.testclient import TestClient
+
+        with patch.object(main, "_check_auth"):
+            client = TestClient(main.app)
+            r1 = await asyncio.to_thread(client.post, "/mcp", json=_req(rid=11))
+            r2 = await asyncio.to_thread(client.post, "/mcp", json=_req(rid=12))
+        self.assertEqual((r1.status_code, r2.status_code), (200, 200))
+        self.assertEqual(self.calls, ["mempalace_graph_stats"])
+        self.assertEqual(r2.json()["id"], 12)
+
+
+class TestTtlSetting(unittest.TestCase):
+    def test_the_ttl_reads_a_number_and_falls_back_to_the_default(self):
+        for raw, want in (("", 120.0), ("x", 120.0), ("-1", 0.0), ("0", 0.0), ("30", 30.0)):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"PALACE_GRAPH_STATS_TTL": raw}):
+                self.assertEqual(main._graph_stats_ttl(), want)
+
+
+if __name__ == "__main__":
+    unittest.main()
