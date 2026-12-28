@@ -321,7 +321,9 @@ def _as_judged(text: str, place: tuple | None, redact, redact_metadatas, names: 
 # functions costs about 0.2 ms however short the text (they look at the rules' files first), and a drawer holds some
 # thirty strings, nearly all of them the last drawer's: judged one by one they cost nine times what an 800-character
 # drawer's own text does, and took the check past its unit's 15 min (Flow da26f153). The most recent _KEEP_ENTRIES are
-# kept; a longer string than _KEEP_CHARS is judged each time, so what is kept stays small.
+# kept. Of a string longer than _KEEP_CHARS only the sha256 is kept, and only when it is clean: the whole text of a
+# split diary entry is copied onto each of its chunks (aaak_source, some 24,000 characters at 54 ms), and judging it for
+# every chunk was 252 s of a 614 s scan (12-27). One with a hit is judged each time, so what is kept stays small.
 _KEEP_ENTRIES = 1 << 16
 _KEEP_CHARS = 512
 
@@ -335,10 +337,20 @@ def _judge_once(redact, redact_metadatas, names: re.Pattern):
     def kept(text: str, place: tuple | None) -> str:
         return _as_judged(text, place, redact, redact_metadatas, names)
 
+    clean: dict[tuple[bytes, tuple | None], None] = {}  # the long ones, oldest first
+
     def judge(text: str, place: tuple | None) -> str:
-        if len(text) > _KEEP_CHARS:
-            return _as_judged(text, place, redact, redact_metadatas, names)
-        return kept(text, place)
+        if len(text) <= _KEEP_CHARS:
+            return kept(text, place)
+        key = (hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest(), place)
+        if key in clean:
+            return text
+        out = _as_judged(text, place, redact, redact_metadatas, names)
+        if out == text:
+            clean[key] = None
+            if len(clean) > _KEEP_ENTRIES:
+                del clean[next(iter(clean))]
+        return out
 
     return judge
 

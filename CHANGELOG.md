@@ -9,7 +9,10 @@
   some thirty strings, most of them the same as the last drawer's.
 - `scan_window` now keeps the judgement of a string for the run, under its text and its whole place (its key, whether that
   is a top-level one, the keys above it), since the same value can be clean in one place and a hit in another. Every drawer
-  that holds a hit is still counted. The last 65,536 are kept; a string over 512 characters is judged each time.
+  that holds a hit is still counted. The last 65,536 are kept.
+- A string over 512 characters is judged once too, while it is clean: only its sha256 is kept, with its place. A split
+  diary entry's whole text is copied onto each of its chunks (`aaak_source`), and on a real window judging it every time
+  was 252 s of a 614 s scan. One with a hit is judged for each drawer.
 - No rule is skipped: a write runs every rule on metadata, the PIN one too (`redact_metadatas` calls `redact()`), so the
   check does as well.
 - A vault value that changes during a run is not looked for in the metadata strings already judged in that run.
