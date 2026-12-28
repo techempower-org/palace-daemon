@@ -45,6 +45,19 @@
 - A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
 - Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
 
+### Fixed — *`/search/age-fused` skips stop-word and hub entities before the graph lookup* (Flow fd306ee7)
+
+- CHECK pg-timeouts failed 2026-12-27 22:07. In the 21:26-21:47 block 158 `/search/age-fused` calls ran (all from
+  127.0.0.1; not the palace-auto-query hook, which never calls this route), some looking up stop words. The builtin
+  extractor lowercases every capitalized word, and each query entity ran one unbounded
+  `MATCH (d:Drawer)-[r:MENTIONS]->(e:Entity {name})`: an entity on a large share of the palace walked every one of its
+  edges. A stop word (`AGE_FUSED_STOP_WORDS` in `search_routes.py`, matched in any case; it leaves out `may`, `will` and
+  `us`, which are also names: May, Will, US) now never reaches the graph, and each lookup stops at
+  `PALACE_AGE_FUSED_HUB_CAP` + 1 mention rows (MENTIONS edges, not drawers; default 1000). An entity that fills the cap
+  is a hub and adds no graph hits. `trace.skipped_entities` names both kinds. `0` turns the cap off and the lookup is
+  unbounded as before; stop words are still skipped and `trace.skipped_entities` is still returned.
+- Tests: `tests/test_age_fused_hub_entities.py`.
+
 ### Fixed — *a `/mine` preview is refused on a mempalace that cannot keep its checkpoints aside* (Flow b2dc41c2)
 
 - `POST /mine?dry_run=true` hands the miner a throwaway checkpoint store through `MEMPALACE_MINE_CHECKPOINT_DIR`, and only
@@ -1241,7 +1254,6 @@ logger, so it is visible in the daemon's own stream. That is one of #292's 19
 sites, routed here because #290 requires the failure to surface; the other 14 in
 this file remain #292's.
 
-
 ### Fixed — *#289: two warnings wrote to the root logger, not the daemon's*
 
 The daemon logs through `palace-daemon` (`main._log`) and `palace-daemon.rooms`
@@ -1272,7 +1284,6 @@ assertion red and no other.
 
 Records are matched by message content, never by line number: #289 cites
 `main.py:3631`, and the fix moves it.
-
 
 ### Fixed — *#285: a `room` filter may name any room that EXISTS, not only a canonical one*
 
