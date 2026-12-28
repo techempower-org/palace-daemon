@@ -91,6 +91,19 @@ class TestAgeFusedSkipsStopWordsAndHubs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._hit_ids(resp), {"pgvector-0", "pgvector-1"})
         self.assertEqual(sorted(resp["trace"]["skipped_entities"]["stop_word"]), ["the", "what"])
 
+    async def test_a_stop_word_in_any_case_or_padding_never_reaches_the_graph(self):
+        """Oracle N4 on #492: the list is lowercase and the extractor lowercases today, but a caller's entity may not be:
+        "The", "WHAT" and " what " are stop words too."""
+        resp, kg = await self._search(["The", "WHAT", " what ", "pgvector"], {"pgvector": 2})
+        self.assertEqual(self._looked_up(kg), ["pgvector"], "a stop word in another case was looked up")
+        self.assertEqual(resp["trace"]["skipped_entities"]["stop_word"], ["The", "WHAT", " what "])
+
+    async def test_names_that_are_also_function_words_are_looked_up(self):
+        """Oracle N2 on #492: "May" and "Will" (people) and "US" (the country) read, once lowercased, as words the list
+        must not hold: they are looked up like any entity."""
+        _, kg = await self._search(["may", "will", "us"], {"may": 1, "will": 1, "us": 1})
+        self.assertEqual(self._looked_up(kg), ["may", "will", "us"])
+
     async def test_the_orders_query_runs_no_cypher_for_what_and_still_runs_a_real_entity(self):
         """The lead's case from the burst: "what is the api" -> no lookup for 'what'; 'api' still runs."""
         resp, kg = await self._search(["what", "api"], {"what": 9, "api": 3})
