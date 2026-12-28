@@ -281,7 +281,7 @@ This installs `mempal-fast.py` as the Stop/PreCompact hook handler and `palace-m
 | `/memory/{id}` | DELETE | Drop a drawer — wraps `mempalace_delete_drawer`. `?dry_run=true` deletes nothing and answers `would_delete` (the drawer id and whether a delete would find it, read from the already-open collection) |
 | `/memory/{id}` | PATCH | Update drawer `content` / `wing` / `room` (all optional in body) — wraps `mempalace_update_drawer` |
 | `/admin/refresh-rooms` | POST | Clear + eagerly rebuild the canonical rooms cache (after `mempalace rooms add`); returns `{refreshed, rooms, count}` |
-| `/mine` | POST | Bulk import a directory (validated absolute path only). `?dry_run=true` runs `mempalace mine --dry-run`, blocking, and answers `dry_run: true`; it never queues, and a `background` dry run is a 400 |
+| `/mine` | POST | Bulk import a directory (validated absolute path only). `?dry_run=true` runs `mempalace mine --dry-run`, blocking, and answers `dry_run: true`; it never queues, a `background` dry run is a 400, and on a mempalace without `mempalace.jsonl_checkpoint` (every PyPI release) it is a 409 that runs nothing |
 | `/watch` | GET | List directories the file-watcher is currently monitoring (configured via `PALACE_WATCH_DIRS`) |
 | `/flush` | POST | Force checkpoint of pending writes |
 | `/reload` | POST | Invalidate cached client + collection |
