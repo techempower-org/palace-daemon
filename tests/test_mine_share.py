@@ -52,9 +52,14 @@ class _Stub(BaseHTTPRequestHandler):
         from urllib.parse import parse_qs, urlsplit
 
         u = urlsplit(self.path)
-        path = parse_qs(u.query).get("path", [""])[0]
+        q = parse_qs(u.query)
+        path = q.get("path", [""])[0]
         self.server.gets.append((u.path, path))
-        status, doc = self.server.status(path)
+        if u.path == "/mine/drain-state":
+            self.server.drain_modes.append(q.get("mode", [""])[0])
+            status, doc = self.server.drain(path)
+        else:
+            status, doc = self.server.status(path)
         raw = json.dumps(doc).encode()
         self.send_response(status)
         if status in (301, 302, 307):
@@ -73,7 +78,10 @@ class TestMineShare(unittest.TestCase):
         self.srv = HTTPServer(("127.0.0.1", 0), _Stub)
         self.srv.seen = []
         self.srv.gets = []
+        self.srv.drain_modes = []
         self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
+        # the drain's answer for a gone queued copy (Flow 26367afd): by default it owes nothing and filed nothing
+        self.srv.drain = lambda path: (200, {"state": "dropped", "drawers": 0})
         self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
@@ -670,73 +678,162 @@ class TestMineShare(unittest.TestCase):
                 with self.later(mine_share.FAIL_BACKOFF_S + 60):
                     self.assertEqual(self.run_sweep()[0], 0)  # the backoff ends, and so does its failure
 
-    def test_a_queued_copy_whose_share_file_is_gone_no_longer_holds_back_its_siblings(self):
-        """xreview r1 #3 on 1f3745ff (CodeRabbit too), the liveness half (Sen 00:1x): a queued record for a share
-        file that has gone stops blocking other copies of that session; while the file is there it still blocks
-        (the test above). Reconciling with the drain's own state is row 26367afd."""
-        raven = self.home / "Projects" / "raven"
-        first = self.put("lane-a", raven, "aaaa.jsonl")
+    def queue_then_remove(self, host="lane-a", mtime=OLD):
+        """A copy the daemon answers 202 (queued for its drain), then its share file goes away."""
+        f = self.put(host, self.home / "Projects" / "raven", "aaaa.jsonl", mtime=mtime)
         self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
         self.assertEqual(self.run_sweep()[0], 0)
-        first.unlink()
-        second = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+        f.unlink()
         self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        return f
+
+    def drain_asks(self):
+        return [p for u, p in self.srv.gets if u == "/mine/drain-state"]
+
+    def test_a_gone_queued_copy_the_drain_dropped_with_no_drawers_releases_its_siblings(self):
+        """xreview r1 #3 on 1f3745ff (CodeRabbit too): a queued record for a gone share file no longer blocks the
+        session's other copies for ever, and now only on the drain's word (Flow 26367afd): it owes the copy
+        nothing and filed no drawers under its path. The record goes; the sibling is mined."""
+        first = self.queue_then_remove()
+        second = self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.posted(), [str(first), str(second)])
+        self.assertEqual(self.drain_asks(), [str(first)])
+        self.assertEqual(self.srv.drain_modes, ["convos"])
+        self.assertNotIn(str(first), self.recorded())
+        self.assertIn("released", out)
+        self.run_sweep()
+        self.assertEqual(self.drain_asks(), [str(first)], "a released record was asked about again")
+
+    def test_a_gone_queued_copy_with_no_sibling_yet_is_released_for_the_one_that_comes(self):
+        first = self.queue_then_remove()
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertNotIn(str(first), self.recorded())
+        second = self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.posted(), [str(first), str(second)])
+
+    def test_a_gone_queued_copy_the_drain_still_owes_keeps_holding(self):
+        """pending (on the queue, or owed back to it), active (claimed or mining) or unknown (a queue file it could
+        not read): the copy may still be filed, so its siblings wait and the record stays to be asked again."""
+        for state in ("pending", "active", "unknown"):
+            with self.subTest(state=state):
+                self.srv.seen.clear()
+                self.srv.gets.clear()
+                if self.state.exists():
+                    self.state.unlink()
+                first = self.queue_then_remove()
+                self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+                self.srv.drain = lambda path, st=state: (200, {"state": st, "drawers": 0})
+                rc, out, err = self.run_sweep()
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(self.posted(), [str(first)])
+                self.assertIsInstance(self.recorded()[str(first)], dict)
+                self.assertIn(state, out)
+                self.run_sweep()
+                self.assertEqual(self.drain_asks(), [str(first)] * 2, "a held record is asked again each run")
+                self.srv.drain = lambda path: (200, {"state": "dropped", "drawers": 0})
+
+    def test_a_gone_queued_copy_the_drain_filed_drawers_for_is_a_mined_copy(self):
+        """The drain filed drawers under the share path (done, or dropped part way through its pieces): the session
+        is in the palace from that copy, so the record becomes a mined one, its siblings stay out, and it is not
+        asked about again (pd#437 limit 1: releasing it would mine the session twice)."""
+        for state, n in (("done", 3), ("dropped", 5)):
+            with self.subTest(state=state):
+                self.srv.seen.clear()
+                self.srv.gets.clear()
+                if self.state.exists():
+                    self.state.unlink()
+                first = self.queue_then_remove()
+                self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+                self.srv.drain = lambda path, st=state, k=n: (200, {"state": st, "drawers": k})
+                rc, out, err = self.run_sweep()
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(self.posted(), [str(first)])
+                self.assertIsInstance(self.recorded()[str(first)], list)
+                self.assertIn("was mined", out)
+                self.run_sweep()
+                self.assertEqual(self.drain_asks(), [str(first)], "a record turned mined was asked about again")
+                self.srv.drain = lambda path: (200, {"state": "dropped", "drawers": 0})
+
+    def test_every_gone_queued_copy_the_drain_dropped_releases(self):
+        """queued -> gone -> queued -> gone: the one-release bound (xreview r2 #2 on b8cf2af6) is no longer needed,
+        since a release now means the drain filed nothing from that copy; the third copy is mined, once."""
+        a = self.queue_then_remove()
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
+        b = self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+        self.assertEqual(self.run_sweep()[0], 0)
+        b.unlink()
+        c = self.put("lane-c", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 200)
+        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.posted(), [str(a), str(b), str(c)])
+        self.run_sweep()
+        self.assertEqual(self.posted(), [str(a), str(b), str(c)])
+
+    def test_a_drain_answer_that_cannot_be_used_holds_and_fails_the_run(self):
+        """No answer, or one that does not say: the copy keeps holding (no guess either way) and the run exits 1."""
+        for status, doc in ((500, {"detail": "x"}), (404, {"detail": "Not Found"}), (200, None), (200, ["dropped"]),
+                            (200, {"state": "gone", "drawers": 0}), (200, {"state": "dropped"}),
+                            (200, {"state": "dropped", "drawers": None}), (200, {"state": "dropped", "drawers": True}),
+                            (200, {"state": "dropped", "drawers": -1}), (200, {"state": "done", "drawers": 2.0})):
+            with self.subTest(status=status, doc=doc):
+                self.srv.seen.clear()
+                if self.state.exists():
+                    self.state.unlink()
+                first = self.queue_then_remove()
+                self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+                self.srv.drain = lambda path, s_=status, d=doc: (s_, d)
+                rc, out, err = self.run_sweep()
+                self.assertEqual(rc, 1, out + err)
+                self.assertEqual(self.posted(), [str(first)])
+                self.assertIsInstance(self.recorded()[str(first)], dict)
+                self.assertIn("aaaa", err)
+                self.srv.drain = lambda path: (200, {"state": "dropped", "drawers": 0})
+
+    def test_a_dry_run_asks_the_drain_and_writes_nothing(self):
+        first = self.queue_then_remove()
+        second = self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+        on_disk = self.state.read_bytes()
+        rc, out, err = self.run_sweep("--dry-run")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("would mine", out)
+        self.assertEqual(self.state.read_bytes(), on_disk)
+        self.assertEqual(self.drain_asks(), [str(first)])
         rc, out, err = self.run_sweep()
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.posted(), [str(first), str(second)])
 
-    def test_only_one_gone_queued_copy_per_session_is_released(self):
-        """xreview r2 #2 on b8cf2af6 (Sen 00:3x option b): queued -> gone -> queued -> gone. The first gone copy
-        releases its siblings once; the second keeps holding (until the drain-state endpoint, row 26367afd). The
-        marker is in the state file, so it holds across runs and restarts."""
-        raven = self.home / "Projects" / "raven"
-        a = self.put("lane-a", raven, "aaaa.jsonl")
-        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
-        self.assertEqual(self.run_sweep()[0], 0)
-        a.unlink()
-        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
-        self.assertEqual(self.run_sweep()[0], 0)  # released once: b is checked and queued in turn
-        self.assertEqual(self.posted(), [str(a), str(b)])
-        b.unlink()
-        self.put("lane-c", raven, "aaaa.jsonl", mtime=OLD + 200)
-        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
-        _, out, _ = self.run_sweep()
-        self.assertEqual(self.posted(), [str(a), str(b)], "a second gone queued copy released its siblings")
-        self.assertIn("is queued for the daemon's drain", out)
-        _, out, _ = self.run_sweep()  # and again on a later run: the marker is durable
-        self.assertEqual(self.posted(), [str(a), str(b)])
-
-    def test_the_one_release_is_kept_by_its_marker_not_by_the_order_of_the_state(self):
-        """the state is saved with sorted keys: here the second queued copy sorts before the first, so without the
-        written marker the second would take the release and the third copy would be mined."""
-        raven = self.home / "Projects" / "raven"
-        z = self.put("lane-z", raven, "aaaa.jsonl")
-        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
-        self.assertEqual(self.run_sweep()[0], 0)
-        z.unlink()
-        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
-        self.assertEqual(self.run_sweep()[0], 0)
-        b.unlink()
-        self.put("lane-c", raven, "aaaa.jsonl", mtime=OLD + 200)
-        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
-        self.run_sweep()
-        self.assertEqual(self.posted(), [str(z), str(b)])
-        self.assertEqual(self.recorded().get("_released"), {"aaaa.jsonl": str(z)})
-
-    def test_the_one_release_survives_a_later_run_for_the_same_gone_copy(self):
-        """the released copy stays released: a later run does not take the release back and re-block the sibling
-        that was mined from it."""
-        raven = self.home / "Projects" / "raven"
-        a = self.put("lane-a", raven, "aaaa.jsonl")
-        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
-        self.assertEqual(self.run_sweep()[0], 0)
-        a.unlink()
-        self.assertEqual(self.run_sweep()[0], 0)  # nothing to release to yet; the release is spent on a
-        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
-        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
-        rc, out, err = self.run_sweep()
+    def test_a_dry_run_without_a_key_holds_without_asking(self):
+        first = self.queue_then_remove()
+        self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+        gets = len(self.srv.gets)  # the queueing run above asked once
+        with patch.object(mine_share, "load_key", return_value=None):
+            rc, out, err = self.run_sweep("--dry-run")
         self.assertEqual(rc, 0, out + err)
-        self.assertEqual(self.posted(), [str(a), str(b)])
+        self.assertEqual(self.srv.gets[gets:], [])
+        self.assertIn("is queued for the daemon's drain", out)
+        self.assertIsInstance(self.recorded()[str(first)], dict)
+
+    def test_a_release_that_cannot_be_saved_stops_the_run_before_any_check_or_post(self):
+        """Flow f435a822, kept: the reconciled state is saved before anything that depends on it; if that save
+        fails, the run stops failed after the drain's answer and before any drawer check or post, and the
+        record is still there for a later run."""
+        first = self.queue_then_remove()
+        self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+        gets, posts = len(self.srv.gets), len(self.srv.seen)
+        on_disk = self.state.read_bytes()
+        with patch.object(mine_share, "_save_state", side_effect=OSError(28, "No space left on device")) as save:
+            rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("not written", err)
+        self.assertEqual(self.srv.gets[gets:], [("/mine/drain-state", str(first))])
+        self.assertEqual(len(self.srv.seen), posts)
+        self.assertEqual(self.state.read_bytes(), on_disk)
+        self.assertEqual(save.call_count, 1)
+        self.assertNotIn(str(first), save.call_args.args[1])
 
     def test_a_queued_copy_whose_share_file_cannot_be_read_still_holds_back_its_siblings(self):
         """Sen 00:1x / CodeRabbit: only a file that is gone releases; a stat that fails otherwise is no proof."""
@@ -757,6 +854,7 @@ class TestMineShare(unittest.TestCase):
             _, out, _ = self.run_sweep()
         self.assertEqual(self.posted(), [str(first)])
         self.assertIn("is queued for the daemon's drain", out)
+        self.assertEqual(self.drain_asks(), [], "a file that is not gone is not reconciled")
 
     def test_a_drawer_count_the_daemon_cannot_give_is_not_a_mine(self):
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
@@ -962,48 +1060,6 @@ class TestMineShare(unittest.TestCase):
         self.assertTrue(mine_share._backed_off(record, clock[0]))
         self.assertEqual(rc, 1, out)
         self.assertIn("deferred 1", out)
-
-    def test_a_dry_run_never_writes_the_release_marker(self):
-        """Flow f435a822: a dry run may decide a release, but the marker on disk is only written by a real run, so
-        the release is still there for the first real one."""
-        raven = self.home / "Projects" / "raven"
-        a = self.put("lane-a", raven, "aaaa.jsonl")
-        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
-        self.assertEqual(self.run_sweep()[0], 0)
-        a.unlink()
-        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
-        on_disk = self.state.read_bytes()
-        rc, out, err = self.run_sweep("--dry-run")
-        self.assertEqual(rc, 0, out + err)
-        self.assertIn("would mine", out)
-        self.assertEqual(self.state.read_bytes(), on_disk)
-        self.assertNotIn("_released", self.recorded())
-        self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
-        rc, out, err = self.run_sweep()
-        self.assertEqual(rc, 0, out + err)
-        self.assertEqual(self.posted(), [str(a), str(b)])
-        self.assertEqual(self.recorded().get("_released"), {"aaaa.jsonl": str(a)})
-
-    def test_a_release_marker_that_cannot_be_saved_stops_the_run_before_any_request(self):
-        """Flow f435a822: the marker is saved before anything that depends on it; if that save fails, the run
-        stops failed with no check and no post, and the release is still there for a later run."""
-        raven = self.home / "Projects" / "raven"
-        a = self.put("lane-a", raven, "aaaa.jsonl")
-        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized"})
-        self.assertEqual(self.run_sweep()[0], 0)
-        a.unlink()
-        self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
-        gets, posts = len(self.srv.gets), len(self.srv.seen)
-        on_disk = self.state.read_bytes()
-        with patch.object(mine_share, "_save_state", side_effect=OSError(28, "No space left on device")) as save:
-            rc, out, err = self.run_sweep()
-        self.assertEqual(rc, 1, out + err)
-        self.assertIn("not written", err)
-        self.assertEqual((len(self.srv.gets), len(self.srv.seen)), (gets, posts))
-        self.assertEqual(self.state.read_bytes(), on_disk)
-        # the one save tried was the marker's (xreview r1 on #442)
-        self.assertEqual(save.call_count, 1)
-        self.assertEqual(save.call_args.args[1].get("_released"), {"aaaa.jsonl": str(a)})
 
     def test_drawer_checks_are_capped_per_run(self):
         raven = self.home / "Projects" / "raven"
