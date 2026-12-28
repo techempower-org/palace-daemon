@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added — *a `dry_run` preview on every other mutating route* (#329, Flow 1ab8da94)
+
+- #418 gave `DELETE /memory/{id}`, `/repair` and `/mine` a `?dry_run=true` preview. The rest of the routes that change
+  something now take it too, with #418's strict grammar: `POST /memory`, `PATCH /memory/{id}`, `POST /silent-save`,
+  `/flush`, `/reload`, `/backup`, `/admin/refresh-rooms`, `/graph/structural-stats`, `/backfill-age` and
+  `/backfill-age/indexes`. Each answers 200 with what the call would do: no tool dispatched, no file written or
+  removed, no cache touched, no subprocess, no DDL. No preview returns drawer text, a server path or the DSN.
+- `rooms.read_canonical_rooms()` is the uncached read `canonical_rooms()` now caches; the refresh-rooms preview uses
+  it. `/backfill-age` builds its child's flags in one helper for the route and its preview.
+- README: the route table names each preview, and a note says which routes have no flag and why (reads; `/mcp`, a
+  passthrough; `/viz/session`, a cookie exchange).
+- Tests: `tests/test_dry_run_write_routes.py`, a preview and a control per route, and the grammar on every one.
+
 ### Fixed — *a `/mine` preview is refused on a mempalace that cannot keep its checkpoints aside* (Flow b2dc41c2)
 
 - `POST /mine?dry_run=true` hands the miner a throwaway checkpoint store through `MEMPALACE_MINE_CHECKPOINT_DIR`, and only

@@ -4959,15 +4959,26 @@ def _drawer_found_in(col: Any, drawer_id: str) -> bool:
 
 
 @app.patch("/memory/{drawer_id}")
-async def update_memory(drawer_id: str, request: Request, x_api_key: str | None = Header(default=None)):
+async def update_memory(
+    drawer_id: str,
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
     """Update a drawer's content/wing/room. Wraps mempalace_update_drawer.
 
     Body keys (all optional, but at least one is required): ``content``,
     ``wing``, ``room``. Only supplied keys are forwarded to the underlying
     tool. An empty body returns 400 — that's an ambiguous no-op rather
     than something we should silently let through to mempalace.
+
+    ``?dry_run=true`` updates nothing (Flow 1ab8da94): after the same body and room checks it answers the fields a
+    write would change, whether the drawer is found (read as DELETE's preview reads it: from the already-open
+    collection, ``found: null`` and ``collection_open: false`` on a cold daemon), and whether a hold on the target
+    wing would refuse it. It never reads the drawer's text or place.
     """
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)
     try:
         body = await request.json()
     except json.JSONDecodeError as exc:
@@ -4989,6 +5000,21 @@ async def update_memory(drawer_id: str, request: Request, x_api_key: str | None 
     # endpoints.
     if "room" in args:
         _rooms.validate_room_or_raise(args["room"])
+    if dry_run:
+        # read_drawer False: the hold check reads no drawer (a cold daemon's preview opens nothing); it judges the
+        # target wing only
+        held = await _write_hold("mempalace_update_drawer", args, read_drawer=False)
+        would = {"drawer_id": drawer_id, "found": None, "fields": sorted(k for k in args if k != "drawer_id")}
+        answer = {"dry_run": True, "held": held is not None, "would_update": would}
+        col = _open_collection_or_none()
+        if col is None:
+            return {**answer, "collection_open": False}
+        try:
+            would["found"] = await asyncio.get_running_loop().run_in_executor(None, _drawer_found_in, col, drawer_id)
+        except Exception as exc:  # a failed read is said, by class, never guessed
+            _log.warning("PATCH /memory preview: the drawer read failed (%s)", type(exc).__name__)
+            return {**answer, "read_failed": True}
+        return answer
     result = await _call({
         "jsonrpc": "2.0", "id": 1,
         "method": "tools/call",
@@ -5030,8 +5056,16 @@ def _raise_if_held(unwrapped) -> None:
 
 
 @app.post("/memory")
-async def store_memory(body: MemoryBody, x_api_key: str | None = Header(default=None)):
+async def store_memory(
+    body: MemoryBody,
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
+    """Store a drawer (mempalace_add_drawer). ``?dry_run=true`` files nothing and scores nothing (Flow 1ab8da94): it
+    answers the wing and room the drawer would be filed under (as validated and normalized), the content's length,
+    and whether a hold would refuse the write."""
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)
     # palace-daemon#179: content/wing/room already validated +
     # canonicalized by MemoryBody at parse time. Empty wing coerces to
     # 'unknown' then normalizes; empty room coerces to 'discoveries'
@@ -5040,6 +5074,10 @@ async def store_memory(body: MemoryBody, x_api_key: str | None = Header(default=
     content = body.content
     wing = body.wing
     room = body.room
+    if dry_run:
+        held = await _write_hold("mempalace_add_drawer", {"wing": wing, "room": room, "content": content})
+        return {"dry_run": True, "held": held is not None,
+                "would_add": {"wing": wing, "room": room, "chars": len(content)}}
 
     # Novelty scoring runs in parallel with the write — the score is
     # informational metadata, not a gate.  Fire both concurrently so NCD
@@ -5069,7 +5107,10 @@ async def store_memory(body: MemoryBody, x_api_key: str | None = Header(default=
 
 
 @app.post("/admin/refresh-rooms")
-async def refresh_rooms(x_api_key: str | None = Header(default=None)):
+async def refresh_rooms(
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
     """Clear the canonical-rooms cache and rebuild it from the database.
 
     The /memory write boundary validates ``room`` against a cached set
@@ -5089,8 +5130,18 @@ async def refresh_rooms(x_api_key: str | None = Header(default=None)):
     Auth: standard ``X-API-Key`` (same ``PALACE_API_KEY`` as every other
     endpoint — palace-daemon has a single API-key model rather than a
     separate admin token).
+
+    ``?dry_run=true`` reads the room set the way a refresh would and keeps the cache (Flow 1ab8da94): it answers the
+    rooms, their count, and the rooms the refresh would add to or remove from the cached set.
     """
     _check_auth(x_api_key)
+    if _preview_flag(dry_run):
+        cached = _rooms._canonical_rooms_cache
+        fresh = set(_rooms.read_canonical_rooms())
+        before = set(cached) if cached is not None else set()
+        return {"dry_run": True, "would_refresh": {
+            "rooms": sorted(fresh), "count": len(fresh),
+            "added": sorted(fresh - before), "removed": sorted(before - fresh)}}
     # #101 twelfth slice: the cache lives in rooms.py now. Mutate it
     # through the module so the live binding (not a re-exported alias)
     # is cleared.
@@ -6207,8 +6258,12 @@ async def graph_structural_stats_compute(
             "refresh."
         ),
     ),
+    dry_run: bool | None = Depends(_dry_run_param),
 ):
     """Compute + cache the full-graph Cat 5/8 stats. HEAVY + GATED.
+
+    ``?dry_run=true`` computes nothing and keeps the cache (Flow 1ab8da94): it answers whether stats are cached and
+    whether the bench lock would refuse the compute.
 
     ⚠️ Reads ALL ~1.9M RELATION edge endpoint pairs and runs WCC (dependency-
     free union-find) + Louvain modularity (networkx) in-process — a GB-RAM /
@@ -6226,6 +6281,10 @@ async def graph_structural_stats_compute(
     _check_auth(x_api_key)
 
     active, why = _bench_lock_active()
+    if _preview_flag(dry_run):
+        return {"dry_run": True, "would_compute": {
+            "with_modularity": bool(with_modularity), "cached": _STRUCTURAL_STATS_CACHE is not None,
+            "refused_by_bench_lock": bool(active)}}
     if active:
         raise HTTPException(
             status_code=409,
@@ -6325,9 +6384,18 @@ async def viz_session(x_api_key: str | None = Header(default=None)):
 
 
 @app.post("/flush")
-async def flush_palace(x_api_key: str | None = Header(default=None)):
-    """Manually trigger a checkpoint/flush of memories to disk."""
+async def flush_palace(
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
+    """Manually trigger a checkpoint/flush of memories to disk.
+
+    The tool (mempalace_memories_filed_away) reads the last checkpoint's acknowledgement file and removes it.
+    ``?dry_run=true`` reads it and keeps it (Flow 1ab8da94); the file is read only when it is a regular file, never
+    through a symlink."""
     _check_auth(x_api_key)
+    if _preview_flag(dry_run):
+        return {"dry_run": True, "would_acknowledge": _checkpoint_ack_preview()}
     result = await _call({
         "jsonrpc": "2.0", "id": 1,
         "method": "tools/call",
@@ -6336,17 +6404,53 @@ async def flush_palace(x_api_key: str | None = Header(default=None)):
     return _unwrap(result)
 
 
+def _checkpoint_ack_preview() -> dict:
+    """What mempalace_memories_filed_away would acknowledge, read without removing the file (its path is the tool's:
+    ``~/.mempalace/hook_state/last_checkpoint``). Not a regular file, unreadable, or not a JSON object: said, never
+    guessed."""
+    path = Path.home() / ".mempalace" / "hook_state" / "last_checkpoint"
+    unreadable = {"pending": True, "count": None, "timestamp": None, "unreadable": True}
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {"pending": False, "count": 0, "timestamp": None}
+    except OSError:
+        return unreadable
+    if not stat.S_ISREG(st.st_mode):
+        return unreadable
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            data = json.loads(f.read(1 << 16))
+    except (OSError, ValueError):
+        return unreadable
+    if not isinstance(data, dict):
+        return unreadable
+    return {"pending": True, "count": data.get("msgs", 0), "timestamp": data.get("ts")}
+
+
 @app.post("/reload")
-async def reload_palace(x_api_key: str | None = Header(default=None)):
-    """Force the daemon to reconnect to the database and refresh its index."""
+async def reload_palace(
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
+    """Force the daemon to reconnect to the database and refresh its index. ``?dry_run=true`` clears nothing: it
+    answers which of the two caches a reload would clear (Flow 1ab8da94)."""
     _check_auth(x_api_key)
+    if _preview_flag(dry_run):
+        return {"dry_run": True, "would_clear": {
+            "client_cache": getattr(_mp, "_client_cache", None) is not None,
+            "collection_cache": getattr(_mp, "_collection_cache", None) is not None}}
     # _mp._get_client uses a cache; we clear it to force a fresh PersistentClient
     _mp._client_cache = None; _mp._collection_cache = None
     return {"status": "reloaded", "message": "Palace client cache cleared"}
 
 
 @app.post("/backup")
-async def create_backup(x_api_key: str | None = Header(default=None)):
+async def create_backup(
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
     """
     Perform a verified atomic backup of the palace database.
 
@@ -6359,10 +6463,16 @@ async def create_backup(x_api_key: str | None = Header(default=None)):
     The backup is kept even when verification fails so operators can
     inspect it; the response flags the failure via ``integrity`` /
     ``smoke_test`` fields.
+
+    ``?dry_run=true`` snapshots nothing and creates no directory (Flow 1ab8da94): it answers whether the source
+    database exists, and names no server path.
     """
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)
     palace_path = _mp._config.palace_path
     db_path = os.path.join(palace_path, "chroma.sqlite3")
+    if dry_run:
+        return {"dry_run": True, "would_backup": {"source_exists": os.path.isfile(db_path)}}
 
     backup_dir = os.path.join(os.path.dirname(palace_path), "palace.backup")
     os.makedirs(backup_dir, mode=0o700, exist_ok=True)
@@ -6888,6 +6998,7 @@ from search_models import SilentSaveBody  # noqa: E402
 async def silent_save(
     body: SilentSaveBody,
     x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
 ):
     """
     Silent Stop-hook save path. Writes a diary checkpoint during normal ops;
@@ -6900,8 +7011,12 @@ async def silent_save(
       themes?: [...],       # for the returned systemMessage tag
       message_count?: int,  # count the hook wants displayed (often len(messages))
     }
+
+    ``?dry_run=true`` neither writes nor queues (Flow 1ab8da94): it answers ``would`` ("write", "queue" during a
+    rebuild, or "held"), the wing the entry would be filed under, and the entry's length.
     """
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)
     # palace-daemon#179: body fields (entry, wing, topic, agent_name,
     # themes, message_count, session_id) already validated +
     # wing-canonicalized by SilentSaveBody at parse time.
@@ -6941,6 +7056,15 @@ async def silent_save(
     held = await _write_hold(
         "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
     )
+    if dry_run:
+        if held is not None:
+            would = "held"
+        elif _repair_state["in_progress"] and _repair_state.get("mode") == "rebuild":
+            would = "queue"
+        else:
+            would = "write"
+        return _ensure_warnings_fields({"dry_run": True, "would": would, "wing": _silent_save_wing(body.wing),
+                                        "chars": len(body.entry), "warnings": daemon_warnings})
     if held is not None:
         return _held_answer(held.message)
 

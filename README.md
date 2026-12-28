@@ -276,19 +276,29 @@ This installs `mempal-fast.py` as the Stop/PreCompact hook handler and `palace-m
 | `/embed` | POST | Embed a list of texts via the daemon's configured embedding function; returns vectors + dim + model |
 | `/repair` | POST | Coordinate repair (`mode=light\|scan\|prune\|rebuild`). `?dry_run=true` changes nothing and starts no repair: prune answers `would_prune`, rebuild `would_rebuild_drawers`, light `would_clear_caches` |
 | `/repair/status` | GET | Current repair state + pending-writes queue depth |
-| `/silent-save` | POST | Stop-hook save path with queue-and-drain during rebuild |
-| `/memory` | POST | Store a drawer with taxonomy enforcement (wing normalization + canonical room validation) |
+| `/silent-save` | POST | Stop-hook save path with queue-and-drain during rebuild. `?dry_run=true` neither writes nor queues and answers `would` (`write`, `queue` during a rebuild, or `held`), the wing and the entry's length |
+| `/memory` | POST | Store a drawer with taxonomy enforcement (wing normalization + canonical room validation). `?dry_run=true` files nothing and answers `would_add` (wing, room, length) and `held` |
 | `/memory/{id}` | DELETE | Drop a drawer — wraps `mempalace_delete_drawer`. `?dry_run=true` deletes nothing and answers `would_delete` (the drawer id and whether a delete would find it, read from the already-open collection) |
-| `/memory/{id}` | PATCH | Update drawer `content` / `wing` / `room` (all optional in body) — wraps `mempalace_update_drawer` |
-| `/admin/refresh-rooms` | POST | Clear + eagerly rebuild the canonical rooms cache (after `mempalace rooms add`); returns `{refreshed, rooms, count}` |
+| `/memory/{id}` | PATCH | Update drawer `content` / `wing` / `room` (all optional in body) — wraps `mempalace_update_drawer`. `?dry_run=true` updates nothing and answers `would_update` (the fields, and whether the drawer is found, read as the DELETE preview reads it) and `held` (a hold on the target wing) |
+| `/admin/refresh-rooms` | POST | Clear + eagerly rebuild the canonical rooms cache (after `mempalace rooms add`); returns `{refreshed, rooms, count}`. `?dry_run=true` re-reads the rooms, keeps the cache, and answers `would_refresh` with `added` / `removed` |
 | `/mine` | POST | Bulk import a directory (validated absolute path only). `?dry_run=true` runs `mempalace mine --dry-run`, blocking, and answers `dry_run: true`; it never queues, a `background` dry run is a 400, and on a mempalace without `mempalace.jsonl_checkpoint` (every PyPI release) it is a 409 that runs nothing |
 | `/watch` | GET | List directories the file-watcher is currently monitoring (configured via `PALACE_WATCH_DIRS`) |
-| `/flush` | POST | Force checkpoint of pending writes |
-| `/reload` | POST | Invalidate cached client + collection |
-| `/backup` | POST | SQLite snapshot to a sibling file |
+| `/flush` | POST | Acknowledge the last silent checkpoint (`mempalace_memories_filed_away`, which removes its acknowledgement file). `?dry_run=true` reads it and keeps it: `would_acknowledge` |
+| `/reload` | POST | Invalidate cached client + collection. `?dry_run=true` clears nothing and answers `would_clear` |
+| `/backup` | POST | SQLite snapshot to a sibling file. `?dry_run=true` writes nothing and answers `would_backup.source_exists` (no path) |
+| `/graph/structural-stats` | POST | Compute + cache the Cat 5/8 graph stats (heavy, refused under a bench lock). `?dry_run=true` computes nothing and answers `would_compute` (cached, refused by the bench lock) |
+| `/backfill-age` | POST | Start the AGE backfill subprocess (postgres). `?dry_run=true` starts and probes nothing and answers `would_start`, `already_running`, `dsn_available` (never the DSN) and the child's `flags` |
+| `/backfill-age/indexes` | POST | Build the AGE edge-endpoint indexes (postgres). `?dry_run=true` reads the catalog, runs no DDL, and answers `already_present` / `would_create` |
 | `/mcp` | POST | MCP-protocol passthrough |
 
 All endpoints honor `X-Api-Key` when `PALACE_API_KEY` is set.
+
+**`dry_run` (#329).** Every route above that changes something takes `?dry_run=true`: it answers 200 with what the
+call would do and changes nothing. The flag is exactly `true` or `false`, given once; anything else is a 422 that runs
+nothing, answered after the auth check. A preview never returns drawer text, a server path or a secret. Routes without
+the flag change nothing of the palace's: the searches, `/cypher` (a READ ONLY transaction), `/embed` (computes
+vectors), and the GETs. Two are out of its scope: `/mcp` passes a tool call through, so a preview belongs to the tool,
+not the proxy; `/viz/session` exchanges the API key for a session cookie and writes nothing in the palace.
 
 ### The private collection
 
