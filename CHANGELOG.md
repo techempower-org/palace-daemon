@@ -11,9 +11,12 @@
   removed, no cache touched, no subprocess, no DDL. No preview returns drawer text, a server path or the DSN.
 - `rooms.read_canonical_rooms()` is the uncached read `canonical_rooms()` now caches; the refresh-rooms preview uses
   it. `/backfill-age` builds its child's flags in one helper for the route and its preview.
-- README: the route table names each preview, and a note says which routes have no flag and why (reads; `/mcp`, a
-  passthrough; `/viz/session`, a cookie exchange).
-- Tests: `tests/test_dry_run_write_routes.py`, a preview and a control per route, and the grammar on every one.
+- The seven POST routes without a preview (`/mcp`, `/cypher`, `/embed`, `/viz/session`, `/search/hybrid`,
+  `/search/keyword`, `/search/age-fused`) refuse a `dry_run` parameter in any spelling with a 422 that runs nothing,
+  after auth (nebula N1: `POST /mcp?dry_run=true` dispatched a real add-drawer write, the flag ignored).
+- README: the route table names each preview, and a note names the seven routes that refuse the flag and why.
+- Tests: `tests/test_dry_run_write_routes.py`, a preview and a control per route, the grammar on every one, and the
+  refusal on the seven.
 
 ### Fixed — *a `/mine` preview is refused on a mempalace that cannot keep its checkpoints aside* (Flow b2dc41c2)
 

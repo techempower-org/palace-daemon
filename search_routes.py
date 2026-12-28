@@ -33,7 +33,7 @@ import time
 _log = logging.getLogger("palace-daemon.search_routes")  # #292: never the root logger
 import os
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 import rooms
 from search_models import (  # noqa: F401
@@ -272,10 +272,19 @@ async def search(
 # candidate_strategy="union" on the existing /search endpoint.
 
 
+def _dry_run_given(request: Request) -> bool:
+    """main._dry_run_given at request time (main imports this module): these routes have no preview, so a dry_run
+    parameter is refused, never ignored (nebula N1 on pd#494)."""
+    import main
+
+    return main._dry_run_given(request)
+
+
 @router.post("/search/hybrid")
 async def search_hybrid(
     body: SearchHybridBody,
     x_api_key: str | None = Header(default=None),
+    dry_run_given: bool = Depends(_dry_run_given),
 ):
     """Hybrid search: vector + BM25 + graph in a single ranked result set.
 
@@ -319,6 +328,7 @@ async def search_hybrid(
     """
     import main
     main._check_auth(x_api_key)
+    main._refuse_preview(dry_run_given)
     if main._mp._config.backend != "postgres":
         raise HTTPException(
             status_code=503,
@@ -514,6 +524,7 @@ async def _hybrid_degraded_to_fast(body, reason: str, hybrid_ms: float, split: d
 async def search_keyword(
     body: SearchKeywordBody,
     x_api_key: str | None = Header(default=None),
+    dry_run_given: bool = Depends(_dry_run_given),
 ):
     """BM25 keyword search over mempalace_drawers.doc_tsv.
 
@@ -533,6 +544,7 @@ async def search_keyword(
     """
     import main
     main._check_auth(x_api_key)
+    main._refuse_preview(dry_run_given)
     if main._mp._config.backend != "postgres":
         raise HTTPException(
             status_code=503,
@@ -573,6 +585,7 @@ async def search_keyword(
 async def search_age_fused(
     body: SearchAgeFusedBody,
     x_api_key: str | None = Header(default=None),
+    dry_run_given: bool = Depends(_dry_run_given),
 ):
     """Vector + AGE graph fusion search (Phase 5 of the AGE-integration work).
 
@@ -607,6 +620,7 @@ async def search_age_fused(
     """
     import main
     main._check_auth(x_api_key)
+    main._refuse_preview(dry_run_given)
     if main._mp._config.backend != "postgres":
         raise HTTPException(
             status_code=503,

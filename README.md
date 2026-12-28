@@ -295,10 +295,12 @@ All endpoints honor `X-Api-Key` when `PALACE_API_KEY` is set.
 
 **`dry_run` (#329).** Every route above that changes something takes `?dry_run=true`: it answers 200 with what the
 call would do and changes nothing. The flag is exactly `true` or `false`, given once; anything else is a 422 that runs
-nothing, answered after the auth check. A preview never returns drawer text, a server path or a secret. Routes without
-the flag change nothing of the palace's: the searches, `/cypher` (a READ ONLY transaction), `/embed` (computes
-vectors), and the GETs. Two are out of its scope: `/mcp` passes a tool call through, so a preview belongs to the tool,
-not the proxy; `/viz/session` exchanges the API key for a session cookie and writes nothing in the palace.
+nothing, answered after the auth check. A preview never returns drawer text, a server path or a secret. The seven
+POST routes without a preview refuse a `dry_run` parameter in any spelling with a 422 that runs nothing (after the auth
+check), so the flag is never silently ignored: `/mcp` (a tool passthrough that can write; a preview belongs to the
+tool, not the proxy), and six that write nothing in the palace: `/search/hybrid`, `/search/keyword`,
+`/search/age-fused`, `/cypher` (a READ ONLY transaction), `/embed` (computes vectors) and `/viz/session` (exchanges the
+API key for a session cookie). The GETs read.
 
 ### The private collection
 

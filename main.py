@@ -4420,6 +4420,7 @@ _STATUS_SNAPSHOT = _status_snapshot.SnapshotCache(
 @app.post("/mcp")
 async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=None)) -> JSONResponse:
     _check_auth(x_api_key)
+    _refuse_preview(_dry_run_given(request))  # a passthrough: the preview belongs to the tool (nebula N1 on pd#494)
     try:
         body = await request.json()
     except Exception:
@@ -4879,6 +4880,26 @@ async def list_drawers(
         "params": {"name": "mempalace_list_drawers", "arguments": args},
     })
     return _unwrap(result)
+
+
+def _dry_run_given(request: Request) -> bool:
+    """Whether the request carries a ``dry_run`` parameter at all, in any spelling (``?dry_run`` alone included).
+    A stand-in request without query parameters (a handler called directly, as tests and internal callers do)
+    carries none; every HTTP request has them."""
+    params = getattr(request, "query_params", None)
+    return params is not None and "dry_run" in params
+
+
+def _refuse_preview(given: bool) -> None:
+    """For a route with no preview: a ``dry_run`` parameter is a 422 that runs nothing, never ignored (nebula N1 on
+    pd#494: ``POST /mcp?dry_run=true`` dispatched a real write). Called after the auth check, like _preview_flag.
+    Only a resolved True refuses: a handler called directly (tests, internal callers) gets the ``Depends`` default,
+    which is not a request's flag."""
+    if given is True:
+        raise HTTPException(
+            status_code=422,
+            detail="this route has no dry_run preview: call it without dry_run (the README names the routes that have one)",
+        )
 
 
 def _dry_run_param(request: Request) -> bool | None:
@@ -5751,6 +5772,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
     isn't on postgres backend.
     """
     _check_auth(x_api_key)
+    _refuse_preview(_dry_run_given(request))
     if _mp._config.backend != "postgres":
         raise HTTPException(
             status_code=503,
@@ -5963,6 +5985,7 @@ async def embed_text(request: Request, x_api_key: str | None = Header(default=No
     function is backend-independent.
     """
     _check_auth(x_api_key)
+    _refuse_preview(_dry_run_given(request))
     body = await request.json()
     texts = body.get("texts")
     if not isinstance(texts, list) or not texts:
@@ -6359,7 +6382,9 @@ async def viz(
 
 
 @app.post("/viz/session")
-async def viz_session(x_api_key: str | None = Header(default=None)):
+async def viz_session(
+    x_api_key: str | None = Header(default=None), dry_run_given: bool = Depends(_dry_run_given),
+):
     """Exchange a valid ``X-Api-Key`` header for a short-lived HttpOnly viz
     session cookie, so /viz can be bookmarked without the key in the URL.
 
@@ -6367,6 +6392,7 @@ async def viz_session(x_api_key: str | None = Header(default=None)):
     PALACE_API_KEY is unset, auth is a no-op and no cookie is set (the
     dashboard already works unauthenticated)."""
     _check_auth(x_api_key)
+    _refuse_preview(dry_run_given)
     key = os.getenv("PALACE_API_KEY", "")
     resp = JSONResponse({"authenticated": bool(key),
                          "ttl": PALACE_VIZ_SESSION_TTL_SECONDS if key else 0})
