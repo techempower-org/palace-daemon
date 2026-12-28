@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed — *`mempalace_graph_stats` is answered from a single-flight TTL cache* (Flow fd306ee7)
+
+- CHECK pg-timeouts failed 2026-12-27 22:07 (60 kg-cypher and 2 diary-insert statement timeouts, 21:20-21:49). In that
+  window `mempalace_graph_stats` ran 124 times, each a slow-path tool call: unlike `kg_stats` (#290) it had no fast path
+  and no cache. An argument-free `mempalace_graph_stats` through `_call` (`/mcp`'s fall-through, `GET /stats`, `/graph`)
+  is now computed once per `PALACE_GRAPH_STATS_TTL` seconds (default 120, `0` turns the cache off). Callers that arrive
+  while it runs await the same computation; an error is never cached; each caller gets its own copy with its own id.
+- Tests: `tests/test_graph_stats_cache.py`. `tests/test_save_lane.py` runs with the TTL at 0 (graph_stats is its parking
+  read, one slot per call) and `tests/test_stats_intercept.py` clears the cache per test.
+
 ### Fixed — *an MCP `mempalace_mine` pauses on any hold, as every other mine does* (Flow dd1b5e86; Oracle r1 L8 on #464)
 
 - `mempalace_mine` through `/mcp` was refused only when its own wing was held (#464). A mine into another wing still ran

@@ -29,6 +29,7 @@ import sqlite3
 import sys
 import threading
 import concurrent.futures as _futures
+import copy
 import errno
 import fcntl
 import fnmatch
@@ -3706,8 +3707,85 @@ async def _mcp_refusal(tool, arguments, read_drawer: bool = True) -> "dict | Non
     }
 
 
-async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None) -> dict:
+# ── graph_stats cache + single flight (Flow fd306ee7) ─────────────────────────
+# pg-timeouts 2026-12-27 22:07 FAILed: in a 21:20-21:49 burst, per-turn hook calls asked mempalace_graph_stats 124
+# times. Unlike kg_stats (#290, fast_intercept) it has no fast SQL payload, so every call took a tool slot and ran the
+# tool's full read. An argument-free graph_stats through _call (/mcp's fall-through, /stats, /graph) is now answered
+# from one computation per PALACE_GRAPH_STATS_TTL seconds (default 120, 0 or less turns the cache off); callers that
+# arrive while it runs await the same computation; an error is never cached. Like kg_stats it is an overview of the
+# palace's rooms and tunnels: two minutes stale is fine for every caller on this path.
+_GRAPH_STATS_TOOL = "mempalace_graph_stats"
+_GRAPH_STATS_TTL_DEFAULT = 120.0
+_graph_stats_cache: dict = {"result": None, "at": 0.0}
+_graph_stats_inflight: dict = {}  # event loop -> the task computing graph_stats on it
+
+
+def _graph_stats_ttl() -> float:
+    try:
+        ttl = float(os.environ.get("PALACE_GRAPH_STATS_TTL", "").strip() or _GRAPH_STATS_TTL_DEFAULT)
+    except ValueError:
+        return _GRAPH_STATS_TTL_DEFAULT
+    return max(ttl, 0.0) if math.isfinite(ttl) else _GRAPH_STATS_TTL_DEFAULT
+
+
+def _graph_stats_cache_clear() -> None:
+    """Forget the cached graph_stats (tests; an operator who wants a fresh read sets the TTL to 0)."""
+    _graph_stats_cache["result"] = None
+    _graph_stats_cache["at"] = 0.0
+
+
+def _graph_stats_cacheable(request_dict: dict) -> bool:
+    params = request_dict.get("params")
+    return (
+        request_dict.get("method") == "tools/call"
+        and isinstance(params, dict)
+        and params.get("name") == _GRAPH_STATS_TOOL
+        and not params.get("arguments")  # the tool takes none; anything else is not the call that was cached
+        and _graph_stats_ttl() > 0
+    )
+
+
+def _with_id(envelope: dict, request_dict: dict) -> dict:
+    """A copy for one caller, with its own request id: callers share the cached envelope and must not share edits."""
+    return {**copy.deepcopy(envelope), "id": request_dict.get("id")}
+
+
+async def _call_graph_stats_cached(request_dict: dict, retry_on_hnsw: bool, box: dict | None) -> dict:
+    ttl = _graph_stats_ttl()
+    cached, at = _graph_stats_cache["result"], _graph_stats_cache["at"]
+    if cached is not None and (_time.monotonic() - at) < ttl:
+        _log.info("_call: tool=%s cached (%.0f s old)", _GRAPH_STATS_TOOL, _time.monotonic() - at)
+        return _with_id(cached, request_dict)
+    loop = asyncio.get_running_loop()
+    task = _graph_stats_inflight.get(loop)
+    if task is None:
+        # The leader's box gets the slow path's timing stamps; a caller that joins its computation gets none.
+        task = asyncio.ensure_future(_call(request_dict, retry_on_hnsw, box, _graph_cache=False))
+        _graph_stats_inflight[loop] = task
+
+        def _done(t, _loop=loop):
+            if _graph_stats_inflight.get(_loop) is t:
+                del _graph_stats_inflight[_loop]
+            if t.cancelled() or t.exception() is not None:
+                return
+            result = t.result()
+            if isinstance(result, dict) and "result" in result and "error" not in result:
+                _graph_stats_cache["result"] = dict(result)
+                _graph_stats_cache["at"] = _time.monotonic()
+
+        task.add_done_callback(_done)
+    # shielded: a caller that goes away (a client timeout) does not cancel the computation the others await
+    result = await asyncio.shield(task)
+    return _with_id(result, request_dict) if isinstance(result, dict) else result
+
+
+async def _call(
+    request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None, *, _graph_cache: bool = True
+) -> dict:
     """Run one JSON-RPC request through the fast intercept or the bounded slow path.
+
+    An argument-free ``mempalace_graph_stats`` is answered from its TTL cache first (Flow fd306ee7); the cache's one
+    computation is this same call with ``_graph_cache=False``.
 
     ``box`` (#284): a caller that wants the daemon-side timing split passes a
     dict. The slow path stamps ``entered`` (before the read semaphore),
@@ -3715,6 +3793,8 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
     ``time.monotonic()``; the worker thread stamps ``started`` (monotonic) and
     ``done`` (True). A fast-intercept answer stamps nothing.
     """
+    if _graph_cache and isinstance(request_dict, dict) and _graph_stats_cacheable(request_dict):
+        return await _call_graph_stats_cached(request_dict, retry_on_hnsw, box)
     # #299: intercept BEFORE the semaphore, the in-flight ceiling and the
     # tool executor — none of which the fast SQL payloads need, and all of
     # which are what a parked `tool_kg_stats` exhausts. Every internal caller
