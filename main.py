@@ -3726,7 +3726,7 @@ async def _mcp_refusal(tool, arguments, read_drawer: bool = True) -> "dict | Non
 # times. Unlike kg_stats (#290, fast_intercept) it has no fast SQL payload, so every call took a tool slot and ran the
 # tool's full read. An argument-free graph_stats through _call (/mcp's fall-through, /stats, /graph) is now answered
 # from one computation per PALACE_GRAPH_STATS_TTL seconds (default 120, 0 or less turns the cache off); callers that
-# arrive while it runs await the same computation; an error is never cached. Like kg_stats it is an overview of the
+# arrive while it runs await the same computation; a failure is never cached. Like kg_stats it is an overview of the
 # palace's rooms and tunnels: two minutes stale is fine for every caller on this path.
 _GRAPH_STATS_TOOL = "mempalace_graph_stats"
 _GRAPH_STATS_TTL_DEFAULT = 120.0
@@ -3759,6 +3759,22 @@ def _graph_stats_cacheable(request_dict: dict) -> bool:
     )
 
 
+def _graph_stats_result_cacheable(result) -> bool:
+    """Only a success is cached. A JSON-RPC error has a top-level ``error``; a tool reports its own failure as a
+    result, with ``isError`` true or an ``error`` key in its JSON text (``{"error": "No palace found", ...}``, Oracle
+    N1 on #491). A text that is not a JSON object cannot be told from a failure, so it is not cached either."""
+    if not isinstance(result, dict) or "error" in result or not isinstance(result.get("result"), dict):
+        return False
+    body = result["result"]
+    if body.get("isError"):
+        return False
+    try:
+        payload = json.loads(body["content"][0]["text"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+    return isinstance(payload, dict) and "error" not in payload
+
+
 def _with_id(envelope: dict, request_dict: dict) -> dict:
     """A copy for one caller, with its own request id: callers share the cached envelope and must not share edits."""
     return {**copy.deepcopy(envelope), "id": request_dict.get("id")}
@@ -3783,7 +3799,7 @@ async def _call_graph_stats_cached(request_dict: dict, retry_on_hnsw: bool, box:
             if t.cancelled() or t.exception() is not None:
                 return
             result = t.result()
-            if isinstance(result, dict) and "result" in result and "error" not in result:
+            if _graph_stats_result_cacheable(result):
                 _graph_stats_cache["result"] = dict(result)
                 _graph_stats_cache["at"] = _time.monotonic()
 
