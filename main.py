@@ -3762,18 +3762,23 @@ def _graph_stats_cacheable(request_dict: dict) -> bool:
 def _graph_stats_result_cacheable(result) -> bool:
     """Only a success is cached. A JSON-RPC error has a top-level ``error``; a tool reports its own failure as a
     result, with ``isError`` true, an ``error`` key in its JSON text (``{"error": "No palace found", ...}``, Oracle
-    N1 on #491), or ``"success": false`` there (CodeRabbit 5072883655). A text that is not a JSON object cannot be told
-    from a failure, so it is not cached either."""
+    N1 on #491), or a ``"success"`` there that is not exactly ``true`` (CodeRabbit 5072883655; 0, null and "false" too,
+    Oracle delta read 8164806854). Only an answer with ONE content item is cached: a second item may carry the failure.
+    A text that is not a JSON object cannot be told from a failure, so it is not cached either. A failure nested deeper
+    in the payload cannot be told from data and is not looked for."""
     if not isinstance(result, dict) or "error" in result or not isinstance(result.get("result"), dict):
         return False
     body = result["result"]
     if body.get("isError"):
         return False
+    content = body.get("content")
+    if not isinstance(content, list) or len(content) != 1:
+        return False
     try:
-        payload = json.loads(body["content"][0]["text"])
+        payload = json.loads(content[0]["text"])
     except (KeyError, IndexError, TypeError, ValueError):
         return False
-    return isinstance(payload, dict) and "error" not in payload and payload.get("success") is not False
+    return isinstance(payload, dict) and "error" not in payload and payload.get("success", True) is True
 
 
 def _with_id(envelope: dict, request_dict: dict) -> dict:

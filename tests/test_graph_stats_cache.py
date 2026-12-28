@@ -174,6 +174,30 @@ class TestGraphStatsCache(_Harness):
         self.assertEqual(len(self.calls), 2)
 
 
+class TestResultCacheable(unittest.TestCase):
+    """Oracle delta read on #491 (8164806854): only a plain success is cached. A ``success`` value that is not exactly
+    ``true`` (0, null, "false", "true" as text), and an answer with more than one content item (a second item may carry
+    the failure), are not cached. A failure nested inside the payload cannot be told from data and is not looked for."""
+
+    @staticmethod
+    def _env(*payloads):
+        return {"jsonrpc": "2.0", "id": 1,
+                "result": {"content": [{"type": "text", "text": json.dumps(p)} for p in payloads]}}
+
+    def test_a_success_value_other_than_true_is_not_cached(self):
+        for value in (False, 0, None, "false", "true", 1, [], {}):
+            with self.subTest(value=value):
+                self.assertFalse(main._graph_stats_result_cacheable(self._env({"success": value, "total_rooms": 3})))
+
+    def test_a_second_content_item_is_not_cached(self):
+        self.assertFalse(main._graph_stats_result_cacheable(
+            self._env({"total_rooms": 3}, {"error": "the second half failed"})))
+
+    def test_control_a_plain_answer_and_success_true_are_cached(self):
+        self.assertTrue(main._graph_stats_result_cacheable(self._env({"total_rooms": 3})))
+        self.assertTrue(main._graph_stats_result_cacheable(self._env({"success": True, "total_rooms": 3})))
+
+
 class TestGraphStatsCacheThroughMcp(_Harness):
     async def test_the_hook_shape_over_http_is_cached(self):
         """The burst's own door: ``POST /mcp`` tools/call, as the per-turn hooks send it."""
