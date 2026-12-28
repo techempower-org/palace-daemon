@@ -91,9 +91,11 @@ So:
 - the daemon's own tests and CI install the **fork** (`tests.yml` says so), which is what honours the variable, and
   `TestMinerHonoursTheCheckpointDirVariable` pins that against the installed miner (the variable is the store path;
   unset, it is the default under HOME);
-- **open, for the lane lead:** `mempalace>=3.3.2` lets pip resolve an upstream release the preview's confinement
-  does not apply to. Raise the floor to a fork release, or make `/mine?dry_run=true` refuse when the installed
-  miner has no `jsonl_checkpoint` (a behaviour change on upstream-only installs, so not made here).
+- `mempalace>=3.3.2` still lets pip resolve an upstream release the preview's confinement does not apply to, so
+  `/mine?dry_run=true` now refuses with a 409 (and runs nothing, makes no store) when the installed mempalace has no
+  `mempalace.jsonl_checkpoint` with a `checkpoint_dir` (`_miner_confines_preview_checkpoints` in `main.py`; tests in
+  `TestMineDryRun`). A plain mine is unchanged. What the probe sees is the module and the function, not that the
+  function reads the variable: that is `TestMinerHonoursTheCheckpointDirVariable`'s, against the installed miner.
 
 ## 4. A live preview cancelled over HTTP (Flow dfff6240)
 

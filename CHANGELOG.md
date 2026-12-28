@@ -14,6 +14,28 @@
 - The line is still a **fail** when a hit was not written. `--refile` is unchanged: a page is written whole or not at all.
 - Tests: `tests/test_palace_secrets_nightly_retry.py`, an embedder that raises something other than `RuntimeError` included.
 
+### Fixed — *`/search/age-fused` skips stop-word and hub entities before the graph lookup* (Flow fd306ee7)
+
+- CHECK pg-timeouts failed 2026-12-27 22:07. In the 21:26-21:47 block 158 `/search/age-fused` calls ran (all from
+  127.0.0.1; not the palace-auto-query hook, which never calls this route), some looking up stop words. The builtin
+  extractor lowercases every capitalized word, and each query entity ran one unbounded
+  `MATCH (d:Drawer)-[r:MENTIONS]->(e:Entity {name})`: an entity on a large share of the palace walked every one of its
+  edges. A stop word (`AGE_FUSED_STOP_WORDS` in `search_routes.py`, matched in any case; it leaves out `may`, `will` and
+  `us`, which are also names: May, Will, US) now never reaches the graph, and each lookup stops at
+  `PALACE_AGE_FUSED_HUB_CAP` + 1 mention rows (MENTIONS edges, not drawers; default 1000). An entity that fills the cap
+  is a hub and adds no graph hits. `trace.skipped_entities` names both kinds. `0` turns the cap off and the lookup is
+  unbounded as before; stop words are still skipped and `trace.skipped_entities` is still returned.
+- Tests: `tests/test_age_fused_hub_entities.py`.
+
+### Fixed — *a `/mine` preview is refused on a mempalace that cannot keep its checkpoints aside* (Flow b2dc41c2)
+
+- `POST /mine?dry_run=true` hands the miner a throwaway checkpoint store through `MEMPALACE_MINE_CHECKPOINT_DIR`, and only
+  the fork's `mempalace.jsonl_checkpoint.checkpoint_dir()` reads it; no PyPI release has the module, and
+  `requirements.txt` still allows them. A preview now answers **409** with the reason, before anything runs or any store
+  is made, when that module does not import or has no `checkpoint_dir`; the import failure is logged. A plain mine is
+  unchanged.
+- Tests: `TestMineDryRun` in `tests/test_dry_run_routes.py` (module missing, module without the function, and two controls).
+
 ### Fixed — *an MCP `mempalace_mine` pauses on any hold, as every other mine does* (Flow dd1b5e86; Oracle r1 L8 on #464)
 
 - `mempalace_mine` through `/mcp` was refused only when its own wing was held (#464). A mine into another wing still ran
