@@ -129,7 +129,46 @@ class Window(unittest.TestCase):
         self.metas({"note": "plain"})
         self.assertEqual(self.asked[repr([{"note": "plain"}])], 2)  # the rules may have changed in between
 
-    def test_a_long_value_is_judged_and_not_kept(self):
+    LONG = "plain words of a whole diary entry, copied onto each of its chunks. " * 40
+
+    def test_a_long_clean_value_is_judged_once(self):
+        """A split diary entry's whole text is in every chunk's ``aaak_source``: 35% of a 12 min run (12-27)."""
+        self.assertGreater(len(self.LONG), sd._KEEP_CHARS)
+        self.assertEqual(self.metas(*[{"aaak_source": self.LONG, "chunk_index": i} for i in range(30)]), {})
+        self.assertEqual(self.asked[repr([{"aaak_source": self.LONG}])], 1)
+
+    def test_a_long_value_with_one_character_changed_is_judged_again(self):
+        other = self.LONG[:-1] + "!"
+        self.assertEqual(self.metas({"aaak_source": self.LONG}, {"aaak_source": other}), {})
+        self.assertEqual(self.asked[repr([{"aaak_source": other}])], 1)
+        dirty = self.LONG + FAKE_KEY
+        self.assertEqual(self.metas({"aaak_source": self.LONG}, {"aaak_source": dirty}), {("fake", "aaak_source.aws"): 1})
+
+    def test_a_long_value_is_judged_again_at_another_place(self):
+        """A bundle's joined digests: a write keeps them under ``content_hash`` and nowhere else."""
+        h = ",".join(digest("bundle", i) for i in range(12))
+        self.assertGreater(len(h), sd._KEEP_CHARS)
+        self.assertEqual(self.metas({"content_hash": h}), {})
+        hit = self.metas({"content_hash": h}, {"note": h})
+        self.assertEqual(hit, self.metas({"note": h}))
+        self.assertTrue(hit)
+
+    def test_no_long_text_is_held(self):
+        """Only the digest of a long value is kept: 65,536 of them at 24,000 characters would be 1.5 GB."""
+        judge = sd._judge_once(self.redact, self.redact_metadatas, sd.credential_key(self.redactor))
+        text = "".join([self.LONG, "end"])  # an object of its own, not a constant the module holds
+        before = sys.getrefcount(text)
+        self.assertEqual(judge(text, ("aaak_source", True, False, False)), text)
+        self.asked.clear()
+        self.assertEqual(sys.getrefcount(text), before)
+
+    def test_what_is_kept_of_long_values_is_bounded(self):
+        with mock.patch.object(sd, "_KEEP_ENTRIES", 4):
+            self.metas(*[{"note": f"{i} {self.LONG}"} for i in (*range(20), 19, 0)])
+        self.assertEqual(self.asked[repr([{"note": f"19 {self.LONG}"}])], 1)
+        self.assertEqual(self.asked[repr([{"note": f"0 {self.LONG}"}])], 2)  # pushed out by the ones after it
+
+    def test_a_long_value_with_a_hit_is_judged_each_time_and_counted(self):
         long = "plain words " * 200 + FAKE_KEY
         self.assertEqual(self.metas({"aaak_source": long}, {"aaak_source": long}), {("fake", "aaak_source.aws"): 2})
         self.assertEqual(self.asked[repr([{"aaak_source": long}])], 2)
