@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_refile_page_is_one_transaction as page  # noqa: E402
+import test_refile_page_is_one_transaction as page
 
 psec, TOKEN, SHARED, PRIVATE = page.psec, page.TOKEN, page.SHARED, page.PRIVATE
 CLOSETS = "mempalace_closets"
