@@ -93,6 +93,30 @@ class TestTheComparison(unittest.TestCase):
         self.assertEqual(_lines_beyond(preview, mine, ["filed.md", "fresh.md"]),
                          ["a fresh line of text", "[DRY RUN] other.md -> room:general (2 drawers)"])
 
+    def test_control_a_path_or_id_that_differs_only_in_its_digits_is_reported(self):
+        """Only counts are the preview's own (CodeRabbit 5070684698): a path, file name or id whose digits differ is a
+        line the mine did not print. The count forms here are the ones the real runs print."""
+        mine = ("  Files processed: 1\n  + [   1/2] fresh.jsonl      +4\n    general              1 files\n"
+                "Wrote 2 session manifest drawers; skipped 0.\nWarning: /private/customer1/token\n"
+                "  Source:  /w/run-1/src\n  Id:  drawer_ab12\n")
+        preview = ("  Files processed: 2\n  + [   2/2] fresh.jsonl      +12\n    general              2 files\n"
+                   "Wrote 3 session manifest drawers; skipped 1.\nWarning: /private/customer2/token\n"
+                   "  Source:  /w/run-2/src\n  Source:  /w/2024/src\n  Id:  drawer_ab13\n")
+        self.assertEqual(_lines_beyond(preview, mine, ["filed.md", "fresh.jsonl"]),
+                         ["Warning: /private/customer2/token", "Source:  /w/run-2/src", "Source:  /w/2024/src",
+                          "Id:  drawer_ab13"])
+
+    def test_the_files_text_is_reported_from_either_role_or_part_in_either_run(self):
+        """CodeRabbit 5070684708: a user question, an assistant answer, a notes heading or a body line is reported
+        whether the preview printed it, the real mine did, or both did (the subset comparison passes that last case)."""
+        for text in ("filed question 0 built for the test", "fresh answer 2 fresh answer 2 ",
+                     "# fresh notes built for the test", "a filed line of text"):
+            for preview, mine in ((text, ""), ("", text), (text, text)):
+                with self.subTest(text=text, in_preview=bool(preview), in_mine=bool(mine)):
+                    self.assertTrue(_fixture_text(preview, mine), "the files' text went unreported")
+        self.assertEqual(_fixture_text("  Files processed: 2\n    [DRY RUN] fresh.md -> room:general (2 drawers)",
+                                       "  + [   2/2] fresh.md     +2\n  Source:  /w/src/filed.md"), [])
+
 
 @unittest.skipUnless(os.access(_MP_BIN, os.X_OK) or _MP_REQUIRED, "needs the mempalace CLI beside this python")
 class TestPreviewOutputAgainstARealMine(unittest.TestCase):
