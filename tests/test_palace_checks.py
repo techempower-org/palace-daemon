@@ -911,6 +911,23 @@ class PalaceChecks(unittest.TestCase):
         out = secrets.assess([], raw, _o, 0, 0, NOW, split)
         assert out.startswith("CHECK palace-secret-drawers warn") and "ambiguous 1" in out
 
+    def test_the_step_for_a_boundary_not_joined_fits_its_reason(self):
+        """An ambiguous drawer's chunks are in order and complete, so its step is to redact it whole; the
+        indices and sizes explain the other reasons. Each step is named only when its reason is there."""
+        whole = "redact those drawers whole"
+        shape = "look at the split drawers' chunk indices and sizes"
+        for unjoined, steps in (
+            ({"ambiguous": 2}, (True, False)),
+            ({"ambiguous": 2, "gap": 1}, (True, True)),
+            ({"gap": 1}, (False, True)),
+            ({secrets.SPLIT_UNREAD: 1}, (False, True)),
+            ({}, (False, False)),
+        ):
+            with self.subTest(unjoined=unjoined):
+                out = secrets.assess([], {}, {}, 0, 0, NOW, (1, 1, collections.Counter(unjoined)))
+                assert out.startswith(f"CHECK palace-secret-drawers {'warn' if unjoined else 'ok'} "), out
+                assert (whole in out, shape in out) == steps, out
+
     def test_equal_redacted_text_is_not_taken_for_equal_coverage(self):
         """xreview r2, the exact counterexample: chunks xaa|aay, whole xaaaay -> xPaPy, chunks xPa + Py. The
         outputs join to the same string, yet the whole may hide [2, 3), which the chunks leave raw. Placement
