@@ -34,6 +34,24 @@
 - A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
 - Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
 
+### Fixed — *CHECK palace-secret-drawers keeps a best-effort 12 min run deadline, so it writes its line inside the unit's 15 min* (Flow da26f153)
+
+- The unit runs under `TimeoutStartSec=15min`, and a check systemd kills writes no line at all. Over a 24 h window of
+  192,742 drawers (2026-12-27, nice 15) the deployed check took 1727 s and the #478 version went past 1800 s twice.
+  `RUN_DEADLINE_S` (12 min), measured on the monotonic clock from the process's start, is now checked between rows: on
+  every row the window count and the window scan fetch, before the window cut drops any. The split pass's
+  `SPLIT_DEADLINE_S` is cut to it, so split time comes out of the run's budget. The deadline is best-effort: it cannot
+  interrupt a fetch already in flight or one redaction; the 3 min left of the unit's 15 cover one 150 s statement timeout.
+- At the first check between rows after the deadline, the run stops reading and still writes one line; a fetch or a
+  redaction already in flight can delay that check (the 3 min slack to the 15 min unit covers one statement timeout). The
+  line says how far the run got: drawers judged of the drawers in the window, and wings finished (a cheap count of the
+  window by wing runs first, without the text). It is a warn at least, never ok; a raw hit found before the deadline still
+  fails. When the count is cut, the scan is not started; when the window was cut, the split query is not sent and the
+  line says the split drawers were not joined. A run that finishes in time prints the same line as before.
+- #478 (metadata judged as a write does) was reverted with this change, its deploy held; it is back with the cheaper
+  metadata judging above.
+- Tests: `tests/test_secret_drawers_run_deadline.py` uses a fake clock that a fake redactor advances, and a stub psycopg.
+
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 
 - The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile

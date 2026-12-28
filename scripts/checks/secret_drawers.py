@@ -248,6 +248,53 @@ def _meta_leaves(meta, names: re.Pattern = _CREDENTIAL_KEY) -> tuple[list[tuple[
 
 _END = object()
 
+# The whole run stops this long after the process started (Flow da26f153). The unit's TimeoutStartSec is
+# 15 min, and a killed check writes no line at all: over a 24 h window of 192,742 drawers the check took 1727 s
+# (12-27). The deadline is checked between rows: on every row the window count and the window scan fetch,
+# before the window cut, and before each drawer is judged; the split pass's own deadline is cut to it
+# (_deadlines). Past it the run stops reading, still writes its line, and says how far it got (WindowProgress):
+# a warn at least, never ok. It is best-effort, a rule for the verdict and not a hard bound: it cannot interrupt
+# a fetch already in flight (the server's next page, bounded by the 150 s statement_timeout) or one redaction.
+# The 3 min left of the unit's 15 cover one statement timeout and the queries before the scan.
+RUN_DEADLINE_S = 12 * 60
+PROCESS_STARTED = time.monotonic()  # at import: the unit runs this file as __main__, so the process's start
+DEADLINE_STEP = "palace lane: the window outgrew the run deadline; judge the rest of it"
+
+
+def _deadlines(process_started: float, body_started: float) -> tuple[float, float]:
+    """(run deadline, split-pass deadline) as ``time.monotonic()`` values. The split pass's time comes out of
+    the run's budget: its deadline never passes the run's."""
+    run_deadline = process_started + RUN_DEADLINE_S
+    return run_deadline, min(body_started + SPLIT_DEADLINE_S, run_deadline)
+
+
+class WindowProgress:
+    """How far the window got. ``late``: the scan stopped at the deadline. ``judged``: drawers judged, by wing.
+    ``totals``: the window's drawers by wing, counted before the scan (None when the count itself was cut)."""
+
+    def __init__(self) -> None:
+        self.late = False
+        self.judged: collections.Counter = collections.Counter()
+        self.totals: collections.Counter | None = None
+
+
+def _close(rows) -> None:
+    close = getattr(rows, "close", None)
+    if close:
+        close()
+
+
+def count_window(rows: Iterable[tuple], deadline: float | None):
+    """The window's drawers by wing, from (wing, filed_at) rows already cut to the window; None when the
+    deadline passed before the count was done (the stream is then closed)."""
+    totals: collections.Counter = collections.Counter()
+    for row in rows:
+        if deadline is not None and time.monotonic() > deadline:
+            _close(rows)
+            return None
+        totals[row[0]] += 1
+    return totals
+
 
 def _as_judged(text: str, place: tuple | None, redact, redact_metadatas, names: re.Pattern = _CREDENTIAL_KEY) -> str:
     """One metadata string as a write would store it at its place (see _meta_leaves), or as the full ``redact``
@@ -303,6 +350,8 @@ def scan_window(
     skew: bool = False,
     redact_metadatas=None,
     names: re.Pattern = _CREDENTIAL_KEY,
+    deadline: float | None = None,
+    progress: WindowProgress | None = None,
 ):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
     from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
@@ -311,15 +360,23 @@ def scan_window(
     without it (a test of the walk alone) they are judged by ``redact``. ``names`` tells a key that names a
     credential (see credential_key). With ``rules_since`` unknown every raw hit
     counts as current. With ``skew`` (the daemon runs another redactor than the disk's) every hit is older, timed or
-    not (CodeRabbit on #458)."""
+    not (CodeRabbit on #458). Past ``deadline`` (a ``time.monotonic()`` value, checked before each drawer is
+    judged) the stream is closed and ``progress.late`` set; ``progress.judged`` counts the drawers judged, by wing."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
     n = 0
     judge = _judge_once(redact, redact_metadatas, names)
     for row in rows:
+        if deadline is not None and time.monotonic() > deadline:
+            if progress is not None:
+                progress.late = True
+            _close(rows)
+            break
         wing, stamp, doc = row[:3]
         n += 1
+        if progress is not None:
+            progress.judged[wing] += 1
         when = filed(stamp)
         bucket = older if skew or (rules_since and when and when < rules_since) else raw
         doc = doc or ""
@@ -361,7 +418,8 @@ UNJOINED = ("bad_index", "gap", "too_big", "ambiguous", "out_of_time", "lone")
 # verdict, not a bound on the time: the work between two clock reads (a redaction of up to SPLIT_MAX_CHARS,
 # or a placement and comparison) is not interrupted. Waiting for the server's next row is bounded by the statement_timeout
 # the query sets, not by this. Past it the stream is closed, not read to its end: the boundaries reached are
-# counted as out_of_time and the rest is said unread.
+# counted as out_of_time and the rest is said unread. The run deadline cuts it (_deadlines): split time
+# comes out of the run's budget.
 SPLIT_DEADLINE_S = 12 * 60
 SPLIT_UNREAD = "unread"  # key in the not-joined counter: 1 when the stream was closed at the deadline
 
@@ -686,13 +744,29 @@ def assess(
     split: tuple | None = None,
     skew: bool = False,
     skew_age: dt.timedelta | None = None,
+    cut: WindowProgress | None = None,
 ) -> str:
     """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
     ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first, with its age
     (``skew_age``: since the check first saw this pair of shas; None when that cannot be known). Under skew every
     scanner puts its hits in ``older``, so ``raw`` is empty and the line could never fail: a skew older than
-    SKEW_FAIL_AFTER fails instead, hits or not."""
-    window = f"{n} drawers filed since {since:%a %H:%M}"
+    SKEW_FAIL_AFTER fails instead, hits or not. ``cut``: how far the window got; when the run stopped at its
+    deadline the line says so first and is a warn at least, never ok."""
+    late = cut is not None and cut.late
+    deadline = ""
+    if late:
+        totals = cut.totals
+        window = f"{n} of {'?' if totals is None else sum(totals.values())} drawers filed since {since:%a %H:%M}"
+        wings = (
+            "wings finished unknown"
+            if totals is None
+            else f"{sum(1 for w, k in totals.items() if cut.judged[w] >= k)} of {len(totals)} wings finished"
+        )
+        deadline = f"run deadline ({RUN_DEADLINE_S // 60} min) reached: {wings}, the rest of the window not judged"
+        if split is None:
+            deadline += " and the split drawers not joined"
+    else:
+        window = f"{n} drawers filed since {since:%a %H:%M}"
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
         drawers, joined, unjoined = split
@@ -731,9 +805,11 @@ def assess(
     if raw:
         # Coverage that was incomplete is said even when the line fails, and before the per-wing details,
         # so a long wing list cannot push it past the line's length (CodeRabbit on b070e32a).
-        coverage = "".join(f" [{also}]" for also in (not_joined, partial) if also)
+        coverage = "".join(f" [{also}]" for also in (deadline, not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
+        if late:
+            nxt = f"{DEADLINE_STEP}; {nxt}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -742,7 +818,7 @@ def assess(
         if partial:
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
-    warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
+    warns = [also for also in (deadline, not_joined, partial) if also]  # coverage first, before the per-wing lists
     skew_failed = skew and skew_age is not None and skew_age >= SKEW_FAIL_AFTER
     if skew:
         why = f"; failing: skew for over {SKEW_FAIL_AFTER.total_seconds() / 3600:g} h" if skew_failed else ""
@@ -766,6 +842,8 @@ def assess(
         )
     if warns:
         steps = [SKEW_STEP] if skew else []
+        if late:
+            steps.append(DEADLINE_STEP)
         if (
             new or older or older_split
         ):  # the wording the line had before unscanned drawers were reported
@@ -917,7 +995,7 @@ def daemon_start() -> dt.datetime | None:
 
 
 def body() -> None:
-    started = time.monotonic()
+    run_deadline, split_deadline = _deadlines(PROCESS_STARTED, time.monotonic())
     now = dt.datetime.now(dt.timezone.utc)
     since = now - dt.timedelta(hours=WINDOW_HOURS)
     try:
@@ -973,6 +1051,38 @@ def body() -> None:
                 )
                 hashed += cur.fetchall()
 
+            def in_window(when) -> bool:
+                return (filed(when) or now) >= since
+
+            progress = WindowProgress()
+
+            def expired() -> bool:
+                # Checked on every row a cursor hands out, BEFORE the window cut: the SQL fetches 14 h wider,
+                # and rows the cut rejects would otherwise never meet the clock (CodeRabbit on #486). Expiry
+                # ends the stream (the with-block closes the cursor) and is seen through progress.late.
+                if time.monotonic() > run_deadline:
+                    progress.late = True
+                return progress.late
+
+            def window_wings():
+                # The window's drawers by wing, without their text, so a run cut at the deadline can say
+                # how far it got. The same rows the window scan reads, cut by the same rule.
+                for table in TABLES:
+                    with conn.cursor(name=f"secret_drawers_count_{table}") as cur:
+                        cur.itersize = 5000
+                        cur.execute(
+                            f"select wing, metadata->>'filed_at' from {table} where metadata->>'filed_at' >= %s",
+                            (stamp,),
+                        )
+                        for row in cur:
+                            if expired():
+                                return
+                            if in_window(row[1]):
+                                yield row[0], row[1]
+
+            totals = count_window(window_wings(), run_deadline)
+            progress.totals = None if progress.late else totals
+
             def window():
                 # Streamed (a server-side cursor), and a metadata value over _META_TEXT_MAX is sent
                 # as NULL with a flag rather than fetched: memory holds a page, not the window.
@@ -987,17 +1097,26 @@ def body() -> None:
                             (_META_TEXT_MAX, _META_TEXT_MAX, stamp),
                         )
                         for wing, when, doc, meta, too_big in cur:
-                            if (filed(when) or now) >= since:
+                            if expired():
+                                return
+                            if in_window(when):
                                 yield wing, when, doc, TOO_BIG if too_big else meta
 
-            raw, older, unhashed, n = scan_window(
-                window(),
-                redact,
-                rules_since,
-                skew=skew,
-                redact_metadatas=redact_metadatas,
-                names=credential_key(_redact_mod),
-            )
+            if progress.totals is None:
+                # The count itself ran into the deadline: the scan is not started (CodeRabbit on #486).
+                progress.late = True
+                raw, older, unhashed, n = collections.Counter(), collections.Counter(), 0, 0
+            else:
+                raw, older, unhashed, n = scan_window(
+                    window(),
+                    redact,
+                    rules_since,
+                    skew=skew,
+                    redact_metadatas=redact_metadatas,
+                    names=credential_key(_redact_mod),
+                    deadline=run_deadline,
+                    progress=progress,
+                )
 
             def split_rows():
                 # ONE stream over both tables, ordered by parent then index: a drawer's chunks can sit in
@@ -1023,9 +1142,14 @@ def body() -> None:
                     for parent, idx, wing, stamp, doc, big in cur:
                         yield parent, idx, wing, stamp, TOO_BIG if big else doc
 
-            split = scan_split_drawers(
-                split_rows(), redact, rules_since, raw, older, deadline=started + SPLIT_DEADLINE_S, skew=skew
-            )
+            if progress.late:
+                # Past the run deadline already: the split query (a sort over every chunk) is not even sent,
+                # and the line says so (assess).
+                split = None
+            else:
+                split = scan_split_drawers(
+                    split_rows(), redact, rules_since, raw, older, deadline=split_deadline, skew=skew
+                )
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         emit(
             NAME,
@@ -1051,6 +1175,7 @@ def body() -> None:
             split,
             skew,
             age,
+            cut=progress,
         ),
     )
 
