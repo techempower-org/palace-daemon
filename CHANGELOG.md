@@ -2,23 +2,23 @@
 
 ## Unreleased
 
-### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
+### Fixed — *CHECK palace-secret-drawers keeps a best-effort 12 min run deadline, so it writes its line inside the unit's 15 min* (Flow da26f153)
 
-- The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
-  space-free absolute `source_file`). A write goes through `mempalace.redact.redact_metadatas`, which also keeps a 64-hex
-  `source_key`, a bundle's comma-joined digests, any digest under a `*_hash`/`*_sha256`-like key and a `source_path`. So a
-  clean drawer with one of those was a **fail**: "raw secret-shaped run(s)" (`other_metadata.hex`). Each value is now judged
-  by `redact_metadatas`, under its own key. A string inside a list has no key of its own, so it is judged by the full
-  `redact()`, as a write judges it (`_redact_value` in mempalace.redact). `_EXEMPT_META` is gone. Keys are still judged
-  by `redact()`.
-- One place is stricter than a write: a write keeps any whole hex value under a `*_id` key, so a value it keeps under a key
-  that names a credential (`webhook_id`, `api_key_id`, at any depth) is judged by the full `redact()` too. So is an id at
-  any depth inside such a key (`{"webhooks": {"door": {"id": …}}}`) and a digest directly inside one; a deeper digest is
-  not. The names are mempalace's own (`_CREDENTIAL_KEY`, techempower-org/mempalace#835), or a copy of them while the
-  installed mempalace has none. A digest named for one (`secret_hash`, `token_sha256`) is left to the write's judgement.
-- A token under `id`, `ids` or `drawer_id` stays clean on purpose: a write keeps it, since those hold generated ids.
-- A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
-- Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
+- The unit runs under `TimeoutStartSec=15min`, and a check systemd kills writes no line at all. Over a 24 h window of
+  192,742 drawers (2026-12-27, nice 15) the deployed check took 1727 s and the #478 version went past 1800 s twice.
+  `RUN_DEADLINE_S` (12 min), measured on the monotonic clock from the process's start, is now checked between rows: on
+  every row the window count and the window scan fetch, before the window cut drops any. The split pass's
+  `SPLIT_DEADLINE_S` is cut to it, so split time comes out of the run's budget. The deadline is best-effort: it cannot
+  interrupt a fetch already in flight or one redaction; the 3 min left of the unit's 15 cover one 150 s statement timeout.
+- At the first check between rows after the deadline, the run stops reading and still writes one line; a fetch or a
+  redaction already in flight can delay that check (the 3 min slack to the 15 min unit covers one statement timeout). The
+  line says how far the run got: drawers judged of the drawers in the window, and wings finished (a cheap count of the
+  window by wing runs first, without the text). It is a warn at least, never ok; a raw hit found before the deadline still
+  fails. When the count is cut, the scan is not started; when the window was cut, the split query is not sent and the
+  line says the split drawers were not joined. A run that finishes in time prints the same line as before.
+- #478 (metadata judged as a write does) is reverted off main for now: its deploy was held, and PR B re-lands it with
+  cheaper metadata judging.
+- Tests: `tests/test_secret_drawers_run_deadline.py` uses a fake clock that a fake redactor advances, and a stub psycopg.
 
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 
