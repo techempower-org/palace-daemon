@@ -412,5 +412,54 @@ class TestStrictGrammar(_Base):
                     self.assertEqual(r.status_code, 401, r.text)
 
 
+
+class TestRoutesWithoutAPreviewRefuseTheFlag(_Base):
+    """nebula N1 on 0918f326 (comment 8163860091): ``POST /mcp?dry_run=true`` dispatched a real add-drawer write, the
+    flag silently ignored, so a caller asking for a preview wrote for real. The 7 POST routes with no preview refuse
+    a ``dry_run`` parameter in any spelling (422, after auth) and run nothing: /mcp writes and cannot honour it with
+    zero writes; the other 6 write nothing in the palace, and answering their usual result to a preview request
+    would still be ignoring the flag."""
+
+    ADD = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "mempalace_add_drawer",
+                      "arguments": {"wing": "w", "room": "decisions", "content": "text built for the test"}}}
+    ROUTES = (("/mcp", ADD), ("/cypher", {"query": "MATCH (n) RETURN n LIMIT 1"}), ("/embed", {"texts": ["x"]}),
+              ("/viz/session", None), ("/search/hybrid", {"query": "x"}), ("/search/keyword", {"query": "x"}),
+              ("/search/age-fused", {"query": "x"}))
+
+    def _post(self, path, body, query):
+        kw = {"json": body} if body is not None else {}
+        return self.client.post(f"{path}?{query}", **kw)
+
+    def test_mcp_with_dry_run_writes_nothing(self):
+        r = self._post("/mcp", self.ADD, "dry_run=true")
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("no dry_run preview", r.json()["detail"])
+        self.assertEqual(self.calls, [], "POST /mcp?dry_run=true dispatched the write")
+
+    def test_control_mcp_without_the_flag_dispatches_the_write(self):
+        r = self.client.post("/mcp", json=self.ADD)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.calls, ["mempalace_add_drawer"])
+
+    def test_every_route_without_a_preview_refuses_the_flag_in_any_spelling(self):
+        for path, body in self.ROUTES:
+            for query in ("dry_run=true", "dry_run=false", "dry_run=", "dry_run", "dry_run=1", "x=1&dry_run=true"):
+                with self.subTest(path=path, query=query):
+                    r = self._post(path, body, query)
+                    self.assertEqual(r.status_code, 422, r.text)
+                    detail = r.json().get("detail")
+                    self.assertIsInstance(detail, str, "a body-validation 422, not the route's refusal")
+                    self.assertIn("no dry_run preview", detail)
+        self.assertEqual(self.calls, [])
+
+    def test_a_flag_without_a_key_is_401_first(self):
+        with patch.dict(os.environ, {"PALACE_API_KEY": "k-built-for-the-test"}):
+            for path, body in self.ROUTES:
+                with self.subTest(path=path):
+                    self.assertEqual(self._post(path, body, "dry_run=true").status_code, 401)
+        self.assertEqual(self.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
