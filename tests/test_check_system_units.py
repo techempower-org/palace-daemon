@@ -49,7 +49,8 @@ COMMON = {
     "Type": ["oneshot"],
     "User": ["@USER@"],
     "Environment": ["PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin", "HOME=@HOME@"],
-    "EnvironmentFile": ["@HOME@/.config/palace-checks/env"],
+    # root-owned: PID 1 reads it as root, so never a file the account could swap for a symlink (Flow 01969745)
+    "EnvironmentFile": ["/etc/palace-checks/env"],
     "IOSchedulingClass": ["idle"],
     "UMask": ["0077"],
     "LimitCORE": ["0"],
@@ -370,6 +371,15 @@ class NeedleProbe(unittest.TestCase):
 # State lives in files under STUB_DIR/state: "<scope>.<unit>" holds "enabled active", "disabled inactive", ...; a
 # system service's runs in "sys.<unit>.run" ("<inactive-enter counter> <result>").
 STUBS = {
+    # python3 -I root_env.py ...: the real helper, with /etc/palace-checks mapped under STUB_DIR, the account's uid
+    # (4242 here) mapped to the test's own, and the copy owned by the test's user instead of root
+    "python3": r"""
+        echo "python3 $*" >> "$STUB_LOG"
+        mkdir -p "$STUB_DIR/etc"
+        a=(); for x; do x="${x//\/etc\/palace-checks/$STUB_DIR/etc/palace-checks}"; [ "$x" = 4242 ] && x="$(/usr/bin/id -u)"; a+=("$x"); done
+        case " $* " in *" ensure "*) a+=(--owner "$(/usr/bin/id -u):$(/usr/bin/id -g)") ;; esac
+        exec /usr/bin/python3 "${a[@]}"
+    """,
     "id": """
         case "$*" in
           "-u") echo "${STUB_UID0:-0}" ;;
@@ -721,7 +731,7 @@ class InstallerRun(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         probe, needle = [x for x in self.lines() if x.startswith("systemd-run")]
         for want in ("-p User=tester", "-p ProtectHome=read-only", "-p ProtectSystem=strict",
-                     f"-p EnvironmentFile={self.home}/.config/palace-checks/env",
+                     "-p EnvironmentFile=/etc/palace-checks/env",
                      f"-p ReadWritePaths={self.home}/.local/state/checks \"-{self.home}/.config/Bitwarden CLI\" "
                      "-/run/user/4242/vault-cli.lock -/run/user/4242/vault-calls.log"):
             self.assertIn(want, probe)
@@ -756,6 +766,40 @@ class InstallerRun(unittest.TestCase):
         self.assertTrue(self.no_install())
         self.env_file.unlink()
         self.assertEqual(self.run_installer("unit-drift").returncode, 4)
+
+    def test_the_root_copy_is_made_before_any_probe_and_a_symlinked_source_is_refused(self):
+        r = self.run_installer("unit-drift")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        copy = self.tmp / "etc/palace-checks/env"
+        self.assertEqual(copy.read_text(), self.env_file.read_text())
+        log = self.lines()
+        made = next(i for i, x in enumerate(log) if x.startswith("python3 -I ") and " ensure " in x)
+        self.assertLess(made, min(i for i, x in enumerate(log) if x.startswith("systemd-run")))
+        self.assertIn(f"--src {self.env_file} --dest /etc/palace-checks/env --src-uid 4242", log[made])
+        # a symlink at the account's file: refused, nothing installed
+        shutil.rmtree(self.tmp / "etc")
+        self.reset()
+        real = self.tmp / "planted"
+        real.write_text(self.env_file.read_text())
+        self.env_file.unlink()
+        self.env_file.symlink_to(real)
+        r = self.run_installer("unit-drift")
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("could not be made from", r.stderr)
+        self.assertFalse(copy.exists())
+        self.assertTrue(self.no_install())
+
+    def test_the_line_dir_is_read_from_the_root_copy_which_is_never_overwritten(self):
+        etc = self.tmp / "etc/palace-checks"
+        etc.mkdir(parents=True, mode=0o700)
+        copy = etc / "env"
+        copy.write_text("PALACE_CHECKS_DIR=/elsewhere\n")
+        copy.chmod(0o600)
+        r = self.run_installer("unit-drift")  # the account's copy names the right dir; root's copy is what counts
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("PALACE_CHECKS_DIR must be", r.stderr)
+        self.assertEqual(copy.read_text(), "PALACE_CHECKS_DIR=/elsewhere\n")
+        self.assertTrue(self.no_install())
 
     def test_a_user_manager_that_does_not_answer_changes_nothing(self):
         r = self.run_installer(*MIGRATED, STUB_USERMGR="down")

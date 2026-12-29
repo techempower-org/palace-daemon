@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### Security — *system units load their env from root-owned /etc, never from the account's home* (raven 103 b; Flow 01969745)
+
+- PID 1 reads a system unit's `EnvironmentFile=` as root before `User=` applies. `palace-daemon.service` named
+  `/home/jp/.config/palace-daemon/env` and seven system checks (with refile-zero, which main added after this change was written) `@HOME@/.config/palace-checks/env`, files the account can
+  swap for a symlink to anything root reads; with `Restart=always` the account only had to kill its own daemon. They
+  now name `/etc/palace-daemon/env` and `/etc/palace-checks/env` (root:root 0600 in 0700 dirs).
+- Both installers make the `/etc` file from the account's copy when it is absent (`scripts/systemd/root_env.py`:
+  a regular file the account owns, O_NOFOLLOW, no value printed) and never overwrite an existing one. The account's
+  `~/.config/palace-daemon/env` stays as its clients' copy (no reader changed); a key rotation updates both.
+- `tests/test_unit_env_off_home.py` fails on any system unit that names an env file or credential under a home;
+  the user units (outline/slack/calls/share mines, install-checks.sh's checks) stay allowed.
+- Root never writes in the account's home: `install-system-checks.sh` deletes and reads its sandbox probe files
+  through `as_user`, and the runbook's restore runs as the account (0600 also on an existing file). The test scans
+  every command on an installer line, not only the first. `install_daemon_unit.py` says how many keys it copied.
+- CodeRabbit on #471:
+  - The move checks the root file's `PALACE_API_KEY` is not empty before the restart. An empty key turns the
+    daemon's auth off. `root_env.py set` answers by exit code and prints no value; an `export` line counts as
+    missing, as systemd ignores it. After the restart, a request without the key must answer 401.
+  - The rollback restores the home file through a temp file, so a failed read leaves the file as it was.
+  - The trim keeps the client's own overrides (`PALACE_MCP_MODE`, `PALACE_MCP_TIMEOUT`, `MEMPALACE_CONFIG`).
+  - The installer loads `root_env.py` with bytecode writes off, so root writes no `__pycache__` in the checkout.
+  - The test allows a credential path only under `/etc/` or the credential stores, so a home anywhere is caught.
+  - The script scan reads a continued line whole, looks through wrappers, and sees a root `sh -c`, `eval`,
+    `xargs` or `find -delete`.
+  - `root_env.py` reads an env file with systemd's own rules, not line by line. A quoted value can run over lines,
+    so a `PALACE_API_KEY=` line inside another key's quotes counts as missing. A file holding a NUL is refused. The
+    test pins 44 cases recorded from systemd 255.
+  - The runbook's intro names the client overrides the trim keeps. The trim checks each required name, not a count.
+    Step 5 says a `000` means the daemon is not listening, and a key count is not taken as proof that a file is full.
+
 ### Added — *a `dry_run` preview on every other mutating route* (#329, Flow 1ab8da94)
 
 - #418 gave `DELETE /memory/{id}`, `/repair` and `/mine` a `?dry_run=true` preview. The rest of the routes that change
@@ -17,6 +47,7 @@
 - README: the route table names each preview, and a note names the seven routes that refuse the flag and why.
 - Tests: `tests/test_dry_run_write_routes.py`, a preview and a control per route, the grammar on every one, and the
   refusal on the seven.
+
 ### Fixed — *CHECK palace-secret-drawers judges a repeated metadata string once per run* (Flow da26f153)
 
 - Judging metadata as a write does (#478) took the check past its unit's 15 min: on a real 24 h window (192,742 drawers) it
