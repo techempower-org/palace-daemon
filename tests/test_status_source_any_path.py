@@ -85,8 +85,9 @@ class TestSessionPaths(unittest.TestCase):
     def test_a_path_mined_since_the_walk_is_found_without_another(self):
         db = _Palace({HOME: 3})
         instruments.session_paths(HOME, db.connect)
-        db.drawers[SHARE] = 5
+        db.drawers.update({SHARE: 5, "/h/bbbb.jsonl": 6})
         instruments.invalidate_source(SHARE)  # what the daemon calls after each mine
+        instruments.invalidate_source("/h/bbbb.jsonl")
         self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3, SHARE: 5})
         self.assertEqual(db.walks, 1)
 

@@ -81,7 +81,7 @@ class TestMineShare(unittest.TestCase):
         self.srv.any_path = True  # False: a daemon from before /status/source took any_path
         self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
         self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.01,), daemon=True).start()  # its shutdown poll
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
         tmp = tempfile.TemporaryDirectory()
