@@ -442,7 +442,8 @@ migrate() {
   prove_run "$n"
   mig_n=""     # proven: the user copy may go
   if [ "$mig_copy" = 1 ]; then
-    rm -f -- "$userdir/$svc" "$userdir/$tmr" "$userdir/timers.target.wants/$tmr"
+    # as the account: root would follow a symlinked dir the account planted under its home
+    as_user rm -f -- "$userdir/$svc" "$userdir/$tmr" "$userdir/timers.target.wants/$tmr"
     um daemon-reload >/dev/null 2>&1 || echo "install-system-checks: $n: user manager reload failed; its timer is disabled and stopped, so it cannot fire" >&2
     echo "install-system-checks: $n: the system timer is on; the user unit and timer are retired"
   else

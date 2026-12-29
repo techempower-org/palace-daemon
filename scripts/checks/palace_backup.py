@@ -5,8 +5,8 @@ The nightly dump (a system timer outside this repo writes ``<dir>/mempalace-YYYY
 ``.tmp`` file it promotes only after its own ``gzip -t``, and keeps seven days) had no CHECK line at all
 (Flow f1f8d214): a dump that stopped, shrank or broke would have gone unseen until a restore was needed.
 
-Daily, read on the host that holds the dumps (``PALACE_BACKUP_DIR`` in ``~/.config/palace-checks/env``;
-no path or host is named in this repo):
+Daily, read on the host that holds the dumps (``PALACE_BACKUP_DIR`` in ``/etc/palace-checks/env``, the system
+unit's env file; no path or host is named in this repo):
 - the schedule: the most recent SCHEDULED run (the timer's next elapse minus ``PERIOD_H``) must be
   followed, within 2 h, by a finished run and a dump written after it (a missed night fails even while
   yesterday's dump is young, and so does a timer that never fired); a timer not active or not enabled fails;

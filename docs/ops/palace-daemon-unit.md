@@ -101,13 +101,16 @@ this order. Each step must pass before the next one. No step prints a value.
 > [!WARNING]
 > **After step 6 the home copy is no longer a full env file.**
 >
-> - A `--restore` puts back the old unit, which loads the home file. Put the full file back in the home **first**
->   (for example `sudo install -o <account> -g <account> -m 0600 /etc/palace-daemon/env
->   ~<account>/.config/palace-daemon/env`), or the daemon's next start (any crash, under `Restart=always`) runs
->   without every setting that was only in it.
+> - A `--restore` puts back the old unit, which loads the home file. Put the full file back in the home **first**,
+>   or the daemon's next start (any crash, under `Restart=always`) runs without every setting that was only in it.
+>   Run it **as the account**, so root only reads `/etc` and never writes in the home (root would follow a
+>   symlinked directory the account put there):
+>   `sudo cat /etc/palace-daemon/env | (umask 077; cat > ~/.config/palace-daemon/env)`.
+>   Then check names only: `grep -c '=' ~/.config/palace-daemon/env` matches the `/etc` file's count from step 3.
 > - **Never rebuild a lost `/etc/palace-daemon/env` from the trimmed home copy.** The installer copies whatever the
->   home file holds when `/etc` is absent and reports success; it cannot tell a trimmed file from a full one. Restore
->   the full file from the vault or a backup with `sudoedit`, and only then run the installer.
+>   home file holds when `/etc` is absent and reports success; it cannot tell a trimmed file from a full one. It
+>   does say how many keys it copied (`made from … (N keys)`): 3 is the trimmed copy. Restore the full file from the
+>   vault or a backup with `sudoedit`, and only then run the installer.
 
 **Rollback:** `sudo python3 -I scripts/systemd/install_daemon_unit.py --restore <backup dir>`. After the move's step 6,
 read the warning above first.

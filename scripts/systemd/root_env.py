@@ -170,6 +170,16 @@ def get(dest: Path, key: str) -> str:
     return value
 
 
+KEY_LINE = re.compile(rb"^[ \t]*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def key_count(dest: Path) -> int:
+    """How many ``NAME=`` lines ``dest`` holds (read without following a link); no value leaves this function."""
+    fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        return sum(1 for line in f if KEY_LINE.match(line))
+
+
 def _owner(text: str) -> tuple[int, int]:
     u, _, g = text.partition(":")
     return int(u), int(g)
@@ -190,7 +200,11 @@ def main(argv=None) -> int:
     try:
         if a.cmd == "ensure":
             done = ensure(a.src, a.dest, a.src_uid, a.owner)
-            print(f"root_env: {a.dest} {'made from ' + str(a.src) if done == 'created' else 'exists; kept as it is'}")
+            if done == "created":
+                n = key_count(a.dest)  # names counted, no value read out: a trimmed source shows itself here
+                print(f"root_env: {a.dest} made from {a.src} ({n} key{'' if n == 1 else 's'})")
+            else:
+                print(f"root_env: {a.dest} exists; kept as it is")
         else:
             print(get(a.dest, a.key))
     except (RootEnvError, OSError) as exc:
