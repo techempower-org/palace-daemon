@@ -176,6 +176,19 @@ class AllWings(_LockDir):
         self.assertIsInstance(got, bench_lock.WingHeld)
         self.assertIn("all wings are held", got.message)
 
+    def test_a_star_line_does_not_hide_a_named_hold(self):
+        """As for an unreadable hold (CodeRabbit 5063201131 on #464): a wing a readable hold names is refused as that
+        wing, so a held save is dropped rather than requeued; any other wing is refused as all wings."""
+        (self.dir / f"{HOLD}.hold").write_text("why\nwings: *\n", encoding="utf-8")
+        (self.dir / "named.hold").write_text("why\nwings: money\n", encoding="utf-8")
+        got = bench_lock.refuse_if_held([bench_lock.wing_spellings("money")])
+        self.assertIsInstance(got, bench_lock.WingHeld)
+        self.assertFalse(got.all_wings)
+        self.assertEqual(got.holds, ["named"])
+        other = bench_lock.refuse_if_held([bench_lock.wing_spellings("palace_nemotron")])
+        self.assertTrue(other.all_wings)
+        self.assertEqual(other.holds, [HOLD])
+
 
 if __name__ == "__main__":
     unittest.main()
