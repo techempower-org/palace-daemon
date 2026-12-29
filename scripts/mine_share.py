@@ -47,12 +47,12 @@ whichever of its copies comes first, so a session whose drawers go away is mined
 session off for FAIL_BACKOFF_S (3 h) without using the run's checks (the run still exits 1 while any session's
 backoff lasts, read from the check records, whether or not its file is a candidate this run). Every check is recorded with its time,
 whatever it found (a count, a failure, or none and then a mine, failed or not), at the time the check returned. Each run checks the candidates
-in one order, oldest first: the time of a session's last check, or, for one never asked, when its file settled
-(its mtime; a check time in the future counts as never asked). So failing sessions and mined ones whose files
-keep changing go behind the rest, and a session asked earlier goes before sessions whose files settled after
-that check. Not a guarantee against every schedule: a copy that keeps its old mtime counts from that mtime, so
-new copies with older mtimes, arriving faster than --max-checks per run, would go first for as long as they
-kept coming (xreview r6; a persisted first-seen time would close it, follow-up).
+in one order, oldest first: the time of a session's last check, or, for one never asked, when this sweep first
+saw a copy of it (``_first_seen`` in the state file, persisted; a check time in the future counts as never asked,
+and a first-seen time in the future is restamped). So failing sessions and mined ones whose files keep changing go
+behind the rest, a session asked earlier goes before sessions first seen after that check, and new copies whose
+files keep old mtimes go behind every session already waiting, however fast they come (Flow 58796d03; xreview r6
+at ecc1f511 on #435). A session's first-seen time goes when no copy of it is left in the share.
 
 A state file that is there but cannot be read or parsed stops a real run (exit 1, nothing asked or posted, the
 file left for a person): starting empty would forget which sessions were mined from which copy and post their
@@ -81,12 +81,23 @@ with the drain's own answer for that path, GET /mine/drain-state (Flow 26367afd;
     cannot ask, so it holds.
 The record changed is saved before any check or post; a save that fails stops the run.
 
+A mined record is a receipt: it vetoes the session's other copies, and its own file while unchanged. Every
+RECEIPT_RENEW_S (24 h) it is renewed against the drawers it stands for, for a session with a copy among this run's
+candidates, at most --max-renewals per run (default 20), the longest unconfirmed first, through the same
+GET /mine/drain-state (Flow 58796d03; CodeRabbit (b) on pd#435):
+  - drawers under its path: renewed;
+  - none, and the drain says pending, active or unknown: it stands, and is asked again next run;
+  - none, and the drain says done or dropped: the receipt goes, and the session may be mined again from its
+    oldest copy (a drawer check at its own transcript path still comes first);
+  - no usable answer: it stands and the run exits 1.
+A mine, or a queued copy found to have drawers, confirms its receipt at that moment. A dry run asks and writes
+nothing.
+
 Limits, each with its own row (xreview r1 on #437):
   - A /mine skip that means "already mined from this path" records no ownership, so a later sibling can be mined
     under another path: Flow 28b20196.
   - Copies of one session under differently encoded project dirs check different home paths; a daemon lookup by
     session id over all paths would close it: Flow 104ffdd8.
-  - The arrival-order schedule above (a persisted first-seen time): its own row from the #435 split.
 
 A file mined with rc 0 is recorded by (size, mtime_ns) in the state file (0600) and not posted again until
 it changes. The miner is idempotent anyway (file_already_mined with check_mtime), so the state only saves a
@@ -122,6 +133,9 @@ HELD_RECHECK_S = 6 * 3600.0  # a session found held is asked again after this, t
 FAIL_BACKOFF_S = 3 * 3600.0  # a session whose check failed waits this long, so later sessions get the checks
 QUEUED_RECHECK_S = 6 * 3600.0  # a file the daemon queued for its drain is posted again after this (or on a change)
 _DRAIN_STATES = frozenset({"pending", "active", "done", "dropped", "unknown"})  # GET /mine/drain-state (26367afd)
+RECEIPT_RENEW_S = 24 * 3600.0  # a mined record is renewed against its drawers this often (Flow 58796d03)
+_FIRST_SEEN = "_first_seen"  # state key: {session id: when this sweep first saw a copy of it} (Flow 58796d03)
+_RECEIPTS = "_receipts"  # state key: {share path: when its mined record was last confirmed against its drawers}
 _CHECKS = "_checks"  # state key: {session id: {"asked": t[, "held": n | "failed": true]}}; mined entries are paths
 TIMEOUT_S = 3600.0  # urllib socket timeout: per blocking read, not a whole-request deadline (the unit has that)
 TAIL = 300
@@ -285,6 +299,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--settle-min", type=float, default=60.0)
     ap.add_argument("--max", type=int, default=10, help="posts per run (default 10)")
     ap.add_argument("--max-checks", type=int, default=50, help="drawer checks per run (default 50)")
+    ap.add_argument("--max-renewals", type=int, default=20, help="receipt renewals per run (default 20)")
     ap.add_argument("--dry-run", action="store_true")
     try:
         args = ap.parse_args(argv[1:])
@@ -332,6 +347,9 @@ def main(argv: list[str]) -> int:
         return 1
     mined = failed = skipped = deferred = 0
     mined_from: dict[str, set[str]] = {}  # id -> share copies this sweep mined
+    receipts = state.get(_RECEIPTS)
+    if not isinstance(receipts, dict):
+        receipts = state[_RECEIPTS] = {}
     gone_queued: list[str] = []
     for recorded in list(state):
         if recorded.startswith("/"):
@@ -360,12 +378,55 @@ def main(argv: list[str]) -> int:
             continue
         if n > 0:
             state[recorded] = _as_mined(state[recorded])
+            receipts[recorded] = _now()  # confirmed against its drawers just now
             say(f"  {recorded}: queued and its share file gone; the drain filed {n} drawers under it ({verdict}), "
                 f"so it counts as mined")
         else:
             del state[recorded]
             mined_from[Path(recorded).name].discard(recorded)
             say(f"  released {recorded}: queued and its share file gone, and the drain {verdict} it with no drawers")
+        reconciled = True
+    # A mined record is a receipt: it vetoes the session's other copies and its own unchanged file. It is renewed
+    # against the drawers it stands for (Flow 58796d03; CodeRabbit (b) on pd#435): see the module docstring.
+    now = _now()
+    found_ids = {f.name for _, f, _, _ in found}
+    due = [r for r in state if r.startswith("/") and isinstance(state[r], list) and Path(r).name in found_ids
+           and _age(now, receipts.get(r)) >= RECEIPT_RENEW_S]
+    due.sort(key=lambda r: now - _age(now, receipts.get(r)))  # the longest unconfirmed first
+    renewals = 0
+    for recorded in due:
+        if not have_key:  # a dry run with no key cannot ask; the receipt stands
+            say(f"  {recorded}: receipt due for renewal; not asked (no key)")
+            break
+        if renewals >= max(args.max_renewals, 0):
+            say(f"{WHO}: receipt-renewal cap ({args.max_renewals}) reached; the rest wait for the next run")
+            break
+        renewals += 1
+        status, verdict, n = _drain_verdict(recorded)
+        if status == REFUSED:
+            return 1  # not sent: as on the drawer check
+        if verdict is None or n is None:
+            failed += 1
+            say(f"{WHO}: {recorded}: its receipt could not be renewed: the drawers under it could not be read "
+                f"(status {status}); it stands", err=True)
+            if status == 0:
+                break  # sent and no answer: the rest would fail the same way
+            continue
+        if n > 0:
+            receipts[recorded] = _now()
+            say(f"  renewed the receipt for {recorded}: {n} drawers under it")
+        elif verdict in ("pending", "active", "unknown"):
+            say(f"  holding the receipt for {recorded}: no drawers under it, and the drain says {verdict}")
+            continue
+        else:
+            del state[recorded]
+            receipts.pop(recorded, None)
+            mined_from[Path(recorded).name].discard(recorded)
+            say(f"  released {recorded}: its receipt stands for no drawers now (the drain {verdict} it), so the "
+                f"session may be mined again")
+        reconciled = True
+    for r in [r for r in receipts if not isinstance(state.get(r), list)]:
+        del receipts[r]  # a receipt time outlives no receipt
         reconciled = True
     if reconciled and not args.dry_run:
         try:
@@ -401,7 +462,29 @@ def main(argv: list[str]) -> int:
     # Fairness (xreview r3-r5 on #435): one clock for every candidate, the last check or else the file's arrival,
     # oldest first, so a run's checks rotate through all of them however many keep failing, stay held, keep
     # changing or keep arriving.
-    todo.sort(key=lambda t: _last_asked(checks_state, t[0].name, now, t[2].st_mtime))
+    # The clock for a session never asked is when this sweep first saw a copy of it, persisted, not its file's mtime
+    # (Flow 58796d03, xreview r6 at ecc1f511 on #435): a copy keeps its old mtime, so a stream of copies with older
+    # mtimes would go first. A time in the future is restamped; the record of a session never asked goes when no
+    # copy of it is left in the share.
+    first_seen = state.get(_FIRST_SEEN)
+    if not isinstance(first_seen, dict):
+        first_seen = state[_FIRST_SEEN] = {}
+    stamped = False
+    for sid in sorted(found_ids):
+        at = first_seen.get(sid)
+        if type(at) not in (int, float) or at > now:
+            first_seen[sid] = now
+            stamped = True
+    for sid in [k for k in first_seen if k not in found_ids]:
+        del first_seen[sid]
+        stamped = True
+    if stamped and not args.dry_run:
+        try:
+            _save_state(state_path, state)
+        except OSError as exc:
+            say(f"{WHO}: state {state_path} not written: {type(exc).__name__}: {exc.strerror}; stopping", err=True)
+            return 1
+    todo.sort(key=lambda t: _last_asked(checks_state, t[0].name, now, first_seen[t[0].name]))
     say(f"{WHO}: {len(todo)} to check (cap {args.max} posts, {args.max_checks} drawer checks)"
         f"{' [dry run]' if args.dry_run else ''}")
 
@@ -512,6 +595,7 @@ def main(argv: list[str]) -> int:
         if type(rc) is int and rc == 0:  # JSON false and 0.0 also == 0: neither is a mine's exit code (xreview r1)
             mined += 1
             state[str(f)] = [st.st_size, st.st_mtime_ns]  # its check record ({"asked": t}) stays: xreview r5
+            receipts[str(f)] = _now()  # a receipt, confirmed by the mine itself (Flow 58796d03)
             try:
                 _save_state(state_path, state)
             except OSError as exc:  # xreview r7: a state path that cannot be written (a directory, a full disk)

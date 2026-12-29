@@ -291,7 +291,8 @@ class TestMineShare(unittest.TestCase):
     def test_a_state_path_that_cannot_be_written_is_one_line_with_no_key(self):
         """xreview r7 on #382: a state file that cannot be written, in a directory whose name holds the key (here
         read-only, so the load finds nothing and the first save fails). One redacted line and exit 1, no traceback;
-        since #435 the first save is the drawer check's, so nothing is posted."""
+        since Flow 58796d03 the first save is the first-seen stamp's, before any check, so nothing is asked or
+        posted."""
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         d = self.root / KEY
         d.mkdir()
@@ -302,7 +303,7 @@ class TestMineShare(unittest.TestCase):
         self.assertNotIn(KEY, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
         self.assertIn("not written", p.stderr)
-        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(len(self.srv.gets), 0)
         self.assertEqual(len(self.srv.seen), 0)
 
     def test_guarded_prints_an_uncaught_exception_by_type_only(self):
@@ -533,6 +534,8 @@ class TestMineShare(unittest.TestCase):
         a = self.put("lane-a", raven, "aaaa.jsonl")
         b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
         rec = {str(p): [p.stat().st_size, p.stat().st_mtime_ns] for p in (a, b)}
+        # both copies were mined, so drawers are under each path: their receipts are renewed, not dropped (58796d03)
+        self.srv.drain = lambda path: (200, {"state": "done", "drawers": 3})
         self.state.parent.mkdir(parents=True)
         self.state.write_text(json.dumps(rec))
         b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 200, data='{"type":"user"}\n{"type":"assistant"}\n')
