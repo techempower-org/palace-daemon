@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Tests — *a real `/mine` preview, side by side with a real mine of the same directory* (Flow 370a9f55)
+
+- `tests/test_mine_preview_output.py`: for projects, convos and session, one file filed by a real mine and one new, then
+  a real preview and a real mine. Every line of the preview's stdout and stderr is a line the real mine printed (counts
+  aside) or a documented addition naming a fixture file; a positive control proves the comparison flags an unknown line.
+- `docs/MINE-PREVIEW-AUDIT.md` section 1 now reports the captured run instead of the source reading, with two
+  corrections: a convos preview does **not** list a file already filed, and a session preview prints each file's drawer
+  id (the path the audit had thought unreached) and `Wrote <n> session manifest drawers` though it writes nothing.
+
 ### Fixed — *`/search/age-fused` skips stop-word and hub entities before the graph lookup* (Flow fd306ee7)
 
 - CHECK pg-timeouts failed 2026-12-27 22:07. In the 21:26-21:47 block 158 `/search/age-fused` calls ran (all from
