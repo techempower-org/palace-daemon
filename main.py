@@ -3750,11 +3750,15 @@ def _graph_stats_cache_clear() -> None:
 
 def _graph_stats_cacheable(request_dict: dict) -> bool:
     params = request_dict.get("params")
+    if not isinstance(params, dict):
+        return False
+    args = params.get("arguments")
+    # The tool takes none: only omitted, null or {} is the call that was cached. [], false, 0 and "" are falsy but go
+    # to the tool, whose validator answers them -32602 (CodeRabbit 5080738696); a warm cache must not hide that.
     return (
         request_dict.get("method") == "tools/call"
-        and isinstance(params, dict)
         and params.get("name") == _GRAPH_STATS_TOOL
-        and not params.get("arguments")  # the tool takes none; anything else is not the call that was cached
+        and (args is None or (isinstance(args, dict) and not args))
         and _graph_stats_ttl() > 0
     )
 

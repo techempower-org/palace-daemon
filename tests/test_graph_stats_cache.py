@@ -96,6 +96,51 @@ class TestGraphStatsCache(_Harness):
         self.assertEqual([a["id"] for a in answers], list(range(6)))
         self.assertEqual({self._rooms(a) for a in answers}, {1})
 
+    async def test_a_cancelled_waiter_does_not_cancel_the_shared_computation(self):
+        """CodeRabbit nit on 0a856b18: the leader goes away (a client timeout) while another caller waits. The other
+        caller still gets the answer under its own request id, the tool ran once, and the next call is a cache hit.
+        Without the ``asyncio.shield`` the leader's cancel cancels the computation the other caller awaits."""
+        self.gate = threading.Event()
+        leader = asyncio.ensure_future(main._call(_req(rid=10)))
+        for _ in range(200):  # until the leader's worker is in the tool
+            if self.calls:
+                break
+            await asyncio.sleep(0.01)
+        waiter = asyncio.ensure_future(main._call(_req(rid=11)))
+        await asyncio.sleep(0.05)
+        leader.cancel()
+        await asyncio.sleep(0.05)
+        self.gate.set()
+        answer = await asyncio.wait_for(waiter, 10)
+        self.assertTrue(leader.cancelled())
+        self.assertEqual(answer["id"], 11)
+        self.assertEqual(self._rooms(answer), 1)
+        again = await main._call(_req(rid=12))
+        self.assertEqual(self.calls, ["mempalace_graph_stats"], f"{len(self.calls)} computations, wanted 1")
+        self.assertEqual(again["id"], 12)
+
+    async def test_arguments_that_are_not_omitted_null_or_an_empty_dict_never_hit_the_cache(self):
+        """CodeRabbit 5080738696 on 0a856b18: ``arguments`` of ``[]``, ``false``, ``0`` or ``""`` are falsy but are not
+        the argument-free call. MemPalace's validator answers them -32602; served from a warm cache they got the cached
+        success instead, so validation depended on the cache. They now reach the tool (and its validator) every time."""
+        await main._call(_req(rid=1))  # warm the cache with the argument-free call
+        for bad in ([], False, 0, "", "x", [1], 0.0):
+            with self.subTest(arguments=bad):
+                self.calls.clear()
+                await main._call(_req(rid=2, arguments=bad))
+                self.assertEqual(len(self.calls), 1, f"arguments={bad!r} was answered from the cache")
+
+    async def test_control_omitted_null_and_empty_dict_arguments_hit_the_cache(self):
+        await main._call(_req(rid=1))
+        omitted = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mempalace_graph_stats"}}
+        null = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "mempalace_graph_stats", "arguments": None}}
+        for req in (omitted, null, _req(rid=4, arguments={})):
+            with self.subTest(req=req["id"]):
+                answer = await main._call(req)
+                self.assertEqual(answer["id"], req["id"])
+        self.assertEqual(self.calls, ["mempalace_graph_stats"])
+
     async def test_an_error_is_not_cached(self):
         self.answer_error = True
         bad = await main._call(_req(rid=1))
