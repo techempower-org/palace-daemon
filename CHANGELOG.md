@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed — *the share sweep mines no session the palace holds under another path* (Flows 28b20196, 104ffdd8)
+
+- `POST /mine` names its `outcome` in every answer. An oversized transcript the drain has finished, unchanged since,
+  is answered `skipped` with `outcome: already_mined`; it used to be queued again each time, and dropped by the drain.
+- `GET /status/source?any_path=true` adds `session_paths`: the drawer count of every source path with that file name.
+  It steps through the distinct values of the `source_file` index at most once in ten minutes, and adds the paths the
+  daemon mines in between. A failed lookup is a 503. Without the flag nothing changes.
+- `scripts/mine_share.py` skips a session that holds drawers under any other path (a differently encoded project dir,
+  another host's share path), and records an `already_mined` copy as mined, so no other copy is.
+- Deploy: restart the daemon before the next sweep. A sweep that meets the older daemon stops with exit 1, posts
+  nothing and records nothing.
+
 ### Security — *system units load their env from root-owned /etc, never from the account's home* (raven 103 b; Flow 01969745)
 
 - PID 1 reads a system unit's `EnvironmentFile=` as root before `User=` applies. `palace-daemon.service` named

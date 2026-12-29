@@ -5572,12 +5572,15 @@ async def status_fast(x_api_key: str | None = Header(default=None)):
 
 
 @app.get("/status/source")
-async def status_source(path: str, x_api_key: str | None = Header(default=None)):
+async def status_source(path: str, any_path: bool = False, x_api_key: str | None = Header(default=None)):
     """What the palace holds from one transcript, against the file itself.
 
     For the SessionStart line: a session's own transcript whose newest drawer
     lags the file by hours, or that is over the miner's size cap, is not
     reaching the palace whatever the mines report (instruments.source_status).
+
+    ``?any_path=true`` adds ``session_paths``: ``{source path: drawers}`` for every path with this file name
+    that holds any (instruments.session_paths; mine_share asks). A 503 when that lookup failed.
     """
     _check_auth(x_api_key)
     if _instruments.resolve_source_path(path) is None:
@@ -5592,11 +5595,18 @@ async def status_source(path: str, x_api_key: str | None = Header(default=None))
     def _connect():
         return psycopg2.connect(_postgres_dsn(), connect_timeout=3)
 
+    def _read() -> dict:
+        out = _instruments.source_status(path, _connect)
+        if any_path:
+            out["session_paths"] = _instruments.session_paths(path, _connect)
+        return out
+
     loop = asyncio.get_running_loop()
     try:
-        return await loop.run_in_executor(
-            _SOURCE_EXECUTOR, _instruments.source_status, path, _connect
-        )
+        return await loop.run_in_executor(_SOURCE_EXECUTOR, _read)
+    except _instruments.SessionLookupUnavailable as e:
+        _log.warning("/status/source: the walk over the source paths failed: %s", e)
+        raise HTTPException(status_code=503, detail="the lookup of a session's other paths failed")
     except Exception as e:
         raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/status/source"))
 
@@ -6756,6 +6766,11 @@ async def mine(
     The low-disk floor still applies (review round 3: it is not skipped on the
     strength of the no-write claim). The command is built by ``_mine_command``,
     the same builder the tests run for real.
+
+    Every 200 and 202 names its ``outcome``: ``mined`` (the miner ran and exited 0; a small file it found already
+    filed counts), ``failed`` (it ran and did not), ``preview``, ``queued``, ``already_mined`` (an oversized
+    transcript unchanged since the drain finished it: a skip, and the source is the palace's), or ``skipped``
+    (paused, rebuilding, low disk: nothing is known about the source, ask again later).
     """
     _check_auth(x_api_key)
     dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
@@ -6838,6 +6853,7 @@ async def mine(
         )
         return {
             "skipped": True,
+            "outcome": "skipped",
             "reason": _why,
             "systemMessage": (
                 f"Mine skipped — mining paused ({_why}). No subprocess spawned."
@@ -6859,6 +6875,7 @@ async def mine(
         # The replay below cannot carry an adapter; the hourly caller simply runs again next hour.
         return {
             "skipped": True,
+            "outcome": "skipped",
             "reason": "repair-in-progress",
             "systemMessage": "Source mine skipped — palace is rebuilding; the next scheduled run picks it up.",
         }
@@ -6880,6 +6897,7 @@ async def mine(
         })
         return {
             "queued": True,
+            "outcome": "queued",
             "reason": "repair-in-progress",
             "systemMessage": (
                 "Mine queued — palace is rebuilding. Will replay automatically "
@@ -6908,6 +6926,7 @@ async def mine(
             status_code=202,
             content={
                 "queued": True,
+                "outcome": "queued",
                 "reason": "background",
                 "dir": raw_dir,
                 "wing": wing,
@@ -6931,6 +6950,16 @@ async def mine(
         and getattr(_mp._config, "backend", "chroma") != "chroma"
         and _oversized_for_drain(directory, mode)
     ):
+        if _drain_should_skip_unchanged(directory, mode, _load_mined_state()):
+            # The drain would drop the entry for this very reason, and the caller would never learn that the file
+            # is mined: a 202 each time it asked (Flow 28b20196).
+            _log.info("POST /mine: %s is unchanged since its last successful mine; not queued", raw_dir)
+            return {
+                "skipped": True,
+                "outcome": "already_mined",
+                "reason": "unchanged since its last successful mine",
+                "systemMessage": "Mine skipped: this transcript is already mined.",
+            }
         await _enqueue_pending_mine({
             "dir": raw_dir,
             "wing": wing,
@@ -6945,6 +6974,7 @@ async def mine(
             status_code=202,
             content={
                 "queued": True,
+                "outcome": "queued",
                 "reason": "oversized",
                 "dir": raw_dir,
                 "wing": wing,
@@ -6961,6 +6991,7 @@ async def mine(
         _log.warning("POST /mine skipped: %s (dir=%s, wing=%s)", _floor, raw_dir, wing)
         return {
             "skipped": True,
+            "outcome": "skipped",
             "reason": _floor,
             "systemMessage": f"Mine skipped: {_floor}. No subprocess spawned.",
         }
@@ -7065,11 +7096,14 @@ async def mine(
     err = stderr.decode()
     result = {
         "returncode": proc.returncode,
+        "outcome": "mined" if proc.returncode == 0 else "failed",
         "stdout": out,
         "stderr": err,
     }
     if dry_run:
         result["dry_run"] = True
+        if proc.returncode == 0:
+            result["outcome"] = "preview"
         if not store_removed:
             result["scratch_store_removed"] = False
     # mempalace's mcp_server.py redirects stdout → stderr at import time
