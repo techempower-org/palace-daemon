@@ -379,7 +379,7 @@ class TheHandOffIsNeverLostInSilence(Nightly):
         with mock.patch.object(Path, "read_text", denied):
             out, _err = self.night(conn)
         self.assertEqual(self.raw(conn), [b])
-        self.fails(out, "not read in full", "fix or remove run/not-redacted.json")
+        self.fails(out, "not read in full, and kept (fix or remove it)")
         self.assertEqual(self.owed(), [(SHARED, b)])
         self.night(conn)  # readable again: nothing was lost
         self.assertEqual(self.raw(conn), [])
@@ -502,7 +502,7 @@ class TwoRunsAtOnce(Nightly):
         def taken():
             fd = os.open(self.state / "run" / "not-redacted.lock", os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)  # an exclusive lock shuts out a shared one too
                 return False
             except BlockingIOError:
                 return True
@@ -608,6 +608,24 @@ class TheScanUsedUpItsBudget(Nightly):
                 self.assertIn("1 carried row(s) not read in time", out)
                 self.assertEqual(self.raw(conn), ids[4:] if redact else ids)
                 self.assertEqual([i for _t, i in self.owed()], ids[4:] if redact else ids)
+
+    def test_a_run_stopped_in_the_wait_keeps_the_rows_it_had_not_read(self):
+        ids = ids_in(0, 3)
+        conn = Conn(**{SHARED: self.rows(ids)})
+        self.owe(*[(SHARED, i) for i in ids])
+        real = conn.execute
+
+        def slow(sql, params=None):
+            self.clock[0] += 70 if "id = ANY" in sql else 0
+            return real(sql, params)
+
+        def stop():
+            raise KeyboardInterrupt
+
+        conn.execute = slow
+        with mock.patch.object(psec, "PAGE", 1), self.assertRaises(KeyboardInterrupt):
+            self.night(conn, shard=1, during_wait=stop)
+        self.assertEqual([i for _t, i in self.owed()], ids)
 
 
 if __name__ == "__main__":

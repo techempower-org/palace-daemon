@@ -6,11 +6,16 @@
 
 - The nightly palace-secrets redaction wrote all its hits in one transaction. A row that changed during the probe wait (up to
   20 minutes) failed all of them, and with two shards the same rows were read again two days later. When that transaction fails,
-  each drawer is now tried in one of its own, for 5 minutes at most. A split's chunks stay together, and so do a closet and the
+  each drawer is now tried in one of its own; none is started after 5 minutes. A split's chunks stay together, and so do a closet and the
   drawers it links to by a redacted `source_file`.
 - The table and id of each hit not written are kept in `run/not-redacted.json` (0600, never any text). The next run reads those
   rows by id, whatever its shard. They are saved before the probe wait, so a run stopped there or in the write leaves its hits
-  to the next one too. A report-only run counts them and leaves the file alone.
+  to the next one too, and the next run tries them before its own. A report-only run counts them and leaves the file
+  alone.
+- A list that cannot be read, wholly or in part, is a **fail** and is kept, never replaced by that night's; so is a hit
+  whose id could not be saved. Redaction goes on either way. One run at a time writes the list (a lock), and it is on
+  disk before it replaces the old one. Reading the carried rows, and the rows linked to a hit, has 60 s of its own
+  when the scan used up its budget.
 - The line is still a **fail** when a hit was not written. `--refile` is unchanged: a page is written whole or not at all.
 - Tests: `tests/test_palace_secrets_nightly_retry.py`, an embedder that raises something other than `RuntimeError` included.
 
