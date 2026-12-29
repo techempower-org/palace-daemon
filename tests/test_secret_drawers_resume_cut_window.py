@@ -255,6 +255,21 @@ class ResumeCutWindow(unittest.TestCase):
         self.assertEqual(sorted(seen), sorted([self.palace[1].doc, self.palace[2].doc, "old", "new"]))
         self.assertIn(" ok · ", line)
 
+    def test_a_drawer_with_no_readable_time_between_the_carried_and_the_own_window_is_judged(self):
+        # "gap" sorts more than 14 h after the cut run's end, and below what a run three days later asks for.
+        self.palace = drawers("w1", 3) + [Drawer("gap", "w9", "2026-12-28T10:99Z", "gap", SHARED)]
+        self.run_at(NIGHT, budget=1)
+        _, seen = self.run_at(NIGHT + 72 * HOUR)
+        self.assertEqual(seen, [self.palace[1].doc, self.palace[2].doc, "gap"])
+
+    def test_a_drawer_filed_between_two_windows_is_not_taken_for_a_carried_one(self):
+        self.palace = drawers("w1", 3)
+        self.run_at(NIGHT, budget=1)
+        self.palace += drawers("w1", 1, hours_ago=-22)  # after the cut run, and before the next one's window
+        line, seen = self.run_at(NIGHT + 72 * HOUR)
+        self.assertEqual(seen, [d.doc for d in self.palace[1:3]])
+        self.assertIn("2 left by a cut run", line)
+
     def test_the_oldest_carried_window_is_judged_first(self):
         self.palace = drawers("w9", 3)
         self.run_at(NIGHT, budget=1)
@@ -348,6 +363,24 @@ class ResumeCutWindow(unittest.TestCase):
             line, _ = self.run_at(NIGHT, budget=1)
         self.assertIn("the rest of the window not judged and NOT kept for the next run", line)
         self.assertNotIn("the next run judges the rest first", line)
+
+    def test_a_file_that_cannot_be_removed_is_said_and_never_ok(self):
+        self.palace = drawers("w1", 3)
+        self.run_at(NIGHT, budget=1)
+        unlink = Path.unlink
+
+        def refuse(path, *a, **k):
+            if path == self.state:
+                raise PermissionError
+            return unlink(path, *a, **k)
+
+        with mock.patch.object(Path, "unlink", refuse):
+            line, seen = self.run_at(NIGHT + 25 * HOUR)
+        self.assertEqual(len(seen), 2)
+        self.assertIn(" warn · ", line)
+        self.assertIn("the file of what cut runs left could not be updated, so the next run judges it again", line)
+        self.assertNotIn("run deadline", line)
+        self.assertIn(" ok · ", self.run_at(NIGHT + 25 * HOUR)[0])
 
     def test_a_failed_run_leaves_what_was_carried_as_it_was(self):
         self.palace = drawers("w1", 3)
