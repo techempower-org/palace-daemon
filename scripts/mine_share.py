@@ -67,16 +67,21 @@ That also covers a session archived to the disks host, which happens only after 
 session mined from one host's copy (in the state file) is not mined again from another's, nor one whose copy the
 daemon queued for its drain (the drain files those drawers under the share path, which the drawer check does not
 read); a copy with a record of its own is still mined again when it changes. One run takes one copy of a
-session: the oldest. A queued copy whose share file has gone (not there at all; any other stat failure keeps the
-hold) no longer holds its siblings back (xreview r1 #3 on #437, Sen 00:1x): a dropped drain entry must not keep a
-session out of the palace for ever. That happens once per session, ever: the release is written to the state
-(_released), and a second gone queued copy of the same session keeps holding (xreview r2 #2, Sen 00:3x).
+session: the oldest.
+
+A queued copy whose share file has gone (not there at all; any other stat failure keeps the hold) is reconciled
+with the drain's own answer for that path, GET /mine/drain-state (Flow 26367afd; pd#437 r1 #3, CodeRabbit on
+1f3745ff), before any check or post:
+  - pending, active or unknown: the drain may still file it; it keeps holding and is asked again next run;
+  - done or dropped with drawers filed under that share path: the session is in the palace from that copy; the
+    record becomes a mined one (asked no more), so a sibling is not mined a second time;
+  - done or dropped with no drawers under it: the drain filed nothing from it; the record goes and its siblings are
+    released, every time (the one-release bound of xreview r2 #2 is gone with the guess it bounded);
+  - no usable answer: it keeps holding and the run exits 1. A dry run asks and writes nothing; one with no key
+    cannot ask, so it holds.
+The record changed is saved before any check or post; a save that fails stops the run.
 
 Limits, each with its own row (xreview r1 on #437):
-  - Releasing a gone queued copy can mine a session twice (once, by the one-release bound) when the drain had
-    filed drawers under that share path, which the sibling's check (its home path) does not read; and a session
-    whose second queued copy has gone stays held. The real answer is the drain's own state for
-    that path (pending / active / done / dropped): Flow 26367afd.
   - A /mine skip that means "already mined from this path" records no ownership, so a later sibling can be mined
     under another path: Flow 28b20196.
   - Copies of one session under differently encoded project dirs check different home paths; a daemon lookup by
@@ -116,7 +121,7 @@ CHECK_TIMEOUT_S = 30.0  # urllib socket timeout for one /status/source read (per
 HELD_RECHECK_S = 6 * 3600.0  # a session found held is asked again after this, through any of its copies
 FAIL_BACKOFF_S = 3 * 3600.0  # a session whose check failed waits this long, so later sessions get the checks
 QUEUED_RECHECK_S = 6 * 3600.0  # a file the daemon queued for its drain is posted again after this (or on a change)
-_RELEASED = "_released"  # state key: {session id: the one gone queued share path that released its siblings}
+_DRAIN_STATES = frozenset({"pending", "active", "done", "dropped", "unknown"})  # GET /mine/drain-state (26367afd)
 _CHECKS = "_checks"  # state key: {session id: {"asked": t[, "held": n | "failed": true]}}; mined entries are paths
 TIMEOUT_S = 3600.0  # urllib socket timeout: per blocking read, not a whole-request deadline (the unit has that)
 TAIL = 300
@@ -238,6 +243,23 @@ def _share_file_gone(path: str) -> bool:
     return False
 
 
+def _drain_verdict(path: str) -> tuple[int, str | None, int | None]:
+    """(HTTP status, the drain's state for this share path, drawers filed under it), from GET /mine/drain-state
+    (Flow 26367afd). The state is None when the daemon could not say; the count is None when it did not give one
+    (a JSON true is an int subclass: not a count)."""
+    status, doc = get_json("/mine/drain-state", {"path": path, "mode": "convos"}, timeout=CHECK_TIMEOUT_S, who=WHO)
+    if status != 200 or not isinstance(doc, dict) or doc.get("state") not in _DRAIN_STATES:
+        return status, None, None
+    n = doc.get("drawers")
+    return status, doc["state"], (n if type(n) is int and n >= 0 else None)
+
+
+def _as_mined(entry: dict) -> list:
+    """A queued record turned into a mined one: its queued witness, or [-1, -1] (no file has that size)."""
+    q = entry.get("queued")
+    return list(q) if isinstance(q, list) and len(q) == 2 else [-1, -1]
+
+
 def _backed_off(seen: dict, now: float) -> bool:
     """True while a session's last drawer check failed less than FAIL_BACKOFF_S ago."""
     return seen.get("failed") is True and _age(now, seen.get("asked")) < FAIL_BACKOFF_S
@@ -310,26 +332,42 @@ def main(argv: list[str]) -> int:
         return 1
     mined = failed = skipped = deferred = 0
     mined_from: dict[str, set[str]] = {}  # id -> share copies this sweep mined
-    released = state.get(_RELEASED)
-    if not isinstance(released, dict):
-        released = {}
-    new_release = False
+    gone_queued: list[str] = []
     for recorded in list(state):
         if recorded.startswith("/"):
-            sid = Path(recorded).name
-            # A queued copy that has gone holds no sibling back (xreview r1 #3 on pd#437; Sen 00:1x), but only ONE
-            # such copy per session, ever: the release is written to the state file, so a second gone queued copy
-            # keeps holding, across runs and restarts, until the drain's own state can say (row 26367afd; xreview
-            # r2 #2, Sen 00:3x: A queued and gone releases B, B queued and gone would release C, three filings).
-            if isinstance(state[recorded], dict) and released.get(sid, recorded) == recorded \
-                    and _share_file_gone(recorded):
-                if sid not in released:
-                    released[sid] = recorded
-                    state[_RELEASED] = released
-                    new_release = True
-                continue
-            mined_from.setdefault(sid, set()).add(recorded)
-    if new_release and not args.dry_run:
+            if isinstance(state[recorded], dict) and _share_file_gone(recorded):
+                gone_queued.append(recorded)  # holds until the drain says otherwise (below)
+            mined_from.setdefault(Path(recorded).name, set()).add(recorded)
+    # A queued copy whose share file has gone is reconciled with the drain's own state for that path, not released
+    # on its absence (Flow 26367afd; pd#437 r1 #3, CodeRabbit on 1f3745ff): see the module docstring.
+    reconciled = False
+    for recorded in gone_queued:
+        if not have_key:  # a dry run with no key cannot ask; the record holds
+            say(f"  {recorded}: queued and its share file gone; not reconciled (no key)")
+            continue
+        status, verdict, n = _drain_verdict(recorded)
+        if status == REFUSED:
+            return 1  # not sent: as on the drawer check
+        if verdict in ("pending", "active", "unknown"):
+            say(f"  holding {recorded}: queued and its share file gone, and the drain says {verdict}")
+            continue
+        if verdict is None or n is None:
+            failed += 1
+            say(f"{WHO}: {recorded}: queued and its share file gone, and the drain's state for it could not be read "
+                f"(status {status}); it keeps holding", err=True)
+            if status == 0:
+                break  # sent and no answer: the rest would fail the same way
+            continue
+        if n > 0:
+            state[recorded] = _as_mined(state[recorded])
+            say(f"  {recorded}: queued and its share file gone; the drain filed {n} drawers under it ({verdict}), "
+                f"so it counts as mined")
+        else:
+            del state[recorded]
+            mined_from[Path(recorded).name].discard(recorded)
+            say(f"  released {recorded}: queued and its share file gone, and the drain {verdict} it with no drawers")
+        reconciled = True
+    if reconciled and not args.dry_run:
         try:
             _save_state(state_path, state)
         except OSError as exc:

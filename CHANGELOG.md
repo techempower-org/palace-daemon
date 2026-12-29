@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Fixed — *mine_share asks the drain about a gone queued copy instead of guessing from its absence* (Flow 26367afd)
+
+- pd#437 r1 #3 (CodeRabbit on 1f3745ff). A share copy the daemon queued for its drain (202) holds the session's other
+  copies back. When its file went away, `scripts/mine_share.py` released them on the absence alone, once per session.
+  That could mine a session twice (the drain had filed drawers under the share path, which a sibling's check does not
+  read), and a session whose second queued copy went away stayed out of the palace for ever.
+- New `GET /mine/drain-state?path=&mode=`: the drain's state for one path (`active`, `pending`, `done`, `dropped`,
+  `unknown`) and the drawers filed under it. It reads `.processing`, the live queue, the lines the running pass owes
+  back to the queue in memory (until the pass's end) and the mined-state witness, on the event loop so
+  no line is between places mid-read. A queue file that is there and cannot be read answers `unknown`, never
+  `dropped`. The path is translated as the drain translates a queue line.
+- `mine_share` asks it for each gone queued copy before any check or post. `pending`, `active` or `unknown`: still
+  held, asked again next run. Drawers under the path: the record becomes a mined one. None: the record goes and the
+  siblings are released, every time (the one-release bound and its `_released` marker are gone; an old state's
+  marker is ignored). No usable answer: held, exit 1.
+- Tests: `tests/test_mine_drain_state.py` (each state, the path translation, the count, the input, and a real pass:
+  active while mining, pending while owed back in memory, a failed mine dropped, done after, a gone file
+  dropped);
+  `tests/test_mine_share.py` (each answer's outcome; the one-release tests replaced).
+
 ### Added — *a `dry_run` preview on every other mutating route* (#329, Flow 1ab8da94)
 
 - #418 gave `DELETE /memory/{id}`, `/repair` and `/mine` a `?dry_run=true` preview. The rest of the routes that change
