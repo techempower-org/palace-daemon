@@ -303,11 +303,16 @@ class RootEnvLeavesNothingBehind(unittest.TestCase):
         for name in (f".{self.dest.name}.{'0f' * 4}", f".{self.dest.name}.{'0F' * 8}", f"{self.dest.name}.{'0f' * 8}",
                      f".{self.dest.name}x.{'0f' * 8}", f".{self.dest.name}.{'0f' * 8}.bak", "notes"):
             (d / name).write_text("KEEP=1\n")
+            (d / name).chmod(0o600)
             made[name] = "file"
         (d / f".{self.dest.name}.{'1a' * 8}").symlink_to(target)
         made[f".{self.dest.name}.{'1a' * 8}"] = "link"
-        (d / f".{self.dest.name}.{'2b' * 8}").mkdir()
+        (d / f".{self.dest.name}.{'2b' * 8}").mkdir(mode=0o700)
         made[f".{self.dest.name}.{'2b' * 8}"] = "dir"
+        # Owner-private like a real temp copy, so only the name and the kind can save them, not the mode.
+        for name, kind in made.items():
+            if kind != "link":
+                self.assertEqual(stat.S_IMODE(os.lstat(d / name).st_mode) & 0o077, 0, name)
         return made, target
 
     def _assert_survived(self, made, target):
@@ -335,6 +340,13 @@ class RootEnvLeavesNothingBehind(unittest.TestCase):
         self.assertEqual(self.ensure(), "kept")
         self.assertFalse(os.path.lexists(stale))
         self._assert_survived(made, target)
+
+    def test_a_kept_copy_never_reads_the_home_file(self):
+        """Once /etc holds the copy, a rerun keeps it even with the home file gone (as after the runbook's trim)."""
+        self.ensure()
+        self.src.unlink()
+        self.assertEqual(self.ensure(), "kept")
+        self.assertEqual(self.dest.read_text(), SECRET)
 
     def test_a_temp_name_another_owner_holds_is_left_alone(self):
         self.dest.parent.mkdir(mode=0o700)
