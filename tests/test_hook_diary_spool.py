@@ -569,6 +569,15 @@ class TestTotalDeadline(unittest.TestCase):
         self.assertFalse(ok, detail)
         self.assertLess(took, 2.0, f"the exchange ran {took:.1f}s past a 0.5s deadline")
 
+    def test_a_cut_off_answer_is_a_transport_failure_not_an_unparsed_success(self):
+        """The body parse catches any exception as an unparsed 200; the deadline must not be one of them."""
+        import time as _t
+
+        ok, body = hook._post_mcp(f"http://127.0.0.1:{self.port}", "mempalace_diary_write", self.args(), timeout=5,
+                                  deadline=_t.monotonic() + 0.5)
+        self.assertFalse(ok, body)
+        self.assertIn("deadline", body["error"])
+
     def test_control_a_prompt_answer_lands_and_leaves_no_alarm_armed(self):
         import signal
         import time as _t
