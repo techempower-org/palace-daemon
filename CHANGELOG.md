@@ -26,6 +26,11 @@
   - The test allows a credential path only under `/etc/` or the credential stores, so a home anywhere is caught.
   - The script scan reads a continued line whole, looks through wrappers, and sees a root `sh -c`, `eval`,
     `xargs` or `find -delete`.
+  - `root_env.py` reads an env file with systemd's own rules, not line by line. A quoted value can run over lines,
+    so a `PALACE_API_KEY=` line inside another key's quotes counts as missing. A file holding a NUL is refused. The
+    test pins 36 cases recorded from systemd 255.
+  - The runbook's intro names the client overrides the trim keeps. The trim checks each required name, not a count.
+    Step 5 says a `000` means the daemon is not listening, and a key count is not taken as proof that a file is full.
 
 ### Added — *a `dry_run` preview on every other mutating route* (#329, Flow 1ab8da94)
 

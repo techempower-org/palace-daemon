@@ -24,8 +24,9 @@ get: prints the value of one allowlisted, non-secret key (the checks' line dir),
   UTF-8 is refused (exit 4) with its path only.
 set: says whether a key holds a non-empty value, by exit code (0 set, 5 empty or not set), never printing it. An empty
   PALACE_API_KEY turns the daemon's auth off (auth.check_auth), so the move checks it before the restart (CodeRabbit
-  5084725466 on pd#471). Read as systemd reads the file: the last ``KEY=`` line wins, quotes around the value are
-  removed, and an ``export KEY=`` line sets nothing (systemd 255 ignores it).
+  5084725466 on pd#471). Read as systemd reads the file (``parse_env``): the last assignment wins, quotes are
+  removed, a quoted value may run over lines (a ``KEY=`` line inside another key's quotes sets nothing, CodeRabbit
+  5088370015), and an ``export KEY=`` line sets nothing (systemd 255 ignores it). A file holding a NUL is refused.
 No value is ever printed; messages name paths only. Stdlib only.
 """
 
@@ -172,16 +173,125 @@ def is_set(dest: Path, key: str) -> bool:
 
 def _value(dest: Path, key: str) -> str:
     fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        data = f.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise RootEnvError(f"{dest} is larger than an env file should be; refused")
+    if b"\0" in data:  # systemd stops reading at a NUL: what follows it would be read here and not there
+        raise RootEnvError(f"{dest} holds a NUL byte; refused")
     try:
-        with os.fdopen(fd, encoding="utf-8") as f:
-            value = ""
-            for ln in f:
-                name, eq, val = ln.strip().partition("=")
-                if eq and name.strip() == key:
-                    value = val.strip().strip('"').strip("'")
+        text = data.decode("utf-8")
     except ValueError:  # UnicodeDecodeError: its text carries a byte and a position; say neither
         raise RootEnvError(f"{dest} is not valid UTF-8; refused") from None
-    return value
+    return parse_env(text).get(key, "")
+
+
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NEWLINE, _WHITESPACE, _COMMENTS, _NEED_ESCAPE = "\n\r", " \t\n\r", "#;", '"\\`$'
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def parse_env(text: str) -> dict:
+    """The variables an ``EnvironmentFile=`` holding ``text`` gives a unit, as systemd reads it.
+
+    The state machine of systemd's ``parse_env_file_internal`` (src/basic/env-file.c, v254 and later), not a line
+    reader: a quoted value runs across lines, so a ``KEY=`` line inside another key's quotes sets nothing (CodeRabbit
+    5088370015 on pd#471). Also as systemd does: ``#`` and ``;`` start a comment line, a backslash outside quotes
+    escapes the next character and joins a line ending in one to the next, a closing quote is followed by more of the
+    same value, whitespace around a key and around an unquoted value is dropped, and the last assignment of a name
+    wins. An assignment whose name is not a valid variable name (``export KEY``) is dropped. One whose value holds a
+    control character other than a tab or a newline is dropped here too, so a key systemd might keep counts as not
+    set, never the other way round.
+    """
+    env: dict = {}
+    state = "pre_key"
+    key: list = []
+    value: list = []
+    key_ws = value_ws = None  # where trailing whitespace starts, in key and in an unquoted value
+
+    def push(chomp: bool) -> None:
+        name = "".join(key if key_ws is None else key[:key_ws])
+        val = "".join(value if (value_ws is None or not chomp) else value[:value_ws])
+        if NAME.fullmatch(name):
+            if _CONTROL.search(val):
+                env.pop(name, None)
+            else:
+                env[name] = val
+
+    for c in text:
+        if state == "pre_key":
+            if c in _COMMENTS:
+                state = "comment"
+            elif c not in _WHITESPACE:
+                state, key, key_ws = "key", [c], None
+        elif state == "key":
+            if c in _NEWLINE:
+                state = "pre_key"
+            elif c == "=":
+                state, value, value_ws = "pre_value", [], None
+            else:
+                if c not in _WHITESPACE:
+                    key_ws = None
+                elif key_ws is None:
+                    key_ws = len(key)
+                key.append(c)
+        elif state == "pre_value":
+            if c in _NEWLINE:
+                push(chomp=False)
+                state = "pre_key"
+            elif c == "'":
+                state = "single"
+            elif c == '"':
+                state = "double"
+            elif c == "\\":
+                state = "value_escape"
+            elif c not in _WHITESPACE:
+                state = "value"
+                value.append(c)
+        elif state == "value":
+            if c in _NEWLINE:
+                push(chomp=True)
+                state = "pre_key"
+            elif c == "\\":
+                state, value_ws = "value_escape", None
+            else:
+                if c not in _WHITESPACE:
+                    value_ws = None
+                elif value_ws is None:
+                    value_ws = len(value)
+                value.append(c)
+        elif state == "value_escape":
+            state = "value"
+            if c not in _NEWLINE:  # an escaped newline is eaten whole: the next line goes on with the value
+                value.append(c)
+        elif state == "single":
+            if c == "'":
+                state = "pre_value"
+            else:
+                value.append(c)
+        elif state == "double":
+            if c == '"':
+                state = "pre_value"
+            elif c == "\\":
+                state = "double_escape"
+            else:
+                value.append(c)
+        elif state == "double_escape":
+            state = "double"
+            if c in _NEED_ESCAPE:
+                value.append(c)
+            elif c != "\n":
+                value.extend(("\\", c))
+        elif state == "comment":
+            if c == "\\":
+                state = "comment_escape"
+            elif c in _NEWLINE:
+                state = "pre_key"
+        else:  # comment_escape: since v254 a backslash does not carry a comment onto the next line
+            state = "pre_key" if c in _NEWLINE else "comment"
+    if state in ("pre_value", "value", "value_escape", "single", "double", "double_escape"):
+        push(chomp=state == "value")
+    return env
 
 
 KEY_LINE = re.compile(rb"^[ \t]*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=")

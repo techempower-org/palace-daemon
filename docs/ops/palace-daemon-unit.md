@@ -13,9 +13,10 @@ the file about 10 s later (raven 103 b, Flow 01969745). `tests/test_unit_env_off
 in this repo that names an env file or credential under a home.
 
 The account keeps **`~/.config/palace-daemon/env`** as its own client copy. The MCP wrapper, hooks, checks and
-scripts read it as the account, and none of them changed. Only the clients' keys need to be in it:
-`PALACE_API_KEY`, `PALACE_DAEMON_URL` and `MEMPALACE_POSTGRES_DSN`. Trim it to those **only as the last step of
-the move**, below ([The move to /etc, in order](#the-move-to-etc-in-order)).
+scripts read it as the account, and none of them changed. Only what the clients read needs to be in it:
+`PALACE_API_KEY`, `PALACE_DAEMON_URL` and `MEMPALACE_POSTGRES_DSN`, plus any client override it already holds
+(`PALACE_MCP_MODE`, `PALACE_MCP_TIMEOUT`, `MEMPALACE_CONFIG`: the MCP wrapper exports them to the bridge). Trim it to
+those **only as the last step of the move**, below ([The move to /etc, in order](#the-move-to-etc-in-order)).
 
 **A key rotation updates both files:** `/etc/palace-daemon/env` (as root, `sudoedit`; then restart the daemon in a
 quiet window) and `~/.config/palace-daemon/env` (as the account). The installer makes the `/etc` file only when it
@@ -95,14 +96,17 @@ this order. Each step must pass before the next one. No step prints a value.
    Then check that the key is not empty, by exit code (it prints no value):
    `sudo python3 -I -B scripts/systemd/root_env.py set --dest /etc/palace-daemon/env PALACE_API_KEY` must exit 0.
    An empty `PALACE_API_KEY=` turns the daemon's auth off, and the daemon listens on every address. Exit 5 means the
-   key is empty or missing (an `export PALACE_API_KEY=` line counts as missing: systemd ignores it). Fix the `/etc`
-   file with `sudoedit` and check again before the restart.
+   key is empty or missing. It reads the file as systemd does: an `export PALACE_API_KEY=` line counts as missing
+   (systemd ignores it), and so does a `PALACE_API_KEY=` line inside another key's quoted value, which systemd reads
+   across lines. Fix the `/etc` file with `sudoedit` and check again before the restart.
 4. **One restart, in the window** (never 01:00–03:00): `sudo systemctl restart palace-daemon`. Then
    `systemctl show palace-daemon -p EnvironmentFiles` names `/etc/palace-daemon/env`.
 5. **Health and auth.** `/health` answers 200, and one authenticated request succeeds. A request **without** the key
    is refused:
    `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8085/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`
-   answers `401`. Any other code means auth is off: stop the daemon and fix the key before anything else.
+   answers `401`: auth is on. `000` means nothing answered: the daemon is not listening (it did not come up), so read
+   `journalctl -u palace-daemon` and do not go on. Any other code means auth is off: stop the daemon and fix the key
+   before anything else.
 6. **Trim the home copy, last.** Only now cut `~/.config/palace-daemon/env` to what the account's clients read:
    `PALACE_API_KEY`, `PALACE_DAEMON_URL` and `MEMPALACE_POSTGRES_DSN`, plus any client override it already held
    (`PALACE_MCP_MODE`, `PALACE_MCP_TIMEOUT`, `MEMPALACE_CONFIG`: the MCP wrapper exports them to the bridge). Check
@@ -111,9 +115,11 @@ this order. Each step must pass before the next one. No step prints a value.
        sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' ~/.config/palace-daemon/env \
            | grep -vxE 'PALACE_API_KEY|PALACE_DAEMON_URL|MEMPALACE_POSTGRES_DSN|PALACE_MCP_MODE|PALACE_MCP_TIMEOUT|MEMPALACE_CONFIG'
 
-   prints nothing, and
-   `grep -cE '^[[:space:]]*(PALACE_API_KEY|PALACE_DAEMON_URL|MEMPALACE_POSTGRES_DSN)=' ~/.config/palace-daemon/env`
-   prints 3.
+   prints nothing, and each required name is there:
+
+       for k in PALACE_API_KEY PALACE_DAEMON_URL MEMPALACE_POSTGRES_DSN; do grep -qE "^[[:space:]]*$k=" ~/.config/palace-daemon/env || echo "missing: $k"; done
+
+   prints nothing. (A count of matching lines would pass a file that holds one of them three times.)
 7. Run `systemctl --user start palace-check-unit-drift.service`. The line should read `ok`.
 
 > [!WARNING]
@@ -131,8 +137,9 @@ this order. Each step must pass before the next one. No step prints a value.
 >   `sudo grep -c '=' /etc/palace-daemon/env`.
 > - **Never rebuild a lost `/etc/palace-daemon/env` from the trimmed home copy.** The installer copies whatever the
 >   home file holds when `/etc` is absent and reports success; it cannot tell a trimmed file from a full one. It
->   does say how many keys it copied (`made from … (N keys)`): 3 to 6 is the trimmed copy. Restore the full file from the
->   vault or a backup with `sudoedit`, and only then run the installer.
+>   does say how many keys it copied (`made from … (N keys)`), but a count cannot prove a file full: 3 to 6 is what a
+>   trimmed copy holds, and a full file of 6 keys or fewer shows the same. Whatever the count, restore the full file
+>   from the vault or a backup with `sudoedit`, and only then run the installer.
 
 **Rollback:** `sudo python3 -I scripts/systemd/install_daemon_unit.py --restore <backup dir>`. After the move's step 6,
 read the warning above first.
