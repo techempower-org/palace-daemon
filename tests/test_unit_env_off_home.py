@@ -378,7 +378,13 @@ class BackupCheckNamesTheFileItLoads(unittest.TestCase):
 WRITERS = {"install", "cp", "mv", "tee", "rm", "ln", "mkdir", "chmod", "chown", "touch", "rsync", "dd", "truncate"}
 SHELLS = {"sh", "bash", "dash"}
 DOC_HOME = re.compile(r"(?<![\w/.])~|\$HOME\b|\$\{HOME\}|/home/|@HOME@|%h/")
-SCRIPT_HOME = re.compile(r"\$\{?(home|userdir|checks|envfile)\b")
+# The installer's names for a path under the account's home, or in a directory the account owns (money r3).
+SCRIPT_HOME = re.compile(r"\$\{?(home|userdir|checks|envfile|outside|res|marker|cleanup_files)\b")
+SCRIPT_REDIRECT = re.compile(r">>?\s*\"?" + SCRIPT_HOME.pattern)
+READERS = {"cat"}  # root reads the file and the script prints what it read
+# A simple command starts at the line start, after && || ; | and inside $( ) or backticks.
+_SEGMENT = re.compile(r"&&|\|\||[;|]|\$\(|`")
+_LEAD = {"if", "then", "else", "elif", "do", "while", "until", "!", "local", "time"}
 
 
 def _doc_lines(text: str) -> list[str]:
@@ -409,17 +415,36 @@ def root_writes_in_doc(text: str) -> list[str]:
     return found
 
 
+def _commands(line: str):
+    """The word lists of each simple command on a shell line, leading keywords, braces and assignments dropped."""
+    for seg in _SEGMENT.split(line):
+        words = seg.split()
+        if words:
+            words[0] = words[0].lstrip("({")
+            if not words[0]:
+                words = words[1:]
+        while words and (words[0] in _LEAD or re.match(r"[A-Za-z_]\w*=", words[0])):
+            words = words[1:]
+        if words:
+            yield words
+
+
 def root_writes_in_script(text: str) -> list[str]:
-    """Lines of a root-run shell script that write under the account's home other than through ``as_user``."""
+    """Lines of a root-run shell script that write under the account's home, or read a file there that the script
+    prints, other than through ``as_user``. Every command on the line counts, not only the first; a redirect counts
+    even after ``as_user``, since root's shell opens it."""
     found = []
     for line in text.splitlines():
         s = line.strip()
-        if not s or s.startswith("#") or s.startswith("as_user "):
+        if not s or s.startswith("#"):
             continue
-        words = s.split()
-        cmd = words[0]
-        if (cmd in WRITERS and SCRIPT_HOME.search(s)) or re.search(r">>?\s*\"?\$\{?(home|userdir|checks|envfile)\b", s):
-            found.append(s)
+        # a single-quoted literal is text for another shell (the sandboxed probe, as_user's sh), not root's command
+        for words in _commands(re.sub(r"'[^']*'", "''", s)):
+            cmd, cmdline = os.path.basename(words[0]), " ".join(words)
+            if SCRIPT_REDIRECT.search(cmdline) or (
+                    cmd != "as_user" and (cmd in WRITERS or cmd in READERS) and SCRIPT_HOME.search(cmdline)):
+                found.append(s)
+                break
     return found
 
 
@@ -445,6 +470,18 @@ class NoRootWriteIntoTheAccountsHome(unittest.TestCase):
         self.assertEqual(len(root_writes_in_script('    rm -f -- "$userdir/$svc"\n')), 1)
         self.assertEqual(len(root_writes_in_script('echo x > "$checks/line"\n')), 1)
         self.assertEqual(root_writes_in_script('as_user mkdir -p -m 0700 "$checks"\n'), [])
+        # money r3: a writer after && or ||, the probe's own paths, and a root read the script prints
+        for b in ('[ ${#cleanup_files[@]} = 0 ] || rm -f -- "${cleanup_files[@]}"', 'rm -f -- "${outside[@]}" "$res"',
+                  'rm -f -- "$marker"', '[ -d "$userdir" ] && rm -f -- "$userdir/x"',
+                  'local got; got="$(cat -- "$marker" 2>/dev/null || true)"', 'as_user true > "$checks/x"'):
+            with self.subTest(bad=b):
+                self.assertEqual(len(root_writes_in_script(b + "\n")), 1)
+        for ok in ('[ ${#cleanup_files[@]} = 0 ] || as_user rm -f -- "${cleanup_files[@]}"',
+                   'local got; got="$(as_user cat -- "$marker" 2>/dev/null || true)"',
+                   'if ! as_user /bin/sh -c \'for f; do : >> "$f" || exit 1; done\' sh "${outside[@]}" 2>/dev/null; then',
+                   'rm -rf -- "${work:?}"', 'PROBE=\'res=$1; for f; do echo "w $f"; done > "$res"\''):
+            with self.subTest(ok=ok):
+                self.assertEqual(root_writes_in_script(ok + "\n"), [])
 
     def test_no_doc_has_root_write_under_a_home(self):
         self.assertGreater(len(self.DOCS), 5)
@@ -459,7 +496,13 @@ class NoRootWriteIntoTheAccountsHome(unittest.TestCase):
 
     def test_the_runbook_restores_the_full_home_file_as_the_account(self):
         text = (ROOT / "docs/ops/palace-daemon-unit.md").read_text()
-        self.assertIn("sudo cat /etc/palace-daemon/env | (umask 077; cat > ~/.config/palace-daemon/env)", text)
+        self.assertIn("sudo cat /etc/palace-daemon/env | (umask 077; cat > ~/.config/palace-daemon/env && "
+                      "chmod 600 ~/.config/palace-daemon/env)", text)  # money r3: an existing file keeps its mode
+
+    def test_the_runbook_compares_the_restored_count_with_a_command_it_names(self):
+        text = (ROOT / "docs/ops/palace-daemon-unit.md").read_text()
+        self.assertNotIn("count from step 3", text)  # money r3: step 3 prints no count
+        self.assertIn("sudo grep -c '=' /etc/palace-daemon/env", text)
 
 
 class RootEnvSaysHowManyKeysItCopied(unittest.TestCase):
@@ -525,6 +568,9 @@ class DaemonInstallerMakesTheRootCopy(unittest.TestCase):
         self.assertEqual(dest.read_text(), SECRET)
         self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
         self.assertNotIn("fake-value", out)
+        # money r3: the runbook says this installer reports how many keys it copied; a trimmed source shows here
+        n = self.idu.root_env.key_count(dest)
+        self.assertIn(f"made from {self.src} ({n} key{'' if n == 1 else 's'})", out)
 
     def test_a_symlinked_source_stops_the_install_before_anything_changes(self):
         link = self.tmp / "link"
