@@ -26,6 +26,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SYS = ROOT / "scripts" / "systemd"
@@ -93,11 +94,11 @@ class SystemUnitsLoadNothingFromHome(unittest.TestCase):
                 with self.subTest(unit=p.name):
                     self.assertTrue(v.lstrip("-").startswith("/etc/"), f"{p.name}: EnvironmentFile={v}")
 
-    def test_the_daemon_and_the_six_checks_name_their_etc_files(self):
+    def test_the_daemon_and_the_seven_checks_name_their_etc_files(self):
         self.assertEqual(keyed(ROOT / "palace-daemon.service", ("EnvironmentFile",)),
                          [("EnvironmentFile", "/etc/palace-daemon/env")])
-        for n in ("palace-backup", "palace-backup-integrity", "palace-secrets", "roadmap-sync", "secret-drawers",
-                  "unit-drift"):
+        for n in ("palace-backup", "palace-backup-integrity", "palace-secrets", "refile-zero", "roadmap-sync",
+                  "secret-drawers", "unit-drift"):
             with self.subTest(check=n):
                 self.assertEqual(keyed(SYS / f"palace-check-{n}.service.in", ("EnvironmentFile",)),
                                  [("EnvironmentFile", "/etc/palace-checks/env")])
@@ -227,6 +228,97 @@ class RootEnvCopy(unittest.TestCase):
                                    timeout=60)
                 self.assertNotIn("fake-value", r.stdout + r.stderr)
         self.assertEqual(r.returncode, 4)
+
+
+class RootEnvLeavesNothingBehind(unittest.TestCase):
+    """money r1 on pd#471, notes 3 and 6."""
+
+    setUp = RootEnvCopy.setUp
+    ensure = RootEnvCopy.ensure
+
+    def test_get_on_a_file_that_is_not_utf8_is_refused_with_no_traceback_and_no_value(self):
+        self.dest.parent.mkdir(mode=0o700)
+        self.dest.write_bytes(f"{KEY_NAME}={FAKE}".encode() + b"\xff\xfe\nPALACE_CHECKS_DIR=/srv/checks\n")
+        self.dest.chmod(0o600)
+        r = subprocess.run([sys.executable, "-I", str(HELPER), "get", "--dest", str(self.dest), "PALACE_CHECKS_DIR"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 4)
+        self.assertEqual(r.stdout, "")
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertNotIn("fake-value", r.stderr)
+        self.assertIn("UTF-8", r.stderr)
+
+    def _stale(self, name=None):
+        stale = self.dest.parent / (name or f".{self.dest.name}.{'0f' * 8}")
+        stale.write_text(SECRET)
+        stale.chmod(0o600)
+        return stale
+
+    def _near_misses(self):
+        """Names a crash of this helper could not have left, and kinds it never makes: all must survive."""
+        d = self.dest.parent
+        target = self.tmp / "target"
+        target.write_text("KEEP=1\n")
+        made = {}
+        for name in (f".{self.dest.name}.{'0f' * 4}", f".{self.dest.name}.{'0F' * 8}", f"{self.dest.name}.{'0f' * 8}",
+                     f".{self.dest.name}x.{'0f' * 8}", f".{self.dest.name}.{'0f' * 8}.bak", "notes"):
+            (d / name).write_text("KEEP=1\n")
+            made[name] = "file"
+        (d / f".{self.dest.name}.{'1a' * 8}").symlink_to(target)
+        made[f".{self.dest.name}.{'1a' * 8}"] = "link"
+        (d / f".{self.dest.name}.{'2b' * 8}").mkdir()
+        made[f".{self.dest.name}.{'2b' * 8}"] = "dir"
+        return made, target
+
+    def _assert_survived(self, made, target):
+        d = self.dest.parent
+        for name, kind in made.items():
+            with self.subTest(kept=name):
+                p = d / name
+                self.assertTrue(os.path.lexists(p))
+                self.assertEqual(kind, "link" if p.is_symlink() else "dir" if p.is_dir() else "file")
+        self.assertEqual(target.read_text(), "KEEP=1\n")
+
+    def test_a_temp_copy_a_crash_left_is_removed_when_the_copy_is_made(self):
+        self.dest.parent.mkdir(mode=0o700)
+        stale = self._stale()
+        made, target = self._near_misses()
+        self.assertEqual(self.ensure(), "created")
+        self.assertFalse(os.path.lexists(stale))
+        self._assert_survived(made, target)
+        self.assertEqual(self.dest.read_text(), SECRET)
+
+    def test_a_temp_copy_a_crash_left_is_removed_when_the_copy_is_kept(self):
+        self.ensure()
+        stale = self._stale()
+        made, target = self._near_misses()
+        self.assertEqual(self.ensure(), "kept")
+        self.assertFalse(os.path.lexists(stale))
+        self._assert_survived(made, target)
+
+    def test_a_temp_name_another_owner_holds_is_left_alone(self):
+        self.dest.parent.mkdir(mode=0o700)
+        stale = self._stale()
+        swept = self.re._sweep_stale_temps(self.dest, (os.getuid() + 1, os.getgid()))
+        self.assertEqual(swept, 0)
+        self.assertTrue(stale.exists())
+
+
+class BackupCheckNamesTheFileItLoads(unittest.TestCase):
+    """money r1 on pd#471, note 7: the system unit loads /etc/palace-checks/env, so that is the file to fix."""
+
+    def test_an_unset_backup_dir_names_the_root_env_file(self):
+        spec = importlib.util.spec_from_file_location("check_palace_backup", ROOT / "scripts/checks/palace_backup.py")
+        pbk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pbk)
+        lines = []
+        env = {k: v for k, v in os.environ.items() if k != "PALACE_BACKUP_DIR"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(pbk, "emit", side_effect=lambda _n, text: lines.append(text)):
+            pbk.body(False)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("/etc/palace-checks/env", lines[0])
+        self.assertNotIn("~/.config/palace-checks/env", lines[0])
 
 
 class DaemonInstallerMakesTheRootCopy(unittest.TestCase):
