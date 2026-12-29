@@ -41,9 +41,25 @@ CRED_KEYS = ("EnvironmentFile", "LoadCredential", "LoadCredentialEncrypted", "Se
 HOME_LIKE = re.compile(r"(^|[\s=:-])(/home/|/root/|%h|@HOME@|~)")
 
 
+# Where a system unit may load a credential from: root's own config, or systemd's credential stores. An allowlist, not
+# a list of homes: an account's home can be anywhere (/srv/jp, /var/home/jp), CodeRabbit 5086390635 on pd#471.
+CRED_DIRS = ("/etc/", "/run/credstore/", "/run/credstore.encrypted/")
+
+
 def cred_path_ok(key: str, value: str) -> bool:
-    """A system unit's credential setting names no path under a home."""
-    return HOME_LIKE.search(value) is None
+    """A system unit's credential setting names no file outside CRED_DIRS (EnvironmentFile: under /etc/ only)."""
+    if key == "SetCredentialEncrypted":  # ID:DATA, the data inline: no file
+        return True
+    if key == "ImportCredential":  # a glob of credential names, never a path
+        return "/" not in value
+    if key == "EnvironmentFile":
+        path, dirs = value.lstrip("-"), ("/etc/",)
+    else:  # LoadCredential[Encrypted]=ID[:PATH]; a bare ID is looked up in the credential stores
+        _cid, sep, path = value.partition(":")
+        if not sep:
+            return True
+        dirs = CRED_DIRS
+    return path.startswith("/") and os.path.normpath(path).startswith(dirs)
 
 
 def unit_files() -> list[Path]:
@@ -401,6 +417,10 @@ class BackupCheckNamesTheFileItLoads(unittest.TestCase):
 # planted there, so the write lands wherever the account points it (money r2 on pd#471).
 WRITERS = {"install", "cp", "mv", "tee", "rm", "ln", "mkdir", "chmod", "chown", "touch", "rsync", "dd", "truncate"}
 SHELLS = {"sh", "bash", "dash"}
+# Run another command with root's rights (CodeRabbit 5086390646 on pd#471): the scanner looks through the wrappers
+# and flags a shell, eval, xargs or a find that acts, when the line names the account's paths.
+WRAPPERS = {"env", "nice", "ionice", "timeout", "nohup", "command", "exec", "stdbuf", "setsid"}
+FIND_ACTIONS = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 DOC_HOME = re.compile(r"(?<![\w/.])~|\$HOME\b|\$\{HOME\}|/home/|@HOME@|%h/")
 # The installer's names for a path under the account's home, or in a directory the account owns (money r3).
 SCRIPT_HOME = re.compile(r"\$\{?(home|userdir|checks|envfile|outside|res|marker|cleanup_files)\b")
@@ -453,20 +473,36 @@ def _commands(line: str):
             yield words
 
 
+def _unwrap(words: list[str]) -> list[str]:
+    """The command a wrapper runs: ``timeout -k 5 60 rm …`` is ``rm …``, ``env A=1 nice -n 15 cp …`` is ``cp …``."""
+    while words and os.path.basename(words[0]) in WRAPPERS:
+        words = words[1:]
+        while words and (words[0].startswith("-") or re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[0])
+                         or re.match(r"[A-Za-z_]\w*=", words[0])):
+            words = words[1:]
+    return words
+
+
 def root_writes_in_script(text: str) -> list[str]:
     """Lines of a root-run shell script that write under the account's home, or read a file there that the script
     prints, other than through ``as_user``. Every command on the line counts, not only the first; a redirect counts
-    even after ``as_user``, since root's shell opens it."""
+    even after ``as_user``, since root's shell opens it. A continued line is read whole; a command behind a wrapper
+    is the command; a root shell or eval, a find that deletes or runs a command, or an xargs counts when it names
+    the account's paths (an xargs takes them from its line)."""
     found = []
-    for line in text.splitlines():
+    for line in re.sub(r"\\\n\s*", " ", text).splitlines():
         s = line.strip()
         if not s or s.startswith("#"):
             continue
         # a single-quoted literal is text for another shell (the sandboxed probe, as_user's sh), not root's command
         for words in _commands(re.sub(r"'[^']*'", "''", s)):
+            words = _unwrap(words) or words
             cmd, cmdline = os.path.basename(words[0]), " ".join(words)
-            if SCRIPT_REDIRECT.search(cmdline) or (
-                    cmd != "as_user" and (cmd in WRITERS or cmd in READERS) and SCRIPT_HOME.search(cmdline)):
+            home = SCRIPT_HOME.search(cmdline)
+            if SCRIPT_REDIRECT.search(cmdline) or (cmd != "as_user" and (
+                    ((cmd in WRITERS or cmd in READERS or cmd in SHELLS or cmd == "eval") and home)
+                    or (cmd == "find" and home and FIND_ACTIONS & set(words))
+                    or (cmd == "xargs" and SCRIPT_HOME.search(s)))):
                 found.append(s)
                 break
     return found

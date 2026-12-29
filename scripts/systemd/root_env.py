@@ -4,6 +4,7 @@
     sudo python3 -I scripts/systemd/root_env.py ensure --src ~ACCOUNT/.config/palace-daemon/env \\
         --dest /etc/palace-daemon/env --src-uid UID
     sudo python3 -I scripts/systemd/root_env.py get --dest /etc/palace-checks/env PALACE_CHECKS_DIR
+    sudo python3 -I -B scripts/systemd/root_env.py set --dest /etc/palace-daemon/env PALACE_API_KEY
 
 A system unit's EnvironmentFile= is read by PID 1 as root before User= applies, so a file under the account's home is
 one the account can swap for a symlink to anything root can read. The units name /etc/<name>/env instead, a root:root
@@ -21,6 +22,10 @@ ensure:
   file) is removed first; no other name or kind of file is touched.
 get: prints the value of one allowlisted, non-secret key (the checks' line dir), never any other. A file that is not
   UTF-8 is refused (exit 4) with its path only.
+set: says whether a key holds a non-empty value, by exit code (0 set, 5 empty or not set), never printing it. An empty
+  PALACE_API_KEY turns the daemon's auth off (auth.check_auth), so the move checks it before the restart (CodeRabbit
+  5084725466 on pd#471). Read as systemd reads the file: the last ``KEY=`` line wins, quotes around the value are
+  removed, and an ``export KEY=`` line sets nothing (systemd 255 ignores it).
 No value is ever printed; messages name paths only. Stdlib only.
 """
 
@@ -157,6 +162,15 @@ def get(dest: Path, key: str) -> str:
     """One allowlisted key's value from ``dest`` (read without following a link); '' when it is not set."""
     if key not in GETTABLE:
         raise RootEnvError(f"{key} is not a key this helper prints")
+    return _value(dest, key)
+
+
+def is_set(dest: Path, key: str) -> bool:
+    """Whether ``key`` holds a non-empty value in ``dest`` (read without following a link); the value never leaves."""
+    return _value(dest, key) != ""
+
+
+def _value(dest: Path, key: str) -> str:
     fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         with os.fdopen(fd, encoding="utf-8") as f:
@@ -196,6 +210,9 @@ def main(argv=None) -> int:
     g = sub.add_parser("get")
     g.add_argument("--dest", type=Path, required=True)
     g.add_argument("key")
+    t = sub.add_parser("set")
+    t.add_argument("--dest", type=Path, required=True)
+    t.add_argument("key")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "ensure":
@@ -205,6 +222,11 @@ def main(argv=None) -> int:
                 print(f"root_env: {a.dest} made from {a.src} ({n} key{'' if n == 1 else 's'})")
             else:
                 print(f"root_env: {a.dest} exists; kept as it is")
+        elif a.cmd == "set":
+            if not is_set(a.dest, a.key):
+                print(f"root_env: {a.key} is empty or not set in {a.dest}", file=sys.stderr)
+                return 5
+            print(f"root_env: {a.key} is set in {a.dest}")
         else:
             print(get(a.dest, a.key))
     except (RootEnvError, OSError) as exc:

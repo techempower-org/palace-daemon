@@ -65,10 +65,16 @@ ACCOUNT_ENV = Path(".config/palace-daemon/env")  # under the unit's User= home: 
 
 
 def _load_root_env():
-    """root_env.py beside this file, by path: under ``python3 -I`` the script dir is not on sys.path."""
+    """root_env.py beside this file, by path: under ``python3 -I`` the script dir is not on sys.path. Loaded with
+    bytecode writes off: ``-I`` does not imply ``-B``, and root must write no __pycache__ in the account's checkout
+    (CodeRabbit 5084725486 on pd#471)."""
     spec = importlib.util.spec_from_file_location("root_env", Path(__file__).resolve().parent / "root_env.py")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    dwb, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = dwb
     return mod
 
 

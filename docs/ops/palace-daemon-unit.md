@@ -91,11 +91,29 @@ this order. Each step must pass before the next one. No step prints a value.
 
    No output. An `/etc` file that existed before the install is kept, not refreshed: if a name differs, fix the
    `/etc` file with `sudoedit` before going on.
+
+   Then check that the key is not empty, by exit code (it prints no value):
+   `sudo python3 -I -B scripts/systemd/root_env.py set --dest /etc/palace-daemon/env PALACE_API_KEY` must exit 0.
+   An empty `PALACE_API_KEY=` turns the daemon's auth off, and the daemon listens on every address. Exit 5 means the
+   key is empty or missing (an `export PALACE_API_KEY=` line counts as missing: systemd ignores it). Fix the `/etc`
+   file with `sudoedit` and check again before the restart.
 4. **One restart, in the window** (never 01:00–03:00): `sudo systemctl restart palace-daemon`. Then
    `systemctl show palace-daemon -p EnvironmentFiles` names `/etc/palace-daemon/env`.
-5. **Health.** `/health` answers 200, and one authenticated request succeeds.
-6. **Trim the home copy, last.** Only now cut `~/.config/palace-daemon/env` to `PALACE_API_KEY`,
-   `PALACE_DAEMON_URL` and `MEMPALACE_POSTGRES_DSN`. Check names only: `grep -c '=' ~/.config/palace-daemon/env` is 3.
+5. **Health and auth.** `/health` answers 200, and one authenticated request succeeds. A request **without** the key
+   is refused:
+   `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8085/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`
+   answers `401`. Any other code means auth is off: stop the daemon and fix the key before anything else.
+6. **Trim the home copy, last.** Only now cut `~/.config/palace-daemon/env` to what the account's clients read:
+   `PALACE_API_KEY`, `PALACE_DAEMON_URL` and `MEMPALACE_POSTGRES_DSN`, plus any client override it already held
+   (`PALACE_MCP_MODE`, `PALACE_MCP_TIMEOUT`, `MEMPALACE_CONFIG`: the MCP wrapper exports them to the bridge). Check
+   names only:
+
+       sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' ~/.config/palace-daemon/env \
+           | grep -vxE 'PALACE_API_KEY|PALACE_DAEMON_URL|MEMPALACE_POSTGRES_DSN|PALACE_MCP_MODE|PALACE_MCP_TIMEOUT|MEMPALACE_CONFIG'
+
+   prints nothing, and
+   `grep -cE '^[[:space:]]*(PALACE_API_KEY|PALACE_DAEMON_URL|MEMPALACE_POSTGRES_DSN)=' ~/.config/palace-daemon/env`
+   prints 3.
 7. Run `systemctl --user start palace-check-unit-drift.service`. The line should read `ok`.
 
 > [!WARNING]
@@ -105,13 +123,15 @@ this order. Each step must pass before the next one. No step prints a value.
 >   or the daemon's next start (any crash, under `Restart=always`) runs without every setting that was only in it.
 >   Run it **as the account**, so root only reads `/etc` and never writes in the home (root would follow a
 >   symlinked directory the account put there):
->   `sudo cat /etc/palace-daemon/env | (umask 077; cat > ~/.config/palace-daemon/env && chmod 600 ~/.config/palace-daemon/env)`.
->   (`umask` sets the mode of a new file only; the `chmod` makes an existing one 0600 too.)
+>   `(set -o pipefail; umask 077; sudo cat /etc/palace-daemon/env | cat > ~/.config/palace-daemon/env.new) && test -s ~/.config/palace-daemon/env.new && chmod 600 ~/.config/palace-daemon/env.new && mv ~/.config/palace-daemon/env.new ~/.config/palace-daemon/env || rm -f ~/.config/palace-daemon/env.new`.
+>   It writes a temp file and replaces the home file only after a read that succeeded and was not empty, so a
+>   failed `sudo cat` leaves the trimmed file as it was. (`umask` sets the mode of a new file only; the `chmod`
+>   makes an existing temp file 0600 too.)
 >   Then check names only: `grep -c '=' ~/.config/palace-daemon/env` prints the same number as
 >   `sudo grep -c '=' /etc/palace-daemon/env`.
 > - **Never rebuild a lost `/etc/palace-daemon/env` from the trimmed home copy.** The installer copies whatever the
 >   home file holds when `/etc` is absent and reports success; it cannot tell a trimmed file from a full one. It
->   does say how many keys it copied (`made from … (N keys)`): 3 is the trimmed copy. Restore the full file from the
+>   does say how many keys it copied (`made from … (N keys)`): 3 to 6 is the trimmed copy. Restore the full file from the
 >   vault or a backup with `sudoedit`, and only then run the installer.
 
 **Rollback:** `sudo python3 -I scripts/systemd/install_daemon_unit.py --restore <backup dir>`. After the move's step 6,

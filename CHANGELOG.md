@@ -16,6 +16,16 @@
 - Root never writes in the account's home: `install-system-checks.sh` deletes and reads its sandbox probe files
   through `as_user`, and the runbook's restore runs as the account (0600 also on an existing file). The test scans
   every command on an installer line, not only the first. `install_daemon_unit.py` says how many keys it copied.
+- CodeRabbit on #471:
+  - The move checks the root file's `PALACE_API_KEY` is not empty before the restart. An empty key turns the
+    daemon's auth off. `root_env.py set` answers by exit code and prints no value; an `export` line counts as
+    missing, as systemd ignores it. After the restart, a request without the key must answer 401.
+  - The rollback restores the home file through a temp file, so a failed read leaves the file as it was.
+  - The trim keeps the client's own overrides (`PALACE_MCP_MODE`, `PALACE_MCP_TIMEOUT`, `MEMPALACE_CONFIG`).
+  - The installer loads `root_env.py` with bytecode writes off, so root writes no `__pycache__` in the checkout.
+  - The test allows a credential path only under `/etc/` or the credential stores, so a home anywhere is caught.
+  - The script scan reads a continued line whole, looks through wrappers, and sees a root `sh -c`, `eval`,
+    `xargs` or `find -delete`.
 
 ### Added — *a `dry_run` preview on every other mutating route* (#329, Flow 1ab8da94)
 
