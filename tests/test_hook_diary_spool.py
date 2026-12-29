@@ -17,7 +17,7 @@ The daemon here is a stub in place of ``urlopen``: no network, no production wri
 
 Run with::
 
-    python -m unittest tests.test_hook_diary_spool -v
+    venv/bin/python -m pytest tests/test_hook_diary_spool.py -v
 """
 
 import ast

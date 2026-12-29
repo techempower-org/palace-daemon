@@ -25,6 +25,10 @@
   count), so a malformed one is set aside and the entries after it still replay. The spool file is fsynced before
   its rename. With a deadline, one `/mcp` exchange is bounded as a whole (connect, headers and body) by a SIGALRM
   interval timer, so an answer that trickles in cannot hold the host drain lock past it.
+- Review round 4 (CodeRabbit on pd#493): each send's exchange ends by its own wait, the drain's deadline only an
+  upper bound, so an initial save (no deadline) and a replay (a 120 s deadline) both stop at the send's wait. The
+  spool directory is fsynced after the rename; a failed directory sync is logged, and the entry it kept is still
+  reported as spooled.
 - Tests: `tests/test_hook_diary_spool.py` (stub daemon, no network; one loopback socket for the trickle). The diary fakes in
   `tests/test_hook_postcompact.py` and `tests/test_session_id_field.py` accept the `timeout=` keyword.
 

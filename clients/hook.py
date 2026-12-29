@@ -1317,7 +1317,7 @@ def _exchange_deadline(deadline: float | None):
         return
 
     def _fire(signum, frame):
-        raise _ExchangeDeadline("the drain's deadline passed during the exchange")
+        raise _ExchangeDeadline("the deadline passed during the exchange (the send's wait, or the drain's)")
 
     old = signal.signal(signal.SIGALRM, _fire)
     try:
@@ -1424,6 +1424,14 @@ def _send_timeout(deadline: float | None) -> float | None:
     return None if left < DIARY_SEND_MIN_S else min(float(DIARY_WRITE_TIMEOUT_S), left)
 
 
+def _send_deadline(wait: float, deadline: float | None) -> float:
+    """The end of one diary send's exchange: its own ``wait`` from now, never past ``deadline`` (the drain's).
+    CodeRabbit 5085444660 on pd#493: an initial save has no deadline and a replay's is up to 120 s away, so the
+    exchange timer armed from the deadline alone let a trickled answer run past the send's wait."""
+    end = _monotonic() + wait
+    return end if deadline is None else min(end, deadline)
+
+
 def _write_diary(daemon_url: str, args: dict, deadline: float | None = None) -> tuple[bool, str]:
     """One ``mempalace_diary_write`` over /mcp with the long wait. Returns ``(ok, detail)``; never spools.
 
@@ -1433,7 +1441,8 @@ def _write_diary(daemon_url: str, args: dict, deadline: float | None = None) -> 
     wait = _send_timeout(deadline)
     if wait is None:
         return False, DIARY_NOT_SENT
-    rpc_ok, resp = _post_mcp(daemon_url, "mempalace_diary_write", args, timeout=wait, deadline=deadline)
+    rpc_ok, resp = _post_mcp(daemon_url, "mempalace_diary_write", args, timeout=wait,
+                             deadline=_send_deadline(wait, deadline))
     if rpc_ok and "idempotency_key" in args and _UNKNOWN_KEY_MARK in _rpc_error_message(resp):
         wait = _send_timeout(deadline)
         if wait is None:
@@ -1441,7 +1450,7 @@ def _write_diary(daemon_url: str, args: dict, deadline: float | None = None) -> 
         _log("diary write: this mempalace does not take idempotency_key; writing without it")
         rpc_ok, resp = _post_mcp(daemon_url, "mempalace_diary_write",
                                  {k: v for k, v in args.items() if k != "idempotency_key"},
-                                 timeout=wait, deadline=deadline)
+                                 timeout=wait, deadline=_send_deadline(wait, deadline))
     inner = _extract_inner(resp) if rpc_ok else {}
     if rpc_ok and inner.get("success"):
         return True, str(inner.get("entry_id") or "")
@@ -1481,6 +1490,22 @@ def _write_json_atomic(path: Path, obj: dict) -> None:
         except OSError:
             pass
         raise
+    _sync_dir(path.parent)
+
+
+def _sync_dir(d: Path) -> None:
+    """fsync a directory after a rename into it, so a power loss cannot leave only the temp name (CodeRabbit
+    5090256572 on pd#493). The rename has happened, so a failure is logged and not raised: the entry is in place and
+    the next drain reads it; only its survival of a power loss is not certain."""
+    try:
+        dfd = os.open(str(d), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as e:
+        _log(f"diary spool: directory sync failed after the rename (the entry is in place, but a power loss "
+             f"may drop it): {d}: {e}")
 
 
 def _save_diary_entry(daemon_url: str, args: dict) -> tuple[bool, str]:
