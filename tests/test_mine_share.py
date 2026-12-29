@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import sys
 import tempfile
@@ -1326,6 +1327,30 @@ class TestFirstSeenOrder(unittest.TestCase):
         with self.later(1):
             self.run_sweep("--max-checks", "0")
         self.assertLessEqual(self.recorded()["_first_seen"]["wwww.jsonl"], time.time() + 60)
+
+    def test_a_first_seen_time_that_is_not_finite_is_restamped(self):
+        """nebula r1 nit 2 on #496: NaN (``nan > now`` is false) and -inf were kept, so the session's place in the
+        order was undefined, or first for ever. Only a finite time that is not in the future is kept."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-w", raven, "wwww.jsonl", mtime=OLD)
+        for bad in (float("nan"), float("-inf"), float("inf")):
+            with self.subTest(bad=bad):
+                self.state.parent.mkdir(parents=True, exist_ok=True)
+                self.state.write_text(json.dumps({"_first_seen": {"wwww.jsonl": bad}}))
+                with self.later(1):
+                    self.run_sweep("--max-checks", "0")
+                at = self.recorded()["_first_seen"]["wwww.jsonl"]
+                self.assertTrue(math.isfinite(at), at)
+                self.assertLessEqual(at, time.time() + 60)
+
+    def test_a_time_that_is_not_finite_is_no_usable_time_for_the_order_or_an_age(self):
+        now = time.time()
+        for bad in (float("nan"), float("-inf"), float("inf")):
+            with self.subTest(bad=bad):
+                self.assertEqual(mine_share._last_asked({"s": {"asked": bad}}, "s", now, 5.0), 5.0)
+                self.assertEqual(mine_share._age(now, bad), float("inf"))
+        self.assertEqual(mine_share._last_asked({"s": {"asked": now - 9}}, "s", now, 5.0), now - 9)  # control
+        self.assertEqual(mine_share._age(now, now - 9), 9)
 
     def test_a_dry_run_records_no_first_seen_time(self):
         self.put("lane-w", self.home / "Projects" / "raven", "wwww.jsonl", mtime=OLD)
