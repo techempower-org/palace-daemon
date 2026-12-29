@@ -515,14 +515,21 @@ class TestTotalDeadline(unittest.TestCase):
         self.stop = threading.Event()
         self.addCleanup(self.stop.set)
         self.trickle = True
+        self.refuse_key_first = False  # the first answer: an older mempalace's prompt -32602 for the key
 
         def serve():
+            first = True
+            while not self.stop.is_set():
+                try:
+                    conn, _ = self.srv.accept()
+                except OSError:
+                    return
+                answer_one(conn, refuse=first and self.refuse_key_first)
+                first = False
+
+        def answer_one(conn, refuse):
             import time as _t
 
-            try:
-                conn, _ = self.srv.accept()
-            except OSError:
-                return
             with conn:
                 buf = b""
                 while b"\r\n\r\n" not in buf:
@@ -534,8 +541,13 @@ class TestTotalDeadline(unittest.TestCase):
                 n = int([ln.split(b":")[1] for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")][0])
                 while len(rest) < n:
                     rest += conn.recv(4096)
-                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [
-                    {"type": "text", "text": json.dumps({"success": True, "entry_id": "diary_w_0"})}]}}).encode()
+                if refuse:
+                    body = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {
+                        "code": -32602,
+                        "message": "Unknown parameter 'idempotency_key' for tool mempalace_diary_write"}}).encode()
+                else:
+                    body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [
+                        {"type": "text", "text": json.dumps({"success": True, "entry_id": "diary_w_0"})}]}}).encode()
                 try:
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                                  b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n")
@@ -543,7 +555,7 @@ class TestTotalDeadline(unittest.TestCase):
                         if self.stop.is_set():
                             return
                         conn.sendall(body[i:i + 1])
-                        if self.trickle:
+                        if self.trickle and not refuse:
                             _t.sleep(0.05)
                 except OSError:
                     return
@@ -568,6 +580,19 @@ class TestTotalDeadline(unittest.TestCase):
         took = _t.monotonic() - t0
         self.assertFalse(ok, detail)
         self.assertLess(took, 2.0, f"the exchange ran {took:.1f}s past a 0.5s deadline")
+
+    def test_the_keyless_resend_is_cut_at_the_same_deadline(self):
+        """nebula r3 on pd#493: an older mempalace refuses the key at once, and the resend without it trickles in.
+        The resend is bounded by the same total deadline as the first send, not only per socket operation."""
+        import time as _t
+
+        self.refuse_key_first = True
+        t0 = _t.monotonic()
+        ok, detail = hook._write_diary(f"http://127.0.0.1:{self.port}", self.args(), _t.monotonic() + 0.5)
+        took = _t.monotonic() - t0
+        self.assertFalse(ok, detail)
+        self.assertLess(took, 2.0, f"the keyless resend ran {took:.1f}s past a 0.5s deadline")
+        self.assertIn("deadline", detail)
 
     def test_a_cut_off_answer_is_a_transport_failure_not_an_unparsed_success(self):
         """The body parse catches any exception as an unparsed 200; the deadline must not be one of them."""
