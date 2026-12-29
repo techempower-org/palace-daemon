@@ -1040,6 +1040,7 @@ def assess(
     skew_age: dt.timedelta | None = None,
     cut: WindowProgress | None = None,
     unreadable: bool = False,
+    not_updated: bool = False,
 ) -> str:
     """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
     ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first, with its age
@@ -1047,7 +1048,8 @@ def assess(
     scanner puts its hits in ``older``, so ``raw`` is empty and the line could never fail: a skew older than
     SKEW_FAIL_AFTER fails instead, hits or not. ``cut``: how far the window got; when the run stopped at its
     deadline the line says so first and is a warn at least, never ok. ``unreadable``: there was a file of windows that
-    cut runs left, and it could not be read, so what they hold is not judged: a warn at least."""
+    cut runs left, and it could not be read, so what they hold is not judged: a warn at least.
+    ``not_updated``: a run that was not cut could not take what it judged out of that file: a warn at least."""
     late = cut is not None and cut.late
     carried = cut.carried if cut else 0
     deadline = ""
@@ -1102,6 +1104,7 @@ def assess(
         else ""
     )
     lost = "what an earlier cut run left cannot be read, so it is not judged" if unreadable else ""
+    stale = "the file of what cut runs left could not be updated, so the next run judges it again" if not_updated else ""
     deadline_step = KEPT_STEP if late and cut.kept else DEADLINE_STEP
     # A straddle is not a rule added since: it is a secret a split cut in two before redaction. An older
     # one gets its own words (xreview r1): the rules did not change, the drawer was stored in pieces.
@@ -1112,7 +1115,7 @@ def assess(
     if raw:
         # Coverage that was incomplete is said even when the line fails, and before the per-wing details,
         # so a long wing list cannot push it past the line's length (CodeRabbit on b070e32a).
-        coverage = "".join(f" [{also}]" for also in (deadline, lost, not_joined, partial) if also)
+        coverage = "".join(f" [{also}]" for also in (deadline, lost, stale, not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
         if late:
@@ -1125,7 +1128,7 @@ def assess(
         if partial:
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
-    warns = [also for also in (deadline, lost, not_joined, partial) if also]  # coverage first, before the per-wing lists
+    warns = [also for also in (deadline, lost, stale, not_joined, partial) if also]  # coverage first, before the per-wing lists
     skew_failed = skew and skew_age is not None and skew_age >= SKEW_FAIL_AFTER
     if skew:
         why = f"; failing: skew for over {SKEW_FAIL_AFTER.total_seconds() / 3600:g} h" if skew_failed else ""
@@ -1153,6 +1156,8 @@ def assess(
             steps.append(deadline_step)
         if lost:
             steps.append("palace lane: check the days before by hand (palace_secrets.py --refile --as-check --since)")
+        if stale:
+            steps.append(f"palace lane: see why {CARRIED_FILE} in the line dir cannot be changed")
         if (
             new or older or older_split
         ):  # the wording the line had before unscanned drawers were reported
@@ -1402,7 +1407,9 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
                 named = {"low": asked_from(window)}
                 sql = "metadata->>'filed_at' >= %(low)s"
                 if window is not own:
-                    named["high"] = (window.end + STAMP_SLACK).strftime("%Y-%m-%dT%H:%M:%S~")  # after any fraction
+                    # "~" sorts after any fraction. At least up to where the own window's read begins, so a drawer with
+                    # no readable time sorts into one of the two (in_window cuts the others by their time).
+                    named["high"] = max((window.end + STAMP_SLACK).strftime("%Y-%m-%dT%H:%M:%S~"), asked_from(own))
                     sql += " and metadata->>'filed_at' < %(high)s"
                 if at:
                     named.update(zip(("wing", "filed", "id"), at[1:]))
@@ -1547,6 +1554,7 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
             age,
             cut=progress,
             unreadable=unreadable,
+            not_updated=not (saved or progress.late or unreadable),
         ),
     )
 

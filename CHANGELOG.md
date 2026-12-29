@@ -11,11 +11,13 @@
   the rest of that window first, then its own. A backlog of several cut runs is worked off oldest first.
 - The window is read by wing, `filed_at` and id, so one position covers every wing. Workers answer in any order: the
   position is the last drawer with no unanswered one before it, and a drawer judged after it is judged again.
-- No drawer is counted twice in a run: a carried window ends where the run's own begins. One that begins later (the clock
-  was set back) lies in the run's own whole; if that run is cut too, it keeps the later of the two ends.
+- No drawer is counted twice in a run: a carried window ends where the run's own begins.
   The exception is a drawer whose time cannot be read, when two carried windows both reach it.
+- A carried window that begins later than the run's own (the clock was set back) lies in the run's own whole. If that run
+  is cut too, it keeps the later of the two ends.
 - The line says `n drawers filed since … and n left by a cut run (filed since …)`, and a cut line says whether the rest is
-  kept. Without a cut run it reads as before. A file that cannot be read is a **warn**, once.
+  kept. Without a cut run it reads as before. A file that cannot be read is a **warn**, once; one that a finished
+  run cannot update is a **warn** too.
 - Only a run that stopped at its deadline leaves a window. One that failed, or that systemd killed, does not keep its own,
   and leaves the file as it was.
 - Cost: a sort of the window. On a throwaway Postgres with 100,000 made-up drawers it added about 1 s to 4.6 s.
