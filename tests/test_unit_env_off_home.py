@@ -711,6 +711,26 @@ class RootEnvSaysWhetherAKeyIsSet(unittest.TestCase):
         rc, out = self.run_set(None)
         self.assertEqual(rc, 4, out)
 
+    def test_a_key_line_inside_another_keys_quotes_is_not_set(self):
+        """CodeRabbit 5088370015 on pd#471 (Major): systemd reads a quoted value across lines, so a KEY= line inside
+        another key's quotes, or joined onto it by a trailing backslash, gives the daemon no key at all."""
+        line = f"{KEY_NAME}={FAKE}\n"
+        for text, closed in ((f'OTHER="\n{line}"\n', True), (f"OTHER='\n{line}'\n", True),
+                             (f"OTHER=x\\\n{line}", True), (f'OTHER="\n{line}', False)):
+            with self.subTest(text=text.replace(FAKE, "<fake>")):
+                rc, out = self.run_set(text)
+                self.assertEqual(rc, 5, out)
+                self.assertIn(f"{KEY_NAME} is empty or not set", out)
+                # a genuine assignment after the value is read; after a quote never closed it is part of the value too
+                rc, out = self.run_set(text + line)
+                self.assertEqual(rc, 0 if closed else 5, out)
+
+    def test_a_file_holding_a_nul_is_refused(self):
+        """systemd stops reading at a NUL, so a key after one is not the daemon's: refused, not read past."""
+        rc, out = self.run_set(f"A=1\n\0{KEY_NAME}={FAKE}\n")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("NUL", out)
+
     def test_the_move_checks_the_key_before_the_restart_and_refuses_a_keyless_request_after(self):
         text = RUNBOOK.read_text()
         check = "sudo python3 -I -B scripts/systemd/root_env.py set --dest /etc/palace-daemon/env PALACE_API_KEY"
@@ -718,6 +738,67 @@ class RootEnvSaysWhetherAKeyIsSet(unittest.TestCase):
         self.assertLess(text.index(check), text.index("sudo systemctl restart palace-daemon"))
         self.assertIn('"method":"tools/list"', text)
         self.assertIn("answers `401`", text)
+
+
+# Recorded from systemd 255 (255.4-1ubuntu8.19): each text loaded by a transient --user unit's EnvironmentFile= and
+# read back with env -0, keeping the names K, OTHER, A and B (the probe is on pd#471, CodeRabbit 5088370015).
+SYSTEMD_255 = [
+    ('K=v\n', {'K': 'v'}),
+    ('K=\n', {'K': ''}),
+    ('K=""\n', {'K': ''}),
+    ("K=''\n", {'K': ''}),
+    ('K=   \n', {'K': ''}),
+    ('K="  "\n', {'K': '  '}),
+    ('export K=v\n', {}),
+    ('# K=v\n', {}),
+    ('; K=v\n', {}),
+    ('OTHER="\nK=v\n"\n', {'OTHER': '\nK=v\n'}),
+    ('OTHER="\nK=v\n"\nK=w\n', {'K': 'w', 'OTHER': '\nK=v\n'}),
+    ("OTHER='\nK=v\n'\n", {'OTHER': '\nK=v\n'}),
+    ('OTHER="\nK=v\n', {'OTHER': '\nK=v\n'}),
+    ('OTHER=x\\\nK=v\n', {'OTHER': 'xK=v'}),
+    ('K=v\\\n', {'K': 'v'}),
+    ('K=v\\\nA=1\n', {'K': 'vA=1'}),
+    ('# c\\\nK=v\n', {'K': 'v'}),
+    ('K="a"b\n', {'K': 'ab'}),
+    ('K="a" b c  \n', {'K': 'ab c'}),
+    ('K=a\\ \n', {'K': 'a '}),
+    ('K="a\\"\nK=v"\n', {'K': 'a"\nK=v'}),
+    ('K="a\\\nb"\n', {'K': 'ab'}),
+    ('K = v\n', {'K': 'v'}),
+    (' K=v\n', {'K': 'v'}),
+    ('K=v\r\nA=1\r\n', {'K': 'v', 'A': '1'}),
+    ('OTHER=x\\\r\nK=v\n', {'K': 'v', 'OTHER': 'x'}),
+    ('K=v\nK=\n', {'K': ''}),
+    ('K=\nK=v\n', {'K': 'v'}),
+    ('K=v', {'K': 'v'}),
+    ('OTHER="', {'OTHER': ''}),
+    ('K="v', {'K': 'v'}),
+    ('A=1\n\nB="x y"\n', {'A': '1', 'B': 'x y'}),
+    ('K=$HOME\n', {'K': '$HOME'}),
+    ("K='a\\'\nK=v\n", {'K': 'v'}),
+    ('K\nA=1\n', {'A': '1'}),
+    ('1K=v\nK=w\n', {'K': 'w'}),
+]
+
+
+class RootEnvReadsTheFileAsSystemdDoes(unittest.TestCase):
+    """root_env.parse_env gives the variables systemd gives a unit from the same file: quoted values that run over
+    lines, backslash joins, comments, escapes, whitespace and the last assignment winning."""
+
+    def test_parse_env_matches_systemd(self):
+        parse = _load_helper().parse_env
+        for text, want in SYSTEMD_255:
+            with self.subTest(text=text):
+                got = {k: v for k, v in parse(text).items() if k in ("K", "OTHER", "A", "B")}
+                self.assertEqual(got, want)
+
+    def test_a_value_with_a_control_character_counts_as_not_set(self):
+        """Fail closed where the probe did not go: such a value is dropped, so a key is never read as set when systemd
+        might drop it."""
+        parse = _load_helper().parse_env
+        self.assertEqual(parse("K=v\nK=a\x01b\n"), {})
+        self.assertEqual(parse("K=a\tb\n"), {"K": "a\tb"})
 
 
 class RunbookKeepsTheClientsSettings(unittest.TestCase):
@@ -762,6 +843,47 @@ class RunbookKeepsTheClientsSettings(unittest.TestCase):
         for key in CLIENT_KEYS + CLIENT_OVERRIDES:
             with self.subTest(key=key):
                 self.assertIn(key, text.split("**Trim the home copy, last.**", 1)[1].split("\n7.", 1)[0])
+
+
+class RunbookChecksEachNameAndSaysWhatACodeMeans(unittest.TestCase):
+    """CodeRabbit 5088369993 and 5088370007 on pd#471, and the fix-diff notes on 8192422571: the intro names the
+    client overrides the trim keeps, the trim checks each required name rather than a count, step 5 tells a daemon
+    that is not listening from auth that is off, and a key count is not proof that a file is full."""
+
+    def test_the_intro_keeps_the_client_overrides_too(self):
+        intro = RUNBOOK.read_text().split("## The env file: two copies", 1)[1].split("**A key rotation", 1)[0]
+        for key in CLIENT_KEYS + CLIENT_OVERRIDES:
+            with self.subTest(key=key):
+                self.assertIn(key, intro)
+
+    def test_the_trim_check_finds_each_missing_name(self):
+        text = RUNBOOK.read_text()
+        self.assertNotIn("prints 3.", text)
+        cmd = re.search(r"^ +(for k in PALACE_API_KEY [^\n]*done)$", text, re.M).group(1)
+        with tempfile.TemporaryDirectory() as d:
+            env = Path(d) / ".config/palace-daemon/env"
+            env.parent.mkdir(parents=True)
+
+            def missing(body):
+                env.write_text(body)
+                r = subprocess.run(["bash", "-c", cmd], env={"HOME": d, "PATH": "/usr/bin:/bin"},
+                                   capture_output=True, text=True, timeout=60)
+                return r.stdout.split()
+
+            three = "".join(f"{KEY_NAME}={FAKE}\n" for _ in range(3))
+            self.assertEqual(missing(three), ["missing:", "PALACE_DAEMON_URL", "missing:", "MEMPALACE_POSTGRES_DSN"])
+            full = "".join(f"{k}=x\n" for k in CLIENT_KEYS + ("PALACE_MCP_MODE",))
+            self.assertEqual(missing(full), [])
+
+    def test_step_5_tells_not_listening_from_auth_off(self):
+        step5 = RUNBOOK.read_text().split("5. **Health and auth.**", 1)[1].split("\n6.", 1)[0]
+        self.assertIn("`000` means nothing answered: the daemon is not listening", step5)
+        self.assertIn("Any other code means auth is off", step5)
+
+    def test_a_key_count_is_not_called_proof_of_a_full_file(self):
+        text = RUNBOOK.read_text()
+        self.assertNotIn("3 to 6 is the trimmed copy.", text)
+        self.assertIn("a count cannot prove a file full", text)
 
 
 class DaemonInstallerWritesNoBytecode(unittest.TestCase):
