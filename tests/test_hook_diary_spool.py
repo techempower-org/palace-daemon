@@ -537,6 +537,14 @@ class TestSpoolFileIsSynced(_Harness):
         self.assertEqual(len(self.spooled()), 1)
         logged = " ".join(str(c.args[0]) for c in hook._log.call_args_list)
         self.assertIn("directory sync failed", logged)
+        # the save's own detail says so too, not only the log (CodeRabbit 5091955325)
+        self.assertIn("not crash-durable", detail)
+
+    def test_control_a_synced_spool_says_nothing_of_durability(self):
+        self.daemon.mode = "refused"
+        ok, detail = hook._save_diary_entry(URL, self.args())
+        self.assertIn("spooled for replay", detail)
+        self.assertNotIn("crash-durable", detail)
 
 
 class TestTotalDeadline(unittest.TestCase):
@@ -646,6 +654,7 @@ class TestTotalDeadline(unittest.TestCase):
             took = _t.monotonic() - t0
         self.assertFalse(ok, detail)
         self.assertLess(took, 2.0, f"the send ran {took:.1f}s past its own 0.5s wait")
+        self.assertIn("deadline", detail)  # cut by the deadline, not failed at once (CodeRabbit 5091955333)
 
     def test_an_initial_save_is_cut_at_its_own_wait(self):
         """CodeRabbit 5085444660: an initial save has no drain deadline, so nothing bounded the exchange as a whole."""
