@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -122,6 +123,67 @@ class UnreadableIsVisible(_LockDir):
         self.assertIn(str(p), cm.output[0])
 
 
+    def test_a_scan_that_fails_is_not_no_unreadable_holds(self):
+        self.unreadable()
+        real_listdir = os.listdir
+
+        def listdir(path):
+            if str(path) == str(self.dir):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_listdir(path)
+
+        with mock.patch.object(bench_lock.os, "listdir", side_effect=listdir):
+            with self.assertRaises(PermissionError):
+                bench_lock.unreadable_holds()
+            with self.assertLogs(main._log, level="WARNING") as cm:
+                payload = self.health()
+                out = asyncio.run(main.mine_status(x_api_key=None))
+        self.assertIsNone(payload["unreadable_holds"])
+        self.assertIsNone(out["unreadable_holds"])
+        self.assertEqual(sum("hold scan failed" in line for line in cm.output), 2, cm.output)
+        self.assertNotIn(str(self.dir), json.dumps(payload))
+
+    def test_no_lock_directory_is_no_unreadable_holds(self):
+        for gone in (self.dir / "absent", self.dir / "plain"):
+            with self.subTest(gone=gone.name):
+                (self.dir / "plain").write_text("", encoding="utf-8")
+                with mock.patch.dict(os.environ, {"PALACE_BENCH_LOCK_PATH": str(gone)}):
+                    self.assertEqual(bench_lock.unreadable_holds(), [])
+
+
+class ANonRegularHoldNeverBlocks(_LockDir):
+    """A hold that opens something other than a file is unreadable, and saying so takes no wait."""
+
+    def in_time(self, fn):
+        got = []
+        t = threading.Thread(target=lambda: got.append(fn()), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertTrue(got, "the hold read is still waiting after 10 s")
+        return got[0]
+
+    def fifo_with_a_writer(self):
+        fifo = self.dir / "pipe"
+        os.mkfifo(fifo)
+        fd = os.open(fifo, os.O_RDWR)  # a writer that stays open: a plain read would wait for it
+        self.addCleanup(os.close, fd)
+        (self.dir / f"{HOLD}.hold").symlink_to(fifo)
+
+    def test_a_symlink_to_an_open_pipe_is_unreadable(self):
+        self.fifo_with_a_writer()
+        self.assertEqual(self.in_time(bench_lock.unreadable_holds), [str(self.dir / f"{HOLD}.hold")])
+        self.assertIn(bench_lock.UNREADABLE, self.in_time(bench_lock.held_wings))
+
+    def test_a_pipe_nobody_writes_is_unreadable(self):
+        os.mkfifo(self.dir / f"{HOLD}.hold")
+        self.assertEqual(self.in_time(bench_lock.unreadable_holds), [str(self.dir / f"{HOLD}.hold")])
+
+    def test_a_symlink_to_a_regular_file_is_read(self):
+        (self.dir / "real.txt").write_text("why\nwings: money\n", encoding="utf-8")
+        (self.dir / f"{HOLD}.hold").symlink_to(self.dir / "real.txt")
+        self.assertEqual(self.in_time(bench_lock.held_wings), {"money": [HOLD]})
+
+
 # ── 2. bench-lock.sh status lists a broken-symlink hold as unreadable ──────
 
 
@@ -170,8 +232,10 @@ class GoneIsNotUnreadable(_LockDir):
 
         with mock.patch.object(bench_lock.os, "listdir", side_effect=listdir):
             self.assertEqual(bench_lock.unreadable_holds(), [])
-            _active, why = bench_lock.bench_lock_active()
+            active, why = bench_lock.bench_lock_active()
         self.assertNotIn("unreadable", why)
+        self.assertNotIn(HOLD, why)
+        self.assertFalse(active, "the only hold is gone, as held_wings says")
 
     def test_a_dangling_symlink_hold_stays_unreadable(self):
         self.dangling()
