@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import importlib
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ import sqlite3
 import sys
 import threading
 import concurrent.futures as _futures
+import errno
 import fcntl
 import fnmatch
 import shutil
@@ -278,6 +280,12 @@ _SOURCE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix
 _TOOL_EXECUTOR = _futures.ThreadPoolExecutor(
     max_workers=max(1, PALACE_TOOL_EXECUTOR_WORKERS),
     thread_name_prefix="palace-tool",
+)
+# The hold gate's lookup of a drawer's wing (_write_hold) has its own threads: it is given up after the tool timeout but
+# its thread runs on, and on the default executor each retry would park one more of the threads everything else uses.
+_HOLD_EXECUTOR = _futures.ThreadPoolExecutor(
+    max_workers=max(1, PALACE_MAX_WRITE_CONCURRENCY),
+    thread_name_prefix="palace-hold",
 )
 # The save lane's own threads (see _SAVE_TOOLS): parked reads in _TOOL_EXECUTOR
 # can never leave a diary_write waiting for a thread.
@@ -627,16 +635,53 @@ def _pending_writes_path() -> str:
     return os.path.join(parent, "palace-daemon-pending.jsonl")
 
 
+# Held across one append (and the cut that undoes a failed one): /silent-save appends from a worker thread, so without
+# it a cut could take a save accepted after the failed write.
+_PENDING_WRITES_LOCK = threading.Lock()
+
+
+def _append_pending_writes(path: str, chunks: list) -> "tuple[int, bool, OSError | None]":
+    """Append ``chunks`` (each one or more whole lines) to the pending-writes file, each synced before the next.
+
+    A chunk whose write or fsync fails is cut off again, so it is wholly in the file or not in it. Returns how many
+    chunks are in, whether the failed one was cut off (True when nothing failed), and the error. An append after
+    somebody's half line starts a new line, so only that half line is lost to the drain (F1 on pd#464)."""
+    done = 0
+    try:
+        # unbuffered: a buffered write that failed to flush would be written again by close(), after the cut
+        with _PENDING_WRITES_LOCK, open(path, "a+b", buffering=0) as f:
+            for chunk in chunks:
+                data = chunk.encode("utf-8")
+                pos = f.seek(0, os.SEEK_END)
+                if pos:
+                    f.seek(pos - 1)
+                    if f.read(1) != b"\n":
+                        data = b"\n" + data
+                try:
+                    if f.write(data) != len(data):
+                        raise OSError(errno.ENOSPC, "short write")
+                    os.fsync(f.fileno())
+                except OSError as e:
+                    try:
+                        f.truncate(pos)
+                    except OSError as cut:
+                        _log.warning("pending writes: a failed append could not be cut off (%s)", cut)
+                        return done, False, e
+                    return done, True, e
+                done += 1
+    except OSError as e:
+        return done, True, e
+    return done, True, None
+
+
 async def _enqueue_pending_write(payload: dict) -> None:
     """Append a silent-save payload to the pending-writes queue (off-loop)."""
     path = _pending_writes_path()
     line = json.dumps({"payload": payload, "enqueued_at": datetime.now().isoformat()})
 
-    def _append():
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-
-    await asyncio.to_thread(_append)
+    _, _, err = await asyncio.to_thread(_append_pending_writes, path, [line + "\n"])
+    if err is not None:
+        raise err
 
 
 # Ceiling on a single-file projects-mode mine. The point of mining one file
@@ -1191,7 +1236,9 @@ def _drain_batch_size() -> int:
 _DRAIN_SMALL_MODES = frozenset({"projects"})
 # Wings whose mines are small whatever their mode: CHECK palace-secrets' miner control files a two-line
 # transcript into palace_probe and waits for it. Queued behind whole-transcript re-mines it was not filed
-# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result.
+# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result. The check's own
+# transcript in this wing ranks -1, ahead of even the 5-pass escape (Flow 31d7d1dc); other entries in it rank 1:
+# see _drain_entry_priority.
 _DRAIN_SMALL_WINGS = frozenset({"palace_probe"})
 
 # A low-priority entry deferred this many passes outranks everything.
@@ -1371,14 +1418,144 @@ def _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds: float, window
     return min(_DRAIN_COOLDOWN_MAX_S, _drain_cooldown_ratio() * excess / _DRAIN_BURST_BLOCKS_PER_S)
 
 
+def _drain_lines_not_superseded(files: tuple, lines: list) -> list:
+    """The owed ``lines`` whose target no line in ``files`` names, for a cancel to requeue.
+
+    Called after the pass popped those entries, so a line on the live queue or in ``.processing`` for the same
+    ``_dedup_key`` is a newer request for it (or, after a failed rewrite, the entry's own line, which recovery
+    puts back). The next pass's dedup keeps the line later in the file, so appending the older one would let
+    it win. A file or line that cannot be read supersedes nothing: a double, never a loss.
+
+    ``files`` are read oldest first: ``.processing`` before the live queue, whose lines were posted after the claim
+    that filled ``.processing`` (CodeRabbit 5063513799 on #447: read the other way, an older claimed request B
+    replaced a newer live request C, and the carrier ran B's payload).
+
+    A dropped line's earned priority is not lost (CodeRabbit on #447): when its ``drain_deferrals`` is higher than
+    the newer request's, a copy of the NEWER request carrying that count is appended in its place. The next pass's
+    dedup keeps the last line's payload and the group's highest count, so the newer request runs, with the count.
+    A continuation's ``pieces`` is carried the same way (review 6518012864): the rest of a transcript mined in pieces
+    resumes at once on the newer request instead of waiting out the fresh-request interval, and the piece cap
+    counts on from where it was. Recovery puts ``.processing`` back before the live queue, so the carrier stays last.
+
+    A re-mine pass line (``origin`` ``"remine"``, pd#403) on disk never supersedes an owed line someone requested:
+    the owed line is compared with the last NON-remine line for its key, and is kept only when every disk line for
+    the key is a re-mine line, so the hook's extract and limit run (Oracle r1 L3 and r2 on #447). The newer request
+    a line is dropped against, and a carrier copies, is that last non-remine line when there is one."""
+    queued: dict = {}  # key -> the last disk line for it
+    requested: dict = {}  # key -> the last disk line for it that is not a re-mine line
+    for name in files:
+        try:
+            with open(name, encoding="utf-8") as f:
+                held = f.readlines()
+        except (OSError, UnicodeError):
+            continue
+        for ln in held:
+            key = _owed_line_key(ln)
+            if key is not None:
+                queued[key] = ln
+                if _line_origin(ln) != _INFERRED_ORIGIN:
+                    requested[key] = ln
+    kept = []
+    carried: dict = {}  # key -> (deferrals, pieces, carrier line)
+    for ln in lines:
+        key = _owed_line_key(ln)
+        if key is None or key not in queued:  # a line it cannot key is kept: a raise would skip the write
+            kept.append(ln)
+            continue
+        if key not in requested and _line_origin(ln) != _INFERRED_ORIGIN:
+            kept.append(ln)  # appended after the re-mine lines, and #403's dedup prefers it either way round
+            continue
+        newer_line = requested.get(key, queued[key])
+        before = carried.get(key, (0, 0, None))
+        earned = max(_line_deferrals(ln), _line_deferrals(newer_line), before[0])
+        pieces = max(_line_pieces(ln), _line_pieces(newer_line), before[1])
+        if earned > _line_deferrals(newer_line) or pieces > _line_pieces(newer_line):
+            newer = json.loads(newer_line)
+            if earned > _line_deferrals(newer_line):
+                newer["drain_deferrals"] = earned
+            if pieces > _line_pieces(newer_line):
+                newer["pieces"] = pieces
+            carried[key] = (earned, pieces, json.dumps(newer))
+    kept.extend(line for _earned, _pieces, line in carried.values())
+    return kept
+
+
+# The ``origin`` of a line the re-mine tail pass queued (pd#403's ``_REMINE_ORIGIN``): an inferred request.
+_INFERRED_ORIGIN = "remine"
+
+
+def _line_origin(line: str):
+    """A queue line's ``origin``, or None."""
+    try:
+        entry = json.loads(line)
+        return entry.get("origin") if isinstance(entry, dict) else None
+    except Exception:  # noqa: BLE001 - an origin it cannot read is none
+        return None
+
+
+def _line_deferrals(line: str) -> int:
+    """A queue line's ``drain_deferrals`` as an int; 0 for anything else."""
+    return _line_count(line, "drain_deferrals")
+
+
+def _line_pieces(line: str) -> int:
+    """A queue line's ``pieces`` (a continuation's piece count) as an int; 0 for anything else."""
+    return _line_count(line, "pieces")
+
+
+def _line_count(line: str, field: str) -> int:
+    try:
+        value = json.loads(line).get(field, 0)
+        return value if type(value) is int and value > 0 else 0
+    except Exception:  # noqa: BLE001 - a count it cannot read is no count
+        return 0
+
+
+def _owed_line_key(line: str):
+    """``_dedup_key`` of a queue line, or None when the line is not JSON, not an entry with a payload dict, or
+    its key cannot go in a set (a list or object as a payload value)."""
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError):  # too deep to parse is unreadable too (xreview r1 on #447)
+        return None
+    if not isinstance(entry, dict) or not isinstance(entry.get("payload"), dict):
+        return None  # only a real payload dict: [] / "" / 0 / false / null are not an empty one (CodeRabbit on #447)
+    key = _dedup_key(entry)
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key
+
+
 def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, requeue_lines: list) -> None:
     """A drain pass is being cancelled: what earlier entries owe lives only in memory until the end of the pass,
     so write it before the cancel goes on (xreview r2 on #438). Any error from that write is logged, never
-    allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError)."""
+    allowed to turn the cancel into an exception the pass would swallow (Flow b35f6598: not only an OSError).
+
+    The filter and the append run under the appenders' lock (CodeRabbit on #447): a /mine POST for the same target
+    that landed between them would sit before the older owed line, which would then win. A lock that cannot be
+    taken is logged and the write goes on without it: an unlocked write risks that order, a skipped one loses work.
+    An error raised as the lock is released (flock LOCK_UN, the close) is logged too (Oracle r1 on #447)."""
     try:
-        _drain_write_pass_lines(path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines)
-    except Exception:  # noqa: BLE001
-        _log.exception("drain-mine: owed entries not written on cancel")
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(_pending_mines_lock(path))
+            except Exception:  # noqa: BLE001
+                _log.exception("drain-mine: pending-mines lock unavailable on cancel; writing without it")
+            try:
+                # Oldest file first: a live-queue line is newer than its .processing copy (CodeRabbit 5063513799).
+                requeue_lines[:] = _drain_lines_not_superseded((proc_path, path), requeue_lines)
+            except Exception:  # noqa: BLE001 -- the filter only drops doubles: on any error write them all
+                _log.exception("drain-mine: superseded filter failed on cancel; every owed line is written")
+            try:
+                _drain_write_pass_lines(
+                    path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines
+                )
+            except Exception:  # noqa: BLE001
+                _log.exception("drain-mine: owed entries not written on cancel")
+    except Exception:  # noqa: BLE001 -- only the lock's release can raise here
+        _log.exception("drain-mine: pending-mines lock release failed on cancel")
 
 
 def _drain_blks_read_sync():
@@ -1465,15 +1642,47 @@ async def _drain_settle_burst() -> None:
     _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 
 
+def _probe_state_dir() -> str:
+    """CHECK palace-secrets' probe dir, as the check computes it (palace_secrets.py state_dir("probe")): the
+    check runs as the daemon's user with the same HOME. Read per call, no disk access."""
+    root = os.environ.get("PALACE_SECRETS_STATE_DIR") or "~/.local/state/palace-secrets"
+    return os.path.normpath(os.path.join(os.path.expanduser(root), "probe"))
+
+
+def _is_probe_transcript(payload: dict) -> bool:
+    """The check's own miner control: wing palace_probe and a dir that is one ``.jsonl`` directly under the probe
+    dir, written as probe_start writes it (an absolute, normalised path: no ``..``, ``.`` or doubled slash)."""
+    if payload.get("wing") not in _DRAIN_SMALL_WINGS:
+        return False
+    d = payload.get("dir")
+    if not isinstance(d, str) or not os.path.isabs(d) or os.path.normpath(d) != d:
+        return False
+    head, name = os.path.split(d)
+    return name.endswith(".jsonl") and name != ".jsonl" and head == _probe_state_dir()
+
+
 def _drain_entry_priority(entry: dict) -> int:
-    """Sort key for one queue entry; lower runs first."""
+    """Sort key for one queue entry; lower runs first.
+
+    -1 the check's probe transcript, 0 an entry deferred _DRAIN_PRIORITY_ESCAPE_DEFERRALS passes, 1 a small
+    mode or another palace_probe entry, 2 the rest, 3 the re-mine tail.
+    """
+    payload = entry.get("payload") or {}
+    # Flow 31d7d1dc: ahead of the escape. At 1 the probe sorted behind every escaped entry (0), so 20 or more
+    # of them filled a pass ahead of it and a deep backlog could outlast the check's PROBE_WAIT_S. Only the
+    # check's own transcript (a .jsonl directly under its probe dir) ranks -1: any key holder can file wing
+    # palace_probe, and when every such entry ranked -1 a flood of them kept escaped entries out of every pass
+    # (pd#482 Oracle r1: 25 of them + 5 escaped, batch 20, 0 escaped taken). The residual: a key holder who
+    # posts dirs under the probe dir still ranks -1; such a mine reads a file there or fails at once, and a
+    # palace_probe drawer whose source file is under the probe dir is deleted by the check's next cleanup.
+    if _is_probe_transcript(payload):
+        return -1
     if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
         return 0
     # The re-mine tail pass (Flow b459078a) fills idle time: behind every hook entry, still under the
     # escape hatch above, so it cannot starve.
     if entry.get("origin") == _REMINE_ORIGIN:
         return 3
-    payload = entry.get("payload") or {}
     if payload.get("wing") in _DRAIN_SMALL_WINGS:
         return 1
     return 1 if payload.get("mode", "convos") in _DRAIN_SMALL_MODES else 2
@@ -1671,6 +1880,19 @@ def _miner_takes_max_new_bytes() -> bool:
     except Exception:
         return False
     return callable(getattr(_jc, "read_bounded", None))
+
+
+def _miner_confines_preview_checkpoints() -> bool:
+    """Whether the installed mempalace keeps a preview's checkpoints where ``MEMPALACE_MINE_CHECKPOINT_DIR`` says
+    (Flow b2dc41c2): the fork's ``mempalace.jsonl_checkpoint.checkpoint_dir()`` reads it, and no PyPI release has
+    the module (docs/mine-preview-wheel-matrix.md). The preview child runs this same venv's mempalace, as for
+    ``_miner_takes_max_new_bytes``. ``importlib`` so the module is looked up by its full name."""
+    try:
+        _jc = importlib.import_module("mempalace.jsonl_checkpoint")
+    except Exception as e:  # the 409 is the caller's report; the cause goes to the journal (palace-daemon#169)
+        _log.warning("mine preview refused: mempalace.jsonl_checkpoint did not import: %s: %s", type(e).__name__, e)
+        return False
+    return callable(getattr(_jc, "checkpoint_dir", None))
 
 
 _STAT_HERE = object()  # _oversized_for_drain's default: no witness was captured, stat the file now
@@ -1977,6 +2199,22 @@ async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None 
         _ACTIVE_MINE_STATE.clear()
 
 
+def _entry_pieces(entry: dict) -> int:
+    """An entry's ``pieces`` (a continuation's piece count) as an int; 0 for anything else, a bool included."""
+    value = entry.get("pieces", 0)
+    return value if type(value) is int and value > 0 else 0
+
+
+def _carry_pieces(kept: dict, dropped: dict) -> None:
+    """A dedup keeps the newest entry of a target; it keeps the group's highest ``pieces`` too, as it does
+    ``drain_deferrals`` (Oracle delta2 L1 on #447). Recovery puts ``.processing`` before the live queue, so a
+    continuation there is followed by a same-target repost, which wins; without this its ``pieces`` was lost, the
+    rest of the transcript waited out the fresh-request interval and the piece cap restarted."""
+    p = _entry_pieces(dropped)
+    if p > _entry_pieces(kept):
+        kept["pieces"] = p
+
+
 def _dedup_key(entry: dict) -> tuple:
     payload = entry.get("payload") or {}
     return (payload.get("dir"), payload.get("wing"), payload.get("mode", "convos"))
@@ -2076,6 +2314,7 @@ def _rebalance_claim(
                 continue
             if d > int(prior.get("drain_deferrals", 0) or 0):
                 prior["drain_deferrals"] = d
+            _carry_pieces(prior, e)
             continue
         by_key[k] = e
         arrival_at[k] = len(unique_arrivals)
@@ -2142,10 +2381,24 @@ def _atomic_write_lines(path: str, lines) -> None:
         raise
 
 
+def _processing_line(line: str, entry: dict) -> str:
+    """The line ``.processing`` holds for an entry: the entry as the dedup left it (CodeRabbit 5064316594 on #447).
+
+    Both dedups carry the group's highest ``pieces`` and ``drain_deferrals`` into the kept entry; writing its
+    original line dropped them, and a cancel or restart before the target ran lost the counts. An entry the dedup did
+    not change keeps its original bytes."""
+    try:
+        if json.loads(line) == entry:
+            return line
+    except (ValueError, RecursionError):
+        pass
+    return json.dumps(entry)
+
+
 def _write_processing(proc_path: str, entries: list) -> None:
     """``.processing`` must describe exactly what the pass still owes (#244)."""
     try:
-        _atomic_write_lines(proc_path, [ln for ln, _entry in entries])
+        _atomic_write_lines(proc_path, [_processing_line(ln, entry) for ln, entry in entries])
     except OSError:
         _log.warning("drain-mine: could not rewrite %s", proc_path)
 
@@ -2165,14 +2418,35 @@ def _recover_orphaned_processing(path: str, proc_path: str) -> int:
     deferred entries in both files, and recovery folds back the copies that
     are already queued. The next pass's dedup collapses them — duplication,
     never loss, which is the direction this has to fail in.
+
+    The batch goes back BEFORE the live queue, not after it (CodeRabbit 5063513799 on #447): a live line was posted
+    after the claim that filled ``.processing``, and the next pass's dedup keeps the LAST line of a target, so
+    appending let an older claimed request (and a cancel's carrier ahead of it) lose to its own stale copy. The
+    rewrite is atomic and runs under the appenders' lock, so a POST lands before it or after it, never inside. A lock
+    that cannot be taken falls back to appending: the order may then be wrong, but no line is lost.
     """
     if not os.path.isfile(proc_path):
         return 0
     try:
         with open(proc_path, encoding="utf-8") as f:
             lines = [ln for ln in f.readlines() if ln.strip()]
-        with open(path, "a", encoding="utf-8") as f:
-            f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(_pending_mines_lock(path))
+                locked = True
+            except Exception:  # noqa: BLE001 -- without the lock a rewrite could drop a racing POST: append
+                _log.exception("drain-mine: pending-mines lock unavailable on recovery; appending the batch")
+                locked = False
+            if not locked:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
+            elif lines:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        live = [ln for ln in f.readlines() if ln.strip()]
+                except FileNotFoundError:
+                    live = []
+                _atomic_write_lines(path, lines + live)
         os.remove(proc_path)
         if lines:
             _log.info("drain-mine: recovered %d orphaned entr%s from %s", len(lines),
@@ -2196,6 +2470,12 @@ async def _drain_pending_mines() -> int:
     path = _pending_mines_path()
     proc_path = path + ".processing"
     _recover_orphaned_processing(path, proc_path)
+    if os.path.lexists(proc_path):
+        # Recovery failed (EMFILE opening the live queue once the lock was open, an unreadable batch): the claim
+        # below would rename the live queue over the orphaned batch and lose it (CodeRabbit 5064316599 on #447).
+        # Claim nothing; the next drain recovers it.
+        _log.warning("drain-mine: %s is still there after recovery; no claim this pass", proc_path)
+        return 0
     if not os.path.isfile(path):
         return 0
     try:
@@ -2242,6 +2522,7 @@ async def _drain_pending_mines() -> int:
                         continue
                     if deferrals > int(kept.get("drain_deferrals", 0) or 0):
                         kept["drain_deferrals"] = deferrals
+                    _carry_pieces(kept, entry)
                     continue
                 seen[key] = entry
                 unique_entries.append((line, entry))
@@ -2906,6 +3187,109 @@ def _start_remine_task() -> "asyncio.Task | None":
     return _remine_task
 
 
+def _requeue_pending_writes(path: str, lines: list) -> list:
+    """Append owed saves to the pending file one line at a time, so a failure part-way leaves a known confirmed prefix.
+    The rest goes to ``<path>.requeue``, behind what an earlier failure left there; the next drain puts it back
+    (``_recover_pending_requeue``). Returns the lines that could not be kept in either file, for the quarantine: never
+    the confirmed prefix (CodeRabbit 5063201136 on #464).
+
+    A line is in one of the two files, with one exception: when its append failed AND could not be cut off again, it
+    may be in both, and the recovery skips it there (F2 on pd#464)."""
+    lines = [ln if ln.endswith("\n") else ln + "\n" for ln in lines]
+    # append: a /silent-save that queued during this drain already wrote to a fresh pending file
+    done, _, err = _append_pending_writes(path, lines)
+    if err is not None:
+        _log.warning("drain: requeue stopped after %d of %d entries (%s)", done, len(lines), err)
+    rest = lines[done:]
+    if not rest:
+        return []
+    rpath = path + ".requeue"
+    try:
+        earlier = []
+        if os.path.isfile(rpath):
+            with open(rpath, encoding="utf-8") as f:
+                earlier = [ln for ln in f.readlines() if ln.strip()]
+        _atomic_write_lines(rpath, earlier + rest)
+        _log.warning("drain: %d owed saves kept in %s for the next drain", len(rest), rpath)
+        return []
+    except OSError as e:
+        _log.warning("drain: recovery file %s not written (%s); quarantining %d entries", rpath, e, len(rest))
+        return rest
+
+
+def _confirm_pending_lines(path: str, owed: set) -> set:
+    """Which of the ``owed`` lines (bytes, no newline) the pending file holds, once they are on disk. Raises OSError.
+
+    They may be there from an append whose fsync failed, and after a failed fsync the next one can answer success
+    without writing anything (the kernel has marked the pages clean). So the bytes up to the last owed line are written
+    again in place, then synced; what a /silent-save appended behind them is not touched (CodeRabbit 5064066203 on
+    #464)."""
+    if not os.path.isfile(path):
+        return set()
+    with _PENDING_WRITES_LOCK, open(path, "r+b", buffering=0) as f:
+        data = f.read()
+        found, end, pos = set(), 0, 0
+        for ln in data.split(b"\n"):
+            pos += len(ln) + 1
+            if ln in owed:
+                found.add(ln)
+                end = pos
+        if found:
+            f.seek(0)
+            head = data[:end]
+            if f.write(head) != len(head):
+                raise OSError(errno.EIO, "short write")
+            os.fsync(f.fileno())
+    return found
+
+
+def _recover_pending_requeue(path: str) -> bool:
+    """Put ``<path>.requeue`` (owed saves a failed requeue could not append) back on the pending file, all of it or
+    none, and remove it once the append is synced. A line already in the pending file (byte for byte; each carries its
+    own ``enqueued_at``) is skipped once it is confirmed on disk, so a recovery cut short is not appended twice.
+
+    False: the drain must not run now, because the pending file may hold lines ``.requeue`` still owes. Filing them
+    would leave nothing for the next recovery to compare with, and it would file them again (F2 on pd#464). That is
+    also the answer when ``.requeue`` cannot be read: what it owes is unknown (CodeRabbit 5064066202). The saves stay
+    in the pending file until it can be read."""
+    rpath = path + ".requeue"
+    if not os.path.isfile(rpath):
+        return True
+    try:
+        with open(rpath, "rb") as f:
+            owed = [ln for ln in f.read().split(b"\n") if ln.strip()]
+    except OSError as e:
+        _log.warning("drain: %s could not be read (%s); nothing is drained now", rpath, e)
+        return False
+    try:
+        present = _confirm_pending_lines(path, set(owed))
+    except OSError as e:
+        _log.warning("drain: the pending file could not be read and synced (%s); nothing is drained now", e)
+        return False
+    try:
+        missing = [ln.decode("utf-8") + "\n" for ln in owed if ln not in present]
+    except ValueError as e:
+        # it stays for an operator; a file that will never decode must not stop every later drain, unless a line of it
+        # is in the pending file as well
+        _log.warning(
+            "drain: %s could not be decoded (%s); %s", rpath, type(e).__name__,
+            "nothing is drained now" if present else "the pending file is drained without it",
+        )
+        return not present
+    if missing:
+        _, cut, err = _append_pending_writes(path, ["".join(missing)])
+        if err is not None:
+            _log.warning("drain: %s could not be put back on the pending file (%s); it stays for the next drain", rpath, err)
+            # cut off: the pending file holds none of the missing lines. A skipped one it does hold is still in both.
+            return cut and not present
+    try:
+        os.remove(rpath)
+    except OSError as e:
+        _log.warning("drain: %s was put back but not removed (%s); nothing is drained now", rpath, e)
+        return False
+    return True
+
+
 async def _drain_pending_writes() -> int:
     """Replay queued silent-saves after a rebuild completes.
 
@@ -2916,7 +3300,7 @@ async def _drain_pending_writes() -> int:
     pass doesn't replay successful saves.
     """
     path = _pending_writes_path()
-    if not os.path.isfile(path):
+    if not _recover_pending_requeue(path) or not os.path.isfile(path):
         return 0
     proc_path = path + ".processing"
     try:
@@ -2925,6 +3309,7 @@ async def _drain_pending_writes() -> int:
         return 0
     count = 0
     failed_lines: list[str] = []
+    requeue_lines: list[str] = []
     try:
         with open(proc_path, encoding="utf-8") as f:
             lines = [ln for ln in f.readlines() if ln.strip()]
@@ -2935,6 +3320,12 @@ async def _drain_pending_writes() -> int:
                     result = await _do_silent_save_write(entry["payload"])
                 if result.get("success"):
                     count += 1
+                elif result.get("held") and result.get("unreadable"):
+                    # a hold nobody could read refuses every wing, this one included: the save was accepted
+                    # (queued: true) and is still owed, so it goes back to the pending file, not to the
+                    # quarantine (never replayed) and not away (CodeRabbit 5062884878 on #464)
+                    _log.warning("drain: queued save kept for the next drain: %s", result.get("error"))
+                    requeue_lines.append(line)
                 elif result.get("held"):
                     # dropped, not quarantined: a quarantine is one more copy of the text the hold keeps out;
                     # the transcript stays the source to re-mine once the hold is lifted
@@ -2945,6 +3336,8 @@ async def _drain_pending_writes() -> int:
             except Exception:
                 _log.exception("drain: entry replay raised")
                 failed_lines.append(line)
+        if requeue_lines:
+            failed_lines.extend(_requeue_pending_writes(path, requeue_lines))
         if failed_lines:
             qpath = _quarantine_path(proc_path)
             _atomic_write_lines(qpath, failed_lines)
@@ -2989,6 +3382,15 @@ def _session_id_or_empty(value) -> str:
     return "" if value == "unknown" else value
 
 
+def _silent_save_wing(raw) -> str:
+    """The wing a /silent-save write hands tool_diary_write: normalized the same way /memory POST does, so its
+    diary entries are reachable by the same wing filter post-#175 (pre-fix: wing="Palace_Daemon" was stored as
+    "Palace_Daemon" and /search?wing=Palace_Daemon missed it). An empty wing stays empty: /silent-save's handler
+    warns on empty rather than coercing to "unknown". The hold gate checks this value, never an earlier one."""
+    raw = raw if isinstance(raw, str) else ""
+    return _normalize_wing_slug(raw) if raw else ""
+
+
 async def _do_silent_save_write(payload: dict) -> dict:
     """Write a diary checkpoint via tool_diary_write in an executor.
 
@@ -2998,21 +3400,16 @@ async def _do_silent_save_write(payload: dict) -> dict:
     # A hold naming this wing (ruling (a) on da26f153): checked here as well as in /silent-save, because the
     # rebuild drain replays queued saves through this function (Oracle r1 on #459) and a save queued before the
     # hold was written must not be filed into the held wing on replay.
-    hold_args = {"wing": payload.get("wing"), "agent_name": payload.get("agent_name")}
-    holds = _diary_holds(hold_args)
-    if holds:
-        return {"success": False, "held": True, "error": _diary_held_reason(hold_args, holds)}
-    raw_wing = payload.get("wing", "") or ""
-    # Normalize wing the same way /memory POST does so /silent-save's
-    # diary entries are reachable by the same wing filter post-#175.
-    # Pre-fix: hook sends wing="Palace_Daemon" → stored as "Palace_Daemon";
-    # /search?wing=Palace_Daemon normalizes to "palace_daemon" → misses.
-    # Empty wing stays empty — /silent-save's handler warns on empty
-    # rather than coercing to "unknown", so preserve that contract here.
-    wing = _normalize_wing_slug(raw_wing) if raw_wing else ""
+    wing = _silent_save_wing(payload.get("wing"))
+    agent_name = payload.get("agent_name", "session-hook")
+    # The gate sees the wing exactly as it is handed to tool_diary_write, after the last normalization (Oracle r1
+    # M1 on #464: SilentSaveBody slugs once and this function again, and the slug strips one wing_ per pass, so
+    # "Wing Wing Money" passed a gate on the once-slugged wing_wing_money and was filed in wing_money).
+    held = await _write_hold("mempalace_diary_write", {"wing": wing, "agent_name": agent_name})
+    if held is not None:
+        return held.payload()
     entry = payload.get("entry", "")
     topic = _canonical_topic(payload.get("topic", CHECKPOINT_TOPIC))
-    agent_name = payload.get("agent_name", "session-hook")
     loop = asyncio.get_running_loop()
 
     def _work():
@@ -3166,64 +3563,161 @@ def _fast_result_envelope(request_id, payload: dict) -> dict:
     }
 
 
-def _diary_wing_names(arguments) -> list[str]:
-    """Every spelling a diary write's wing can be filed under, normalized, first the one the tool files to: the
-    name with control characters stripped as ``sanitize_write_name`` strips them before the store's shape check
-    (Oracle r1 on #459: "mo<0x01>ney" is filed in money), then the raw name's slug, which /silent-save files to
-    since it slugs before the tool runs. The name is the wing given, else ``wing_<agent>`` (tool_diary_write's
+# Every tool that files text into a wing or upserts a drawer in one (Sen 2026-12-26 09:04, ruling on row b67aa239:
+# "a wing hold binds EVERY writer"). _write_hold names the wings each one touches; bench_lock.refuse_if_held decides.
+# Not here: the delete tools and mempalace_sync (they remove drawers, never file text), the KG tools (no wing), the
+# coordination tools (event/task/patch/artifact: the logstream, no wing), mempalace_rooms_remove (it refuses while
+# any drawer uses the room, so no drawer changes), and the lead-run refile (scripts/checks/palace_secrets.py --refile: its own database
+# connection, the one flagged exception, which removes secrets from a held wing and so must keep working on one).
+_HOLD_GATED_TOOLS = frozenset({
+    "mempalace_add_drawer",
+    "mempalace_diary_write",
+    "mempalace_update_drawer",
+    "mempalace_rate_memory",
+    "mempalace_checkpoint",
+    "mempalace_rename_wing",
+    "mempalace_mine",
+    "mempalace_create_tunnel",
+    "mempalace_rooms_rename",
+})
+# tool_checkpoint's diary default agent (tools_diary.tool_checkpoint): its diary is filed in wing_cursor-ide
+_CHECKPOINT_DIARY_AGENT = "cursor-ide"
+
+
+def _diary_spellings(arguments) -> list[str]:
+    """The spellings a diary write is filed under: the wing given, else ``wing_<agent>`` (tool_diary_write's
     default), which normalizes to the agent's name. [] when neither is given."""
     if not isinstance(arguments, dict):
         return []
-    # unstripped: the tool cuts a name at its length cap before it strips (Oracle r2 on #459), so the gate does too
+    # unstripped: the tool cuts a name at its length cap before it strips (Oracle r2 on #459)
     given = str(arguments.get("wing") or "")
-    is_agent = not given.strip()
-    if is_agent:
-        given = str(arguments.get("agent_name") or "")
-    raw = given.strip().replace(" ", "_") if is_agent else given.strip()
-    if not raw:
-        return []
-    names: list[str] = []
-    try:
-        from mempalace.write_sanitizer import sanitize_write_name
-
-        clean = sanitize_write_name(given, "wing")
-        if not clean["error"]:
-            cut = clean["cleaned"].strip()
-            names.append(_normalize_wing_slug(cut.replace(" ", "_") if is_agent else cut))
-    except Exception as exc:  # noqa: BLE001
-        _log.warning("diary wing sanitize failed (%s): the raw name alone is checked", type(exc).__name__)
-    raw_slug = _normalize_wing_slug(raw)
-    if raw_slug not in names:
-        names.append(raw_slug)
-    return [n for n in names if n]
+    if given.strip():
+        return _wing_spellings(given)
+    return _wing_spellings(str(arguments.get("agent_name") or ""), agent=True)
 
 
 def _diary_wing(arguments) -> str:
-    """The wing a diary write is filed in, normalized (the first of ``_diary_wing_names``); "" when none."""
-    names = _diary_wing_names(arguments)
+    """The wing a diary write is filed in, normalized; "" when none."""
+    names = _diary_spellings(arguments)
     return names[0] if names else ""
 
 
-def _diary_holds(arguments) -> list[str]:
-    """The holds that keep this diary write out of its wing (bench_lock.held_wings), sorted; [] when none. A hold
-    on any spelling the write can be filed under holds it. A failure to read the holds lets the write through, as
-    an unreadable lock lets mining through, and is logged."""
-    names = set(_diary_wing_names(arguments))
-    if not names:
-        return []
+def _wing_target(value) -> list[str]:
+    return _wing_spellings(value) if isinstance(value, str) and value.strip() else []
+
+
+def _drawer_wing_of(drawer_id: str) -> "str | None":
+    """The wing a drawer is filed in, read as the update tool reads the drawer (a logical drawer's chunk group
+    included); None when it is not found or has no wing. Runs in an executor: it reads the collection, which the
+    write that follows opens anyway. Only called while a hold names a wing."""
+    col = _mp._get_collection()
+    # the update tool's own resolver first (tools_write._logical_drawer_record), else the collection's
+    resolve = getattr(_mp, "_logical_drawer_record", None) or getattr(_mp, "_collection_logical_drawer_record", None)
+    if callable(resolve):
+        record = resolve(col, drawer_id)
+        meta = (record or {}).get("metadata") if isinstance(record, dict) else None
+    else:
+        got = col.get(ids=[drawer_id], include=["metadatas"])
+        metas = got.get("metadatas") if isinstance(got, dict) else getattr(got, "metadatas", None)
+        meta = metas[0] if metas else None
+    wing = meta.get("wing") if isinstance(meta, dict) else None
+    return wing if isinstance(wing, str) and wing.strip() else None
+
+
+async def _write_hold(tool, arguments, read_drawer: bool = True) -> "WingHeld | None":
+    """The refusal for one write tool call, or None: the one gate every writer goes through (``_call`` for the MCP
+    door, POST and PATCH /memory and every internal caller; /silent-save and the drain replay through
+    ``_do_silent_save_write``). It names the wings the call files into or upserts in and asks
+    ``bench_lock.refuse_if_held``. Nothing is read beyond the hold files unless a hold names a wing.
+
+    ``read_drawer`` False: do not resolve a drawer id through the live collection (the check before the write slot:
+    a rebuild owns the collection until the slot is granted, CodeRabbit review 6517581923 on #464); the check inside
+    the slot reads it."""
+    if tool not in _HOLD_GATED_TOOLS:
+        return None
+    args = arguments if isinstance(arguments, dict) else {}
     try:
         held = _held_wings()
     except Exception as exc:  # noqa: BLE001
-        _log.warning("diary hold check failed (%s): the write goes ahead", type(exc).__name__)
-        return []
-    return sorted({h for named, holds in held.items() if _normalize_wing_slug(named) in names for h in holds})
+        _log.warning("hold check failed (%s): the write goes ahead", type(exc).__name__)
+        return None
+    if not held:
+        return None
+    targets: list[list[str]] = []
+    if tool == "mempalace_diary_write":
+        targets.append(_diary_spellings(args))
+    elif tool == "mempalace_add_drawer":
+        targets.append(_wing_target(args.get("wing")))
+    elif tool in ("mempalace_update_drawer", "mempalace_rate_memory"):
+        if tool == "mempalace_update_drawer":
+            targets.append(_wing_target(args.get("wing")))  # a move into a held wing
+        drawer_id = args.get("drawer_id")
+        if read_drawer and isinstance(drawer_id, str) and drawer_id:
+            # an upsert of a drawer already in a held wing; a wing that cannot be read is any wing. The call holds its
+            # write slot here and _call's own timeout starts later, so a stalled lookup is given up after the same
+            # time (CodeRabbit 5064066204 on #464).
+            timeout = PALACE_MCP_TOOL_TIMEOUT_SECONDS if PALACE_MCP_TOOL_TIMEOUT_SECONDS > 0 else None
+            try:
+                wing = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(_HOLD_EXECUTOR, _drawer_wing_of, drawer_id), timeout
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("%s: the drawer's wing could not be read (%s)", tool, type(exc).__name__)
+                wing = None
+            targets.append(_wing_target(wing) if wing else [_ANY_WING])
+    elif tool == "mempalace_checkpoint":
+        items = args.get("items")
+        for item in items if isinstance(items, list) else ():
+            if isinstance(item, dict):
+                targets.append(_wing_target(item.get("wing")))
+        diary = args.get("diary")
+        if isinstance(diary, dict):
+            agent = diary.get("agent_name", _CHECKPOINT_DIARY_AGENT)
+            targets.append(_diary_spellings({"wing": diary.get("wing", ""), "agent_name": agent}))
+    elif tool == "mempalace_rename_wing":
+        # both sides: the move rewrites every drawer of the old wing into the new one
+        targets.append(_wing_target(args.get("from_wing")))
+        targets.append(_wing_target(args.get("to_wing")))
+    elif tool == "mempalace_create_tunnel":
+        # a free-text label stored on both endpoints (Oracle r1 L4 on #464)
+        targets.append(_wing_target(args.get("source_wing")))
+        targets.append(_wing_target(args.get("target_wing")))
+    elif tool == "mempalace_rooms_rename":
+        # daemon-native: the rename cascades to every drawer in the room, in any wing, so the wings it touches
+        # cannot be known up front: refused while any wing is held (Oracle r1 L5 on #464)
+        targets.append([_ANY_WING])
+    elif tool == "mempalace_mine":
+        # with no wing the mine takes its wings from the mining config: it may file into a held one
+        wing = args.get("wing")
+        targets.append(_wing_target(wing) if isinstance(wing, str) and wing.strip() else [_ANY_WING])
+    return _refuse_if_held(targets, held=held)
 
 
-def _diary_held_reason(arguments, holds: list[str]) -> str:
-    return (
-        f"wing {_diary_wing(arguments)} is held ({', '.join(holds)}): diary not written; "
-        "the transcript stays the source"
-    )
+async def _mcp_refusal(tool, arguments, read_drawer: bool = True) -> "dict | None":
+    """What a refused tools/call answers instead of running, or None when it may run.
+
+    First the wing holds (``_write_hold``: ``error_code`` wing_held). Then an MCP mine pauses on whatever pauses POST
+    /mine, the drain and the watcher: any hold, a bench lock, or PALACE_DISABLE_AUTOMINE (``mining_paused``, Flow
+    dd1b5e86). A dry-run mine pauses too, as POST /mine's does. Nothing is queued: the caller mines again later.
+    ``skipped`` is the field POST /mine answers with."""
+    held = await _write_hold(tool, arguments, read_drawer=read_drawer)
+    if tool != "mempalace_mine":
+        return held.payload() if held is not None else None
+    if held is not None:
+        return {**held.payload(), "skipped": True}
+    problem = _mine_pause_problem()
+    if problem is None:
+        return None
+    message = f"mining is paused: {problem}. Nothing was mined or queued"
+    return {
+        "success": False,
+        "held": True,
+        "skipped": True,
+        "error_code": "mining_paused",
+        "error": message,
+        "warnings": [],
+        "errors": [message],
+    }
 
 
 async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None) -> dict:
@@ -3249,20 +3743,24 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
             if isinstance(_payload, BaseException):
                 return _fast_failure_envelope(request_dict.get("id"), _tool, _payload)
             return _fast_result_envelope(request_dict.get("id"), _payload)
-        # A hold that names the diary's wing refuses the save before the semaphore and the tool executor:
-        # nothing is written and nothing is queued (ruling (a) on da26f153).
-        if _tool in _SAVE_TOOLS:
-            _holds = _diary_holds(_params.get("arguments"))
-            if _holds:
-                _why = _diary_held_reason(_params.get("arguments"), _holds)
-                _log.warning("/mcp %s refused: %s", _tool, _why)
-                return _fast_result_envelope(
-                    request_dict.get("id"), {"success": False, "held": True, "error": _why}
-                )
+        # A hold that names a wing this write files into refuses it before the semaphore and the tool executor:
+        # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239). Any hold at
+        # all pauses a mine (Flow dd1b5e86).
+        _refused = await _mcp_refusal(_tool, _params.get("arguments"), read_drawer=False)
+        if _refused is not None:
+            _log.warning("%s refused: %s", _tool, _refused["error"])
+            return _fast_result_envelope(request_dict.get("id"), _refused)
     if box is None:
         box = {}
     box["entered"] = _time.monotonic()
     async with _sem_for(request_dict):
+        # again inside the slot: a hold written while this call waited for it still refuses the write, as
+        # /silent-save re-checks in _do_silent_save_write under its slot (Oracle r1 L6 on #464)
+        if request_dict.get("method") == "tools/call" and isinstance(_params, dict):
+            _refused = await _mcp_refusal(_params.get("name"), _params.get("arguments"))
+            if _refused is not None:
+                _log.warning("%s refused in its slot: %s", _params.get("name"), _refused["error"])
+                return _fast_result_envelope(request_dict.get("id"), _refused)
         loop = asyncio.get_running_loop()
         # JSON-RPC params can be a dict, an array, or null; only the dict
         # form has a tool name. Be defensive so malformed requests turn
@@ -3959,6 +4457,11 @@ async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=Non
     # let the CLI consumer branch on failure mode rather than guessing.
     native_fn = _DAEMON_NATIVE_TOOLS.get(tool)
     if native_fn is not None:
+        # a daemon-native write never goes through _call: the hold gate is asked here (rooms_rename, Oracle r1 L5)
+        held = await _write_hold(tool, arguments)
+        if held is not None:
+            _log.warning("%s refused: %s", tool, held.message)
+            return JSONResponse(content=_fast_result_envelope(body.get("id"), held.payload()))
         loop = asyncio.get_running_loop()
         try:
             payload = await loop.run_in_executor(None, native_fn, arguments)
@@ -4491,7 +4994,9 @@ async def update_memory(drawer_id: str, request: Request, x_api_key: str | None 
         "method": "tools/call",
         "params": {"name": "mempalace_update_drawer", "arguments": args},
     })
-    return _unwrap(result)
+    unwrapped = _unwrap(result)
+    _raise_if_held(unwrapped)
+    return unwrapped
 
 
 # ── Wing-slug + canonical-rooms validation (#101 twelfth slice) ────────────
@@ -4513,6 +5018,15 @@ from rooms import (  # noqa: E402
 
 
 from search_models import MemoryBody  # noqa: E402
+
+
+def _raise_if_held(unwrapped) -> None:
+    """POST and PATCH /memory answer a write a hold refused (``_write_hold``) with 409 and the shared error as the
+    detail: the status the daemon already gives a request refused because of the bench lock
+    (/graph/structural-stats) or a conflicting state (/repair in progress), and not a 400, which here means the
+    request itself is malformed (a bad room, an empty PATCH)."""
+    if isinstance(unwrapped, dict) and unwrapped.get("held") and unwrapped.get("error_code") == _WING_HELD:
+        raise HTTPException(status_code=409, detail=unwrapped)
 
 
 @app.post("/memory")
@@ -4544,6 +5058,7 @@ async def store_memory(body: MemoryBody, x_api_key: str | None = Header(default=
     result, novelty_info = await asyncio.gather(write_coro, novelty_coro)
 
     unwrapped = _unwrap(result)
+    _raise_if_held(unwrapped)
     if isinstance(unwrapped, dict) and unwrapped.get('success'):
         unwrapped['toast'] = f'Filed to {wing}/{room}'
     if isinstance(unwrapped, dict):
@@ -4613,6 +5128,11 @@ from bench_lock import bench_lock_path as _bench_lock_path  # noqa: E402
 from bench_lock import bench_lock_active as _bench_lock_active  # noqa: E402
 from bench_lock import automine_disabled as _automine_disabled  # noqa: E402 (#190)
 from bench_lock import held_wings as _held_wings  # noqa: E402 (ruling (a) on da26f153)
+from bench_lock import ANY_WING as _ANY_WING  # noqa: E402 (row b67aa239)
+from bench_lock import WING_HELD as _WING_HELD  # noqa: E402
+from bench_lock import WingHeld  # noqa: E402
+from bench_lock import refuse_if_held as _refuse_if_held  # noqa: E402
+from bench_lock import wing_spellings as _wing_spellings  # noqa: E402
 
 
 # Postgres helpers (#93/#96/#108) — extracted to postgres.py per #101 (fourth slice).
@@ -4808,8 +5328,9 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         # Flow b459078a: the last re-mine tail pass (counts and skip reasons; no paths).
         "remine": dict(_REMINE_STATUS) or {"enabled": False},
         "next": _peek(path) + _peek(proc_path),
-        # #344 r1: the probe drains at priority 1, so its timing no longer shows the transcript backlog;
-        # these do (entries per drain priority, and the oldest waiting entry's age per priority, seconds).
+        # #344 r1: the probe drains first (priority -1, Flow 31d7d1dc), so its timing no longer shows the
+        # transcript backlog; these do (entries per drain priority, and the oldest waiting entry's age per
+        # priority, seconds).
         "queued_by_priority": by_prio,
         "oldest_waiting_s": oldest,
         # #344 r4: queue files that exist but could not be read; > 0 means the two maps above are partial.
@@ -5009,6 +5530,142 @@ async def bm25_fast(
         return await loop.run_in_executor(_FAST_EXECUTOR, _query)
     except Exception as e:
         raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/search/fast"))
+
+
+# ── The companion's health probe (Flow a9c8ec64) ─────────────────────
+#
+# The companion checks search with GET /search?q=_health_probe&limit=1 every 1-5 min. That request took the whole
+# search path: _read_sem (PALACE_MAX_READ_CONCURRENCY slots shared with every read), the tool executor, the embedder,
+# pgvector, BM25 and the graph, then the reranker, all under the 60 s tool timeout. Under load it passed the companion's
+# 10 s budget and the companion served 503 for 70 s. The exact probe request is answered here instead: one indexed
+# keyword lookup on doc_tsv under statement_timeout, on its own two threads, never queued behind _read_sem and never
+# embedded. It stays honest: a database that cannot connect, a table that is gone, a statement cancelled at its cap or
+# a lookup that outlives PALACE_HEALTH_PROBE_TIMEOUT_S is a 503, never a 200. What it does not prove: that the
+# embedder or the graph answer (a real search does both).
+#
+# The worker ends at the same deadline as the request (pd#480 CodeRabbit 5066515339): the lookup runs on an async
+# psycopg2 connection that this thread polls with that deadline, and closes it when the deadline passes. A blocking
+# lookup outlived asyncio.wait_for, so two stalled backends held both threads and every later probe timed out in the
+# queue without reaching the database. Not bounded by the deadline: resolving a host NAME in the DSN (libpq does that
+# synchronously before the first poll).
+HEALTH_PROBE_QUERY = "_health_probe"
+
+
+def _health_probe_timeout_s(raw) -> float:
+    """PALACE_HEALTH_PROBE_TIMEOUT_S: a positive finite number of seconds; anything else is 5 (0, a negative number,
+    nan, inf or text would make every probe a 503 or take its cap away)."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 5.0
+    return value if math.isfinite(value) and value > 0 else 5.0
+
+
+PALACE_HEALTH_PROBE_TIMEOUT_S = _health_probe_timeout_s(os.getenv("PALACE_HEALTH_PROBE_TIMEOUT_S", "5"))
+_HEALTH_PROBE_STATEMENT_TIMEOUT = "3s"
+_HEALTH_PROBE_CONNECT_TIMEOUT_S = 3
+# Its own name: _PROBE_EXECUTOR is the memcg probe's one-thread pool (pd#480 CodeRabbit 5066515336).
+_SEARCH_PROBE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="palace-search-probe")
+
+
+class _HealthProbeDeadline(Exception):
+    """The probe's worker gave up at its deadline and closed its connection."""
+
+
+def is_health_probe(q, limit, kind, wing, room, all_classes) -> bool:
+    """The companion's exact probe request and nothing else: a near-miss (case, spaces, another limit or any filter)
+    takes the normal search path, so the bounded path never answers a request a user could mean as a search."""
+    return (
+        q == HEALTH_PROBE_QUERY and limit == 1 and kind == "content" and not wing and not room and not all_classes
+        and getattr(_mp._config, "backend", None) == "postgres"
+    )
+
+
+def _health_probe_lookup(dsn: str, deadline: float) -> bool:
+    """The probe's one keyword lookup, on a search-probe thread, given up at ``deadline`` (time.monotonic()).
+
+    The deadline is the request's, fixed before submit (pd#480 Oracle r1): a job queued behind busy workers is
+    cancelled when wait_for gives up, but one a worker takes just before that cancel lands used to start a full cap
+    of its own after its request had been answered 503. Past its deadline it now never connects."""
+    import select
+
+    import psycopg2
+    import psycopg2.extensions as _ext
+
+    if _time.monotonic() >= deadline:
+        raise _HealthProbeDeadline()
+
+    def _settle(conn) -> None:
+        # The async connection's poll loop, every wait bounded by the deadline (poll(2), so no fd-number limit).
+        while True:
+            state = conn.poll()
+            if state == _ext.POLL_OK:
+                return
+            left = deadline - _time.monotonic()
+            if left <= 0:
+                raise _HealthProbeDeadline()
+            waiter = select.poll()
+            waiter.register(conn.fileno(), select.POLLIN if state == _ext.POLL_READ else select.POLLOUT)
+            waiter.poll(max(1, int(left * 1000)))
+
+    conn = None
+    try:
+        conn = psycopg2.connect(dsn, connect_timeout=_HEALTH_PROBE_CONNECT_TIMEOUT_S, async_=1)
+        _settle(conn)
+    except psycopg2.OperationalError as e:
+        _record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
+        if conn is not None:
+            conn.close()
+        raise
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
+    try:
+        cur = conn.cursor()
+        # A session setting on a connection closed below (an async connection has no transaction for SET LOCAL).
+        cur.execute(f"SET statement_timeout = '{_HEALTH_PROBE_STATEMENT_TIMEOUT}'")
+        _settle(conn)
+        cur.execute(
+            "SELECT id FROM mempalace_drawers WHERE doc_tsv @@ plainto_tsquery('english', %s) LIMIT 1",
+            [HEALTH_PROBE_QUERY],
+        )
+        _settle(conn)
+        return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+async def search_health_probe() -> dict:
+    """Answer the probe from one capped keyword lookup; 503 when the database cannot answer it in time."""
+    dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(_mp._config, "postgres_dsn", None)
+    if not dsn:
+        raise HTTPException(status_code=503, detail="search probe: postgres backend not configured")
+
+    cap = PALACE_HEALTH_PROBE_TIMEOUT_S
+    loop = asyncio.get_running_loop()
+    t0 = _time.monotonic()
+    deadline = t0 + cap
+    try:
+        matched = await asyncio.wait_for(
+            loop.run_in_executor(_SEARCH_PROBE_EXECUTOR, _health_probe_lookup, dsn, deadline), cap
+        )
+    except (asyncio.TimeoutError, _HealthProbeDeadline):
+        _log.warning("search probe: no answer in %.1fs", cap)
+        raise HTTPException(status_code=503, detail=f"search probe: no answer in {cap:g}s")
+    except Exception as e:
+        _log.warning("search probe failed: %s", type(e).__name__)
+        # CodeRabbit 5067999971: client_detail records nothing, so a failure after connect (a statement cancelled at
+        # its cap, a lost connection, a missing table) is recorded here for /health db_errors; a connect failure,
+        # already recorded where it was caught, is not counted twice.
+        _class_only_errors.record_driver_error(e, lambda: dsn)
+        raise HTTPException(status_code=503, detail=_class_only_errors.client_detail(e, "GET", "/search"))
+    ms = round((_time.monotonic() - t0) * 1000, 1)
+    return {
+        "query": HEALTH_PROBE_QUERY,
+        "results": [],
+        "health_probe": {"ok": True, "path": "bounded", "matched": bool(matched), "ms": ms},
+    }
 
 
 # ── Postgres-native helper endpoints ────────────────────────────────
@@ -5917,6 +6574,16 @@ async def mine(
         # Only the file modes' --dry-run is proven to write nothing (tests: TestRealDryRunMineWritesNothing);
         # a source mine is not covered, so it gets no preview (review round 1).
         raise HTTPException(status_code=400, detail="'dry_run' is for file mines only: drop 'source'")
+    if dry_run and not _miner_confines_preview_checkpoints():
+        # The throwaway store below is only an environment variable; a miner that does not read it would keep the
+        # preview's checkpoints in its real store (Flow b2dc41c2). Refused before anything runs or is made.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "a preview needs a mempalace whose miner keeps its checkpoints in a throwaway directory "
+                "(mempalace.jsonl_checkpoint with checkpoint_dir); the installed one has none, so nothing was run"
+            ),
+        )
 
     _amd, _amd_why = _automine_disabled()
     _blk, _blk_why = _bench_lock_active()
@@ -6258,18 +6925,24 @@ async def silent_save(
 
     # A hold naming this wing: not written and not queued (a queue is one more copy of the text the hold keeps
     # out); the transcript stays the source to re-mine once the hold is lifted (ruling (a) on da26f153).
-    holds = _diary_holds({"wing": body.wing, "agent_name": body.agent_name})
-    if holds:
-        why = _diary_held_reason({"wing": body.wing, "agent_name": body.agent_name}, holds)
-        _log.warning("/silent-save refused: %s", why)
+    def _held_answer(message: str) -> dict:
+        _log.warning("/silent-save refused: %s", message)
         return _ensure_warnings_fields({
             "count": msg_count,
             "themes": themes,
             "queued": False,
             "held": True,
-            "warnings": daemon_warnings + [why],
-            "systemMessage": f"Palace: {why}",
+            "error_code": _WING_HELD,
+            "error": message,
+            "warnings": daemon_warnings + [message],
+            "systemMessage": f"Palace: {message}",
         })
+
+    held = await _write_hold(
+        "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
+    )
+    if held is not None:
+        return _held_answer(held.message)
 
     # Acquire write slot, check rebuild flag under lock, then write or queue.
     # Queue only when /repair is doing a rebuild — other modes (light/scan/
@@ -6279,6 +6952,13 @@ async def silent_save(
             _repair_state["in_progress"]
             and _repair_state.get("mode") == "rebuild"
         ):
+            # a hold written while this save waited for its slot: no queue copy once a hold is effective
+            # (CodeRabbit review 6517164726 on #464)
+            held = await _write_hold(
+                "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
+            )
+            if held is not None:
+                return _held_answer(held.message)
             await _enqueue_pending_write(payload)
             return _ensure_warnings_fields({
                 "count": msg_count,
@@ -6288,6 +6968,10 @@ async def silent_save(
                 "systemMessage": messages.save_queued(msg_count, themes),
             })
         result = await _do_silent_save_write(payload)
+    # a hold written while this save waited for its slot: the write refused it, and the answer is the same held
+    # answer, never a 500 (CodeRabbit 5062324003 on #464)
+    if isinstance(result, dict) and result.get("held"):
+        return _held_answer(str(result.get("error") or "a hold refused the write"))
 
     # mempalace#86: tool_diary_write may return warnings/errors lists.
     # Forward them unchanged so clients/hook.py can surface them in the

@@ -14,6 +14,186 @@
 - `tests/test_unit_env_off_home.py` fails on any system unit that names an env file or credential under a home;
   the user units (outline/slack/calls/share mines, install-checks.sh's checks) stay allowed.
 
+### Tests — *a real `/mine` preview, side by side with a real mine of the same directory* (Flow 370a9f55)
+
+- `tests/test_mine_preview_output.py`: for projects, convos and session, one file filed by a real mine and one new, then
+  a real preview and a real mine. Every line of the preview's stdout and stderr is a line the real mine printed (counts
+  aside) or a documented addition naming a fixture file; a positive control proves the comparison flags an unknown line.
+- `docs/MINE-PREVIEW-AUDIT.md` section 1 now reports the captured run instead of the source reading, with two
+  corrections: a convos preview does **not** list a file already filed, and a session preview prints each file's drawer
+  id (the path the audit had thought unreached) and `Wrote <n> session manifest drawers` though it writes nothing.
+
+### Fixed — *`/search/age-fused` skips stop-word and hub entities before the graph lookup* (Flow fd306ee7)
+
+- CHECK pg-timeouts failed 2026-12-27 22:07. In the 21:26-21:47 block 158 `/search/age-fused` calls ran (all from
+  127.0.0.1; not the palace-auto-query hook, which never calls this route), some looking up stop words. The builtin
+  extractor lowercases every capitalized word, and each query entity ran one unbounded
+  `MATCH (d:Drawer)-[r:MENTIONS]->(e:Entity {name})`: an entity on a large share of the palace walked every one of its
+  edges. A stop word (`AGE_FUSED_STOP_WORDS` in `search_routes.py`, matched in any case; it leaves out `may`, `will` and
+  `us`, which are also names: May, Will, US) now never reaches the graph, and each lookup stops at
+  `PALACE_AGE_FUSED_HUB_CAP` + 1 mention rows (MENTIONS edges, not drawers; default 1000). An entity that fills the cap
+  is a hub and adds no graph hits. `trace.skipped_entities` names both kinds. `0` turns the cap off and the lookup is
+  unbounded as before; stop words are still skipped and `trace.skipped_entities` is still returned.
+- Tests: `tests/test_age_fused_hub_entities.py`.
+
+### Fixed — *a `/mine` preview is refused on a mempalace that cannot keep its checkpoints aside* (Flow b2dc41c2)
+
+- `POST /mine?dry_run=true` hands the miner a throwaway checkpoint store through `MEMPALACE_MINE_CHECKPOINT_DIR`, and only
+  the fork's `mempalace.jsonl_checkpoint.checkpoint_dir()` reads it; no PyPI release has the module, and
+  `requirements.txt` still allows them. A preview now answers **409** with the reason, before anything runs or any store
+  is made, when that module does not import or has no `checkpoint_dir`; the import failure is logged. A plain mine is
+  unchanged.
+- Tests: `TestMineDryRun` in `tests/test_dry_run_routes.py` (module missing, module without the function, and two controls).
+
+### Fixed — *an MCP `mempalace_mine` pauses on any hold, as every other mine does* (Flow dd1b5e86; Oracle r1 L8 on #464)
+
+- `mempalace_mine` through `/mcp` was refused only when its own wing was held (#464). A mine into another wing still ran
+  under a hold, a mining-only hold, a bench lock or `PALACE_DISABLE_AUTOMINE`, all of which pause POST /mine, the drain
+  and the watcher. It now asks the same `_mine_pause_problem()`, before its slot and again inside it.
+- The answer is `success: false, held: true, skipped: true` with the reason and an `error_code`: `mining_paused`, or
+  `wing_held` as before when the mine's wing is held (or it names none while a wing is held). Nothing is queued: mine again
+  once the hold is gone. A dry run pauses too, as it does on POST /mine.
+- **Limit:** a mine that is already running when a hold appears finishes, as on the other paths.
+- Tests: `tests/test_mcp_mine_honours_holds.py`; `tests/test_holds_bind_every_writer.py` no longer expects such a mine to run.
+
+### Fixed — *the CHECK palace-secrets probe outranks the 5-pass escape, so a deep queue cannot outlast its wait* (Flow 31d7d1dc)
+
+- `_drain_entry_priority` ranks the check's probe transcript -1, checked before the escape: wing `palace_probe` and a
+  `dir` that is one `.jsonl` directly under the check's probe dir (`$PALACE_SECRETS_STATE_DIR/probe`, by default
+  `~/.local/state/palace-secrets/probe`, as the check computes it; absolute and normalised). Any other `palace_probe`
+  entry keeps its old rank 1. At 1 the probe sorted behind every
+  entry deferred 5 passes (0): with 20 or more of those queued (the pass cap is 20) it was not in the pass at all, and a
+  deep backlog could outlast `PROBE_WAIT_S`. It is now first in the pass behind 20/21/40/64 escaped entries, and first
+  at a mine boundary behind a full escaped claim. The other classes keep their order (0 escape, 1 small mode, 2 hook
+  convos, 3 re-mine tail).
+- `/mine/status` `queued_by_priority` and `oldest_waiting_s` now carry a `"-1"` key for the probe; the check's lane text
+  says `probe lane p-1`.
+- Why the dir rule (Oracle on pd#482): any key holder can file wing `palace_probe`. When the wing alone ranked -1, 25
+  such entries and 5 escaped ones with a batch of 20 took 0 of the 5 escaped; now all 5 are in the pass and the real
+  probe is first. Near-miss wings (`palace`, `palace_probe2`, `PALACE_PROBE`) and the re-mine tail never rank -1.
+- Residual, accepted: a key holder who posts dirs under the probe dir still ranks -1 (such a mine reads a file there or
+  fails at once). A `palace_probe` drawer whose source file is under the probe dir is deleted by the check's cleanup on
+  its next run.
+- Tests: `tests/test_mine_queue.py` (`TestProbeWingDrainsFirst`, `TestQueueByPriority`),
+  `tests/test_palace_checks.py` (lane text).
+
+### Fixed — *the companion's search health probe gets a bounded path (Flow a9c8ec64)*
+
+- `GET /search?q=_health_probe&limit=1` (the companion's probe, every 1–5 min) took the whole search path: `_read_sem`,
+  the tool executor, the embedder, pgvector, BM25 and the graph, then the reranker. Under load it passed the
+  companion's 10 s budget, and the companion served 503 for 70 s. That exact request (no filters, `kind=content`,
+  postgres backend) is now one indexed keyword lookup on `doc_tsv` under `statement_timeout = '3s'`, on two
+  threads of its own (`_SEARCH_PROBE_EXECUTOR`), never queued behind `_read_sem` and never embedded. The API key is checked first.
+- It still fails honestly: a database that cannot connect, a missing table, a statement cancelled at its cap, or no
+  answer within `PALACE_HEALTH_PROBE_TIMEOUT_S` (default 5) is a 503, never a 200. It does not prove that the embedder
+  or the graph answer. Any near-miss (case, spaces, another limit, a filter) takes the normal search path unchanged.
+- The worker ends at the request's deadline (CodeRabbit on pd#480): the lookup runs on an async psycopg2 connection the
+  thread polls to `PALACE_HEALTH_PROBE_TIMEOUT_S` and then closes, so a backend that stops answering cannot hold both
+  threads and make later probes time out without reaching the database. Not bounded: resolving a host name in the DSN.
+- `PALACE_HEALTH_PROBE_TIMEOUT_S` that is 0, negative, nan, inf or not a number falls back to 5.
+- A driver failure after connect (a statement cancelled at its cap, a lost connection, a missing table) is recorded in
+  `/health` `db_errors`, once; before, only a connect failure was.
+- The pool has its own name: the first cut reused `_PROBE_EXECUTOR`, which replaced the memcg probe's one-thread pool.
+- The lookup (`_health_probe_lookup`) runs against the request's own deadline, fixed before submit: one a worker takes after
+  its request was answered 503 returns at once instead of running a cap of its own (pd#480 Oracle r1). A test pins it
+  to a `palace-search-probe` thread.
+
+### Fixed — *CHECK palace-secret-drawers keeps a best-effort 12 min run deadline, so it writes its line inside the unit's 15 min* (Flow da26f153)
+
+- The unit runs under `TimeoutStartSec=15min`, and a check systemd kills writes no line at all. Over a 24 h window of
+  192,742 drawers (2026-12-27, nice 15) the deployed check took 1727 s and the #478 version went past 1800 s twice.
+  `RUN_DEADLINE_S` (12 min), measured on the monotonic clock from the process's start, is now checked between rows: on
+  every row the window count and the window scan fetch, before the window cut drops any. The split pass's
+  `SPLIT_DEADLINE_S` is cut to it, so split time comes out of the run's budget. The deadline is best-effort: it cannot
+  interrupt a fetch already in flight or one redaction; the 3 min left of the unit's 15 cover one 150 s statement timeout.
+- At the first check between rows after the deadline, the run stops reading and still writes one line; a fetch or a
+  redaction already in flight can delay that check (the 3 min slack to the 15 min unit covers one statement timeout). The
+  line says how far the run got: drawers judged of the drawers in the window, and wings finished (a cheap count of the
+  window by wing runs first, without the text). It is a warn at least, never ok; a raw hit found before the deadline still
+  fails. When the count is cut, the scan is not started; when the window was cut, the split query is not sent and the
+  line says the split drawers were not joined. A run that finishes in time prints the same line as before.
+- #478 (metadata judged as a write does) is reverted off main for now: its deploy was held, and PR B re-lands it with
+  cheaper metadata judging.
+- Tests: `tests/test_secret_drawers_run_deadline.py` uses a fake clock that a fake redactor advances, and a stub psycopg.
+
+### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
+
+- The first live run of CHECK palace-refile-zero (2026-12-27 02:23) read red on every drawer written since 12-25: the refile
+  ran the full `redact()` on each metadata string, while a write goes through `mempalace.redact.redact_metadatas`, which
+  keeps a 64-hex `source_key` and skips the broad shapes on identity fields. `--refile --commit` would have replaced those
+  keys with a placeholder. `judge_refile` now judges metadata values with `redact_metadatas` itself. Metadata keys are
+  still judged (a write leaves them alone).
+- `REFILE_EXEMPT_META`, `_full_value` and `full_redact_value` are gone: the write path's rules cover both exemptions. One
+  change in effect: a space-free absolute `source_file` that holds a provider key is no longer passed over; the row is
+  refused as `link`, as one with a space already was.
+- Tests: `tests/test_refile_judges_metadata_like_writes.py` runs the real redactor with an empty HOME.
+
+### Added — *`--refile --slice K/N`, `--skip-kind code` and `--full-wing W`* (Flow 0346b107)
+
+- `palace_secrets.py --refile --slice K/N [--commit]` walks one slice of every drawer in keyset pages and writes page by page
+  (`refile_pages`, which `refile_slice` now collects for the check). `--refile --since` holds its whole scope in memory, so a
+  big wing or the whole palace was unbounded. K counts from 1, as the CHECK line prints it. Not with `--since`, `--until`,
+  `--wing` or `--room`.
+- `--skip-kind code` leaves alone a drawer that gains only `code` (the PIN pass); one that gains any other kind is written with
+  the full redaction. `--full-wing W` exempts a wing, its rows counted on their own line. A split is kept or skipped whole:
+  chunk by chunk, a PIN across a cut could lose one half and keep the other. Both work with `--since` too.
+- The counts of a `--commit` run are now printed after the writes, and a run that fails part way prints them as `STOPPED early`.
+- A second backup in the same second gets its own file (`-2`); it used to fail its batch.
+- `redact_rows` writes a page in one transaction across tables, with every backup on disk before the first update. It committed
+  table by table, so a failure could leave a split half written, and a rerun with `--skip-kind code` could skip the rest. A page
+  that fails is now counted whole as failed, also when the embedder raises. The nightly palace-secrets redaction uses the same
+  writer: its hits are one batch, so one changed row fails that night's batch in every table, not in its own only.
+- A split the old writer may have left half written (one table's chunks done, the other's raw) shows as `part-redacted` and is
+  never skipped as only code.
+- A split is taken once per run by drawer: a chunk that changed after its split's page failed is no longer written alone.
+- `of which code-only` is counted without `--skip-kind` too. Tests: `tests/test_refile_page_is_one_transaction.py`.
+
+### Fixed — *CHECK palace-refile-zero suggests a bounded refile* (Flow 0346b107)
+
+- Its next step was `--refile --since 2000-01-01`, which reads the whole palace into memory. A warn now names today's own slice
+  (`--refile --slice K/N`: just what the check counted), a window hit the window's first day (`--since <date>`, with the
+  `--wing` filters as before), and both when both are needed.
+- Undated drawers no longer ask for a manual look: `--slice` reaches them.
+- A drawer that gains only `code` no longer fails or warns: it is counted apart, as information, except in money, squire and
+  ha. The check uses the refile's own rule, and its commands carry the new `--as-check`: `--skip-kind code` with that same
+  wing list, which the check and the refile now read from one place (`FULL_WINGS`).
+- The tests run the suggested commands over the same fake rows and compare what they would write with what was counted.
+
+### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
+
+- **The drain keeps what an unreadable hold refused.** `WingHeld.payload()` carries `unreadable: true` for the
+  fail-closed refusal (an unreadable hold refuses every wing). `_drain_pending_writes` appends such an entry back to
+  the pending file (not the quarantine, which is never replayed), so the next drain files it once the hold is
+  readable; a named-wing hold still drops its entry, as before (the transcript is the source to re-mine). The drain
+  runs only after a rebuild, so a requeued entry waits for the next one (no other retry trigger yet).
+- **/silent-save checks the hold again before the durable enqueue**, inside the write slot: a hold written while the
+  save waited no longer leaves a queue copy.
+- **A requeue that fails part-way keeps what is owed (round 2, and the delta read's F1 and F2).** The append goes line
+  by line, each synced; the lines it confirmed stay in the pending file once, and the rest go to
+  `palace-daemon-pending.jsonl.requeue` (behind what an earlier failure left there), which the next drain puts back,
+  all or none, before it renames the pending file. A line whose write or fsync fails is cut off again, so no half line
+  is left for the next save to be glued onto, and none is in both files; if the cut fails too, the recovery skips a
+  line the pending file already holds, and a drain that could file a save twice waits for the next one. An append
+  after somebody's half line starts a new line. `/silent-save`'s own append goes through the same helper, now synced
+  and under one lock with the cut. Only a rest that reached neither file is quarantined, never the confirmed prefix.
+- **`.requeue` goes only after the pending file's copies are on disk, and the drain waits while it cannot be read**
+  (review 6518714309). A line the pending file already holds may come from an append whose sync failed, so the recovery
+  writes those bytes again in place and syncs them before it removes `.requeue`. A `.requeue` that cannot be read now
+  stops the drain (the saves stay in the pending file until it can be read); one that does not decode stops it only
+  when it shares a line with the pending file.
+- **The lookup of a drawer's wing is bounded.** It runs inside the write slot, so it is given up after
+  `PALACE_MCP_TOOL_TIMEOUT_SECONDS` (0 = no limit) and the write is refused as before when the wing cannot be read. It
+  has its own threads (`palace-hold`, one per write slot): stalled lookups never use up the shared ones.
+- **A named hold outranks an unreadable one for a queued save.** `refuse_if_held` returns the named refusal when a
+  readable hold names the target wing, even while another hold file is unreadable (every other write is still
+  refused, as `unreadable`): the drain drops the money save as before instead of putting its text back on disk.
+- **A drawer's wing is read inside the write slot.** The check before the slot no longer resolves a drawer id
+  through the live collection (a rebuild owns it until the slot is granted); the check inside the slot does, and
+  still refuses a drawer in a held wing.
+- **`bench-lock.sh status`** counts a broken symlink as a hold entry (the daemon cannot read it and refuses every wing
+  write) in both hold loops, and labels its hold lines a local file check as the shell user (the daemon reads as its
+  service user, the first 65536 characters).
+
 ### Security — *the exception-class name table closes once the daemon has started* (pd#428 WARN; Flow 0a796ee3)
 
 `class_only_errors` tables the exception classes of the modules it trusts, so an exception's class name shown in a 500 body or log line comes from the table, never from the class. A module made at run time whose `__file__` named a real trusted file passed the file test, and could plant a class name before its first scan.
@@ -44,6 +224,68 @@
   choice: L3 (an unwritable state dir reads "age unknown" and warns forever): it is visible in the line and the dir is
   the check's own, so a streak counter would need the very state that cannot be written.
 - Tests: `tests/test_secret_drawers_health_deadline.py`.
+
+### Fixed — *refile-zero round 2 (pd#463 Oracle r1)*
+
+- A zero now means something: each run builds a fake secret and fails ("blind") unless the redactor takes it out (M1;
+  changing only the label beside it, or only its case, does not count); a window that reads 0 rows warns "blind (window read 0 rows)".
+  `body()` is tested with a mocked connection (unreachable DB, no DSN, class name only, the read-only setting sent
+  before any measurement) (M2); that a live PostgreSQL session enforces the setting is not verified.
+- Slice hits with no parsable `filed_at` are counted apart ("no filed_at: needs a manual look"): `--since` can never reach them (L1).
+  ExecStopPost `--stopped` writes a fail line after a kill; the reads stay budgeted by `statement_timeout` and
+  `PALACE_REFILE_BUDGET_S` (L2). When `palace-secret-drawers.skew` exists the next step says restart the daemon first (L4).
+  The suggested `--wing` flag is dropped for a wing name that is not plain (L5), and the installer names this check.
+- Round 2 (Oracle r2): the suggested `--wing` flag is offered only for a wing whose printed label is its name, so a
+  secret-shaped wing name is never printed raw (N1); a redactor that cannot load (a locked vault) reports its class and
+  vault hint, not "stopped matching" (N2); `main()` is tested with and without `--stopped` (N4); undated drawers say they
+  need a manual look, since `--refile` has no flag that reaches them (N5); import order fixed (N6). The skew step
+  ("restart palace-daemon first") takes effect with #466, which writes the state file it reads (N3).
+- Not changed, by choice: L3 (a refused split counted again on each page where one of its chunks appears): a count on a
+  line that already says "not a failure", and not worth the weight of de-duplicating it now.
+- Round 3 (CodeRabbit on 245f2d92): the suggested command names every affected wing or none (a filter that left a wing
+  out left its hits behind after `--commit`); it is kept within `line()`'s 200-character next field by dropping the
+  filters, never cut mid-argument; all-undated hits say to inspect them manually, not to refile them by an id `--refile`
+  has no selector for; and the receipt is written only after the line was saved (`checklib.saved()` says whether the
+  last `emit()` saved it), so ExecStopPost replaces yesterday's line when today's could not be saved.
+- CodeRabbit on f4fdbd6d: the suggested command binds each wing to its flag (`--wing=<name>`), so a wing that starts
+  with a hyphen is not read as an option; the `body()` tests use a fake redactor, never the host's (a locked vault).
+
+### Added — *CHECK palace-refile-zero: a nightly refile dry run that must read zero*
+
+- `scripts/checks/refile_zero.py` (system unit + timer, daily 05:10): `palace_secrets.py --refile` as a dry run, judged by the same
+  functions (`refile_scope`, the new `refile_slice`, `judge_refile`, `full_redactor`), in a read-only session. Every drawer filed in the
+  trailing 26 h must read zero (**fail** otherwise); a rotating slice (md5(id) first byte mod 7 = the UTC day mod 7, the whole palace
+  weekly, read in pages until a 2400 s budget) that does not is a **warn** with the `--refile` command to run, as is a slice
+  not read to its end. Counts per wing and per kind only; refused splits are counted apart and are not a failure. Settings:
+  `PALACE_REFILE_WINDOW_H`, `_SLICES`, `_BUDGET_S`. Why: 2026-12-26, a lane refiled 418 of 138,447 drawers that an older redactor had
+  written, and nothing noticed when the rules grew (Flow 0346b107).
+- `palace_secrets.py`: `refile_add_split_chunks` (taken out of `refile_scope`, unchanged), `slice_of`, `refile_slice`.
+- Tests: `tests/test_refile_zero.py`; `tests/test_check_system_units.py` counts the new unit.
+
+### Security — *a wing hold binds every writer* (Sen 2026-12-26 09:04, row b67aa239; follow-up to #459)
+
+#459 kept the diary path out of a held wing; every other writer still filed into it. Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary path and any upsert refuse a held wing with one named error, via bench_lock in ONE shared helper, not per endpoint; … the lead-run refile is the one flagged exception."
+
+- **One helper**: `bench_lock.refuse_if_held(targets)` decides, given one list of spellings per wing a write files into or upserts in, and answers a `WingHeld` (one fixed message, `wing <w> is held (<holds>): not written`, naming the hold and never any text) or nothing. `bench_lock.wing_spellings` is now the one copy of #459's sanitize-then-slug rule (main.py kept it before).
+- **One gate in main.py**, `_write_hold(tool, arguments)`, names the wings each write tool touches and is called in `_call` (the MCP door, POST and PATCH /memory, every internal caller) and in `/silent-save` and `_do_silent_save_write` (which the rebuild drain replays through). Gated tools:
+  - `mempalace_add_drawer` and `mempalace_diary_write` (the wing given; a diary with none is filed in `wing_<agent>`);
+  - `mempalace_update_drawer` (a move into a held wing, and any update of a drawer already in one) and `mempalace_rate_memory` (a metadata upsert). The drawer's wing is read through the update tool's own resolver, only while a hold names a wing; a drawer whose wing cannot be read is refused while any wing is held;
+  - `mempalace_checkpoint` (every item's wing and its diary's, `wing_cursor-ide` by default);
+  - `mempalace_rename_wing` (both sides);
+  - `mempalace_mine` through MCP, which no mining pause reaches (the daemon's POST /mine, its drain and the watcher already pause for any hold). With no wing it takes its wings from the mining config, so it is refused while any wing is held.
+- **One named error everywhere**: `held: true`, `error_code: "wing_held"` and the message. Each path keeps its status convention: the diary paths answer 200 (`/silent-save` with `held: true` and the error in `warnings`), an MCP tool a `success: false` result, and **POST and PATCH /memory 409** (the daemon's status for a request refused because of the bench lock or a conflicting state; 400 there means a malformed request).
+- **Not gated, and why**: the delete tools and `mempalace_sync` remove drawers and file no text; the KG tools name no wing; the coordination tools (event, task, patch, artifact) write the logstream; `mempalace_rooms_remove` refuses while any drawer uses the room, so it changes no drawer.
+- **The flagged exception**: `scripts/checks/palace_secrets.py --refile` writes through its own database connection (`redact_rows`) to take secrets out of drawers already filed, which are in the held wing; it never goes through the daemon or the helper, and a test holds it to that.
+- A hold with no wings line still pauses mining only and blocks no writer; with no wing held, the gate reads nothing beyond the hold files.
+- `scripts/bench-lock.sh status` shows a hold's wings as `writes held: …` (was `diary held: …`).
+- A diary with no wing is checked under the wing the tool files it in, prefix included: agent `Wing Ops` is filed in `wing_wing_ops` (normalized `wing_ops`), and the gate checked `ops` (since #459).
+- An unreadable hold is warned about again after a good read: the once-per-name set (#461) never cleared, so a hold that went unreadable a second time was silent (Oracle on #461). A hold that is gone leaves the set too (Oracle r1 L3 on #464).
+- **Fail closed: while any hold file is unreadable, every wing write is refused with `wing_held` until the file is readable or removed (Sen 2026-12-26 10:51).** Its wings cannot be known, and it already pauses mining (the refcount counts it by name), so writes match mining. The error says a hold is unreadable and names it. A lock directory that cannot be read at all still lets writes through, as it lets mining through. `bench-lock.sh status` marks such a hold `unreadable: every wing write refused`; reading it there killed `status` before (sed exit 4 under `set -e`).
+- **The wing checked is the wing as finally stored** (Oracle r1 M1 on #464): `/silent-save` and the drain replay gate the wing handed to `tool_diary_write`, after its last normalization. `SilentSaveBody` slugs the wing once and the write again, and `rooms.normalize_wing_slug` strips one `wing_` per pass, so `Wing Wing Money` passed a gate on `wing_wing_money` and was filed in `wing_money`.
+- **More writers gated** (Oracle r1 on #464): `mempalace_create_tunnel` (it stores a free-text label on both endpoints: both wings are checked), and the daemon-native `mempalace_rooms_rename`, reached through `/mcp` outside `_call` (it cascades to every drawer in the room, in any wing, so it is refused while any wing is held).
+- **Checked again inside the slot**: `_call` (the MCP door and POST/PATCH `/memory`) asks the gate a second time once it holds its concurrency slot, so a hold written while a call waited still refuses it, as `/silent-save` already did. A `/silent-save` refused that way inside its slot answers the same held response, not a 500 (CodeRabbit on #464).
+- The refusal payload carries `warnings: []` and `errors: [<message>]`, as every write response does (CodeRabbit on #464).
+- **Limit:** a hold refuses the writes that reach the gate after it is written. A write already past its in-slot check when the hold appears still completes (at most one tool call per slot, bounded by the tool timeout). Wait for in-flight writes before relying on a fresh hold.
 
 ### Security — *a hold that names wings keeps the diary path out of them* (ruling (a) on Flow da26f153)
 
