@@ -205,6 +205,31 @@ class Broken(Base):
         self.assertNotIn(FAKE_KEY, str(got.exception))
 
 
+class NotStarted(Base):
+    def test_a_worker_that_cannot_start_leaves_none_behind(self):
+        """The third of three fails to start: the two before it are killed and joined, and every pipe end is closed."""
+        ctx, ends, procs = multiprocessing.get_context("fork"), [], []
+
+        class Ctx:
+            @staticmethod
+            def Pipe():
+                ends.extend(ctx.Pipe())
+                return ends[-2:]
+
+            @staticmethod
+            def Process(**kw):
+                procs.append(ctx.Process(**kw))
+                if len(procs) == 3:
+                    procs[-1].start = mock.Mock(side_effect=OSError("no more processes"))
+                return procs[-1]
+
+        with mock.patch.object(sd.multiprocessing, "get_context", return_value=Ctx), self.assertRaises(OSError):
+            sd.Workers(3, {})
+        self.assertEqual(multiprocessing.active_children(), [])
+        self.assertEqual([p.exitcode is not None for p in procs], [True, True, False])
+        self.assertEqual([end.closed for end in ends], [True] * 6)
+
+
 class Deadline(Base):
     """A page still out at the deadline is not judged: not counted, not waited for."""
 

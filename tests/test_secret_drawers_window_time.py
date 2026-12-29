@@ -178,6 +178,42 @@ class Window(unittest.TestCase):
             self.metas(*[{"note": f"plain {i}"} for i in (*range(20), 0)])
         self.assertEqual(self.asked[repr([{"note": "plain 0"}])], 2)  # pushed out by the ones after it
 
+    def test_short_and_long_values_share_one_bound(self):
+        mixed = [{"note": v} for i in range(3) for v in (f"plain {i}", f"{i} {self.LONG}")]
+        with mock.patch.object(sd, "_KEEP_ENTRIES", 4):
+            self.metas(*mixed, *mixed[2:], *mixed[:2])  # all six, the last four again, then the two pushed out
+        self.assertEqual([self.asked[repr([m])] for m in mixed], [2, 2, 1, 1, 1, 1])
+
+    def test_a_value_used_again_stays(self):
+        for tail in ("", self.LONG):
+            with self.subTest(long=bool(tail)), mock.patch.object(sd, "_KEEP_ENTRIES", 4):
+                used, seen = {"note": f"used {tail}"}, []
+                for i in range(12):
+                    seen += [used, {"note": f"other {i} {tail}"}]
+                self.metas(*seen)
+                self.assertEqual(self.asked[repr([used])], 1)
+
+    def test_no_long_key_is_held(self):
+        """A value's place holds its key: a long one is kept as a digest too, whatever the value's length."""
+        for text in ("plain", self.LONG):
+            with self.subTest(long=text is self.LONG):
+                judge = sd._judge_once(self.redact, self.redact_metadatas, sd.credential_key(self.redactor))
+                key = "".join(["a long name ", self.LONG])
+                before = sys.getrefcount(key)
+                for _ in range(2):
+                    self.assertEqual(judge(text, (key, True, False, False)), text)
+                self.assertEqual(self.asked[repr([{key: text}])], 1)
+                self.asked.clear()
+                self.assertEqual(sys.getrefcount(key), before)
+
+    def test_a_long_key_is_told_from_another(self):
+        """The whole place is in the digest: two long keys, and the same one inside a credential."""
+        h, name = digest("a fake credential"), "a long name " * 60
+        ok, dirty = {name + "event_id": h}, {name + "note": h}
+        for metas in ((ok, dirty), (dirty, ok), ({"n": ok}, {"webhook": ok})):
+            with self.subTest(keys=[list(m) for m in metas]):
+                self.assertEqual(self.metas(*metas), {("fake", "other_metadata.hex"): 1})
+
     DRAWERS = 50_000
     BUDGET_S = 90.0
 
