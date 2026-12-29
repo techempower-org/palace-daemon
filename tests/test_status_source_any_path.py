@@ -91,6 +91,10 @@ class TestSessionPaths(unittest.TestCase):
         self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3, SHARE: 5})
         self.assertEqual(db.walks, 1)
 
+    def test_a_path_whose_mine_filed_nothing_is_not_answered(self):
+        instruments.invalidate_source(SHARE)
+        self.assertEqual(instruments.session_paths(HOME, _Palace({HOME: 3}).connect), {HOME: 3})
+
     def test_a_path_mined_during_the_walk_is_found(self):
         db = _Palace({HOME: 3})
 
@@ -120,6 +124,7 @@ class TestSessionPaths(unittest.TestCase):
             instruments.invalidate_source("/h/a-directory")
         with patch.object(instruments.time, "monotonic", return_value=1001.0 + instruments._SOURCE_CACHE_TTL_S):
             instruments.invalidate_source(SHARE)
+            instruments.invalidate_source("/h/b-directory")  # never noted: only a transcript is looked up
         self.assertEqual(list(instruments._MINED_SINCE), [SHARE])
 
     def test_a_failed_walk_is_its_own_error_and_is_tried_again(self):
