@@ -11,7 +11,8 @@
   the rest of that window first, then its own. A backlog of several cut runs is worked off oldest first.
 - The window is read by wing, `filed_at` and id, so one position covers every wing. Workers answer in any order: the
   position is the last drawer with no unanswered one before it, and a drawer judged after it is judged again.
-- No drawer is counted twice in a run: a carried window ends where the run's own begins.
+- No drawer is counted twice in a run: a carried window ends where the run's own begins. One that begins later (the clock
+  was set back) lies in the run's own whole; if that run is cut too, it keeps the later of the two ends.
   The exception is a drawer whose time cannot be read, when two carried windows both reach it.
 - The line says `n drawers filed since … and n left by a cut run (filed since …)`, and a cut line says whether the rest is
   kept. Without a cut run it reads as before. A file that cannot be read is a **warn**, once.

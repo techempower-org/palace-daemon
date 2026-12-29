@@ -1365,8 +1365,11 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
     took = load_carried(carried_file)
     unreadable = took is None
     took = took or []
-    own = Window(since, now)
-    # A carried window ends where this run's own begins: what lies in both is judged once, in its own.
+    # The run's own window is read without an upper end; its ``end`` is only what is saved when the run is cut. A clock
+    # that was set back puts a carried end after now: the later one is kept, or what was filed between is lost.
+    own = Window(since, max([now, *(w.end for w in took)]))
+    # A carried window ends where this run's own begins: what lies in both is judged once, in its own. One that begins
+    # there or later (the clock again) lies in the own window whole.
     windows = [w._replace(end=min(w.end, since)) for w in took if w.start < since] + [own]
     try:
         with psycopg.connect(dsn, connect_timeout=20) as conn:
