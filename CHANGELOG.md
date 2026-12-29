@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-secret-drawers finishes the window of a run that was cut* (Flow 74811eb2)
+
+- A run stops at 12 min. The next one looked at a fresh 24 h only, so drawers the cut run had not reached could age out
+  without ever being judged, and a later `ok` replaced the warning.
+- A cut run now keeps its window and the last drawer up to which every one was judged, in
+  `palace-secret-drawers.carried.json` in the line dir (0600; times, a wing and a drawer id, no text). The next run judges
+  the rest of that window first, then its own. A backlog of several cut runs is worked off oldest first.
+- The window is read by wing, `filed_at` and id, so one position covers every wing. Workers answer in any order: the
+  position is the last drawer with no unanswered one before it, and a drawer judged after it is judged again.
+- No drawer is counted twice in a run: a carried window ends where the run's own begins.
+- The line says `n drawers filed since … and n left by a cut run (filed since …)`, and a cut line says whether the rest is
+  kept. Without a cut run it reads as before. A file that cannot be read is a **warn**, once.
+- Only a run that stopped at its deadline leaves a window. One that failed, or that systemd killed, does not keep its own,
+  and leaves the file as it was.
+- Cost: a sort of the window. On a throwaway Postgres with 100,000 made-up drawers it added about 1 s to 4.6 s.
+- Tests: `tests/test_secret_drawers_resume_cut_window.py`.
+
 ### Fixed — *CHECK palace-secret-drawers judges a repeated metadata string once per run* (Flow da26f153)
 
 - Judging metadata as a write does (#478) took the check past its unit's 15 min: on a real 24 h window (192,742 drawers) it

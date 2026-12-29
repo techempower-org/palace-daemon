@@ -290,7 +290,10 @@ class Body(Base):
                 elif "mempalace_private_drawers" in sql:
                     self.rows = ()
                 elif "document" in sql:
-                    self.rows = [(w, s, d, None if m is sd.TOO_BIG else m, m is sd.TOO_BIG) for w, s, d, m in window]
+                    self.rows = [
+                        (w, s, d, None if m is sd.TOO_BIG else m, m is sd.TOO_BIG, f"d{i:05d}")
+                        for i, (w, s, d, m) in enumerate(window)
+                    ]
                 else:
                     self.rows = [r[:2] for r in window]
                 return self

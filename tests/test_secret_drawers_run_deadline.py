@@ -138,7 +138,8 @@ class RunDeadline(unittest.TestCase):
                     return self
                 table = list(private_rows if "mempalace_private_drawers" in sql else window_rows)
                 if "document" in sql:
-                    self.rows = table if self.name else []  # the hashed query (conn.execute) finds nothing
+                    # the hashed query (conn.execute) finds nothing; the window's rows end in the drawer's id
+                    self.rows = [(*r, f"d{i:05d}") for i, r in enumerate(table)] if self.name else []
                 else:
                     self.rows = [r[:2] for r in table]
                 return self
