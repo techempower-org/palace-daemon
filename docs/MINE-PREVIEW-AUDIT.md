@@ -5,34 +5,34 @@ dfff6240). Read against `techempower-org/mempalace` main at `9eefa8f` and the Py
 
 ## 1. Does a preview disclose anything a normal mine's output does not? (Flow 370a9f55)
 
-`/mine` returns the child's stdout and stderr verbatim for both. Compared from the miner source
-(`mempalace/miner.py`, `mempalace/convo_miner.py`; **inferred from reading the print paths, not from a captured
-side-by-side run**):
+`/mine` returns the child's stdout and stderr verbatim for both. First read from the miner source; since 2026-12-27
+**captured side by side** by `tests/test_mine_preview_output.py`: for `projects`, `convos` and `session`, one file
+filed by a real mine and one new file, then a real preview (the route's command, a fresh private checkpoint store) and
+a real mine of the same directory. Observed against `techempower-org/mempalace` main at `9eefa8f` (3.11.0):
 
 | Output | Normal mine | Preview |
 | --- | --- | --- |
-| Header: wing, source, file count, palace path, device | printed | printed, plus `DRY RUN -- nothing will be filed` |
-| Per file | `+ [i/n] <basename, first 50 chars> +<drawers>` for each file it filed | `[DRY RUN] <basename> -> room:<room> (<n> drawers)`; convos in `general` mode: `-> <n> memories (<type>:<count>, …)` |
-| Files already filed | skipped, **nothing printed** | **listed**: a preview bypasses the already-mined check |
-| Footer | files processed, skipped, drawers filed, room counts | the same fields |
-| stderr | warnings and tracebacks | the same code paths |
+| Header: wing, source or rooms, file count, palace path, device | printed | printed, plus `DRY RUN -- nothing will be filed` (projects, convos) or `DRY RUN — no writes` (session) |
+| Per file, projects | `+ [i/n] <basename, first 50 chars> +<drawers>` for each file it filed | `[DRY RUN] <basename> -> room:<room> (<n> drawers)` for **every** file, the already-filed one included |
+| Per file, convos | the same `+ [i/n] …` line, for each file it filed | `[DRY RUN] <basename> -> room:<room> (<n> drawers)` for each file it **would** file; the already-filed one is skipped and not listed (`-> <n> memories (…)` in general extract mode, read from source, not run) |
+| Per file, session | nothing | `[DRY RUN] <basename> → <drawer_id> (<n> exchanges)` for **every** file, the already-filed one included |
+| Footer | files processed, skipped, drawers filed, room counts; session: `Wrote <n> session manifest drawers; skipped <n>.` | the same lines with the preview's counts; projects labels its skip line `Files skipped (read error or too short)`; session's says `Wrote <n> …` though nothing was written |
+| stderr | warnings (no `mempalace.yaml`, room taxonomy, checkpoint store notes, embedding init) | in the captured runs, a subset of the real mine's lines |
 
-What a preview adds, among the intentional output lines inspected (the stdout summary paths named below; warnings,
-tracebacks and error text were not examined):
+What a preview adds, then (the test's `_DOCUMENTED`, and nothing else in either stream of those runs):
 
-- the **full basename** (a normal mine cuts it at 50 characters);
-- the **room (or memory types) a file would get**, for files a normal mine would skip as already filed. A normal mine
-  prints a room only in the end-of-run room counts, over files it filed;
-- every eligible, readable file the miner selects in the directory, mined before or not (an unreadable one is left
-  out).
+- the dry-run banner;
+- per file: the **full basename** (a normal mine cuts it at 50 characters) with the **room** it would get, or in
+  session mode the **drawer id** it would write; for projects and session this includes files already filed, which a
+  normal mine skips silently;
+- the projects footer's skip label.
 
-In those inspected lines neither run prints file text or a path below the directory the caller named; stderr is
-returned verbatim and was not audited, so a warning or traceback could carry more. One more preview line exists in
-`convo_miner.py` (a `[DRY RUN] <name> → <drawer_id> (<n> exchanges)` form, in a function the `mempalace mine` path does
-not appear to reach; not traced), and a drawer id is derived from the file, not secret. The caller who
-can run a preview can run the real mine on the same directory, which stores the content itself, so the preview's
-extra lines are not a new capability. **No code change follows from this audit.** Not checked: a captured
-side-by-side run on a real palace; the older miners in section 3 (their print paths were not read).
+Neither run printed file text or a path below the directory the caller named; the drawer id is derived from the file,
+not secret. The caller who can run a preview can run the real mine on the same directory, which stores the content
+itself, so the preview's extra lines are not a new capability. **No code change follows from this audit.** The test
+asserts the subset, not each mode's listing behaviour, so a miner change that adds a line fails it and one that drops a
+documented line does not. Not checked: warnings and tracebacks that only an error path prints (the runs succeed), the
+convos general extract mode, a miner other than the installed one, and the older miners in section 3.
 
 ## 2. Write trace: the snapshots see the final state only (Flow 2890e52f)
 
