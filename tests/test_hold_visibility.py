@@ -178,6 +178,16 @@ class ANonRegularHoldNeverBlocks(_LockDir):
         os.mkfifo(self.dir / f"{HOLD}.hold")
         self.assertEqual(self.in_time(bench_lock.unreadable_holds), [str(self.dir / f"{HOLD}.hold")])
 
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts descriptors through /proc")
+    def test_no_descriptor_is_left_open(self):
+        self.unreadable("a-dir")
+        os.mkfifo(self.dir / "a-pipe.hold")
+        (self.dir / "a-file.hold").write_text("why\n", encoding="utf-8")
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            self.assertEqual(len(bench_lock.unreadable_holds()), 2)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
     def test_a_symlink_to_a_regular_file_is_read(self):
         (self.dir / "real.txt").write_text("why\nwings: money\n", encoding="utf-8")
         (self.dir / f"{HOLD}.hold").symlink_to(self.dir / "real.txt")

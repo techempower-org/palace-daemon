@@ -40,6 +40,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 
 
 def automine_disabled() -> tuple[bool, str]:
@@ -131,7 +132,7 @@ def _refcount_active(dir_path: str, max_age: float, reap: bool = True) -> tuple[
     live = 0
     reaped = 0
     newest_age = None
-    holds = sorted(name[: -len(".hold")] for name in entries if name.endswith(".hold") and len(name) > len(".hold"))
+    holds, unreadable = _scan_holds(dir_path, entries)  # a hold removed since the listing holds nothing
     for name in entries:
         if not name.endswith(".marker"):
             continue
@@ -153,7 +154,6 @@ def _refcount_active(dir_path: str, max_age: float, reap: bool = True) -> tuple[
             newest_age = age
 
     held = f" holds={','.join(holds)}" if holds else ""
-    unreadable = _unreadable_hold_paths(dir_path, entries) if holds else []
     if unreadable:  # every wing write is refused while one stands (Sen 2026-12-26 10:51): say which, by path
         held += f" unreadable={','.join(unreadable)}"
     if live > 0:
@@ -218,10 +218,17 @@ _WARNED_UNREADABLE: set[str] = set()
 def _read_hold(full: str) -> tuple[str, "str | None"]:
     """``("ok", text)`` for a hold read, ``("gone", None)`` for one removed since it was listed (ENOENT, and the name
     itself no longer exists), else ``(<error class>, None)``: unreadable. A dangling symlink is still there (the
-    refcount counts it and mining stays paused), so it is unreadable, never gone (Oracle r2 on #464)."""
+    refcount counts it and mining stays paused), so it is unreadable, never gone (Oracle r2 on #464). Only a regular
+    file is read, or a link to one: a pipe would make every caller wait for its writer (CodeRabbit on #499)."""
     try:
-        with open(full, encoding="utf-8", errors="replace") as f:
-            return "ok", f.read(_HOLD_READ_MAX)
+        fd = os.open(full, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)  # non-blocking: opening a pipe never waits
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return "not a regular file", None
+            with open(fd, encoding="utf-8", errors="replace", closefd=False) as f:
+                return "ok", f.read(_HOLD_READ_MAX)
+        finally:
+            os.close(fd)
     except FileNotFoundError as exc:
         if not os.path.lexists(full):
             return "gone", None
@@ -230,29 +237,31 @@ def _read_hold(full: str) -> tuple[str, "str | None"]:
         return type(exc).__name__, None
 
 
-def _unreadable_hold_paths(dir_path: str, entries) -> list[str]:
-    """The paths of the holds among ``entries`` that are there and cannot be read: names only, never contents."""
-    out = []
+def _scan_holds(dir_path: str, entries) -> tuple[list[str], list[str]]:
+    """``(names, unreadable paths)`` of the holds among ``entries`` that are still there (never their contents)."""
+    names, unreadable = [], []
     for name in sorted(entries):
         if name.endswith(".hold") and len(name) > len(".hold"):
             full = os.path.join(dir_path, name)
             state, _text = _read_hold(full)
-            if state not in ("ok", "gone"):
-                out.append(full)
-    return out
+            if state == "gone":
+                continue
+            names.append(name[: -len(".hold")])
+            if state != "ok":
+                unreadable.append(full)
+    return names, unreadable
 
 
 def unreadable_holds(_config_provider=None) -> list[str]:
     """The paths of every hold in the refcount directory that cannot be read (``/mine/status``; ``/health`` counts them):
-    while one stands every wing write is refused (Sen 2026-12-26 10:51). [] when none, or no directory."""
+    while one stands every wing write is refused (Sen 2026-12-26 10:51). [] when none, or no directory. Any other
+    failure to list the directory is raised: it is not "none" (CodeRabbit on #499)."""
     path = bench_lock_path(_config_provider=_config_provider)
-    if not os.path.isdir(path):
-        return []
     try:
         entries = os.listdir(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return []
-    return _unreadable_hold_paths(path, entries)
+    return _scan_holds(path, entries)[1]
 
 
 def held_wings(_config_provider=None) -> dict[str, list[str]]:

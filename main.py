@@ -3612,11 +3612,12 @@ def _drawer_wing_of(drawer_id: str) -> "str | None":
     included); None when it is not found or has no wing. Runs in an executor: it reads the collection, which the
     write that follows opens anyway. Only called while a hold names a wing.
 
-    Known limit (Oracle r1 L7 / r2 on #464, Flow a930b6e9): the pre-slot read runs on the default executor, outside
-    the in-flight counter and the tool timeout. A timeout here would cancel the await but not the thread, and a read
-    moved inside the slot under ``asyncio.wait_for`` would free the slot while the thread still runs: the exact
-    thread-outlives-slot outage ``_call`` documents. Bounding it properly means running it on the slot's own
-    thread with the slot held until the thread ends. It is one row by id, and only while a wing is held."""
+    Known limit (Oracle r1 L7 / r2 on #464, Flow a930b6e9): the read runs on ``_HOLD_EXECUTOR`` while the call holds
+    its write slot, and is given up after the tool timeout, when one is set. It is outside the in-flight counter, and
+    giving it up ends the wait but not the thread, so the slot can be freed while the thread still runs: the
+    thread-outlives-slot case ``_call`` documents, here limited to that executor's own threads. Bounding it properly
+    means running it on the slot's own thread with the slot held until the thread ends. It is one row by id, and only
+    while a wing is held."""
     col = _mp._get_collection()
     # the update tool's own resolver first (tools_write._logical_drawer_record), else the collection's
     resolve = getattr(_mp, "_logical_drawer_record", None) or getattr(_mp, "_collection_logical_drawer_record", None)
@@ -4783,6 +4784,7 @@ async def health():
         payload["unreadable_holds"] = len(_unreadable_holds())
     except Exception as exc:  # noqa: BLE001
         _log.warning("/health: hold scan failed (%s)", type(exc).__name__)
+        payload["unreadable_holds"] = None  # not known, which is not 0
     if memcg is not None:
         payload["postgres_memcg"] = memcg
     # 503 only when palace_ok=False (the daemon truly can't serve). A

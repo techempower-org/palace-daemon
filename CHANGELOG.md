@@ -10,7 +10,8 @@ Fail closed stays as Sen ruled (2026-12-26 10:51): while any hold file is unread
 - `scripts/bench-lock.sh status` listing a broken-symlink `*.hold` as unreadable, and the refcount counting it as the daemon does, came with #464's merged head; this entry adds the two tests that pin it.
 - A hold removed between the listing and the read is gone, not unreadable: only ENOENT on a name that no longer exists. A dangling symlink is still there and stays unreadable; every other error too.
 - A `wings: *` line answers `all wings are held (<hold>): not written`, not "a hold is unreadable", and still refuses every write (`held_wings` keeps unreadable holds under their own key).
-- **Known limit (L7):** the held-wing drawer lookup for update and rate still runs on the default executor, outside the in-flight counter and the tool timeout. A timeout would cancel the await but not the thread (the thread-outlives-slot outage `_call` documents). The reason is written at `_drawer_wing_of`.
+- CodeRabbit on #499: a hold is read only when it is a regular file or a link to one. A pipe is unreadable and never makes the daemon wait. A hold removed during the scan is not named in the lock reason and does not pause mining. When the lock directory cannot be listed, `unreadable_holds` is `null` and the log says why, not `0` or `[]`.
+- **Known limit (L7):** the held-wing drawer lookup for update and rate runs on its own executor (`_HOLD_EXECUTOR`) inside the write slot, and is given up after the tool timeout when one is set. It is outside the in-flight counter, and giving it up ends the wait but not the thread, so the slot can be freed while the thread runs. The reason is written at `_drawer_wing_of`.
 
 ### Security — *system units load their env from root-owned /etc, never from the account's home* (raven 103 b; Flow 01969745)
 
