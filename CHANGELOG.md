@@ -17,6 +17,22 @@
   through `as_user`, and the runbook's restore runs as the account (0600 also on an existing file). The test scans
   every command on an installer line, not only the first. `install_daemon_unit.py` says how many keys it copied.
 
+### Added — *a `dry_run` preview on every other mutating route* (#329, Flow 1ab8da94)
+
+- #418 gave `DELETE /memory/{id}`, `/repair` and `/mine` a `?dry_run=true` preview. The rest of the routes that change
+  something now take it too, with #418's strict grammar: `POST /memory`, `PATCH /memory/{id}`, `POST /silent-save`,
+  `/flush`, `/reload`, `/backup`, `/admin/refresh-rooms`, `/graph/structural-stats`, `/backfill-age` and
+  `/backfill-age/indexes`. Each answers 200 with what the call would do: no tool dispatched, no file written or
+  removed, no cache touched, no subprocess, no DDL. No preview returns drawer text, a server path or the DSN.
+- `rooms.read_canonical_rooms()` is the uncached read `canonical_rooms()` now caches; the refresh-rooms preview uses
+  it. `/backfill-age` builds its child's flags in one helper for the route and its preview.
+- The seven POST routes without a preview (`/mcp`, `/cypher`, `/embed`, `/viz/session`, `/search/hybrid`,
+  `/search/keyword`, `/search/age-fused`) refuse a `dry_run` parameter in any spelling with a 422 that runs nothing,
+  after auth (nebula N1: `POST /mcp?dry_run=true` dispatched a real add-drawer write, the flag ignored).
+- README: the route table names each preview, and a note names the seven routes that refuse the flag and why.
+- Tests: `tests/test_dry_run_write_routes.py`, a preview and a control per route, the grammar on every one, and the
+  refusal on the seven.
+
 ### Fixed — *CHECK palace-secret-drawers judges a repeated metadata string once per run* (Flow da26f153)
 
 - Judging metadata as a write does (#478) took the check past its unit's 15 min: on a real 24 h window (192,742 drawers) it
