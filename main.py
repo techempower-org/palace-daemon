@@ -4777,10 +4777,10 @@ async def health():
         "db_errors": db_errors,
         "redact_sha": _REDACT_SHA,
     }
-    # Holds the daemon cannot read, by path (never contents): while one stands every wing write is refused (fail
-    # closed, Sen 2026-12-26 10:51), so the operator sees why here (Flow a930b6e9). Informational: never a 503.
+    # How many holds the daemon cannot read: while one stands every wing write is refused (fail closed, Sen
+    # 2026-12-26 10:51). /mine/status and the log name them (Flow a930b6e9). Informational: never a 503.
     try:
-        payload["unreadable_holds"] = _unreadable_holds()
+        payload["unreadable_holds"] = len(_unreadable_holds())
     except Exception as exc:  # noqa: BLE001
         _log.warning("/health: hold scan failed (%s)", type(exc).__name__)
     if memcg is not None:
@@ -5496,6 +5496,11 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
     by_prio, oldest, read_errors = await asyncio.to_thread(_queue_by_priority, (path, proc_path))
     active = getattr(app.state, "active_mines", None)
     task = _mine_drain_task
+    try:
+        unreadable_holds = await asyncio.to_thread(_unreadable_holds)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("/mine/status: hold scan failed (%s)", type(exc).__name__)
+        unreadable_holds = None
     return {
         "queued": live,
         "processing": processing,
@@ -5526,6 +5531,9 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         "oldest_waiting_s": oldest,
         # #344 r4: queue files that exist but could not be read; > 0 means the two maps above are partial.
         "queue_read_errors": read_errors,
+        # Flow a930b6e9: the paths of the holds the daemon cannot read (never their contents); while one stands
+        # every wing write is refused. /health gives the count. None: the scan failed, see the log.
+        "unreadable_holds": unreadable_holds,
     }
 
 

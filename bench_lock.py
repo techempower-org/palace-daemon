@@ -243,7 +243,7 @@ def _unreadable_hold_paths(dir_path: str, entries) -> list[str]:
 
 
 def unreadable_holds(_config_provider=None) -> list[str]:
-    """The paths of every hold in the refcount directory that cannot be read (``/health``, ``bench_lock_active``):
+    """The paths of every hold in the refcount directory that cannot be read (``/mine/status``; ``/health`` counts them):
     while one stands every wing write is refused (Sen 2026-12-26 10:51). [] when none, or no directory."""
     path = bench_lock_path(_config_provider=_config_provider)
     if not os.path.isdir(path):
@@ -276,7 +276,8 @@ def held_wings(_config_provider=None) -> dict[str, list[str]]:
     for name in entries:
         if not name.endswith(".hold") or len(name) == len(".hold"):
             continue
-        state, text = _read_hold(os.path.join(path, name))
+        full = os.path.join(path, name)
+        state, text = _read_hold(full)
         if state == "gone":  # removed since the listing (Oracle r2 on #464): nothing to hold
             _WARNED_UNREADABLE.discard(name)
             continue
@@ -284,7 +285,7 @@ def held_wings(_config_provider=None) -> dict[str, list[str]]:
             if name not in _WARNED_UNREADABLE:  # once per name: this runs on every diary write
                 _WARNED_UNREADABLE.add(name)
                 _log.warning("hold %s unreadable (%s): every wing write is refused until it is readable or removed",
-                             name, state)
+                             full, state)
             out.setdefault(UNREADABLE, []).append(name[: -len(".hold")])
             continue
         _WARNED_UNREADABLE.discard(name)  # a good read: the next time it is unreadable is warned (Oracle on #461)
