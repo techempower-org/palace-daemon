@@ -59,6 +59,25 @@ def system_units() -> list[Path]:
     return [p for p in unit_files() if p not in users]
 
 
+# The installers' own sets, read from them, so a template added later is covered without editing this file.
+CHECKS_INSTALLER = SYS / "install-system-checks.sh"
+CHECKS_GLOB_LINE = 'for f in "$here"/palace-check-*.service.in; do'
+DAEMON_INSTALLER = SYS / "install_daemon_unit.py"
+
+
+def installed_check_templates() -> list[Path]:
+    """What install-system-checks.sh installs when it is given no names: every palace-check-*.service.in."""
+    return sorted(SYS.glob("palace-check-*.service.in"))
+
+
+def daemon_installer_unit() -> Path:
+    """The repo unit install_daemon_unit.py writes (its ``UNIT``, relative to the repo root)."""
+    for ln in DAEMON_INSTALLER.read_text(encoding="utf-8").splitlines():
+        if ln.startswith("UNIT = "):
+            return ROOT / ln.split("=", 1)[1].strip().strip('"').strip("'")
+    raise AssertionError("install_daemon_unit.py names no UNIT")
+
+
 def keyed(path: Path, keys) -> list[tuple[str, str]]:
     out = []
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -94,14 +113,35 @@ class SystemUnitsLoadNothingFromHome(unittest.TestCase):
                 with self.subTest(unit=p.name):
                     self.assertTrue(v.lstrip("-").startswith("/etc/"), f"{p.name}: EnvironmentFile={v}")
 
-    def test_the_daemon_and_the_seven_checks_name_their_etc_files(self):
-        self.assertEqual(keyed(ROOT / "palace-daemon.service", ("EnvironmentFile",)),
+    def test_the_checks_installer_still_finds_its_templates_by_glob(self):
+        # installed_check_templates() mirrors this line; if the installer stops globbing, this must be revisited.
+        self.assertIn(CHECKS_GLOB_LINE, CHECKS_INSTALLER.read_text(encoding="utf-8"))
+
+    def test_every_unit_an_installer_installs_is_scanned_as_a_system_unit(self):
+        scanned = set(system_units())
+        for p in [daemon_installer_unit(), *installed_check_templates()]:
+            with self.subTest(unit=p.name):
+                self.assertIn(p, scanned)
+
+    def test_the_daemon_and_every_installed_check_name_their_etc_files(self):
+        self.assertEqual(keyed(daemon_installer_unit(), ("EnvironmentFile",)),
                          [("EnvironmentFile", "/etc/palace-daemon/env")])
-        for n in ("palace-backup", "palace-backup-integrity", "palace-secrets", "refile-zero", "roadmap-sync",
-                  "secret-drawers", "unit-drift"):
-            with self.subTest(check=n):
-                self.assertEqual(keyed(SYS / f"palace-check-{n}.service.in", ("EnvironmentFile",)),
-                                 [("EnvironmentFile", "/etc/palace-checks/env")])
+        with_env = []
+        for p in installed_check_templates():
+            env = keyed(p, ("EnvironmentFile",))
+            with self.subTest(template=p.name):
+                self.assertIn(env, ([], [("EnvironmentFile", "/etc/palace-checks/env")]))
+            if env:
+                with_env.append(p.name)
+        # Today seven load the checks' env file (nvme-endurance loads none); a later template only adds to this.
+        self.assertGreaterEqual(len(with_env), 7, with_env)
+
+    def test_the_docs_list_every_installed_check(self):
+        checks_md = (ROOT / "docs" / "CHECKS.md").read_text(encoding="utf-8")
+        for p in installed_check_templates():
+            timer = p.name.replace(".service.in", ".timer")
+            with self.subTest(timer=timer):
+                self.assertIn(timer, checks_md)
 
     def test_a_home_path_is_caught(self):  # the scan's positive control
         for v in ("/home/jp/.config/palace-daemon/env", "%h/.config/x/env", "@HOME@/.config/x", "-/home/jp/e",
