@@ -8,6 +8,7 @@ body() runs for real on the fake tables of test_refile_page_is_one_transaction, 
 from __future__ import annotations
 
 import collections
+import fcntl
 import io
 import json
 import os
@@ -332,7 +333,7 @@ class CarriedToTheNextRun(Nightly):
         self.assertEqual(json.loads(self.pending.read_text()), [[SHARED, a]])
         self.assertEqual(self.pending.stat().st_mode & 0o777, 0o600)
 
-    def test_a_file_that_cannot_be_used_is_said_and_never_reaches_sql(self):
+    def test_a_file_that_cannot_be_used_is_kept_and_fails_the_line(self):
         (a,) = ids_in(0, 1)
         self.pending.parent.mkdir(parents=True)
         for text in ("{", "7", '[["pg_authid; --", "x"]]', f'[["{SHARED}", 7]]', f'[["{SHARED}"]]', "[7]"):
@@ -342,15 +343,271 @@ class CarriedToTheNextRun(Nightly):
                 out, err = self.night(conn)
                 self.assertIn("1 redacted;", out)
                 self.assertIn("not-redacted.json", err)
-                self.assertEqual(self.owed(), [])
+                self.assertTrue(out.startswith("CHECK palace-secrets fail"), out)
+                self.assertIn("not read in full", out)
+                self.assertEqual(self.pending.read_text(), text)  # what it held is unknown: never written over
 
     def test_a_file_that_cannot_be_written_does_not_stop_the_redaction(self):
         (a,) = ids_in(0, 1)
         conn = Conn(**{SHARED: self.rows([a])})
-        self.pending.mkdir(parents=True)  # a directory in its place
-        _out, err = self.night(conn)
+        with mock.patch.object(psec.os, "replace", side_effect=PermissionError("no")):
+            out, err = self.night(conn)
         self.assertEqual(self.raw(conn), [])
         self.assertIn("not-redacted.json", err)
+        self.assertNotIn("not saved", out)  # every hit was written: nothing was owed
+
+
+class TheHandOffIsNeverLostInSilence(Nightly):
+    """CodeRabbit on pd#490 at 5c16b792: an unreadable list is not an empty one, and the line says what was not handed on."""
+
+    def fails(self, out, *texts):
+        self.assertTrue(out.startswith("CHECK palace-secrets fail"), out)
+        for text in texts:
+            self.assertIn(text, out)
+
+    def test_a_list_that_cannot_be_read_is_kept_and_todays_shard_is_still_redacted(self):
+        (a,), (b,) = ids_in(0, 1), ids_in(1, 1)
+        conn = Conn(**{SHARED: self.rows([a, b])})
+        self.owe((SHARED, b))
+        real = Path.read_text
+
+        def denied(path, *args, **kwargs):
+            if path.name == self.pending.name:
+                raise PermissionError("no")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", denied):
+            out, _err = self.night(conn)
+        self.assertEqual(self.raw(conn), [b])
+        self.fails(out, "not read in full", "fix or remove run/not-redacted.json")
+        self.assertEqual(self.owed(), [(SHARED, b)])
+        self.night(conn)  # readable again: nothing was lost
+        self.assertEqual(self.raw(conn), [])
+
+    def test_the_usable_entries_of_a_damaged_list_are_still_redacted(self):
+        (a,) = ids_in(0, 1)
+        conn = Conn(**{SHARED: self.rows([a])})
+        self.owe((SHARED, a), ("pg_authid; --", "x"))
+        out, _err = self.night(conn, shard=1)
+        self.assertEqual(self.raw(conn), [])
+        self.fails(out, "not read in full")
+
+    def test_a_clean_night_with_an_unread_list_is_not_ok(self):
+        conn = Conn()
+        self.owe((SHARED, 7))
+        for redact in ("1", ""):
+            with self.subTest(redact), mock.patch.dict(os.environ, {"PALACE_SECRETS_REDACT": redact}):
+                out, _err = self.night(conn)
+                self.fails(out, "0 hits in drawers", "not read in full")
+
+    def test_no_directory_for_the_list_does_not_stop_the_redaction(self):
+        (a,) = ids_in(0, 1)
+        conn = Conn(**{SHARED: self.rows([a])})
+        (self.state / "run").write_text("a file in its place")
+        out, err = self.night(conn)
+        self.assertEqual(self.raw(conn), [])
+        self.fails(out, "1 redacted;", "not read in full")
+        self.assertIn("not-redacted.json", err)
+
+    def test_the_save_itself_survives_a_directory_error(self):
+        with mock.patch.object(psec, "state_dir", side_effect=FileExistsError("no")), redirect_stderr(io.StringIO()):
+            self.assertIs(psec.owed_save([(SHARED, "a")]), False)
+
+    def test_hits_neither_written_nor_saved_are_named_on_the_line(self):
+        a, b = ids_in(0, 2)
+        conn = Conn(**{SHARED: self.rows([a, b])})
+        with mock.patch.object(psec.os, "replace", side_effect=OSError("full")):
+            out, _err = self.night(conn, during_wait=bump(conn, SHARED, b))
+        self.fails(out, "1 NOT redacted", "not saved for the next run")
+
+    def test_a_run_that_breaks_before_the_write_says_its_ids_were_not_saved(self):
+        (a,) = ids_in(0, 1)
+
+        def broken():
+            raise OSError("gone")
+
+        for saves in (False, True):
+            with self.subTest(saves=saves):
+                conn = Conn(**{SHARED: self.rows([a])})
+                with mock.patch.object(psec.os, "replace", side_effect=None if saves else OSError("full")):
+                    out, _err = self.night(conn, during_wait=broken)
+                self.fails(out, "scan failed")
+                self.assertEqual("not saved for the next run" in out, not saves)
+
+    def test_one_good_save_is_enough(self):
+        a, b = ids_in(0, 2)
+        real = os.replace
+        for good in (0, 1):  # the save before the wait, the one after the write
+            with self.subTest(good=good):
+                conn, calls = Conn(**{SHARED: self.rows([a, b])}), []
+
+                def replace(src, dst):
+                    calls.append(dst)
+                    if len(calls) - 1 != good:
+                        raise OSError("full")
+                    real(src, dst)
+
+                with mock.patch.object(psec.os, "replace", replace):
+                    out, _err = self.night(conn, during_wait=bump(conn, SHARED, b))
+                self.assertNotIn("not saved", out)
+                self.assertIn((SHARED, b), self.owed())
+
+    def test_the_list_is_on_disk_before_it_takes_the_old_ones_place(self):
+        events, real_sync, real_replace = [], os.fsync, os.replace
+
+        def sync(fd):
+            events.append("dir" if os.path.isdir(f"/proc/self/fd/{fd}") else "file")
+            real_sync(fd)
+
+        def replace(src, dst):
+            events.append("replace")
+            real_replace(src, dst)
+
+        with mock.patch.object(psec.os, "fsync", sync), mock.patch.object(psec.os, "replace", replace):
+            self.assertIs(psec.owed_save([(SHARED, "a")]), True)
+        self.assertEqual(events, ["file", "replace", "dir"])
+
+
+class TwoRunsAtOnce(Nightly):
+    def hold(self):
+        """Another run's lock on the list; the returned call lets it go."""
+        (self.state / "run").mkdir(exist_ok=True)
+        fd = os.open(self.state / "run" / "not-redacted.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return lambda: os.close(fd)
+
+    def test_the_second_run_leaves_the_firsts_list_alone_and_says_so(self):
+        (a, b), (z,) = ids_in(0, 2), ids_in(1, 1)
+        conn = Conn(**{SHARED: self.rows([a, b])})
+        self.owe((SHARED, z))
+        release = self.hold()
+        out, _err = self.night(conn, during_wait=bump(conn, SHARED, b))
+        release()
+        self.assertEqual(self.raw(conn), [b])  # it still redacts
+        self.assertEqual(self.owed(), [(SHARED, z)])
+        self.assertIn("not saved for the next run", out)
+
+    def test_a_second_run_that_writes_every_hit_has_nothing_to_say(self):
+        conn = Conn(**{SHARED: self.rows(ids_in(0, 2))})
+        release = self.hold()
+        out, _err = self.night(conn)
+        release()
+        self.assertEqual(self.raw(conn), [])
+        self.assertTrue(out.startswith("CHECK palace-secrets warn"), out)
+
+    def test_the_lock_is_held_from_the_read_to_the_last_save_and_then_let_go(self):
+        (a,) = ids_in(0, 1)
+        conn, held = Conn(**{SHARED: self.rows([a])}), []
+
+        def taken():
+            fd = os.open(self.state / "run" / "not-redacted.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(fd)
+
+        load, save = psec.owed_load, psec.owed_save
+        with (
+            mock.patch.object(psec, "owed_load", lambda: held.append(taken()) or load()),
+            mock.patch.object(psec, "owed_save", lambda rows: held.append(taken()) or save(rows)),
+        ):
+            self.night(conn)
+        self.assertEqual(held, [True, True, True])
+        self.assertFalse(taken())
+
+        def stop():
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.night(Conn(**{SHARED: self.rows([a])}), during_wait=stop)
+        self.assertFalse(taken())
+
+    def test_a_report_only_run_takes_no_lock(self):
+        with mock.patch.dict(os.environ, {"PALACE_SECRETS_REDACT": ""}):
+            self.night(Conn(**{SHARED: self.rows(ids_in(0, 1))}))
+        self.assertFalse((self.state / "run" / "not-redacted.lock").exists())
+
+
+class CarriedRowsComeFirst(Nightly):
+    def one_unit_in_time(self, conn, shard):
+        clock = [0.0]
+
+        def slow(docs):
+            clock[0] += 400
+            if len(docs) > 1:
+                raise OSError("down")
+            return [[0.0] for _ in docs]
+
+        self.embed = slow
+        with mock.patch.object(psec.time, "monotonic", lambda: clock[0]):
+            return self.night(conn, shard=shard)
+
+    def test_a_carried_row_is_tried_before_new_hits(self):
+        (old,), new = ids_in(1, 1), ids_in(0, 3)
+        conn = Conn(**{SHARED: self.rows([old, *new])})
+        self.owe((SHARED, old))
+        self.one_unit_in_time(conn, shard=0)
+        self.assertEqual(self.raw(conn), new)
+
+    def test_a_carried_row_the_scan_finds_again_is_first_too(self):
+        *new, old = ids_in(0, 4)  # the last the scan reads
+        conn = Conn(**{SHARED: self.rows([*new, old])})
+        self.owe((SHARED, old))
+        self.one_unit_in_time(conn, shard=0)
+        self.assertEqual(self.raw(conn), new)
+
+
+class TheScanUsedUpItsBudget(Nightly):
+    """The carried rows and their links are read after the scan: each read has a little time of its own, and an end."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = [0.0]
+        real = psec.scan
+
+        def scan(*args):
+            yield from real(*args)
+            self.clock[0] += psec.SCAN_BUDGET_S + 1
+
+        for p in (
+            mock.patch.object(psec, "scan", scan),
+            mock.patch.object(psec.time, "monotonic", lambda: self.clock[0]),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_carried_closet_still_brings_its_drawer(self):
+        c, d = ids_in(0, 2)
+        link = {"source_file": f"/x/{TOKEN}.md"}
+        conn = Conn(**{CLOSETS: self.rows([c], **link), SHARED: self.rows([d], **link)})
+        self.owe((CLOSETS, c))  # its drawer was filed after the list was saved
+        self.night(conn, shard=1)
+        self.assertEqual(self.raw(conn), [])
+        self.assertEqual(conn.data[CLOSETS][c][2]["source_file"], conn.data[SHARED][d][2]["source_file"])
+
+    def test_the_carried_rows_not_read_in_time_stay_on_the_list(self):
+        ids = ids_in(0, 5)
+        for redact in ("1", ""):
+            with self.subTest(redact), mock.patch.dict(os.environ, {"PALACE_SECRETS_REDACT": redact}):
+                conn = Conn(**{SHARED: self.rows(ids)})
+                self.owe(*[(SHARED, i) for i in ids])
+                real = conn.execute
+
+                def slow(sql, params=None):
+                    if "id = ANY" in sql and "FOR UPDATE" not in sql:
+                        self.clock[0] += 40
+                    return real(sql, params)
+
+                conn.execute = slow
+                with mock.patch.object(psec, "PAGE", 2):
+                    out, _err = self.night(conn, shard=1)
+                self.assertTrue(out.startswith("CHECK palace-secrets fail"), out)
+                self.assertIn("1 carried row(s) not read in time", out)
+                self.assertEqual(self.raw(conn), ids[4:] if redact else ids)
+                self.assertEqual([i for _t, i in self.owed()], ids[4:] if redact else ids)
 
 
 if __name__ == "__main__":
