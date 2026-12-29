@@ -476,17 +476,14 @@ class PalaceChecks(unittest.TestCase):
         both = secrets.assess([], {("w1", secrets.UNSCANNED): 1, ("w2", "aws"): 1}, {}, 0, 5, NOW)
         assert both.startswith("CHECK palace-secret-drawers fail") and "1 raw" in both
 
-    def test_only_a_hash_shaped_hash_and_a_path_shaped_path_are_exempt(self):
-        exempt = {
-            "content_hash": "0123456789abcdef" * 4,
+    def test_the_walk_itself_exempts_no_field(self):
+        # what a write keeps is the write path's to say: test_secret_drawers_judges_metadata_like_writes.py
+        meta = {
             "source_file": "/home/x/.claude/projects/-home-x-Projects-y/SECRET.jsonl",
-            "topic": "a SECRET topic",  # prose-capable: scanned
+            "topic": "a SECRET topic",
             "chunk_index": 7,  # a number is never text
         }
-        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", exempt)], self._stub, None)[0]
-        assert raw == {("w1", "other_metadata.litellm"): 1}
-        odd = {"content_hash": "not a hash SECRET", "source_file": "relative SECRET"}
-        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", odd)], self._stub, None)[0]
+        raw = secrets.scan_window([("w1", "2026-11-14T17:00:00Z", "", meta)], self._stub, None)[0]
         assert raw == {("w1", "other_metadata.litellm"): 2}
 
     def _production_redact(self):
@@ -913,6 +910,23 @@ class PalaceChecks(unittest.TestCase):
         assert split == (0, 0, {"ambiguous": 1}) and raw == {}
         out = secrets.assess([], raw, _o, 0, 0, NOW, split)
         assert out.startswith("CHECK palace-secret-drawers warn") and "ambiguous 1" in out
+
+    def test_the_step_for_a_boundary_not_joined_fits_its_reason(self):
+        """An ambiguous drawer's chunks are in order and complete, so its step is to redact it whole; the
+        indices and sizes explain the other reasons. Each step is named only when its reason is there."""
+        whole = "redact those drawers whole"
+        shape = "look at the split drawers' chunk indices and sizes"
+        for unjoined, steps in (
+            ({"ambiguous": 2}, (True, False)),
+            ({"ambiguous": 2, "gap": 1}, (True, True)),
+            ({"gap": 1}, (False, True)),
+            ({secrets.SPLIT_UNREAD: 1}, (False, True)),
+            ({}, (False, False)),
+        ):
+            with self.subTest(unjoined=unjoined):
+                out = secrets.assess([], {}, {}, 0, 0, NOW, (1, 1, collections.Counter(unjoined)))
+                assert out.startswith(f"CHECK palace-secret-drawers {'warn' if unjoined else 'ok'} "), out
+                assert (whole in out, shape in out) == steps, out
 
     def test_equal_redacted_text_is_not_taken_for_equal_coverage(self):
         """xreview r2, the exact counterexample: chunks xaa|aay, whole xaaaay -> xPaPy, chunks xPa + Py. The
