@@ -185,7 +185,7 @@ class ANonRegularHoldNeverBlocks(_LockDir):
         (self.dir / "a-file.hold").write_text("why\n", encoding="utf-8")
         before = len(os.listdir("/proc/self/fd"))
         for _ in range(20):
-            self.assertEqual(len(bench_lock.unreadable_holds()), 2)
+            self.assertEqual(len(self.in_time(bench_lock.unreadable_holds)), 2)
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
     def test_a_symlink_to_a_regular_file_is_read(self):
