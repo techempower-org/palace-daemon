@@ -1383,15 +1383,20 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
                 )
                 hashed += cur.fetchall()
 
+            def asked_from(window: Window) -> str:
+                return (window.start - STAMP_SLACK).strftime("%Y-%m-%dT%H:%M")
+
             def in_window(window: Window, stamp) -> bool:
                 when = filed(stamp)
                 if window is own:
                     return (when or now) >= since
-                return when is not None and window.start <= when < window.end
+                if when is None:  # its stamp sorts below what the own window asks for: only a carried one gets it
+                    return str(stamp) < asked_from(own)
+                return window.start <= when < window.end
 
             def bounds(window: Window, at) -> tuple[str, dict]:
                 """The condition and its parameters for what is left of ``window`` in one table."""
-                named = {"low": (window.start - STAMP_SLACK).strftime("%Y-%m-%dT%H:%M")}
+                named = {"low": asked_from(window)}
                 sql = "metadata->>'filed_at' >= %(low)s"
                 if window is not own:
                     named["high"] = (window.end + STAMP_SLACK).strftime("%Y-%m-%dT%H:%M:%S~")  # after any fraction

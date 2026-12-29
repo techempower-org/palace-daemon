@@ -12,6 +12,7 @@
 - The window is read by wing, `filed_at` and id, so one position covers every wing. Workers answer in any order: the
   position is the last drawer with no unanswered one before it, and a drawer judged after it is judged again.
 - No drawer is counted twice in a run: a carried window ends where the run's own begins.
+  The exception is a drawer whose time cannot be read, when two carried windows both reach it.
 - The line says `n drawers filed since … and n left by a cut run (filed since …)`, and a cut line says whether the rest is
   kept. Without a cut run it reads as before. A file that cannot be read is a **warn**, once.
 - Only a run that stopped at its deadline leaves a window. One that failed, or that systemd killed, does not keep its own,
