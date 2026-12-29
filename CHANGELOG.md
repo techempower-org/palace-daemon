@@ -37,6 +37,51 @@
   active while mining, pending while owed back in memory, a failed mine dropped, done after, a gone file
   dropped);
   `tests/test_mine_share.py` (each answer's outcome; the one-release tests replaced).
+
+### Fixed — *CHECK palace-secret-drawers judges a repeated metadata string once per run* (Flow da26f153)
+
+- Judging metadata as a write does (#478) took the check past its unit's 15 min: on a real 24 h window (192,742 drawers) it
+  ran over 1800 s. Each call of the write path's functions costs about 0.2 ms however short the text, and a drawer holds
+  some thirty strings, most of them the same as the last drawer's.
+- `scan_window` now keeps the judgement of a string for the run, under its text and its whole place (its key, whether that
+  is a top-level one, the keys above it), since the same value can be clean in one place and a hit in another. Every drawer
+  that holds a hit is still counted. The last 65,536 used are kept in each worker, short and long together.
+- A string over 512 characters with its key is judged once too, while it is clean: only a sha256 of both is kept. A split
+  diary entry's whole text is copied onto each of its chunks (`aaak_source`), and on a real window judging it every time
+  was 252 s of a 614 s scan. One with a hit is judged for each drawer.
+- The redactions run in 4 worker processes (`WORKERS`), for the window scan and the split pass: one process judged 6 of 46
+  wings of a 255,916-drawer window in the 12 min. The parent alone reads the database, keeps the deadline and counts. The
+  workers are forked before the database connection and before any thread; if another Python thread is already
+  running then, the run judges in one process and says so on stderr. A worker that dies or raises is a **fail**
+  ("so not every drawer was judged"), and a page still out at the deadline counts as not judged. When one cannot start,
+  those already started are stopped. The line is the one a single process writes. Cost: up to 4 cores at nice 10 while it runs, about 7 MB of memory a worker on made-up drawers.
+- No rule is skipped: a write runs every rule on metadata, the PIN one too (`redact_metadatas` calls `redact()`), so the
+  check does as well.
+- A vault value that changes during a run is not looked for in the metadata strings already judged in that run.
+- The warn line's step for an `ambiguous` chunk boundary is now "redact those drawers whole". It said to look at the
+  chunk indices and sizes, which are in order there; that step stays for the other reasons.
+- Measured on made-up drawers with 800-character texts: 11.7 → 1.4 ms each, so about 270 s for that window, not 2250.
+- Tests: `tests/test_secret_drawers_window_time.py`; 50,000 drawers must be judged within 90 s (29 s measured).
+  `tests/test_secret_drawers_workers.py`: the same answer as one process, a dead worker, the deadline inside a page.
+
+### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
+
+- The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
+  space-free absolute `source_file`). A write goes through `mempalace.redact.redact_metadatas`, which also keeps a 64-hex
+  `source_key`, a bundle's comma-joined digests, any digest under a `*_hash`/`*_sha256`-like key and a `source_path`. So a
+  clean drawer with one of those was a **fail**: "raw secret-shaped run(s)" (`other_metadata.hex`). Each value is now judged
+  by `redact_metadatas`, under its own key. A string inside a list has no key of its own, so it is judged by the full
+  `redact()`, as a write judges it (`_redact_value` in mempalace.redact). `_EXEMPT_META` is gone. Keys are still judged
+  by `redact()`.
+- One place is stricter than a write: a write keeps any whole hex value under a `*_id` key, so a value it keeps under a key
+  that names a credential (`webhook_id`, `api_key_id`, at any depth) is judged by the full `redact()` too. So is an id at
+  any depth inside such a key (`{"webhooks": {"door": {"id": …}}}`) and a digest directly inside one; a deeper digest is
+  not. The names are mempalace's own (`_CREDENTIAL_KEY`, techempower-org/mempalace#835), or a copy of them while the
+  installed mempalace has none. A digest named for one (`secret_hash`, `token_sha256`) is left to the write's judgement.
+- A token under `id`, `ids` or `drawer_id` stays clean on purpose: a write keeps it, since those hold generated ids.
+- A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
+- Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
+
 ### Fixed — *One changed drawer no longer leaves a whole night's hits raw* (Flow 5f5264de)
 
 - The nightly palace-secrets redaction wrote all its hits in one transaction. A row that changed during the probe wait (up to
@@ -162,8 +207,8 @@
   window by wing runs first, without the text). It is a warn at least, never ok; a raw hit found before the deadline still
   fails. When the count is cut, the scan is not started; when the window was cut, the split query is not sent and the
   line says the split drawers were not joined. A run that finishes in time prints the same line as before.
-- #478 (metadata judged as a write does) is reverted off main for now: its deploy was held, and PR B re-lands it with
-  cheaper metadata judging.
+- #478 (metadata judged as a write does) was reverted with this change, its deploy held; it is back with the cheaper
+  metadata judging above.
 - Tests: `tests/test_secret_drawers_run_deadline.py` uses a fake clock that a fake redactor advances, and a stub psycopg.
 
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
@@ -1281,7 +1326,6 @@ logger, so it is visible in the daemon's own stream. That is one of #292's 19
 sites, routed here because #290 requires the failure to surface; the other 14 in
 this file remain #292's.
 
-
 ### Fixed — *#289: two warnings wrote to the root logger, not the daemon's*
 
 The daemon logs through `palace-daemon` (`main._log`) and `palace-daemon.rooms`
@@ -1312,7 +1356,6 @@ assertion red and no other.
 
 Records are matched by message content, never by line number: #289 cites
 `main.py:3631`, and the fix moves it.
-
 
 ### Fixed — *#285: a `room` filter may name any room that EXISTS, not only a canonical one*
 
