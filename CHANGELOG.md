@@ -5,7 +5,7 @@
 ### Security — *system units load their env from root-owned /etc, never from the account's home* (raven 103 b; Flow 01969745)
 
 - PID 1 reads a system unit's `EnvironmentFile=` as root before `User=` applies. `palace-daemon.service` named
-  `/home/jp/.config/palace-daemon/env` and six system checks `@HOME@/.config/palace-checks/env`, files the account can
+  `/home/jp/.config/palace-daemon/env` and seven system checks (with refile-zero, which main added after this change was written) `@HOME@/.config/palace-checks/env`, files the account can
   swap for a symlink to anything root reads; with `Restart=always` the account only had to kill its own daemon. They
   now name `/etc/palace-daemon/env` and `/etc/palace-checks/env` (root:root 0600 in 0700 dirs).
 - Both installers make the `/etc` file from the account's copy when it is absent (`scripts/systemd/root_env.py`:
