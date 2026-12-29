@@ -143,7 +143,7 @@ cleanup() {
   fi
   rm -rf -- "${work:?}"
   [ -z "$probe_dir" ] || rm -rf -- "$probe_dir"
-  [ ${#cleanup_files[@]} = 0 ] || rm -f -- "${cleanup_files[@]}"
+  [ ${#cleanup_files[@]} = 0 ] || as_user rm -f -- "${cleanup_files[@]}"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -198,12 +198,12 @@ sandbox_selfcheck() {
   [ ${#inside[@]} -gt 0 ] || { echo "install-system-checks: $n has no writable path to probe" >&2; return 1; }
   cleanup_files+=("${outside[@]}" "$res" "$marker")
   # positive control: as the account, unsandboxed, both outside paths take the write
-  rm -f -- "${outside[@]}"
+  as_user rm -f -- "${outside[@]}"
   if ! as_user /bin/sh -c 'for f; do : >> "$f" || exit 1; done' sh "${outside[@]}" 2>/dev/null; then
     echo "install-system-checks: $n: positive control failed: the account cannot write ${outside[*]} unsandboxed, so a refusal in the sandbox would prove nothing" >&2
     return 1
   fi
-  rm -f -- "${outside[@]}" "$res"
+  as_user rm -f -- "${outside[@]}" "$res"
   mapfile -t P < <(sandbox_props "$unit")
   systemd-run --wait --quiet --collect -p StandardOutput=null -p StandardError=null "${P[@]}" \
     /bin/sh -c "$PROBE" sh "$res" "${outside[@]}" "${inside[@]}" || true
@@ -214,13 +214,13 @@ sandbox_selfcheck() {
   for p in "${inside[@]}"; do
     grep -qxF "w $p" "$res" || { echo "install-system-checks: $n: a write inside ReadWritePaths failed (${p%/"$probe_name"})" >&2; ok=0; }
   done
-  rm -f -- "${outside[@]}" "$res"
+  as_user rm -f -- "${outside[@]}" "$res"
   if [ "$ok" = 1 ] && needs_vault "$unit"; then
-    rm -f -- "$marker"
+    as_user rm -f -- "$marker"
     systemd-run --wait --quiet --collect -p StandardOutput=null -p StandardError=null "${P[@]}" \
       "$py" -I "$needle_probe" "$marker" || true
-    local got; got="$(cat -- "$marker" 2>/dev/null || true)"
-    rm -f -- "$marker"
+    local got; got="$(as_user cat -- "$marker" 2>/dev/null || true)"
+    as_user rm -f -- "$marker"
     if [[ "$got" =~ ^needles=([1-9][0-9]*)\ configured=([0-9]+)\ control=1$ ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ]; then
       echo "install-system-checks: $n: needles load in the sandbox ($got)"
     else

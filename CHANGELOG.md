@@ -13,6 +13,9 @@
   `~/.config/palace-daemon/env` stays as its clients' copy (no reader changed); a key rotation updates both.
 - `tests/test_unit_env_off_home.py` fails on any system unit that names an env file or credential under a home;
   the user units (outline/slack/calls/share mines, install-checks.sh's checks) stay allowed.
+- Root never writes in the account's home: `install-system-checks.sh` deletes and reads its sandbox probe files
+  through `as_user`, and the runbook's restore runs as the account (0600 also on an existing file). The test scans
+  every command on an installer line, not only the first. `install_daemon_unit.py` says how many keys it copied.
 
 ### Fixed — *CHECK palace-secret-drawers judges a repeated metadata string once per run* (Flow da26f153)
 

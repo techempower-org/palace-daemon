@@ -105,8 +105,10 @@ this order. Each step must pass before the next one. No step prints a value.
 >   or the daemon's next start (any crash, under `Restart=always`) runs without every setting that was only in it.
 >   Run it **as the account**, so root only reads `/etc` and never writes in the home (root would follow a
 >   symlinked directory the account put there):
->   `sudo cat /etc/palace-daemon/env | (umask 077; cat > ~/.config/palace-daemon/env)`.
->   Then check names only: `grep -c '=' ~/.config/palace-daemon/env` matches the `/etc` file's count from step 3.
+>   `sudo cat /etc/palace-daemon/env | (umask 077; cat > ~/.config/palace-daemon/env && chmod 600 ~/.config/palace-daemon/env)`.
+>   (`umask` sets the mode of a new file only; the `chmod` makes an existing one 0600 too.)
+>   Then check names only: `grep -c '=' ~/.config/palace-daemon/env` prints the same number as
+>   `sudo grep -c '=' /etc/palace-daemon/env`.
 > - **Never rebuild a lost `/etc/palace-daemon/env` from the trimmed home copy.** The installer copies whatever the
 >   home file holds when `/etc` is absent and reports success; it cannot tell a trimmed file from a full one. It
 >   does say how many keys it copied (`made from … (N keys)`): 3 is the trimmed copy. Restore the full file from the

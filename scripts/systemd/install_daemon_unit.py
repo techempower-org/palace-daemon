@@ -173,7 +173,11 @@ def ensure_env(root: Path, env: tuple) -> int | None:
         why = str(exc) if isinstance(exc, root_env.RootEnvError) else type(exc).__name__
         print(f"install: /{ENV_REL} could not be made ({why}); nothing changed", file=sys.stderr)
         return 7
-    print(f"install: /{ENV_REL} {'made from ' + str(src) if done == 'created' else 'exists; kept as it is'}")
+    if done != "created":
+        print(f"install: /{ENV_REL} exists; kept as it is")
+        return None
+    n = root_env.key_count(root / ENV_REL)  # names counted, no value read out: a trimmed source shows itself here
+    print(f"install: /{ENV_REL} made from {src} ({n} key{'' if n == 1 else 's'})")
     return None
 
 
