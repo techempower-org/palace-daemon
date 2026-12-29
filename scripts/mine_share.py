@@ -113,6 +113,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -222,23 +223,31 @@ def _now() -> float:
     return time.time()
 
 
+def _usable_time(at, now: float) -> bool:
+    """Whether ``at`` is a recorded time to go by: an int or float (not a bool), finite, and not in the future. NaN
+    compares false with everything and -inf is before every time, so neither can order a session or age an entry
+    (nebula r1 on #496); a time in the future would hold one for as long as the clock is behind."""
+    return type(at) in (int, float) and math.isfinite(at) and at <= now
+
+
 def _age(now: float, at) -> float:
-    """Seconds since ``at`` (a recorded time), or infinity when there is no usable one (absent, not a number, or
-    in the future: a clock that went back must not make an entry last for ever)."""
-    if type(at) not in (int, float) or at > now:
+    """Seconds since ``at`` (a recorded time), or infinity when there is no usable one (absent, not a number, not
+    finite, or in the future: a clock that went back must not make an entry last for ever)."""
+    if not _usable_time(at, now):
         return float("inf")
     return now - at
 
 
 def _last_asked(checks_state: dict, sid: str, now: float, arrived: float = float("-inf")) -> float:
     """The session's place in the check order: when its drawers were last asked about, or, never asked (or no
-    usable time), ``arrived``: when its file settled (its mtime). A time in the future is not usable, as in _age,
+    usable time), ``arrived``: when this sweep first saw a copy of it (the persisted ``_first_seen`` time, not the
+    file's mtime: Flow 58796d03). A time in the future, or one not finite, is not usable, as in _age,
     or it would put the session behind every other for as long as the clock is behind. Ordering by one clock makes
     it first come, first served: a session asked earlier goes before sessions that arrived after that check, so
     neither failing sessions nor a stream of new ones can hold any session back for ever."""
     seen = checks_state.get(sid)
     at = seen.get("asked") if isinstance(seen, dict) else None
-    return float(at) if type(at) in (int, float) and at <= now else arrived
+    return float(at) if _usable_time(at, now) else arrived
 
 
 def _label(f: Path, wing: str, st: os.stat_result) -> str:
@@ -466,13 +475,14 @@ def main(argv: list[str]) -> int:
     # (Flow 58796d03, xreview r6 at ecc1f511 on #435): a copy keeps its old mtime, so a stream of copies with older
     # mtimes would go first. A time in the future is restamped; the record of a session never asked goes when no
     # copy of it is left in the share.
+    # A time that is not finite (NaN, ±inf: a hand-edited or corrupt state file) is restamped too (nebula r1, #496).
     first_seen = state.get(_FIRST_SEEN)
     if not isinstance(first_seen, dict):
         first_seen = state[_FIRST_SEEN] = {}
     stamped = False
     for sid in sorted(found_ids):
         at = first_seen.get(sid)
-        if type(at) not in (int, float) or at > now:
+        if not _usable_time(at, now):
             first_seen[sid] = now
             stamped = True
     for sid in [k for k in first_seen if k not in found_ids]:
