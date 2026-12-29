@@ -23,6 +23,7 @@ from unittest import mock
 
 import bench_lock
 import main
+import rooms
 
 HOLD = "lane-why"
 SCRIPT = str(Path(__file__).resolve().parent.parent / "scripts" / "bench-lock.sh")
@@ -156,6 +157,17 @@ class GoneIsNotUnreadable(_LockDir):
         self.assertIsInstance(got, bench_lock.WingHeld)
         self.assertIn("unreadable", got.message)
         self.assertEqual(bench_lock.unreadable_holds(), [str(self.dir / f"{HOLD}.hold")])
+
+    def test_the_unreadable_key_is_not_read_as_a_wing(self):
+        """The key held_wings files unreadable holds under is not a wing: a write to the wing its slug spells is
+        refused as unreadable, like any other wing, not as a hold that names that wing."""
+        self.dangling()
+        wing = rooms.normalize_wing_slug(bench_lock.UNREADABLE)
+        got = bench_lock.refuse_if_held([bench_lock.wing_spellings(wing)])
+        self.assertIsInstance(got, bench_lock.WingHeld)
+        self.assertTrue(got.unreadable)
+        self.assertEqual(got.wing, bench_lock.ANY_WING)
+        self.assertIn("unreadable", got.message)
 
 
 # ── 4. wings: * is "all wings held", not "unreadable" ──────────────────────

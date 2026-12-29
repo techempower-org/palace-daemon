@@ -127,6 +127,20 @@ class SilentSaveChecksAgainBeforeTheQueue(_LockDir):
         self.queue.assert_not_called()
         self.assertTrue(out["held"])
 
+    def test_the_check_in_the_slot_gates_the_wing_as_finally_stored(self):
+        """As the check before the slot does (M1 on #464): the wing checked again in the slot is the wing the save
+        is stored under, after the last normalization, not the wing as the caller spelled it."""
+        for raw in ("Wing Wing Money", "wing-wing-money"):
+            self.queue.reset_mock()
+            self.body = SilentSaveBody(session_id="s-1", wing=raw, entry="AUTO-SAVE:s-1|c", agent_name="c")
+            for held in self.dir.glob("*.hold"):
+                held.unlink()
+            with self.subTest(raw=raw):
+                out = self.run_save(self.hold)
+                self.queue.assert_not_called()
+                self.assertTrue(out.get("held"), out)
+                self.assertEqual(out["error_code"], "wing_held")
+
     def test_with_no_hold_the_save_is_still_queued_during_a_rebuild(self):
         out = self.run_save(None)
         self.queue.assert_awaited_once()
@@ -161,6 +175,27 @@ class BenchLockStatusCountsEveryEntryAndSaysWhatItChecked(unittest.TestCase):
         self.assertIn("local file check", text)
         self.assertIn("service user", text)
         self.assertIn("65536", text)
+
+
+class NoHoldReadsNoDrawer(_LockDir):
+    """_write_hold's contract: nothing is read beyond the hold files unless a hold names a wing, so with no hold an
+    update or a rating never looks up its drawer's wing in the live collection."""
+
+    def test_with_no_hold_the_drawer_is_not_looked_up(self):
+        lookup = mock.Mock(return_value="money")
+        with mock.patch.object(main, "_drawer_wing_of", lookup):
+            for tool in ("mempalace_update_drawer", "mempalace_rate_memory"):
+                with self.subTest(tool=tool):
+                    self.assertIsNone(asyncio.run(main._write_hold(tool, {"drawer_id": "d-1"})))
+        lookup.assert_not_called()
+
+    def test_with_a_hold_the_drawer_is_looked_up(self):
+        (self.dir / "x-why.hold").write_text("why\nwings: money\n", encoding="utf-8")
+        lookup = mock.Mock(return_value="money")
+        with mock.patch.object(main, "_drawer_wing_of", lookup):
+            got = asyncio.run(main._write_hold("mempalace_rate_memory", {"drawer_id": "d-1"}))
+        lookup.assert_called_once_with("d-1")
+        self.assertIsNotNone(got)
 
 
 if __name__ == "__main__":
