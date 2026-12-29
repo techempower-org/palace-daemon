@@ -497,6 +497,47 @@ class TestSpoolFileIsSynced(_Harness):
         self.assertEqual(self.spooled(), [])
         self.assertEqual(list(hook._diary_spool_dir().glob(".spool-*")), [])
 
+    def test_the_spool_directory_is_synced_after_the_rename(self):
+        """CodeRabbit 5090256572: the rename itself was not made durable, so a power loss could leave only the
+        .spool-*.tmp name, which no drain reads. The spool directory is fsynced after os.replace."""
+        import stat
+
+        order = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def fsync(fd):
+            order.append("dir-fsync" if stat.S_ISDIR(os.fstat(fd).st_mode) else "fsync")
+            return real_fsync(fd)
+
+        with patch.object(hook.os, "fsync", side_effect=fsync), \
+                patch.object(hook.os, "replace", side_effect=lambda a, b: (order.append("replace"), real_replace(a, b))[1]):
+            self.daemon.mode = "refused"
+            ok, detail = hook._save_diary_entry(URL, self.args())
+        self.assertFalse(ok)
+        self.assertIn("spooled for replay", detail)
+        self.assertEqual(order, ["fsync", "replace", "dir-fsync"], order)
+
+    def test_a_directory_sync_error_still_reports_the_entry_it_kept(self):
+        """The rename has happened: the entry is in the spool and the next drain replays it. Saying NOT spooled would
+        be false, so the save says spooled and the log names the unsynced directory."""
+        import stat
+
+        real_fsync = os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(5, "Input/output error")
+            return real_fsync(fd)
+
+        with patch.object(hook.os, "fsync", side_effect=fsync):
+            self.daemon.mode = "refused"
+            ok, detail = hook._save_diary_entry(URL, self.args())
+        self.assertFalse(ok)
+        self.assertIn("spooled for replay", detail)
+        self.assertEqual(len(self.spooled()), 1)
+        logged = " ".join(str(c.args[0]) for c in hook._log.call_args_list)
+        self.assertIn("directory sync failed", logged)
+
 
 class TestTotalDeadline(unittest.TestCase):
     """CodeRabbit 5083514791: urlopen(timeout=) bounds each socket operation, not the exchange, so an answer that
@@ -593,6 +634,30 @@ class TestTotalDeadline(unittest.TestCase):
         self.assertFalse(ok, detail)
         self.assertLess(took, 2.0, f"the keyless resend ran {took:.1f}s past a 0.5s deadline")
         self.assertIn("deadline", detail)
+
+    def _cut_at_the_send_wait(self, deadline_after):
+        """With DIARY_WRITE_TIMEOUT_S at 0.5 s, a trickled answer (about 5 s) must be cut near 0.5 s."""
+        import time as _t
+
+        with patch.object(hook, "DIARY_WRITE_TIMEOUT_S", 0.5):
+            t0 = _t.monotonic()
+            deadline = None if deadline_after is None else _t.monotonic() + deadline_after
+            ok, detail = hook._write_diary(f"http://127.0.0.1:{self.port}", self.args(), deadline)
+            took = _t.monotonic() - t0
+        self.assertFalse(ok, detail)
+        self.assertLess(took, 2.0, f"the send ran {took:.1f}s past its own 0.5s wait")
+
+    def test_an_initial_save_is_cut_at_its_own_wait(self):
+        """CodeRabbit 5085444660: an initial save has no drain deadline, so nothing bounded the exchange as a whole."""
+        self._cut_at_the_send_wait(None)
+
+    def test_a_replay_is_cut_at_its_own_wait_before_the_drain_deadline(self):
+        """CodeRabbit 5085444660: a replay armed the timer from the drain deadline (up to 120 s), not its 75 s wait."""
+        self._cut_at_the_send_wait(30.0)
+
+    def test_the_keyless_resend_of_an_initial_save_is_cut_at_its_own_wait(self):
+        self.refuse_key_first = True
+        self._cut_at_the_send_wait(None)
 
     def test_a_cut_off_answer_is_a_transport_failure_not_an_unparsed_success(self):
         """The body parse catches any exception as an unparsed 200; the deadline must not be one of them."""
