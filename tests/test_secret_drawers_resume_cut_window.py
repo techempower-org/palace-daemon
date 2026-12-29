@@ -246,6 +246,25 @@ class ResumeCutWindow(unittest.TestCase):
         _, seen = self.run_at(NIGHT + 25 * HOUR)
         self.assertEqual(seen.count("odd"), 1)
 
+    def test_a_drawer_with_no_readable_time_that_a_cut_run_left_is_judged_by_the_next(self):
+        # The next run asks for its own window from 14 h before its start. "old" sorts below that as text, "new" does not.
+        self.palace = drawers("w1", 3)
+        self.palace += [Drawer(i, "w9", at, i, SHARED) for i, at in (("old", "2026-12-26T14:99Z"), ("new", "2026-12-27T10:99Z"))]
+        self.run_at(NIGHT, budget=1)
+        line, seen = self.run_at(NIGHT + 25 * HOUR)
+        self.assertEqual(sorted(seen), sorted([self.palace[1].doc, self.palace[2].doc, "old", "new"]))
+        self.assertIn(" ok · ", line)
+
+    def test_the_oldest_carried_window_is_judged_first(self):
+        self.palace = drawers("w9", 3)
+        self.run_at(NIGHT, budget=1)
+        self.palace += drawers("w1", 3, at=NIGHT + 24 * HOUR)
+        # Cut before its scan: the first night's rest and this night's whole window are both carried.
+        self.run_at(NIGHT + 24 * HOUR, started=sd.RUN_DEADLINE_S + 1.0)
+        self.assertEqual(len(json.loads(self.state.read_text())["windows"]), 2)
+        _, seen = self.run_at(NIGHT + 49 * HOUR)
+        self.assertEqual(seen, [d.doc for d in self.palace[1:]])
+
     # --- answers come in any order from the workers
 
     def test_the_position_kept_is_before_the_first_drawer_without_an_answer(self):
