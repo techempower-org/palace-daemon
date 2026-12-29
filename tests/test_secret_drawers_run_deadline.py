@@ -179,6 +179,7 @@ class RunDeadline(unittest.TestCase):
             mock.patch.object(sd, "dt", _FakeDt),
             mock.patch.object(sd.time, "monotonic", lambda: self.now[0]),
             mock.patch.object(sd, "PROCESS_STARTED", 0.0, create=True),
+            mock.patch.object(sd, "WORKERS", 1, create=True),  # a worker cannot see this clock
             mock.patch.object(self.redact_mod, "redact", redact or self.real_redact),
             contextlib.redirect_stdout(buf),
         ):
