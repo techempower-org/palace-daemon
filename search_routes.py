@@ -44,6 +44,35 @@ from search_models import (  # noqa: F401
 
 router = APIRouter()
 
+
+# /search/age-fused entity guards (Flow fd306ee7). pg-timeouts 2026-12-27 22:07 FAILed on 60 kg-cypher timeouts; in
+# the burst before it 158 age-fused searches ran, some on stop words. The builtin extractor lowercases every
+# capitalized word ("The", "What"), and each query entity ran one unbounded MATCH over its MENTIONS edges: an entity
+# on a large share of the palace walked every one of them, to rank nothing. A stop word now never reaches the graph,
+# and each lookup stops at the hub cap plus one row: an entity that fills it is a hub and adds no graph hits. The cap
+# counts mention rows (one per MENTIONS edge), not drawers: a drawer that names an entity on two edges counts twice.
+# The stop list is this module's own (the repo has no other). It leaves out may, will and us: lowercased by the
+# extractor they are also May, Will (people) and US (the country), which must still reach the graph.
+AGE_FUSED_STOP_WORDS = frozenset("""
+a about above after again against all also am an and any are as at be because been before being below between both
+but by can could did do does doing done down during each else even ever every few for from further get got had has
+have having he her here hers him his how however i if in into is it its just let like me might more most much
+must my no nor not now of off on once only or other our ours out over own per please same she should since so some
+still such than that the their theirs them then there these they this those though through thus to too under until
+up upon very via was we were what whatever when where whether which while who whom whose why with within
+without would yes yet you your yours
+monday tuesday wednesday thursday friday saturday sunday today tomorrow yesterday
+""".split())
+AGE_FUSED_HUB_CAP_DEFAULT = 1000
+
+
+def _age_fused_hub_cap() -> int:
+    """``PALACE_AGE_FUSED_HUB_CAP``: the most mention rows (MENTIONS edges, not drawers) one query entity may have
+    and still count (default 1000). 0 turns the cap off: the lookup is unbounded as before, while stop words are still
+    skipped and the trace still names them. Anything but a whole number >= 0 is the default."""
+    raw = os.environ.get("PALACE_AGE_FUSED_HUB_CAP", "").strip()
+    return int(raw) if raw.isdigit() else AGE_FUSED_HUB_CAP_DEFAULT
+
 # ── judged classes (mempalace docs/designs/judged-drawer-classes.md) ────────
 #
 # A drawer the judged-class run flagged ``judged_class`` chatter or stale stays
@@ -667,6 +696,8 @@ async def search_age_fused(
     # even when the lookup raises before extraction happens.
     query_entities: list = []
     graph_hits_by_drawer: dict[str, float] = {}
+    skipped_entities: dict[str, list[str]] = {"stop_word": [], "hub": []}
+    hub_cap = _age_fused_hub_cap()
 
     def _age_lookup() -> tuple[list, dict[str, float]]:
         """Sync AGE entity-overlap lookup. Called via ``asyncio.to_thread``
@@ -688,13 +719,21 @@ async def search_age_fused(
         hits: dict[str, float] = {}
         extractor = main._load_age_extractor()
         qents = extractor(query) if extractor else []
+        # an int built here, never caller text: AGE takes no parameter in LIMIT
+        limit_clause = f"\n                        LIMIT {int(hub_cap) + 1}" if hub_cap > 0 else ""
         try:
             for qe in qents:
+                name = str(getattr(qe, "name", qe))
+                if name.strip().lower() in AGE_FUSED_STOP_WORDS:
+                    skipped_entities["stop_word"].append(name)
+                    continue
                 try:
                     rows = kg._run_cypher(
                         """
                         MATCH (d:Drawer)-[r:MENTIONS]->(e:Entity {name: $ename})
-                        RETURN d.id AS drawer_id, properties(r) AS edge_props
+                        RETURN d.id AS drawer_id, properties(r) AS edge_props"""
+                        + limit_clause
+                        + """
                         """,
                         {"ename": qe.name},
                         fetch=True,
@@ -707,6 +746,10 @@ async def search_age_fused(
                         "/search/age-fused: AGE Cypher failed for entity %r: %s",
                         getattr(qe, "name", qe), e,
                     )
+                    continue
+                if hub_cap > 0 and len(rows) > hub_cap:
+                    skipped_entities["hub"].append(name)
+                    _log.info("/search/age-fused: entity %r has over %d mention rows: a hub, skipped", name, hub_cap)
                     continue
                 for r in rows:
                     drawer_id = kg._unwrap_agtype(r[0])
@@ -843,6 +886,7 @@ async def search_age_fused(
             "n_graph": len(graph_hits_by_drawer),
             "n_after_fusion": len(out_hits),
             "query_entities": [e.name for e in query_entities],
+            "skipped_entities": skipped_entities,
         }
     return main._rerank.rerank_response(query, response, enabled=rr)
 
