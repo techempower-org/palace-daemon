@@ -22,7 +22,8 @@ Every write is redacted (mempalace.redact). This check measures both ends of tha
    properties, each by compare-and-set. Backups hold the secret and are pruned after ``BACKUP_DAYS`` days on every
    run. Without the switch the check only reports.
 
-- **fail**: miner redaction FAIL, a hit that could not be redacted, the scan could not run, or (ExecStopPost
+- **fail**: miner redaction FAIL, a hit that could not be redacted, the list of rows an earlier run left raw
+  (``run/not-redacted.json``) not read or not saved, the scan could not run, or (ExecStopPost
   ``--stopped``) the service ended with no line from this run.
 - **warn**: hits found (a secret reached the palace: its owner rotates it; wings and kinds are named, never a
   value), the positive control not measured, probe leftovers, or the shard not read to its end (budget).
@@ -37,6 +38,8 @@ from __future__ import annotations
 import collections
 import contextlib
 import datetime as dt
+import fcntl
+import itertools
 import json
 import os
 import re
@@ -56,6 +59,13 @@ PROBE_WING = "palace_probe"
 PROBE_WAIT_S = int(os.environ.get("PALACE_SECRETS_PROBE_WAIT_S", "1200"))
 PROBE_MIN_READS = 2  # probe_wait's stability rule needs two reads; it takes them even when the scan used up PROBE_WAIT_S
 BACKUP_DAYS = 7
+# The nightly write's second try, drawer by drawer: the unit's 120 min hold a 90 min scan, a 20 min probe wait and this.
+# A soft limit: no drawer is started past it, and the one being written is finished.
+RETRY_BUDGET_S = 300
+# The scan may end with its budget spent. The rows an earlier run left raw are read after it, and then the rows
+# linked to any hit: each of the two reads has at least this long, and starts no page past it.
+LATE_READ_S = 60
+OWED_NAME = "not-redacted.json"
 PAGE = 2000
 
 
@@ -92,8 +102,7 @@ SCAN_BUDGET_S = scan_budget()
 # in their pointer lines): when a row's source_file is redacted, the rows of any table sharing that raw source_file
 # are redacted in the same run (linked_rows), whatever their shard, within the same budget and at most LINK_ROWS_MAX
 # rows (more is reported, and left to their own shards); strong redaction is deterministic per value, so the link
-# stays equal. Each table is its own transaction, not one across tables: a side whose compare-and-set fails keeps the
-# raw value, and a later completed scan of its own shard redacts it to the same placeholder. Smallest tables first,
+# stays equal: a side left raw is redacted to the same placeholder by a later scan of its own shard. Smallest tables first,
 # so closets are read before the budget can run out (a priority, not a guarantee: a budget stop can still fall
 # inside them).
 TABLES = ("mempalace_closets", "mempalace_private_drawers", "mempalace_drawers")
@@ -240,12 +249,6 @@ def strong_redact_value(value, passes, placeholder) -> tuple:
 # of a window with redact() and re-files the changed ones in place through redact_rows (lock, md5
 # compare-and-set, 0600 backup, re-embed). It prints counts only, and writes nothing without --commit.
 
-# Metadata values exempt from the full redaction, only while they have the shape that makes them noise: the
-# same two secret_drawers exempts (a source_file links drawers and closets by its exact text).
-REFILE_EXEMPT_META = {
-    "content_hash": re.compile(r"[0-9a-f]{64}"),
-    "source_file": re.compile(r"/\S*"),
-}
 REFILE_LOOKBACK_H = 14  # filed_at is ISO text, "...Z" or naive local: fetch this much wider, then cut exactly
 
 
@@ -254,6 +257,15 @@ def full_redactor():
     from mempalace.redact import redact
 
     return redact
+
+
+def meta_redactor():
+    """mempalace.redact.redact_metadatas: a write's own rules for metadata VALUES (a 64-hex source_key kept, the broad
+    shapes skipped on identity fields). The refile judges with it, never with rules of its own: a rule kept here
+    called every drawer written since #815 changed, and --commit would have overwritten its source_key."""
+    from mempalace.redact import redact_metadatas
+
+    return redact_metadatas
 
 
 def _sd():
@@ -273,18 +285,15 @@ def _added(old: str, new: str, other: str = "unknown") -> collections.Counter:
     return got or collections.Counter({other: 1})
 
 
-def _full_value(value, redact, top: bool = True) -> tuple:
-    """(value with every string at any depth, dict KEYS included, run through ``redact``, Counter of kinds)."""
+def _keyed(old, new, redact) -> tuple:
+    """(``new`` with its dict KEYS run through ``redact`` at any depth, Counter of the kinds ``new`` and its keys hold
+    beyond ``old``). ``new`` is ``old`` with its strings redacted: the same shape, the same keys."""
     hit = collections.Counter()
-    if isinstance(value, str):
-        out = redact(value)
-        return out, _added(value, out)
-    if isinstance(value, dict):
+    if isinstance(new, str):
+        return new, _added(old, new)
+    if isinstance(new, dict):
         out = {}
-        for key, v in value.items():
-            if top and isinstance(v, str) and key in REFILE_EXEMPT_META and REFILE_EXEMPT_META[key].fullmatch(v):
-                out[key] = v
-                continue
+        for key, v in new.items():
             nk = redact(key) if isinstance(key, str) else key
             if isinstance(key, str):
                 hit += _added(key, nk)
@@ -293,23 +302,28 @@ def _full_value(value, redact, top: bool = True) -> tuple:
                 while f"{nk}#{n}" in out:
                     n += 1
                 nk = f"{nk}#{n}"
-            out[nk], k = _full_value(v, redact, False)
+            out[nk], k = _keyed(old[key], v, redact)
             hit += k
         return out, hit
-    if isinstance(value, list):
+    if isinstance(new, list):
         out = []
-        for v in value:
-            nv, k = _full_value(v, redact, False)
+        for was, v in zip(old, new):
+            nv, k = _keyed(was, v, redact)
             out.append(nv)
             hit += k
         return out, hit
-    return value, hit
+    return new, hit
 
 
-def full_redact_value(value, redact) -> tuple:
-    """(value redacted by ``redact`` at any depth, keys included, the two exempt shapes kept; placeholders added)."""
-    out, hit = _full_value(value, redact)
-    return out, sum(hit.values())
+def refile_meta(meta, redact) -> tuple:
+    """(a row's metadata as a write would store it today, Counter of kinds). Values are judged by the write path's own
+    function (meta_redactor). Keys are run through ``redact`` too: a write leaves them alone, so a secret in one is
+    only ever taken out here or by the nightly scan. Metadata that is not an object (no writer stores one) is judged
+    as one plain value."""
+    whole = meta if isinstance(meta, dict) else {"": meta}
+    new = meta_redactor()([whole])[0]
+    out, hit = _keyed(whole, new, redact)
+    return (out if isinstance(meta, dict) else out[""]), hit
 
 
 def refile_split(docs: list, redact):
@@ -365,6 +379,23 @@ def _parent(meta) -> str | None:
     return None
 
 
+PART_REDACTED = "part-redacted"  # a kind of its own: such a split is never "only code", and the count shows it
+
+
+def _part_redacted(chunks: list, gains: list) -> bool:
+    """True when a split's chunks sit in several tables, every chunk of one table gains nothing though one of them holds
+    a placeholder, and another table's still gain. ``chunks`` are (table, row) pairs, ``gains`` their kinds. That is
+    what redact_rows could leave while it committed table by table (before pd#477): in one table a split was always
+    one transaction. Other writers can leave the same shape; it is then re-filed in full, which is safe."""
+    raw, done = set(), set()
+    for (table, row), kinds in zip(chunks, gains):
+        if kinds:
+            raw.add(table)
+        elif _sd().PLACEHOLDER.search(row[2] or ""):
+            done.add(table)
+    return bool(raw and done - raw)
+
+
 def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> list:
     """Scan rows (table, id, wing, new_doc, new_meta, kinds, md5s) for redact_rows, from (id, wing, document,
     metadata, md5...) rows: each changed by the full redaction. ``tables`` (parallel to ``rows``) names each
@@ -374,7 +405,8 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
     chunk is there; the writers before split_total are left to another path), one with a chunk missing or
     doubled ("incomplete"), one whose redaction cannot be placed or is ambiguous ("unplaced"), and a row or a
     split whose source_file the redaction would change ("link": closets and drawers link by it, and refile
-    reads a window, so a one-sided change would part them; the nightly scan's linked_rows handles both sides)."""
+    reads a window, so a one-sided change would part them; the nightly scan's linked_rows handles both sides).
+    The rows of a split one table of which is already done gain PART_REDACTED too (_part_redacted)."""
     refused = collections.Counter() if refused is None else refused
     tables = [table] * len(rows) if tables is None else list(tables)
     found, groups = [], collections.defaultdict(list)
@@ -385,7 +417,7 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
             continue
         did, wing, doc, meta0, *md5 = row
         nd = redact(doc or "")
-        nm, km = _full_value(meta0, redact)
+        nm, km = refile_meta(meta0, redact)
         kinds = _added(doc or "", nd) + km
         if not kinds:
             continue
@@ -412,13 +444,17 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
         if new is None:
             refused["unplaced"] += 1
             continue
-        out, link = [], False
+        out, gains, link = [], [], False
         for (t, (did, wing, doc, meta0, *md5)), nd in zip(chunks, new):
-            nm, km = _full_value(meta0, redact)
+            nm, km = refile_meta(meta0, redact)
             link = link or _source(meta0) != _source(nm)
             kinds = _added(doc or "", nd, "straddle") + km
+            gains.append(kinds)
             if kinds:
                 out.append((t, did, wing, nd, nm, kinds, tuple(md5)))
+        if _part_redacted(chunks, gains):
+            for hit in out:
+                hit[5][PART_REDACTED] = 1
         if link:
             refused["link"] += 1
             continue
@@ -429,6 +465,24 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
 def _when(text: str):
     when = dt.datetime.fromisoformat(text)
     return when if when.tzinfo else when.astimezone()
+
+
+def refile_add_split_chunks(conn, tagged: list) -> None:
+    """Add to ``tagged`` ((table, row) pairs) every chunk, in any table, of each split drawer one of its rows
+    belongs to: a split is judged whole (judge_refile), whatever the date or slice of its other chunks."""
+    # a split's chunks may sit in two tables (shared and private): read them from every table, by either key
+    parents = sorted({p for _t, r in tagged if (p := _parent(r[3]))})
+    if parents:
+        have = {(t, r[0]) for t, r in tagged}
+        for table in TABLES:
+            for r in conn.execute(
+                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} "
+                "WHERE metadata->>'parent_drawer_id' = ANY(%s) OR metadata->>'parent_entry_id' = ANY(%s)",
+                (parents, parents),
+            ).fetchall():
+                if (table, r[0]) not in have:
+                    have.add((table, r[0]))
+                    tagged.append((table, r))
 
 
 def refile_scope(conn, args, refused, progress) -> tuple:
@@ -456,35 +510,136 @@ def refile_scope(conn, args, refused, progress) -> tuple:
             if when is None or when < since or (until is not None and when >= until) or r[1] == PROBE_WING:
                 continue
             tagged.append((table, r))
-    # a split's chunks may sit in two tables (shared and private): read them from every table, by either key
-    parents = sorted({p for _t, r in tagged if (p := _parent(r[3]))})
-    if parents:
-        have = {(t, r[0]) for t, r in tagged}
-        for table in TABLES:
-            for r in conn.execute(
-                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} "
-                "WHERE metadata->>'parent_drawer_id' = ANY(%s) OR metadata->>'parent_entry_id' = ANY(%s)",
-                (parents, parents),
-            ).fetchall():
-                if (table, r[0]) not in have:
-                    have.add((table, r[0]))
-                    tagged.append((table, r))
+    refile_add_split_chunks(conn, tagged)
     found = judge_refile("", [r for _t, r in tagged], redact, refused, [t for t, _r in tagged])
     progress["rows"] = len(tagged)
     return found, len(tagged)
 
 
+def slice_of(drawer_id: str, n: int) -> int:
+    """The rotating slice a drawer is in: the first byte of md5(id) mod n (the SQL below says the same)."""
+    import hashlib
+
+    return hashlib.md5(drawer_id.encode()).digest()[0] % n
+
+
+def refile_pages(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE):
+    """The full redaction judged over the drawers in slice ``k`` of ``n`` (every table, probe rows left out), in keyset
+    pages by id: yields each page's rows for redact_rows, so a caller holds one page at a time. Chunks of a split
+    drawer are fetched whole whatever their slice (refile_add_split_chunks) and judged with it, so a split can come
+    again on a later page (and be counted again in ``refused``). ``stop_at`` (a ``time.monotonic()`` value) stops at
+    the first page boundary past it. ``progress`` gets "rows" (rows read), "stopped" (budget ran out) and "complete"
+    (every table read to its end)."""
+    redact = full_redactor()
+    progress.update(rows=0, stopped=False, complete=False)
+    for table in TABLES:
+        last = ""
+        while True:
+            if stop_at is not None and time.monotonic() >= stop_at:
+                progress["stopped"] = True
+                return
+            rows = conn.execute(
+                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s "
+                "AND mod(get_byte(decode(md5(id), 'hex'), 0), %s) = %s ORDER BY id LIMIT %s",
+                (last, n, k, page),
+            ).fetchall()
+            if not rows:
+                break
+            last = rows[-1][0]
+            progress["rows"] += len(rows)
+            tagged = [(table, r) for r in rows if r[1] != PROBE_WING]
+            refile_add_split_chunks(conn, tagged)
+            yield judge_refile("", [r for _t, r in tagged], redact, refused, [t for t, _r in tagged])
+    progress["complete"] = True
+
+
+def refile_slice(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE) -> dict:
+    """Every page of refile_pages in one {(table, id): row} (a row a later page sees again is counted once): for the
+    nightly check, whose weekly rotation re-judges the whole palace under today's rules."""
+    found: dict = {}
+    for hits in refile_pages(conn, k, n, refused, progress, stop_at, page):
+        for hit in hits:
+            found[(hit[0], hit[1])] = hit
+    return found
+
+
+SLICES_MAX = 256  # a slice is one byte of md5(id) mod N: past 256 some slices would be empty
+
+
+def _slice_arg(text: str) -> tuple:
+    """"K/N" as (k, n), K from 1 as the CHECK line prints it ("slice 3/7")."""
+    import argparse
+
+    m = re.fullmatch(r"([0-9]{1,3})/([0-9]{1,3})", text)
+    k, n = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    if not 1 <= k <= n <= SLICES_MAX:
+        raise argparse.ArgumentTypeError(f"K/N with 1 <= K <= N <= {SLICES_MAX}")
+    return k - 1, n
+
+
+# What CHECK palace-refile-zero counts, and what ``--refile --as-check`` writes (Sen 2026-12-27): a drawer that gains
+# only SKIP_KIND is left as filed, except in FULL_WINGS. Both read it here, so a command the check prints writes just
+# what the check counted.
+SKIP_KIND = "code"
+FULL_WINGS = ("money", "squire", "ha")
+
+
+def _drawer_key(hit) -> tuple:
+    """The drawer a judged row belongs to: a split's chunks share one."""
+    parent = _parent(hit[4])
+    return ("split", parent) if parent else ("row", hit[0], hit[1])
+
+
+def refile_select(hits: list, skip_kind, full_wings) -> tuple:
+    """(rows to re-file, those of them in a full wing, how many of these gain only SKIP_KIND, rows skipped).
+
+    With ``skip_kind`` a row that gains only that kind is skipped, unless its wing is in ``full_wings``. A split is one drawer: its
+    chunks are kept or skipped together, on what all of them gain. A run across a cut puts its placeholder in one
+    chunk and takes the rest from the next ("straddle"), so chunk by chunk one side could be written without the
+    other, and part of the secret would stay with nothing marking it."""
+    drawers = collections.defaultdict(list)
+    for hit in hits:
+        drawers[_drawer_key(hit)].append(hit)
+    keep, full, only, skipped = [], [], 0, 0
+    for group in drawers.values():
+        gained = {kind for hit in group for kind in hit[5]}
+        narrow = SKIP_KIND in gained and gained <= {SKIP_KIND, "straddle"}  # counted whether or not it is skipped
+        if any(hit[2] in full_wings for hit in group):
+            full += group
+            only += len(group) if narrow else 0
+        elif narrow and skip_kind == SKIP_KIND:
+            skipped += len(group)
+            continue
+        keep += group
+    return keep, full, only, skipped
+
+
 def refile_main(argv) -> int:
-    """palace_secrets.py --refile --since ISO [--until ISO] [--wing W]... [--room R]... [--commit]"""
+    """palace_secrets.py --refile (--since ISO [--until ISO] [--wing W]... [--room R]... | --slice K/N)
+    [--as-check | --skip-kind code [--full-wing W]...] [--commit]"""
     import argparse
 
     ap = argparse.ArgumentParser(prog="palace_secrets.py --refile")
-    ap.add_argument("--since", required=True, help="filed_at from (ISO; naive = local time)")
+    scope = ap.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--since", help="filed_at from (ISO; naive = local time); the whole scope is held in memory")
+    scope.add_argument("--slice", type=_slice_arg, metavar="K/N",
+                       help="slice K of N of every drawer (1/1 = all of them), read and written a page at a time")
     ap.add_argument("--until", help="filed_at before (ISO)")
     ap.add_argument("--wing", action="append", help="only this wing (repeatable)")
     ap.add_argument("--room", action="append", help="only this room (repeatable)")
+    ap.add_argument("--skip-kind", choices=(SKIP_KIND,), help="leave alone a drawer that gains only this kind")
+    ap.add_argument("--full-wing", action="append", default=[], metavar="W",
+                    help="this wing ignores --skip-kind; its rows are counted apart (repeatable)")
+    ap.add_argument("--as-check", action="store_true",
+                    help=f"what CHECK palace-refile-zero counts: --skip-kind {SKIP_KIND}, full wings {', '.join(FULL_WINGS)}")
     ap.add_argument("--commit", action="store_true", help="write through redact_rows (default: a dry run)")
     args = ap.parse_args(argv)
+    if args.as_check:
+        if args.skip_kind or args.full_wing:
+            ap.error("--as-check takes no --skip-kind or --full-wing")
+        args.skip_kind, args.full_wing = SKIP_KIND, list(FULL_WINGS)
+    if args.slice and (args.until or args.wing or args.room):
+        ap.error("--slice takes no --until, --wing or --room")  # it reads every wing: never look filtered and not be
     import psycopg
 
     env_file = Path(os.environ.get("PALACE_CHECKS_DSN_FILE") or "~/.config/palace-daemon/env").expanduser()
@@ -503,26 +658,57 @@ def _refile_run(args, dsn, psycopg) -> int:
     full_redactor()  # mempalace importable before any connection
     passes, placeholder = strong_passes()
     refused, progress = collections.Counter(), {}
+    wings, kinds, n = collections.Counter(), collections.Counter(), collections.Counter()
+    # A split comes again with each page that holds one of its chunks: it is taken once, whole. By drawer, not by row: a
+    # chunk that changed after its split's page failed would otherwise be written alone.
+    seen: set = set()
+    writing = 0  # rows of the page redact_rows has not returned from
+
+    def report(stopped: bool) -> None:
+        mode = "commit" if args.commit else "dry run"
+        early = "STOPPED early: " if stopped else ""
+        print(f"refile {mode}: {early}scanned {progress.get('rows', 0)} rows; {n['found']} would change")
+        for wing, k in wings.most_common():
+            print(f"  {wing}: {k}")
+        if kinds:
+            print("  kinds: " + ", ".join(f"{label(k)}×{v}" for k, v in kinds.most_common()))
+        if args.full_wing:
+            print(f"  full-wing rows: {n['full']} would change (of which code-only {n['only']})")
+        if args.skip_kind:
+            print(f"  skipped (only {args.skip_kind}): {n['skipped']}")
+        if refused:
+            print("  refused: " + ", ".join(f"{k} {v}" for k, v in sorted(refused.items())))
+        if args.commit and n["found"]:
+            print(f"redacted {n['done']} failed {n['bad']}")
+        if writing:
+            print(f"  in the page being written: {writing} (rolled back, unless the stop came as it committed: rerun)")
+
     with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
         conn.execute("SET statement_timeout = '300s'")
-        found, read = refile_scope(conn, args, refused, progress)
-        wings = collections.Counter(safe_label(r[2] or "-", passes, placeholder) for r in found)
-        kinds = collections.Counter()
-        for r in found:
-            kinds += r[5]
-        mode = "commit" if args.commit else "dry run"
-        print(f"refile {mode}: scanned {read} rows; {len(found)} would change")
-        for wing, n in wings.most_common():
-            print(f"  {wing}: {n}")
-        if kinds:
-            print("  kinds: " + ", ".join(f"{label(k)}×{n}" for k, n in kinds.most_common()))
-        if refused:
-            print("  refused: " + ", ".join(f"{k} {n}" for k, n in sorted(refused.items())))
-        if args.commit and found:
-            done, bad = redact_rows(conn, found, state_dir("backup"))
-            print(f"redacted {done} failed {bad}")
-            return 1 if bad else 0
-    return 0
+        if args.slice:
+            pages = refile_pages(conn, *args.slice, refused, progress, page=PAGE)
+        else:
+            found, progress["rows"] = refile_scope(conn, args, refused, progress)
+            pages = [found]
+        try:
+            for hits in pages:
+                hits = [h for h in hits if _drawer_key(h) not in seen]
+                seen.update(_drawer_key(h) for h in hits)
+                keep, full, only, skipped = refile_select(hits, args.skip_kind, set(args.full_wing))
+                n.update(found=len(keep), full=len(full), only=only, skipped=skipped)
+                wings.update(safe_label(h[2] or "-", passes, placeholder) for h in keep)
+                for h in keep:
+                    kinds.update(h[5])
+                if args.commit and keep:
+                    writing = len(keep)
+                    done, bad = redact_rows(conn, keep, state_dir("backup"))
+                    n.update(done=done, bad=bad)
+                    writing = 0
+        except BaseException:  # an interrupt too: pages already written are reported before it goes on
+            report(stopped=True)
+            raise
+    report(stopped=False)
+    return 1 if n["bad"] else 0
 
 
 # ---- the line ----
@@ -551,12 +737,15 @@ def assess(
     placeholder=None,
     coverage: str | None = None,
     partial: bool = False,
+    carried: str | None = None,
 ) -> str:
     """hits: {(wing, kind): n} over drawers; miner: (state, detail); redacted/failed count drawers and entities;
-    coverage: what the scan covered (coverage_text); partial: the scan did not finish its shard this run."""
+    coverage: what the scan covered (coverage_text); partial: the scan did not finish its shard this run;
+    carried: what the hand-off between runs lost (carried_text), a fail."""
     mstate, mdetail = miner
     miner_txt = f"miner redaction: {mstate}" + (f" ({mdetail})" if mdetail else "")
     left_txt = f"; {leftovers} probe leftover(s)" if leftovers else ""
+    left_txt += f"; {carried}" if carried else ""
     if error:
         return line(
             NAME,
@@ -586,6 +775,13 @@ def assess(
             "fail",
             fact,
             "owner palace lane: the miner stores secrets raw, or a hit stayed; fix first",
+        )
+    if carried:
+        return line(
+            NAME,
+            "fail",
+            fact,
+            "owner palace lane: the unit's journal says why the hand-off between runs failed",
         )
     if n or ent_hits:
         nxt = "owner of each wing: rotate what was printed (palace lane names the drawers)"
@@ -760,18 +956,19 @@ def queue_gap(status) -> str | None:
 def lane_text(status: dict | None, why: str | None = None) -> str:
     """The probe's lane and the backlog it skipped (#344 r1), from /mine/status; counts and seconds only.
 
-    The probe drains at priority 1, so its timing says nothing about priority-2 transcript work or about
-    the request path: the backlog is named here, and the request path is the daemon watchdog's (#345)."""
+    The probe drains first (priority -1, Flow 31d7d1dc), so its timing says nothing about priority-2
+    transcript work or about the request path: the backlog is named here, and the request path is the daemon
+    watchdog's (#345)."""
     why = why or queue_gap(status)
     if why:
         # review #344 r2/r3/r4: an unavailable, incomplete or partly read snapshot is never an empty queue
-        return f"probe lane p1 · {QUEUE_UNAVAILABLE} ({why}) · request path: daemon watchdog"
+        return f"probe lane p-1 · {QUEUE_UNAVAILABLE} ({why}) · request path: daemon watchdog"
     by = status.get("queued_by_priority") or {}
     old = status.get("oldest_waiting_s") or {}
     depth = int(sum(by.values()))
     p2 = old.get("2")
     p2_txt = f"oldest p2 item waiting {int(p2)}s" if p2 is not None else "no p2 item waiting"
-    return f"probe lane p1 · queue depth {depth} · {p2_txt} · request path: daemon watchdog"
+    return f"probe lane p-1 · queue depth {depth} · {p2_txt} · request path: daemon watchdog"
 
 
 def probe_files_cleanup(pdir: Path) -> int:
@@ -1002,70 +1199,205 @@ def prune_backups(bdir: Path) -> None:
 
 
 def _backup_file(bdir: Path, name: str):
+    """A new 0600 backup, never one that exists: a second one in the same second (refile writes page by page) is
+    numbered -2, -3…"""
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    fd = os.open(
-        bdir / f"{stamp}-{name}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-    )
-    return os.fdopen(fd, "w", encoding="utf-8")
+    for n in itertools.count(1):
+        path = bdir / f"{stamp}-{name}{f'-{n}' if n > 1 else ''}.jsonl"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        return os.fdopen(fd, "w", encoding="utf-8")
 
 
 def redact_rows(conn, found, bdir: Path) -> tuple:
-    """(redacted, failed). Per table, one transaction: lock the rows, check each is the version the scan judged,
-    back up exactly those rows (0600), update them (re-embedded). A mismatch fails the table's batch."""
+    """(redacted, failed): every row of ``found`` is written, or none is. ``found`` is one page (the whole scan, for
+    ``--refile --since`` and the nightly check's first try, see redact_nightly) and may span tables: a split's chunks do, and one side written alone would
+    leave the other looking complete.
+
+    Every row is embedded first, outside the transaction. Then ONE transaction locks each table's rows, checks each is
+    the version the scan judged, backs up exactly those rows (0600, one fsynced file per table, all of them before the
+    first UPDATE) and updates them. Any failure rolls the page back and counts all of it as failed. A page rolled back
+    may leave backup files with no change behind them; prune_backups takes them with the rest. An interrupt rolls back
+    too and is not caught here."""
     from mempalace.backends.postgres import _embed
 
-    done = bad = 0
+    if not found:
+        return 0, 0
     by_table = collections.defaultdict(list)
-    for row in found:
-        by_table[row[0]].append(row)
-    for table, rows in by_table.items():
-        vectors = list(_embed([r[3] for r in rows]))
-        if len(vectors) != len(rows):
-            bad += len(rows)
-            continue
-        want = {r[1]: r for r in rows}
-        try:
-            with conn.transaction():
-                locked = conn.execute(
+    try:
+        vectors = list(_embed([r[3] for r in found]))
+        if len(vectors) != len(found):
+            raise RuntimeError("the embedder returned another number of vectors")
+        for row, vec in zip(found, vectors):
+            by_table[row[0]].append((row, vec))
+        with conn.transaction():
+            locked = {}
+            for table, rows in by_table.items():
+                want = {r[1]: r[6] for r, _v in rows}
+                locked[table] = conn.execute(
                     f"SELECT id, document, metadata::text, embedding::text, {ROW_MD5} FROM {table} "
                     "WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
-                    ([r[1] for r in rows],),
+                    (list(want),),
                 ).fetchall()
-                if len(locked) != len(rows) or any(
-                    tuple(lk[4:]) != want[lk[0]][6] for lk in locked
-                ):
+                if len(locked[table]) != len(rows) or any(tuple(lk[4:]) != want[lk[0]] for lk in locked[table]):
                     raise RuntimeError("a row changed since the scan")
+            for table, rows in locked.items():
                 with _backup_file(bdir, table) as f:
-                    for did, doc, meta, emb, *_m in locked:
-                        f.write(
-                            json.dumps(
-                                {
-                                    "id": did,
-                                    "document": doc,
-                                    "metadata": meta,
-                                    "embedding": emb,
-                                }
-                            )
-                            + "\n"
-                        )
+                    for did, doc, meta, emb, *_m in rows:
+                        f.write(json.dumps({"id": did, "document": doc, "metadata": meta, "embedding": emb}) + "\n")
                     f.flush()
                     os.fsync(f.fileno())
-                for (_t, did, _w, nd, nm, _k, _md5), vec in zip(rows, vectors):
+            for table, rows in by_table.items():
+                for (_t, did, _w, nd, nm, _k, _md5), vec in rows:
                     cur = conn.execute(
                         f"UPDATE {table} SET document = %s, metadata = %s::jsonb, embedding = %s::vector WHERE id = %s",
-                        (
-                            nd,
-                            json.dumps(nm),
-                            "[" + ",".join(f"{x:f}" for x in vec) + "]",
-                            did,
-                        ),
+                        (nd, json.dumps(nm), "[" + ",".join(f"{x:f}" for x in vec) + "]", did),
                     )
                     if cur.rowcount != 1:
                         raise RuntimeError("update touched no row")
-            done += len(rows)
-        except Exception:  # noqa: BLE001 -- the table's batch rolled back; counted and reported
-            bad += len(rows)
-    return done, bad
+    except Exception as exc:  # noqa: BLE001 -- the page rolled back; counted, and named by class only
+        print(f"redact_rows: {len(found)} rows not written ({exc_reason(exc)})", file=sys.stderr)
+        return 0, len(found)
+    return len(found), 0
+
+
+def _write_units(found: list) -> list:
+    """``found`` in the smallest groups that must be written together: a split's chunks (``_drawer_key``), and the rows
+    linked by a source_file that holds a placeholder (a closet finds its drawers by it, so both sides change at once)."""
+    owner, units = {}, {}  # key -> the unit it belongs to; unit -> its rows
+    for new, hit in enumerate(found):
+        source = _source(hit[4])
+        keys = [_drawer_key(hit)] + ([("source", source)] if source and "[redacted" in source else [])
+        joined = sorted({owner[k] for k in keys if k in owner}) or [new]
+        rows = units.setdefault(joined[0], [])
+        for other in joined[1:]:
+            rows += units.pop(other)
+            owner.update({k: joined[0] for k, u in owner.items() if u == other})
+        owner.update(dict.fromkeys(keys, joined[0]))
+        rows.append(hit)
+    return list(units.values())
+
+
+def redact_nightly(conn, found, bdir: Path) -> tuple:
+    """(redacted, the rows not written): the whole scan as one page and, when that fails, each unit in a transaction of
+    its own. One row that changed during the probe wait then costs its own drawer, not the night. The second try ends
+    at RETRY_BUDGET_S (no unit is started past it) or with the connection; what it did not reach is not written either."""
+    done, _bad = redact_rows(conn, found, bdir)
+    if done or not found:
+        return done, []
+    units, failed = _write_units(found), []
+    if len(units) == 1:
+        return 0, found
+    stop_at = time.monotonic() + RETRY_BUDGET_S
+    for i, rows in enumerate(units):
+        if time.monotonic() >= stop_at or getattr(conn, "closed", False):
+            rest = [hit for unit in units[i:] for hit in unit]
+            print(f"redact_nightly: {len(rest)} rows not tried again (time limit or lost connection)", file=sys.stderr)
+            return done, failed + rest
+        n, _bad = redact_rows(conn, rows, bdir)
+        done += n
+        if not n:
+            failed += rows
+    return done, failed
+
+
+def _owed_file() -> Path:
+    return state_dir("run") / OWED_NAME
+
+
+def owed_lock() -> int | None:
+    """An open descriptor that holds the list for this run, from its read to its last save; None when another redacting
+    run holds it or it cannot be taken (said). Without it a run still reads and redacts, and never writes the list."""
+    fd = None
+    try:
+        fd = os.open(_owed_file().with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError as exc:
+        print(f"{OWED_NAME}: no lock ({exc_reason(exc)}); this run will not write it", file=sys.stderr)
+        if fd is not None:
+            os.close(fd)
+        return None
+
+
+def owed_load() -> tuple:
+    """({table: [ids]}, whole): the rows an earlier run found and did not write. ``whole`` is False when the file, or an
+    entry of it, could not be read: what it held is then unknown, so it must not be written over. The table goes into
+    SQL, so only a known one is taken."""
+    owed = collections.defaultdict(list)
+    try:
+        entries = json.loads(_owed_file().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, True
+    except (OSError, ValueError) as exc:
+        print(f"{OWED_NAME}: not read ({exc_reason(exc)})", file=sys.stderr)
+        return {}, False
+    bad = 0
+    for e in entries if isinstance(entries, list) else [None]:
+        if isinstance(e, list) and len(e) == 2 and e[0] in TABLES and isinstance(e[1], str):
+            owed[e[0]].append(e[1])
+        else:
+            bad += 1
+    if bad:
+        print(f"{OWED_NAME}: {bad} unusable entries", file=sys.stderr)
+    return dict(owed), not bad
+
+
+def owed_save(rows: list) -> bool:
+    """Table and id of each row, nothing else, 0600, on disk before it replaces the old list; whether it was saved. A
+    failure is said, and never stops the redaction. Only the holder of owed_lock calls it, so the .tmp name is its own."""
+    try:
+        path = _owed_file()
+        tmp = path.with_suffix(".tmp")
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump([[r[0], r[1]] for r in rows], f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"{OWED_NAME}: not written ({exc_reason(exc)})", file=sys.stderr)
+        return False
+    return True
+
+
+def owed_rows(conn, found, owed: dict, passes, placeholder, links=None, stop_at=None) -> tuple:
+    """(hits, unread): the owed rows that still hold a secret, read by id whatever their shard, without those in
+    ``found``; and the (table, id) pairs not read by ``stop_at``."""
+    seen = {(r[0], r[1]) for r in found}
+    ids = [(t, i) for t, some in owed.items() for i in sorted(set(some)) if (t, i) not in seen]
+    out = []
+    for table in owed:
+        mine = [i for t, i in ids if t == table]
+        for at in range(0, len(mine), PAGE):
+            if stop_at is not None and time.monotonic() >= stop_at:
+                return out, ids[ids.index((table, mine[at])) :]
+            rows = conn.execute(
+                f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id = ANY(%s) ORDER BY id",
+                (mine[at : at + PAGE],),
+            ).fetchall()
+            out += [hit for row in rows if (hit := _judge(table, row, passes, placeholder, links))]
+    return out, []
+
+
+def carried_text(whole: bool, unread: int, unsaved: bool) -> str | None:
+    """What the hand-off between runs (OWED_NAME) lost or could not confirm; None when nothing."""
+    parts = []
+    if not whole:
+        parts.append(f"run/{OWED_NAME} not read in full, and kept (fix or remove it): rows an earlier run left raw may be unchecked")
+    if unread:
+        parts.append(f"{unread} carried row(s) not read in time")
+    if unsaved:
+        parts.append("the ids of hits not written were not saved for the next run")
+    return "; ".join(parts) or None
 
 
 def entity_scan(conn, passes, placeholder, redact_on, bdir: Path) -> tuple:
@@ -1155,6 +1487,8 @@ def body() -> None:
     conn = None
     path = None
     progress: dict = {}
+    lock, whole, unread = None, True, []
+    owing, saved = [], False  # this run's hits not written yet, and whether a list on disk holds them
     shard = (today_shard(), SHARDS) if SHARDS > 1 else None
     try:
         passes, placeholder = strong_passes()
@@ -1167,11 +1501,25 @@ def body() -> None:
         links: set = set()
         stop_at = time.monotonic() + SCAN_BUDGET_S
         found = list(scan(conn, passes, placeholder, shard, stop_at, progress, links))
-        found += linked_rows(conn, found, links, passes, placeholder, stop_at, progress)
+        if redact_on:
+            lock = owed_lock()
+        owed, whole = owed_load()
+        late = max(stop_at, time.monotonic() + LATE_READ_S)
+        carried, unread = owed_rows(conn, found, owed, passes, placeholder, links, late)
+        # carried rows first, those the scan found again too: a second try that runs out of time has reached them
+        found = carried + sorted(found, key=lambda r: r[1] not in owed.get(r[0], ()))
+        late = max(stop_at, time.monotonic() + LATE_READ_S)
+        found += linked_rows(conn, found, links, passes, placeholder, late, progress)
         scanned = progress["rows"]
         for _t, _d, wing, _nd, _nm, kinds, _m in found:
             for kind, k in kinds.items():
                 hits[(wing, kind)] += k
+        # probe rows are deleted in the cleanup below, never redacted
+        mine = [r for r in found if not _is_probe_row(r, pdir, path)]
+        may_save = lock is not None and whole
+        if redact_on:  # owed from here on: a run stopped in the probe wait or the write leaves them to the next
+            owing = mine
+            saved = may_save and owed_save(mine + unread)
         # Judge the probe BEFORE any redaction: redacting its raw drawers first
         # would repair the very control it measures.
         verdict = early or probe_wait(conn, path, fakes, placeholder, deadline)
@@ -1180,14 +1528,16 @@ def body() -> None:
         ents, ent_hits, e_done, e_bad = entity_scan(
             conn, passes, placeholder, redact_on, bdir
         )
-        # probe rows are deleted in the cleanup below, never redacted
-        mine = [r for r in found if not _is_probe_row(r, pdir, path)]
         if redact_on and mine:
-            redacted, failed = redact_rows(conn, mine, bdir)
+            redacted, owing = redact_nightly(conn, mine, bdir)
+            failed = len(owing)
+            saved = (may_save and owed_save(owing + unread)) or saved
         redacted, failed = redacted + e_done, failed + e_bad
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         error = exc_reason(exc)
     finally:
+        if lock is not None:
+            os.close(lock)
         leftovers = probe_files_cleanup(pdir)  # files first: needs no database
         if conn is not None:
             with contextlib.suppress(Exception):  # a broken connection may not close cleanly
@@ -1216,6 +1566,7 @@ def body() -> None:
             placeholder,
             coverage_text(progress, shard),
             not progress.get("complete") or bool(progress.get("links_deferred")),
+            carried_text(whole, len(unread), bool(owing) and not saved),
         ),
     )
 

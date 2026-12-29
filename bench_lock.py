@@ -56,8 +56,8 @@ def automine_disabled() -> tuple[bool, str]:
     This is the absolute gate. When ``PALACE_DISABLE_AUTOMINE`` is truthy
     (1/true/yes/on, case-insensitive) the watcher spawns NO auto-mine for
     the lifetime of the process — set it in the daemon env, restart, run
-    the bench, revert. Explicit ``POST /mine`` is unaffected (user-driven;
-    a bench that wants zero mining simply doesn't call it).
+    the bench, revert. The drain, ``POST /mine`` and the MCP
+    ``mempalace_mine`` tool honour it too.
 
     Returns ``(is_disabled, reason_string)`` — same shape as
     :func:`bench_lock_active` so the watcher can log either gate uniformly.
@@ -333,7 +333,7 @@ class WingHeld(Exception):
 
     def payload(self) -> dict:
         # warnings + errors: every write response carries both lists (CodeRabbit 5062323992 on #464)
-        return {
+        out = {
             "success": False,
             "held": True,
             "error_code": WING_HELD,
@@ -341,6 +341,11 @@ class WingHeld(Exception):
             "warnings": [],
             "errors": [self.message],
         }
+        if self.unreadable:
+            # the refusal is not about this wing: a hold file nobody could read refuses every wing, so a queued
+            # save it refused is still owed (CodeRabbit 5062884878 on #464)
+            out["unreadable"] = True
+        return out
 
 
 def wing_spellings(name, *, agent: bool = False) -> list[str]:
@@ -394,16 +399,27 @@ def refuse_if_held(targets, held: dict | None = None) -> WingHeld | None:
     if not held:
         return None
     unreadable = held.get(UNREADABLE)
-    if unreadable:
-        return WingHeld(ANY_WING, sorted(set(unreadable)), unreadable=True)
     every = held.get(ANY_WING)
-    if every:  # a "wings: *" line: all wings, said as such (Oracle r2 on #464), never "unreadable"
-        return WingHeld(ANY_WING, sorted(set(every)), all_wings=True)
     from rooms import normalize_wing_slug
 
     by_wing: dict[str, set[str]] = {}
     for named, holds in held.items():
-        by_wing.setdefault(normalize_wing_slug(named), set()).update(holds)
+        if named not in (ANY_WING, UNREADABLE):
+            by_wing.setdefault(normalize_wing_slug(named), set()).update(holds)
+    if unreadable or every:
+        # every write that names a wing is refused; but one a readable hold also names is refused AS named, so a
+        # queued save is dropped (the transcript is the source to re-mine), not requeued as text on disk while
+        # that hold stands (CodeRabbit 5063201131 on #464). A wing that cannot be known stays unreadable.
+        for spellings in targets:
+            if ANY_WING in spellings:
+                continue
+            hit = sorted({h for s in spellings for h in by_wing.get(s, ())})
+            if hit:
+                return WingHeld(spellings[0], hit)
+        if unreadable:
+            return WingHeld(ANY_WING, sorted(set(unreadable)), unreadable=True)
+        # a "wings: *" line: all wings, said as such (Oracle r2 on #464), never "unreadable"
+        return WingHeld(ANY_WING, sorted(set(every)), all_wings=True)
     for spellings in targets:
         if ANY_WING in spellings:
             return WingHeld(ANY_WING, sorted({h for holds in by_wing.values() for h in holds}))

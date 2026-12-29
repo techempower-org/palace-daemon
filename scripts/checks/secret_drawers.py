@@ -28,22 +28,27 @@ from __future__ import annotations
 
 import bisect
 import collections
+import contextlib
 import datetime as dt
 import hashlib
 import http.client
 import json
+import multiprocessing
+import multiprocessing.connection
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from checklib import emit, exc_reason, label, line, read_var, run
+from checklib import checks_dir, emit, exc_reason, label, line, read_var, run
 
 NAME = "palace-secret-drawers"
 WINDOW_HOURS = 24
@@ -105,15 +110,10 @@ def new_secrets(
 
 # Metadata is scanned by default: every string anywhere in it (nested lists and maps included), so a
 # field that copies drawer text (aaak_source: the verbatim diary line; entities: names taken from the
-# text) is covered, and so is one a writer adds later. Two fields are exempt, and only while their
-# value has the shape that makes them noise: a content_hash that is 64 hex characters, and a
-# source_file that is an absolute path with no blank (a week of drawers, 2026-12-13: 11,371 paths and
-# 90 hashes match the shape rules by construction). A path that carries a credential is a blind spot
-# this check accepts; any other value in those fields is scanned like the rest.
-_EXEMPT_META = {
-    "content_hash": re.compile(r"[0-9a-f]{64}"),
-    "source_file": re.compile(r"/\S*"),
-}
+# text) is covered, and so is one a writer adds later. No field is exempt here: each value is judged by
+# the write path's own function (mempalace.redact.redact_metadatas), under the key it is stored under,
+# so a digest or an id a write keeps (source_key, a bundle's content_hash) is never a raw run, and a
+# rule a write gains is not one this file can forget. Keys, which a write leaves alone, are judged by redact().
 # Field names the line may print: fixed here, never taken from the data (a key is the writer's text
 # and can itself be secret-shaped; xreview r1 of #386). A hit anywhere else is "other_metadata".
 _NAMED_META = frozenset({"aaak_source", "entities"})
@@ -126,9 +126,9 @@ _META_NODES = 20_000
 _META_TEXT_MAX = 1_000_000
 _META_TEXT_TOTAL = 4_000_000
 UNSCANNED = "other_metadata.unscanned"
-TOO_BIG = (
-    object()
-)  # a value the query did not send: metadata over _META_TEXT_MAX, or a split drawer over SPLIT_MAX_CHARS
+# A value the query did not send: metadata over _META_TEXT_MAX, or a split drawer over SPLIT_MAX_CHARS. Ellipsis,
+# since it is told by identity and must stay itself when it is sent to a worker; JSON has no such value.
+TOO_BIG = ...
 
 
 class _Pairs(list):
@@ -140,10 +140,36 @@ def _pairs(pairs):
     return _Pairs(pairs)
 
 
-def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
-    """([(label, text)], complete) for the strings in a drawer's metadata: values and keys, at any
+# A write keeps a whole hex value under any ``*_id`` key. Under one of these names that value can be the credential
+# itself (a webhook id is a bearer credential, #692), so the check does not take the write's word for it. The names are
+# the redactor's own (mempalace#835); this copy stands in while the installed one has none. "author", "tokenizer" and
+# "secretary" only start like one.
+_CREDENTIAL_KEY = re.compile(
+    r"(?i:webhook|passw|passphrase|credential|bearer|(?:api|private|access)[-_]?key)"
+    r"|(?i:secret)(?!ar|(?<=SECRET)AR)"
+    r"|(?i:token)(?!i[sz]|(?<=TOKEN)I[SZ])"
+    r"|(?i:auth)(?!or(?!i[sz])|(?<=AUTH)OR(?!I[SZ]))"
+)
+# A digest OF a credential is not one: under these names the write's judgement stands.
+_DIGEST_KEY = re.compile(r"(?i)(?:^|[_-])(?:hash|sha\d*|digest|checksum|etag|fingerprint)\Z")
+# At any depth inside a key that names a credential, an id is taken for one of its ids; a deeper digest is not.
+_ID_KEY = re.compile(r"(?i)(?:^|_)ids?\Z")
+
+
+def credential_key(redactor) -> re.Pattern:
+    """The pattern of keys that name a credential: the ``redactor`` module's, else this file's copy."""
+    theirs = getattr(redactor, "_CREDENTIAL_KEY", None)
+    return theirs if isinstance(theirs, re.Pattern) else _CREDENTIAL_KEY
+
+
+def _meta_leaves(meta, names: re.Pattern = _CREDENTIAL_KEY) -> tuple[list[tuple[str, str, tuple | None]], bool]:
+    """([(label, text, place)], complete) for the strings in a drawer's metadata: values and keys, at any
     depth. ``label`` is the top-level field when it is in ``_NAMED_META``, else "other_metadata" (a
-    key is always "other_metadata"). Metadata given as text is decoded keeping every pair of a repeated
+    key is always "other_metadata"). ``place`` is (key, whether it is a top-level one, whether the key
+    that holds its map names a credential, whether any key above it does) for a value that sits directly under a
+    key, else None (a key itself, a list's item): a write judges the first kind by its key. ``names`` tells a
+    credential's key; a list hands on what is above it.
+    Metadata given as text is decoded keeping every pair of a repeated
     key; text that is not JSON is scanned as it is, and JSON nested too deep to decode is UNSCANNED.
     The walk holds one iterator per level and spends budgets of nodes and characters, so its work and
     memory are bounded whatever the shape."""
@@ -159,51 +185,54 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
             # the redactor), so scanning the text would claim coverage it does not have.
             return [], False
         except json.JSONDecodeError:
-            return [("other_metadata", meta)], True  # not JSON: the text is the value
+            return [("other_metadata", meta, None)], True  # not JSON: the text is the value
         except ValueError:
             # valid JSON the decoder refuses (an integer past Python's digit limit, xreview r5):
             # still escaped, so not scanned as text either
             return [], False
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, tuple | None]] = []
     budget = _META_NODES
     chars = _META_TEXT_TOTAL
 
-    def take(field: str, text: str) -> bool:
+    def take(field: str, text: str, place: tuple | None = None) -> bool:
         """Keep one string to scan; False when it is over a character budget."""
         nonlocal chars
         chars -= len(text)
         if len(text) > _META_TEXT_MAX or chars < 0:
             return False
-        out.append((field, text))
+        out.append((field, text, place))
         return True
 
-    def visit(value, top: str | None, depth: int, stack: list) -> bool:
-        """Take one node; False when the walk must stop (out of a budget or too deep)."""
+    def visit(
+        value, top: str | None, depth: int, stack: list, above: tuple[bool, bool], place: tuple | None = None
+    ) -> bool:
+        """Take one node; False when the walk must stop (out of a budget or too deep). ``above``: whether the
+        nearest key above what the node holds names a credential, and whether any does."""
         nonlocal budget
         budget -= 1
         if budget < 0:
             return False
         if isinstance(value, str):
-            return take(top if top in _NAMED_META else "other_metadata", value)
+            return take(top if top in _NAMED_META else "other_metadata", value, place)
         elif isinstance(value, (dict, list, tuple)):
             if depth >= _META_DEPTH:
                 return False
             is_map = isinstance(value, (dict, _Pairs))
             it = iter(value.items()) if isinstance(value, dict) else iter(value)
-            stack.append((it, is_map, top, depth + 1))
+            stack.append((it, is_map, top, depth + 1, above))
         return True
 
     stack: list = []
-    if not visit(meta, None, 0, stack):
+    if not visit(meta, None, 0, stack, (False, False)):
         return out, False
     while stack:
-        it, is_map, top, depth = stack[-1]
+        it, is_map, top, depth, above = stack[-1]
         nxt = next(it, _END)
         if nxt is _END:
             stack.pop()
             continue
         if not is_map:
-            if not visit(nxt, top, depth, stack):
+            if not visit(nxt, top, depth, stack, above):
                 return out, False
             continue
         key, child = nxt
@@ -212,58 +241,336 @@ def _meta_leaves(meta) -> tuple[list[tuple[str, str]], bool]:
             if budget < 0 or not take("other_metadata", key):
                 return out, False
         field = key if depth == 1 else top
-        if depth == 1:
-            rule = _EXEMPT_META.get(key)
-            if (
-                rule
-                and isinstance(child, str)
-                and len(child) <= 4096
-                and rule.fullmatch(child)
-            ):
-                continue
-        if not visit(child, field, depth, stack):
+        named = isinstance(key, str) and not isinstance(child, str) and names.search(key) is not None
+        if not visit(child, field, depth, stack, (named, named or above[1]), (key, depth == 1, *above)):
             return out, False
     return out, True
 
 
 _END = object()
 
+# The whole run stops this long after the process started (Flow da26f153). The unit's TimeoutStartSec is
+# 15 min, and a killed check writes no line at all: over a 24 h window of 192,742 drawers the check took 1727 s
+# (12-27). The deadline is checked between rows: on every row the window count and the window scan fetch,
+# before the window cut, and before each drawer is judged; the split pass's own deadline is cut to it
+# (_deadlines). Past it the run stops reading, still writes its line, and says how far it got (WindowProgress):
+# a warn at least, never ok. It is best-effort, a rule for the verdict and not a hard bound: it cannot interrupt
+# a fetch already in flight (the server's next page, bounded by the 150 s statement_timeout) or one redaction.
+# The 3 min left of the unit's 15 cover one statement timeout and the queries before the scan.
+RUN_DEADLINE_S = 12 * 60
+PROCESS_STARTED = time.monotonic()  # at import: the unit runs this file as __main__, so the process's start
+DEADLINE_STEP = "palace lane: the window outgrew the run deadline; judge the rest of it"
 
-def scan_window(rows: Iterable[tuple], redact, rules_since: dt.datetime | None, skew: bool = False):
+
+def _deadlines(process_started: float, body_started: float) -> tuple[float, float]:
+    """(run deadline, split-pass deadline) as ``time.monotonic()`` values. The split pass's time comes out of
+    the run's budget: its deadline never passes the run's."""
+    run_deadline = process_started + RUN_DEADLINE_S
+    return run_deadline, min(body_started + SPLIT_DEADLINE_S, run_deadline)
+
+
+class WindowProgress:
+    """How far the window got. ``late``: the scan stopped at the deadline. ``judged``: drawers judged, by wing.
+    ``totals``: the window's drawers by wing, counted before the scan (None when the count itself was cut)."""
+
+    def __init__(self) -> None:
+        self.late = False
+        self.judged: collections.Counter = collections.Counter()
+        self.totals: collections.Counter | None = None
+
+
+def _close(rows) -> None:
+    close = getattr(rows, "close", None)
+    if close:
+        close()
+
+
+def count_window(rows: Iterable[tuple], deadline: float | None):
+    """The window's drawers by wing, from (wing, filed_at) rows already cut to the window; None when the
+    deadline passed before the count was done (the stream is then closed)."""
+    totals: collections.Counter = collections.Counter()
+    for row in rows:
+        if deadline is not None and time.monotonic() > deadline:
+            _close(rows)
+            return None
+        totals[row[0]] += 1
+    return totals
+
+
+def _as_judged(text: str, place: tuple | None, redact, redact_metadatas, names: re.Pattern = _CREDENTIAL_KEY) -> str:
+    """One metadata string as a write would store it at its place (see _meta_leaves), or as the full ``redact``
+    leaves it when the write keeps it under a key that names a credential, directly inside one, or as an id at any
+    depth inside one (the write is asked without the keys above, so it cannot say)."""
+    if place is None or redact_metadatas is None:
+        return redact(text)
+    key, top, parent, inside = place
+    if top:
+        out = redact_metadatas([{key: text}])[0][key]
+    else:
+        out = redact_metadatas([{"": {key: text}}])[0][""][key]  # nested: a write's top-level rules do not apply
+    if out != text:
+        return out
+    if parent or (
+        isinstance(key, str)
+        and ((names.search(key) and not _DIGEST_KEY.search(key)) or (inside and _ID_KEY.search(key)))
+    ):
+        return redact(text)
+    return out
+
+
+# One run judges a metadata string once for each place it stands in (_judge_once). Every call of the write path's
+# functions costs about 0.2 ms however short the text (they look at the rules' files first), and a drawer holds some
+# thirty strings, nearly all of them the last drawer's: judged one by one they cost nine times what an 800-character
+# drawer's own text does, and took the check past its unit's 15 min (Flow da26f153). The last _KEEP_ENTRIES
+# used are kept. Of a string longer than _KEEP_CHARS with its key only a sha256 is kept, and only when it is clean: the
+# whole text of a split diary entry is copied onto each of its chunks (aaak_source, some 24,000 characters at 54 ms), and
+# judging it for every chunk was 252 s of a 614 s scan (12-27). One with a hit is judged each time, so what is kept stays
+# small.
+_KEEP_ENTRIES = 1 << 16
+_KEEP_CHARS = 512
+
+
+def _judge_once(redact, redact_metadatas, names: re.Pattern):
+    """``_as_judged`` for one run, as ``judge(text, place)``. The whole place is part of what is looked up: the same
+    value can be clean under one key and a hit under another. A value is judged by the rules of the moment it is
+    first seen, so a vault value that changes during the run is not looked for in the strings already judged."""
+
+    seen: dict = {}  # least recently used first: (text, place) to its judgement, or the digest of a long pair to None
+
+    def judge(text: str, place: tuple | None) -> str:
+        asked = (text, place)
+        long = len(text) + len(str(place[0]) if place else "") > _KEEP_CHARS
+        key = hashlib.sha256(repr(asked).encode()).digest() if long else asked
+        if key in seen:
+            out = seen[key] = seen.pop(key)  # now the last one used
+            return text if long else out
+        out = _as_judged(text, place, redact, redact_metadatas, names)
+        if not long or out == text:
+            seen[key] = None if long else out
+            if len(seen) > _KEEP_ENTRIES:
+                del seen[next(iter(seen))]
+        return out
+
+    return judge
+
+
+# The redactions are nearly all of the run and need no database, so body() gives them to WORKERS processes (4: about
+# 2.9 times one process's speed, measured on made-up drawers). A page is one message to a worker: at most PAGE_JOBS
+# jobs, closed early at PAGE_CHARS characters of document, so one worker is not handed a page of large drawers.
+WORKERS = 4
+PAGE_JOBS = 100
+PAGE_CHARS = 200_000
+LATE = "late"  # the answer to a job the deadline passed before: it was not judged
+
+
+class WorkerFailed(Exception):
+    """A worker raised or died: some drawers have no answer, so the run has no verdict."""
+
+
+def judges(redact, redact_metadatas=None, names: re.Pattern = _CREDENTIAL_KEY) -> dict:
+    """The two kinds of job, by name, as the parent or a worker runs them. ``drawer``: (document, *metadata) to
+    (unhashed redactions, {label: runs}). ``runs``: (runs of a split drawer's documents, deadline) to one
+    ``_straddles`` answer for each, or LATE. What was judged once is kept for as long as this dict is."""
+    judge = _judge_once(redact, redact_metadatas, names)
+
+    def runs(docs: list[list[str]], deadline: float | None) -> list:
+        def late() -> bool:
+            return deadline is not None and time.monotonic() > deadline
+
+        out = []
+        for d in docs:
+            try:
+                out.append(LATE if late() else _straddles(d, redact, late))
+            except _Late:
+                out.append(LATE)
+        return out
+
+    return {"drawer": lambda *job: _judge_drawer(redact, judge, names, *job), "runs": runs}
+
+
+def _judge_drawer(redact, judge, names: re.Pattern, doc: str | None, meta=None):
+    found: collections.Counter = collections.Counter()
+    doc = doc or ""
+    unhashed = sum(1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0))
+    texts = [("", doc, redact(doc))]
+    if meta is not None:
+        leaves, complete = _meta_leaves(meta, names)
+        texts += [(field, text, judge(text, place)) for field, text, place in leaves]
+        if not complete:
+            found[UNSCANNED] += 1
+    for field, text, cleaned in texts:
+        if cleaned == text:
+            continue
+        # a change that adds no placeholder is still a change: "unknown", never a miss
+        added = collections.Counter(PLACEHOLDER.findall(cleaned)) - collections.Counter(PLACEHOLDER.findall(text))
+        for kind, k in (added or {"unknown": 1}).items():
+            found[f"{field}.{kind}" if field else kind] += k
+    return unhashed, dict(found)
+
+
+def _serve(conn, others, work: dict) -> None:
+    """A worker: answer pages until the parent closes its end. An error goes back as its class name and, for the
+    vault's, its allowlisted reason (exc_reason), never as text, which could hold a drawer's."""
+    for other in others:
+        other.close()  # the parent's ends, copied by the fork: held here, they would keep the pipes open
+    with contextlib.suppress(EOFError, BrokenPipeError, ConnectionResetError, KeyboardInterrupt):
+        while True:
+            kind, page = conn.recv()
+            try:
+                answer = (True, [work[kind](*job) for job in page])
+            except Exception as exc:  # noqa: BLE001 -- the parent reports it
+                answer = (False, exc_reason(exc))
+            conn.send(answer)
+
+
+def _other_threads() -> int:
+    """The live Python threads besides this one. A fork copies only the caller, so a lock another holds would stay
+    locked in the worker: body() forks only at 0. That is the case when the unit runs this file (a process of its own,
+    not the daemon). A thread that C code started is not counted."""
+    return threading.active_count() - 1
+
+
+class Workers:
+    """``count`` processes that run ``judges`` jobs. Forked, so they hold the rules the parent loaded; made before
+    the parent opens its database connection or starts a thread, since a fork must copy neither (body() asks
+    _other_threads() first). Each has one page at a time, over its own pipe, so a worker that dies is seen at once (its
+    pipe ends) and nothing can deadlock. They hold no state worth saving: close() kills them."""
+
+    def __init__(self, count: int, work: dict) -> None:
+        ctx = multiprocessing.get_context("fork")
+        self.procs, self.conns = [], []
+        try:
+            for _ in range(count):
+                ours, theirs = ctx.Pipe()
+                self.conns.append(ours)
+                with theirs:  # the worker holds its own copy
+                    proc = ctx.Process(target=_serve, args=(theirs, list(self.conns), work), daemon=True)
+                    proc.start()
+                self.procs.append(proc)
+        except BaseException:
+            self.close()  # no one else can: the caller has no object
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        return False
+
+    def close(self) -> None:
+        for proc in self.procs:
+            proc.kill()
+        for proc in self.procs:
+            proc.join()
+        for conn in self.conns:
+            conn.close()
+
+    def map(self, kind: str, jobs: Iterable[tuple], deadline: float | None):
+        """``judged`` over the workers: the answers come in any order. Past the deadline no answer is waited for:
+        every job without one is LATE. A run is over then, or after a failure: the pages out are not collected."""
+        idle, out = list(self.conns), {}
+
+        def collect(timeout: float | None):
+            for conn in multiprocessing.connection.wait(list(out), timeout):
+                try:
+                    good, answer = conn.recv()
+                except (EOFError, ConnectionResetError):
+                    raise WorkerFailed("a worker process died") from None
+                if not good:
+                    raise WorkerFailed(f"a worker raised {answer}")
+                idle.append(conn)
+                yield from zip(out.pop(conn), answer)
+
+        def left() -> float | None:
+            return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+        def late() -> bool:
+            return deadline is not None and time.monotonic() > deadline
+
+        for page in _pages(jobs):
+            while not idle and not late():
+                yield from collect(left())
+            if late():
+                yield from ((keep, LATE) for keep, _job in page)
+                continue
+            conn = idle.pop()
+            try:
+                conn.send((kind, [job for _keep, job in page]))
+            except (BrokenPipeError, ConnectionResetError):
+                raise WorkerFailed("a worker process died") from None
+            out[conn] = [keep for keep, _job in page]
+        while out and not late():
+            yield from collect(left())
+        for keeps in out.values():
+            yield from ((keep, LATE) for keep in keeps)
+
+
+def _pages(jobs: Iterable[tuple]):
+    page, chars = [], 0
+    for keep, job in jobs:
+        page.append((keep, job))
+        docs = job[0] or ""
+        chars += len(docs) if isinstance(docs, str) else sum(len(d) for run in docs for d in run)
+        if len(page) >= PAGE_JOBS or chars >= PAGE_CHARS:
+            yield page
+            page, chars = [], 0
+    if page:
+        yield page
+
+
+def judged(kind: str, jobs: Iterable[tuple], deadline: float | None, work: dict, workers: Workers | None = None):
+    """(what the caller keeps of a job, its answer or LATE) for each (keep, job) of ``jobs``: here, one after
+    another, or on ``workers``. The deadline is checked before each job here, before each page there."""
+    if workers is not None:
+        yield from workers.map(kind, jobs, deadline)
+        return
+    for keep, job in jobs:
+        late = deadline is not None and time.monotonic() > deadline
+        yield keep, LATE if late else work[kind](*job)
+
+
+def scan_window(
+    rows: Iterable[tuple],
+    redact,
+    rules_since: dt.datetime | None,
+    skew: bool = False,
+    redact_metadatas=None,
+    names: re.Pattern = _CREDENTIAL_KEY,
+    deadline: float | None = None,
+    progress: WindowProgress | None = None,
+    workers: Workers | None = None,
+):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
     from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
     ``<field>.<kind>`` (field from ``_NAMED_META`` or "other_metadata"), and a metadata walk cut short
-    as ``other_metadata.unscanned``. With ``rules_since`` unknown every raw hit counts as current. With ``skew``
-    (the daemon runs another redactor than the disk's) every hit is older, timed or not (CodeRabbit on #458)."""
+    as ``other_metadata.unscanned``. ``redact_metadatas`` is the write path's function for metadata values;
+    without it (a test of the walk alone) they are judged by ``redact``. ``names`` tells a key that names a
+    credential (see credential_key). With ``rules_since`` unknown every raw hit
+    counts as current. With ``skew`` (the daemon runs another redactor than the disk's) every hit is older, timed or
+    not (CodeRabbit on #458). Past ``deadline`` (a ``time.monotonic()`` value, checked before each drawer is
+    judged) the stream is closed and ``progress.late`` set; ``progress.judged`` counts the drawers judged, by wing.
+    With ``workers`` the drawers are judged there, by the functions they were made with."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
     n = 0
-    for row in rows:
-        wing, stamp, doc = row[:3]
+    jobs = (((wing, stamp), (doc, *meta[:1])) for wing, stamp, doc, *meta in rows)
+    work = judges(redact, redact_metadatas, names)
+    for (wing, stamp), answer in judged("drawer", jobs, deadline, work, workers):
+        if answer == LATE:
+            if progress is not None:
+                progress.late = True
+            _close(rows)
+            break
         n += 1
+        if progress is not None:
+            progress.judged[wing] += 1
         when = filed(stamp)
         bucket = older if skew or (rules_since and when and when < rules_since) else raw
-        doc = doc or ""
-        unhashed += sum(
-            1 for m in PLACEHOLDER.finditer(doc) if "sha256:" not in m.group(0)
-        )
-        texts = [("", doc)]
-        if len(row) > 3 and row[3] is not None:
-            leaves, complete = _meta_leaves(row[3])
-            texts += leaves
-            if not complete:
-                bucket[(wing, UNSCANNED)] += 1
-        for field, text in texts:
-            cleaned = redact(text)
-            if cleaned == text:
-                continue
-            # a change that adds no placeholder is still a change: "unknown", never a miss
-            added = collections.Counter(
-                PLACEHOLDER.findall(cleaned)
-            ) - collections.Counter(PLACEHOLDER.findall(text))
-            for kind, k in (added or {"unknown": 1}).items():
-                bucket[(wing, f"{field}.{kind}" if field else kind)] += k
+        unhashed += answer[0]
+        for label, k in answer[1].items():
+            bucket[(wing, label)] += k
     return raw, older, unhashed, n
 
 
@@ -284,7 +591,8 @@ UNJOINED = ("bad_index", "gap", "too_big", "ambiguous", "out_of_time", "lone")
 # verdict, not a bound on the time: the work between two clock reads (a redaction of up to SPLIT_MAX_CHARS,
 # or a placement and comparison) is not interrupted. Waiting for the server's next row is bounded by the statement_timeout
 # the query sets, not by this. Past it the stream is closed, not read to its end: the boundaries reached are
-# counted as out_of_time and the rest is said unread.
+# counted as out_of_time and the rest is said unread. The run deadline cuts it (_deadlines): split time
+# comes out of the run's budget.
 SPLIT_DEADLINE_S = 12 * 60
 SPLIT_UNREAD = "unread"  # key in the not-joined counter: 1 when the stream was closed at the deadline
 
@@ -423,7 +731,14 @@ def _straddles(docs: list[str], redact, late=None):
 
 
 def scan_split_drawers(
-    rows: Iterable[tuple], redact, rules_since, raw, older, deadline: float | None = None, skew: bool = False
+    rows: Iterable[tuple],
+    redact,
+    rules_since,
+    raw,
+    older,
+    deadline: float | None = None,
+    skew: bool = False,
+    workers: Workers | None = None,
 ):
     """Join each split drawer and scan it. Returns (drawers joined, chunk boundaries joined, not joined).
 
@@ -437,7 +752,8 @@ def scan_split_drawers(
     redactions could not be placed in the text for certain; ``out_of_time``: reached after ``deadline``, a
     ``time.monotonic()`` value). Past the deadline the stream is closed, and ``not joined[SPLIT_UNREAD]`` is
     1. Hits go to ``raw`` or ``older`` as ``(wing, "straddle.<kind>")``; every run of a drawer is dated by
-    the drawer's latest chunk, from all its chunks, against ``rules_since``; with ``skew`` every run is older."""
+    the drawer's latest chunk, from all its chunks, against ``rules_since``; with ``skew`` every run is older.
+    With ``workers`` the runs are judged there."""
     unjoined: collections.Counter = collections.Counter()
     drawers = joined = 0
 
@@ -445,7 +761,7 @@ def scan_split_drawers(
         return deadline is not None and time.monotonic() > deadline
 
     def flush(chunks, size):
-        nonlocal drawers, joined
+        """The drawer's job, at most one: ((its bucket, its runs' (wing, boundaries)), (its runs' documents, deadline))."""
         if not chunks:
             return
         if len(chunks) < 2:
@@ -481,56 +797,55 @@ def scan_split_drawers(
         # the miner's count of drawers per source file, copied from the drawer before it was split (12-19: the
         # one split drawer that carries one holds both its chunks of an exchange in a 2,382-exchange transcript).
         # A trailing chunk that was never filed is not visible here.
-        scanned = False
-        for r in runs:
-            if len(r) < 2:
+        runs = [r for r in runs if len(r) > 1]
+        if runs:
+            keep = [(r[-1][1], len(r) - 1) for r in runs]
+            yield (bucket, keep), ([[d or "" for *_x, d in r] for r in runs], deadline)
+
+    def jobs():
+        current, chunks, size = None, [], 0
+        for parent, idx, wing, stamp, doc in rows:
+            if parent is None:
                 continue
             if late():
-                unjoined["out_of_time"] += len(r) - 1
+                # Checked on every row, so a drawer still arriving is not read on past the deadline either. The
+                # rows read so far (this one too, when it is the same drawer's) count as out_of_time (flush), the
+                # stream is closed rather than read to its end, and the rest is said unread, not counted.
+                if parent == current:
+                    chunks.append((idx, wing, stamp, None))
+                yield from flush(chunks, size)
+                unjoined[SPLIT_UNREAD] = 1
+                _close(rows)
+                return
+            if parent != current:
+                yield from flush(chunks, size)
+                current, chunks, size = parent, [], 0
+            if doc is TOO_BIG:
+                size = SPLIT_MAX_CHARS + 1
+            elif size <= SPLIT_MAX_CHARS:
+                size += len(doc or "")
+            # Past the cap the text is not kept: the rows are still counted, so too_big reports their boundaries.
+            chunks.append((idx, wing, stamp, doc if size <= SPLIT_MAX_CHARS else None))
+        yield from flush(chunks, size)
+
+    # Here the job itself reads the clock, before each run and inside it; workers.map must also stop waiting.
+    for (bucket, runs), answer in judged("runs", jobs(), deadline if workers else None, judges(redact), workers):
+        scanned = False
+        for (wing, cuts), found in zip(runs, [LATE] * len(runs) if answer == LATE else answer):
+            if found == LATE:
+                unjoined["out_of_time"] += cuts
                 continue
-            try:
-                judged = _straddles([d or "" for *_x, d in r], redact, late)
-            except _Late:
-                unjoined["out_of_time"] += len(r) - 1
-                continue
-            found, uncertain = judged if judged is not None else (collections.Counter(), True)
+            kinds, uncertain = found if found is not None else ({}, True)
             # A certain straddle counts even in a run that is otherwise uncertain: a leak is never hidden
             # behind "ambiguous".
-            for kind, k in found.items():
-                bucket[(r[-1][1], f"{STRADDLE}.{kind}")] += k
+            for kind, k in kinds.items():
+                bucket[(wing, f"{STRADDLE}.{kind}")] += k
             if uncertain:
-                unjoined["ambiguous"] += len(r) - 1
+                unjoined["ambiguous"] += cuts
                 continue
             scanned = True
-            joined += len(r) - 1
+            joined += cuts
         drawers += scanned
-
-    current, chunks, size = None, [], 0
-    for parent, idx, wing, stamp, doc in rows:
-        if parent is None:
-            continue
-        if late():
-            # Checked on every row, so a drawer still arriving is not read on past the deadline either. The
-            # rows read so far (this one too, when it is the same drawer's) count as out_of_time (flush), the
-            # stream is closed rather than read to its end, and the rest is said unread, not counted.
-            if parent == current:
-                chunks.append((idx, wing, stamp, None))
-            flush(chunks, size)
-            unjoined[SPLIT_UNREAD] = 1
-            close = getattr(rows, "close", None)
-            if close:
-                close()
-            return drawers, joined, unjoined
-        if parent != current:
-            flush(chunks, size)
-            current, chunks, size = parent, [], 0
-        if doc is TOO_BIG:
-            size = SPLIT_MAX_CHARS + 1
-        elif size <= SPLIT_MAX_CHARS:
-            size += len(doc or "")
-        # Past the cap the text is not kept: the rows are still counted, so too_big reports their boundaries.
-        chunks.append((idx, wing, stamp, doc if size <= SPLIT_MAX_CHARS else None))
-    flush(chunks, size)
     return drawers, joined, unjoined
 
 
@@ -551,6 +866,52 @@ def _by_wing(counts: dict[tuple[str, str], int]) -> str:
 
 SKEW_WARN = "palace-daemon runs an older redactor than the disk (its writes were not judged by these rules)"
 SKEW_STEP = "palace lane: restart palace-daemon at a boundary, then refile the window"
+# A skew this old fails the line (Oracle r3 low on #458). Under skew every hit reads "older", so a real skipped
+# redaction could stay a warn for days with nothing paging. 6 h: a restart at the next boundary and a refile are
+# hours of lane work, and the check runs daily, so the second daily run that still sees the same skew fails.
+SKEW_FAIL_AFTER = dt.timedelta(hours=6)
+SKEW_STATE_FILE = "palace-secret-drawers.skew"
+
+
+def _skew_for(age: dt.timedelta | None) -> str:
+    if age is None:
+        return "(age unknown)"
+    minutes = int(age.total_seconds() // 60)
+    return f"(for {minutes // 60} h {minutes % 60} min)"
+
+
+def skew_age(state: Path, loaded: str | None, disk: str | None, now: dt.datetime) -> dt.timedelta | None:
+    """How long this skew (the pair of shas) has lasted, from a small state file in the check's own line dir:
+    {loaded, disk, since}, shas and a time, never a value. None when the shas agree or are unknown (the file is
+    removed: the next skew starts at zero), and None when the file cannot be written (the age is then unknown).
+    A different pair, or an unreadable file, starts at zero."""
+    if loaded is None or disk is None:
+        return None  # one unknown read (a slow or degraded /health) is not the end of a skew: leave the clock alone
+    if loaded == disk:
+        with contextlib.suppress(OSError):
+            state.unlink()
+        return None
+    since = now
+    try:
+        data = json.loads(state.read_text(encoding="utf-8"))
+        if data.get("loaded") == loaded and data.get("disk") == disk:
+            since = min(now, dt.datetime.fromisoformat(data["since"]))
+            return now - since
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    try:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state.with_name(f"{state.name}.{uuid.uuid4().hex}.tmp")  # its own name: overlapping runs never share one
+        try:
+            tmp.write_text(json.dumps({"loaded": loaded, "disk": disk, "since": since.isoformat()}), encoding="utf-8")
+            os.replace(tmp, state)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+    except OSError:
+        return None
+    return now - since
 
 
 def assess(
@@ -562,10 +923,30 @@ def assess(
     since: dt.datetime,
     split: tuple | None = None,
     skew: bool = False,
+    skew_age: dt.timedelta | None = None,
+    cut: WindowProgress | None = None,
 ) -> str:
     """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
-    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first."""
-    window = f"{n} drawers filed since {since:%a %H:%M}"
+    ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first, with its age
+    (``skew_age``: since the check first saw this pair of shas; None when that cannot be known). Under skew every
+    scanner puts its hits in ``older``, so ``raw`` is empty and the line could never fail: a skew older than
+    SKEW_FAIL_AFTER fails instead, hits or not. ``cut``: how far the window got; when the run stopped at its
+    deadline the line says so first and is a warn at least, never ok."""
+    late = cut is not None and cut.late
+    deadline = ""
+    if late:
+        totals = cut.totals
+        window = f"{n} of {'?' if totals is None else sum(totals.values())} drawers filed since {since:%a %H:%M}"
+        wings = (
+            "wings finished unknown"
+            if totals is None
+            else f"{sum(1 for w, k in totals.items() if cut.judged[w] >= k)} of {len(totals)} wings finished"
+        )
+        deadline = f"run deadline ({RUN_DEADLINE_S // 60} min) reached: {wings}, the rest of the window not judged"
+        if split is None:
+            deadline += " and the split drawers not joined"
+    else:
+        window = f"{n} drawers filed since {since:%a %H:%M}"
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
         drawers, joined, unjoined = split
@@ -604,12 +985,11 @@ def assess(
     if raw:
         # Coverage that was incomplete is said even when the line fails, and before the per-wing details,
         # so a long wing list cannot push it past the line's length (CodeRabbit on b070e32a).
-        coverage = "".join(f" [{also}]" for also in (not_joined, partial) if also)
+        coverage = "".join(f" [{also}]" for also in (deadline, not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
-        if skew:  # an untimed hit stays raw under skew: the failing line says the skew too (CodeRabbit)
-            fact = f"{SKEW_WARN}; {fact}"
-            nxt = f"{SKEW_STEP}; {nxt}"
+        if late:
+            nxt = f"{DEADLINE_STEP}; {nxt}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -618,9 +998,11 @@ def assess(
         if partial:
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
-    warns = [also for also in (not_joined, partial) if also]  # coverage first, before the per-wing lists
+    warns = [also for also in (deadline, not_joined, partial) if also]  # coverage first, before the per-wing lists
+    skew_failed = skew and skew_age is not None and skew_age >= SKEW_FAIL_AFTER
     if skew:
-        warns.insert(0, SKEW_WARN)
+        why = f"; failing: skew for over {SKEW_FAIL_AFTER.total_seconds() / 3600:g} h" if skew_failed else ""
+        warns.insert(0, f"{SKEW_WARN} {_skew_for(skew_age)}{why}")
     if new:
         tally = collections.Counter()
         for kind, wings in new:
@@ -640,6 +1022,8 @@ def assess(
         )
     if warns:
         steps = [SKEW_STEP] if skew else []
+        if late:
+            steps.append(DEADLINE_STEP)
         if (
             new or older or older_split
         ):  # the wording the line had before unscanned drawers were reported
@@ -652,9 +1036,11 @@ def assess(
             steps.append("palace lane: redact the split drawers whole")
         if unscanned:
             steps.append("palace lane: look at those drawers' metadata and its writer")
-        if not_joined:
+        if unjoined["ambiguous"]:  # its chunks are in order and complete: nothing to find in the indices
+            steps.append("palace lane: for the ambiguous boundaries, redact those drawers whole")
+        if unread or counted > unjoined["ambiguous"]:
             steps.append("palace lane: look at the split drawers' chunk indices and sizes")
-        return line(NAME, "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
+        return line(NAME, "fail" if skew_failed else "warn", f"{'; '.join(warns)} ({window})", "; ".join(steps))
     return line(
         NAME, "ok", f"0 new secrets, 0 raw in {window}; {unhashed} unhashed redactions"
     )
@@ -679,10 +1065,14 @@ def _read_bounded(stream, deadline: float) -> bytes | None:
     """At most ``_HEALTH_MAX`` bytes of ``stream`` before ``deadline`` (``time.monotonic()``); None past either
     (Oracle r2 low and CodeRabbit on #458: a large or slow-dripping answer must not hold the check)."""
     buf = bytearray()
+    # read1: one recv per call. read(4096) blocks until 4096 bytes or EOF, so a server dripping 1 byte every 2 s
+    # (Content-Length 30) held the check 58 s past a 10 s deadline that is only looked at between calls (Oracle r3
+    # on #458, Flow d1090708); each recv is itself bounded by urlopen's timeout.
+    read = getattr(stream, "read1", None) or stream.read
     while True:
         if time.monotonic() > deadline:
             return None
-        chunk = stream.read(4096)
+        chunk = read(4096)
         if not chunk:
             return bytes(buf)
         buf += chunk
@@ -690,25 +1080,56 @@ def _read_bounded(stream, deadline: float) -> bytes | None:
             return None
 
 
+def _fetch_health(base: str, deadline: float) -> bytes | None:
+    """The /health body (200, or a degraded 503's), at most ``_HEALTH_MAX`` bytes, or None. Runs on a worker
+    thread; the caller bounds the WHOLE exchange (daemon_redact_sha)."""
+    left = max(0.05, deadline - time.monotonic())
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=left) as r:
+            return _read_bounded(r, deadline)
+    except urllib.error.HTTPError as err:
+        if err.code != 503:
+            return None
+        return _read_bounded(err, deadline)
+
+
 def daemon_redact_sha() -> str | None:
     """The sha256 of the mempalace.redact source palace-daemon imported, from its /health (``redact_sha``,
     keyless); None for a daemon that does not say, or does not answer. A degraded daemon answers 503 with
     the same body, and its sha is read from it (Oracle r1 on #458); a truncated, oversized or slow answer is
-    unknown (``_read_bounded``)."""
+    unknown (``_read_bounded``).
+
+    The WHOLE exchange is bounded by one deadline (Oracle r1 on #466, M1): connect, status line, headers, the
+    chunked framing and the body each block on their own recv, and a server dripping in any of them held the
+    check past the deadline (every recv under the socket timeout, their total under nothing). The exchange runs
+    on a daemon thread that is joined with the time left; a thread still running at the deadline is abandoned
+    (against a drip it lives as long as the drip does: harmless, one call per run and process exit ends it), and nothing it later returns
+    is read: the result is taken only from a thread that has ended, and the thread writes no line."""
     base = os.environ.get("PALACE_DAEMON_URL", "http://127.0.0.1:8085").rstrip("/")
     deadline = time.monotonic() + _HEALTH_DEADLINE_S
-    try:
+    out: dict = {}
+
+    def work():
         try:
-            with urllib.request.urlopen(f"{base}/health", timeout=_HEALTH_DEADLINE_S) as r:
-                text = _read_bounded(r, deadline)
-        except urllib.error.HTTPError as err:
-            if err.code != 503:
-                return None
-            text = _read_bounded(err, deadline)
-        if text is None:
-            return None
+            out["text"] = _fetch_health(base, deadline)
+        except (OSError, ValueError, http.client.HTTPException):  # the wire: the answer is unknown
+            out["text"] = None
+        except BaseException as exc:  # noqa: BLE001 -- a real bug: handed to the caller, raised there
+            out["error"] = exc
+
+    worker = threading.Thread(target=work, name="secret-drawers-health", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        return None
+    if "error" in out:
+        raise out["error"]
+    text = out.get("text")
+    if text is None:
+        return None
+    try:
         value = json.loads(text.decode("utf-8", "replace")).get("redact_sha")
-    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+    except (ValueError, AttributeError):
         return None
     return value if isinstance(value, str) and _SHA_RE.fullmatch(value) else None
 
@@ -756,12 +1177,12 @@ def daemon_start() -> dt.datetime | None:
 
 
 def body() -> None:
-    started = time.monotonic()
+    run_deadline, split_deadline = _deadlines(PROCESS_STARTED, time.monotonic())
     now = dt.datetime.now(dt.timezone.utc)
     since = now - dt.timedelta(hours=WINDOW_HOURS)
     try:
         import psycopg
-        from mempalace.redact import redact
+        from mempalace.redact import redact, redact_metadatas
     except ImportError as exc:
         emit(
             NAME,
@@ -792,9 +1213,25 @@ def body() -> None:
         return
     from mempalace import redact as _redact_mod
 
-    rules_since, skew = rules_since_for(
-        daemon_start(), daemon_redact_sha(), redact_source_sha(_redact_mod)
-    )
+    names = credential_key(_redact_mod)
+    with contextlib.suppress(Exception):  # an error comes again in a worker, which says why
+        redact_metadatas(None)  # loads the rules, so the workers start with them
+    others = _other_threads()  # counted after that load, the last thing before the fork
+    if others and WORKERS > 1:
+        print(f"{NAME}: {others} other thread(s) running, so no workers: judged in one process", file=sys.stderr)
+    if others or WORKERS < 2:
+        _check(now, since, run_deadline, split_deadline, psycopg, dsn, _redact_mod, None)
+        return
+    with Workers(WORKERS, judges(redact, redact_metadatas, names)) as workers:
+        _check(now, since, run_deadline, split_deadline, psycopg, dsn, _redact_mod, workers)
+
+
+def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn: str, _redact_mod, workers) -> None:
+    """The run itself, once its imports, its DSN and its ``workers`` (None: judge here) are there."""
+    redact, redact_metadatas = _redact_mod.redact, _redact_mod.redact_metadatas
+    loaded_sha, disk_sha = daemon_redact_sha(), redact_source_sha(_redact_mod)
+    rules_since, skew = rules_since_for(daemon_start(), loaded_sha, disk_sha)
+    age = skew_age(checks_dir() / SKEW_STATE_FILE, loaded_sha, disk_sha, now)
     # filed_at is ISO text, "…Z" or naive local: fetch 14 h wide, then parse and cut exactly.
     stamp = (since - dt.timedelta(hours=14)).strftime("%Y-%m-%dT%H:%M")
     try:
@@ -812,6 +1249,38 @@ def body() -> None:
                 )
                 hashed += cur.fetchall()
 
+            def in_window(when) -> bool:
+                return (filed(when) or now) >= since
+
+            progress = WindowProgress()
+
+            def expired() -> bool:
+                # Checked on every row a cursor hands out, BEFORE the window cut: the SQL fetches 14 h wider,
+                # and rows the cut rejects would otherwise never meet the clock (CodeRabbit on #486). Expiry
+                # ends the stream (the with-block closes the cursor) and is seen through progress.late.
+                if time.monotonic() > run_deadline:
+                    progress.late = True
+                return progress.late
+
+            def window_wings():
+                # The window's drawers by wing, without their text, so a run cut at the deadline can say
+                # how far it got. The same rows the window scan reads, cut by the same rule.
+                for table in TABLES:
+                    with conn.cursor(name=f"secret_drawers_count_{table}") as cur:
+                        cur.itersize = 5000
+                        cur.execute(
+                            f"select wing, metadata->>'filed_at' from {table} where metadata->>'filed_at' >= %s",
+                            (stamp,),
+                        )
+                        for row in cur:
+                            if expired():
+                                return
+                            if in_window(row[1]):
+                                yield row[0], row[1]
+
+            totals = count_window(window_wings(), run_deadline)
+            progress.totals = None if progress.late else totals
+
             def window():
                 # Streamed (a server-side cursor), and a metadata value over _META_TEXT_MAX is sent
                 # as NULL with a flag rather than fetched: memory holds a page, not the window.
@@ -826,10 +1295,27 @@ def body() -> None:
                             (_META_TEXT_MAX, _META_TEXT_MAX, stamp),
                         )
                         for wing, when, doc, meta, too_big in cur:
-                            if (filed(when) or now) >= since:
+                            if expired():
+                                return
+                            if in_window(when):
                                 yield wing, when, doc, TOO_BIG if too_big else meta
 
-            raw, older, unhashed, n = scan_window(window(), redact, rules_since, skew=skew)
+            if progress.totals is None:
+                # The count itself ran into the deadline: the scan is not started (CodeRabbit on #486).
+                progress.late = True
+                raw, older, unhashed, n = collections.Counter(), collections.Counter(), 0, 0
+            else:
+                raw, older, unhashed, n = scan_window(
+                    window(),
+                    redact,
+                    rules_since,
+                    skew=skew,
+                    redact_metadatas=redact_metadatas,
+                    names=credential_key(_redact_mod),
+                    deadline=run_deadline,
+                    progress=progress,
+                    workers=workers,
+                )
 
             def split_rows():
                 # ONE stream over both tables, ordered by parent then index: a drawer's chunks can sit in
@@ -855,16 +1341,23 @@ def body() -> None:
                     for parent, idx, wing, stamp, doc, big in cur:
                         yield parent, idx, wing, stamp, TOO_BIG if big else doc
 
-            split = scan_split_drawers(
-                split_rows(), redact, rules_since, raw, older, deadline=started + SPLIT_DEADLINE_S, skew=skew
-            )
+            if progress.late:
+                # Past the run deadline already: the split query (a sort over every chunk) is not even sent,
+                # and the line says so (assess).
+                split = None
+            else:
+                split = scan_split_drawers(
+                    split_rows(), redact, rules_since, raw, older, deadline=split_deadline, skew=skew, workers=workers
+                )
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
         emit(
             NAME,
             line(
                 NAME,
                 "fail",
-                f"query failed: {exc_reason(exc)} (read {now.astimezone():%H:%M})",
+                f"{exc}, so not every drawer was judged (read {now.astimezone():%H:%M})"
+                if isinstance(exc, WorkerFailed)
+                else f"query failed: {exc_reason(exc)} (read {now.astimezone():%H:%M})",
                 "owner palace lane",
             ),
         )
@@ -882,6 +1375,8 @@ def body() -> None:
             since.astimezone(),
             split,
             skew,
+            age,
+            cut=progress,
         ),
     )
 

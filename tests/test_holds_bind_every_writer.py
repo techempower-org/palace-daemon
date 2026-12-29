@@ -3,7 +3,7 @@
 #459 kept the diary path out of a held wing. Every other writer still filed into it: POST /memory and the MCP
 ``mempalace_add_drawer`` tool, ``mempalace_update_drawer`` (PATCH /memory/{id}), ``mempalace_checkpoint``,
 ``mempalace_rename_wing``, ``mempalace_rate_memory`` (a metadata upsert) and the MCP ``mempalace_mine`` tool,
-which no mining pause reaches. Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary
+which no mining pause reached then (it does since Flow dd1b5e86). Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary
 path and any upsert refuse a held wing with one named error, via bench_lock in ONE shared helper, not per
 endpoint; red test per path ...; the lead-run refile is the one flagged exception."
 
@@ -61,12 +61,20 @@ class _LockDir(unittest.TestCase):
         """Run one MCP tools/call through main._call. Returns the result payload when the write was refused;
         raises _Reached when it got as far as the tool executor."""
         req = {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+        # the slot is granted (the drawer's wing is read inside it, CodeRabbit review 6517581923 on #464); the
+        # tool executor is where _Reached is raised
         with (
-            mock.patch.object(main, "_sem_for", side_effect=_Reached(tool)),
+            mock.patch.object(main, "_sem_for", return_value=_AsyncCM()),
+            mock.patch.object(main._mp, "handle_request", side_effect=_Reached(tool)) as executor,
             mock.patch.object(main, "_drawer_wing_of", return_value=drawer_wing, create=True),
         ):
             out = asyncio.run(main._call(req))
         self.assertEqual(out["id"], 5)
+        if "result" not in out:  # the executor's _Reached came back as an error envelope: not refused
+            # another error envelope (the in-flight limit's -32003) is no proof that the write got through
+            self.assertTrue(executor.called, out)
+            raise _Reached(tool)
+        self.assertFalse(executor.called, "refused, but the executor ran")
         return json.loads(out["result"]["content"][0]["text"])
 
     def assert_held(self, payload, wing="money"):
@@ -188,15 +196,17 @@ class MemoryEndpoints(_LockDir):
 
     def _send(self, method, path, body, drawer_wing="palace_nemotron"):
         with (
-            mock.patch.object(main, "_sem_for", side_effect=_Reached(path)),
+            mock.patch.object(main, "_sem_for", return_value=_AsyncCM()),
+            mock.patch.object(main._mp, "handle_request", side_effect=_Reached(path)),
             mock.patch.object(main, "_drawer_wing_of", return_value=drawer_wing, create=True),
         ):
             return self.client.request(method, path, json=body)
 
     def assert_reached(self, resp):
         # the app's exception handler answers the executor's _Reached as a 500 naming its class
-        self.assertEqual(resp.status_code, 500, resp.text)
-        self.assertEqual(resp.json().get("error_class"), "_Reached")
+        # the slot is granted and the executor's _Reached comes back as a 500 naming it, or inside an error envelope
+        self.assertIn("_Reached", resp.text)
+        self.assertNotIn("wing_held", resp.text)
 
     def assert_409(self, resp, wing="money"):
         self.assertEqual(resp.status_code, 409, resp.text)
@@ -302,7 +312,7 @@ class McpWriteToolsControls(_LockDir):
         ("mempalace_rate_memory", {"drawer_id": "d1", "useful": True}),
         ("mempalace_checkpoint", {"items": [{"wing": "palace_nemotron", "room": "r", "content": "a"}]}),
         ("mempalace_rename_wing", {"from_wing": "a", "to_wing": "b"}),
-        ("mempalace_mine", {"source": "/x", "wing": "palace_nemotron"}),
+        # not mempalace_mine: any hold pauses it, whatever its wing (Flow dd1b5e86, test_mcp_mine_honours_holds)
         ("mempalace_diary_write", {"agent_name": "claude", "entry": "x", "wing": "palace_nemotron"}),
         ("mempalace_create_tunnel", {"source_wing": "a", "source_room": "r", "target_wing": "b", "target_room": "r", "label": "x"}),
     ]
@@ -315,7 +325,7 @@ class McpWriteToolsControls(_LockDir):
 
     def test_a_mining_only_hold_blocks_no_writer(self):
         self.mining_only_hold()
-        for tool, args in self.CASES + [("mempalace_mine", {"source": "/x"})]:
+        for tool, args in self.CASES:
             held_args = {**args, "wing": "money"} if "wing" in args else args
             with self.subTest(tool=tool), self.assertRaises(_Reached):
                 self.call(tool, held_args, drawer_wing="money")
