@@ -118,13 +118,14 @@ class ResumeCutWindow(unittest.TestCase):
                     got = [d for d in got if d.filed < named["high"]]
                 if "id" in named:
                     after = (named["wing"], named["filed"], named["id"])
-                    got = [d for d in got if (d.wing, d.filed, d.id) > after]
-                if "order by" in sql:
-                    got.sort(key=lambda d: (d.wing, d.filed, d.id))
+                    past = ", id) > (" in sql
+                    got = [d for d in got if (d.wing, d.filed, d.id) > after or (not past and (d.wing, d.filed, d.id) == after)]
+                # No order asked for: any may come. Here the last filed first, in the reverse of the ids.
+                got.sort(key=lambda d: (d.wing, d.filed, d.id), reverse="order by wing, metadata->>'filed_at', id" not in sql)
                 if "document" not in sql:
                     self.rows = [(d.wing, d.filed) for d in got]
                 else:
-                    self.rows = [(d.wing, d.filed, d.doc, None, False, d.id)[: 6 if "order by" in sql else 5] for d in got]
+                    self.rows = [(d.wing, d.filed, d.doc, None, False, d.id)[: 6 if ", id from" in sql else 5] for d in got]
                 return self
 
             def __iter__(self):
