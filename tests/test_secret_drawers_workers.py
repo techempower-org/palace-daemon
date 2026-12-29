@@ -16,6 +16,7 @@ import importlib.util
 import io
 import multiprocessing
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -267,7 +268,10 @@ class Deadline(Base):
 class Body(Base):
     """body() with its workers, over a stub database."""
 
-    def line(self, window, chunks=(), count=None, redact=None, seen=None):
+    def line(self, window, chunks=(), count=None, redact=None, seen=None, others=0):
+        """The line body() writes. ``others``: the live threads it is told of (this test process may hold some that
+        an earlier test left), None for the real count."""
+
         class Cur:
             rows = ()
 
@@ -323,6 +327,7 @@ class Body(Base):
             mock.patch.object(sd, "PROCESS_STARTED", time.monotonic()),
             mock.patch.object(sd, "WORKERS", sd.WORKERS if count is None else count),
             mock.patch.object(self.redactor, "redact", redact or self.real),
+            mock.patch.object(sd, "_other_threads", sd._other_threads if others is None else lambda: others),
             contextlib.redirect_stdout(buf),
         ):
             self.assertEqual(sd.main(), 0)
@@ -350,6 +355,36 @@ class Body(Base):
             self.line([("w1", NEW, "clean", None)], seen=seen)
         self.assertEqual(seen, [sd.WORKERS, sd.WORKERS])  # at the daemon's /health, and at connect()
         self.assertEqual(threads, [threading.active_count()])
+
+    def test_another_live_thread_means_no_fork(self):
+        """A lock that thread holds would stay locked in a worker: the run judges in this process, and says so."""
+        window, chunks, done, err = list(rows()), list(split()), threading.Event(), io.StringIO()
+        alone = self.line(window, chunks, count=1)
+        thread = threading.Thread(target=done.wait, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.object(sd, "Workers", side_effect=AssertionError("forked")), contextlib.redirect_stderr(err):
+                self.assertEqual(self.line(window, chunks, others=None), alone)
+        finally:
+            done.set()
+            thread.join()
+        self.assertIn("judged in one process", err.getvalue())
+
+    def test_the_check_itself_has_one_thread_when_it_forks(self):
+        """The control: the unit runs this file as a process of its own. If an import or the rules' load ever starts a
+        thread, the workers are lost there, and the run is some three times slower: that must fail here."""
+        code = (
+            "import contextlib, secret_drawers as sd, psycopg\n"
+            "from mempalace.redact import redact_metadatas\n"
+            "with contextlib.suppress(Exception):\n"
+            "    redact_metadatas(None)\n"
+            "print(sd._other_threads())"
+        )
+        path = os.pathsep.join(filter(None, [str(CHECKS), os.environ.get("PYTHONPATH")]))
+        got = subprocess.run(
+            [sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": path}, capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual((got.returncode, got.stdout.strip()), (0, "0"), got.stderr)
 
     def test_a_dead_worker_fails_the_line(self):
         def redact(text):
