@@ -2511,7 +2511,13 @@ def _drain_state_for(target: str, mode: str) -> str:
 
     Call it on the event loop, not in a thread: the pass moves lines between the two files and its memory only
     between awaits on this loop (the boundary's rename, read and rewrite have no await between them), so a read here
-    sees each line in one place."""
+    sees each line in one place. The read is synchronous on purpose and has no cap: it reads the same two files the
+    pass itself reads and rewrites synchronously on this loop, once each, line by line (a captured production queue
+    held 142 lines; the pass empties the live file every run), plus the mined-state map the pass also loads. A queue
+    big enough to stall the loop here stalls the pass first (nebula r1 (a) on #495).
+
+    A line stays in ``.processing`` until its pass ends, so a copy whose mine has already finished in this pass reads
+    ``active``, not ``done``, until then: the share sweep holds it and asks again next run (nebula r1 (b))."""
     path = _pending_mines_path()
     in_proc = _queue_file_targets(path + ".processing", target, mode)
     if in_proc:
