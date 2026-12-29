@@ -423,11 +423,18 @@ def _serve(conn, others, work: dict) -> None:
             conn.send(answer)
 
 
+def _other_threads() -> int:
+    """The live Python threads besides this one. A fork copies only the caller, so a lock another holds would stay
+    locked in the worker: body() forks only at 0. That is the case when the unit runs this file (a process of its own,
+    not the daemon). A thread that C code started is not counted."""
+    return threading.active_count() - 1
+
+
 class Workers:
     """``count`` processes that run ``judges`` jobs. Forked, so they hold the rules the parent loaded; made before
-    the parent opens its database connection or starts a thread, since a fork must copy neither. Each has one page
-    at a time, over its own pipe, so a worker that dies is seen at once (its pipe ends) and nothing can deadlock.
-    They hold no state worth saving: close() kills them."""
+    the parent opens its database connection or starts a thread, since a fork must copy neither (body() asks
+    _other_threads() first). Each has one page at a time, over its own pipe, so a worker that dies is seen at once (its
+    pipe ends) and nothing can deadlock. They hold no state worth saving: close() kills them."""
 
     def __init__(self, count: int, work: dict) -> None:
         ctx = multiprocessing.get_context("fork")
@@ -1207,11 +1214,14 @@ def body() -> None:
     from mempalace import redact as _redact_mod
 
     names = credential_key(_redact_mod)
-    if WORKERS < 2:
-        _check(now, since, run_deadline, split_deadline, psycopg, dsn, _redact_mod, None)
-        return
     with contextlib.suppress(Exception):  # an error comes again in a worker, which says why
         redact_metadatas(None)  # loads the rules, so the workers start with them
+    others = _other_threads()  # counted after that load, the last thing before the fork
+    if others and WORKERS > 1:
+        print(f"{NAME}: {others} other thread(s) running, so no workers: judged in one process", file=sys.stderr)
+    if others or WORKERS < 2:
+        _check(now, since, run_deadline, split_deadline, psycopg, dsn, _redact_mod, None)
+        return
     with Workers(WORKERS, judges(redact, redact_metadatas, names)) as workers:
         _check(now, since, run_deadline, split_deadline, psycopg, dsn, _redact_mod, workers)
 

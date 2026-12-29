@@ -382,7 +382,11 @@ class Body(Base):
         )
         path = os.pathsep.join(filter(None, [str(CHECKS), os.environ.get("PYTHONPATH")]))
         got = subprocess.run(
-            [sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": path}, capture_output=True, text=True, timeout=60
+            [sys.executable, "-c", code],
+            env={**os.environ, "PYTHONPATH": path},
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
         self.assertEqual((got.returncode, got.stdout.strip()), (0, "0"), got.stderr)
 

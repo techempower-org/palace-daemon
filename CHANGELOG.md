@@ -15,7 +15,8 @@
   was 252 s of a 614 s scan. One with a hit is judged for each drawer.
 - The redactions run in 4 worker processes (`WORKERS`), for the window scan and the split pass: one process judged 6 of 46
   wings of a 255,916-drawer window in the 12 min. The parent alone reads the database, keeps the deadline and counts. The
-  workers are forked before the database connection and before any thread. A worker that dies or raises is a **fail**
+  workers are forked before the database connection and before any thread; if another Python thread is already
+  running then, the run judges in one process and says so on stderr. A worker that dies or raises is a **fail**
   ("so not every drawer was judged"), and a page still out at the deadline counts as not judged. When one cannot start,
   those already started are stopped. The line is the one a single process writes. Cost: up to 4 cores at nice 10 while it runs, about 7 MB of memory a worker on made-up drawers.
 - No rule is skipped: a write runs every rule on metadata, the PIN one too (`redact_metadatas` calls `redact()`), so the
