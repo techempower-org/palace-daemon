@@ -373,6 +373,123 @@ class BackupCheckNamesTheFileItLoads(unittest.TestCase):
         self.assertNotIn("~/.config/palace-checks/env", lines[0])
 
 
+# A command root runs must never write under the account's home: root follows a symlinked parent the account
+# planted there, so the write lands wherever the account points it (money r2 on pd#471).
+WRITERS = {"install", "cp", "mv", "tee", "rm", "ln", "mkdir", "chmod", "chown", "touch", "rsync", "dd", "truncate"}
+SHELLS = {"sh", "bash", "dash"}
+DOC_HOME = re.compile(r"(?<![\w/.])~|\$HOME\b|\$\{HOME\}|/home/|@HOME@|%h/")
+SCRIPT_HOME = re.compile(r"\$\{?(home|userdir|checks|envfile)\b")
+
+
+def _doc_lines(text: str) -> list[str]:
+    """A doc's lines with quote markers and fences gone, each inline code span on one line."""
+    lines = [re.sub(r"^\s*>\s?", "", ln) for ln in text.splitlines() if not ln.lstrip().startswith("```")]
+    joined = re.sub(r"\\\n\s*", " ", "\n".join(lines))
+    joined = re.sub(r"`[^`]*`", lambda m: m.group(0).replace("\n", " "), joined)
+    return joined.splitlines()
+
+
+def root_writes_in_doc(text: str) -> list[str]:
+    """Each ``sudo`` command (up to the next pipe, ``;``, ``&&`` or code span end) that writes under a home."""
+    found = []
+    for line in _doc_lines(text):
+        for m in re.finditer(r"(?<![\w-])sudo\s+([^`|;&\n]*)", line):
+            words = m.group(1).split()
+            while words and words[0].startswith("-"):
+                if words[0] == "-u" and len(words) > 1 and words[1] != "root":
+                    words = []  # runs as the account, not as root
+                    break
+                words = words[2:] if words[0] in ("-u", "-g") else words[1:]
+            if not words:
+                continue
+            cmd = os.path.basename(words[0])
+            writes = cmd in WRITERS or cmd in SHELLS or (cmd == "sed" and "-i" in words) or ">" in m.group(1)
+            if writes and DOC_HOME.search(m.group(1)):
+                found.append(m.group(0).strip())
+    return found
+
+
+def root_writes_in_script(text: str) -> list[str]:
+    """Lines of a root-run shell script that write under the account's home other than through ``as_user``."""
+    found = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("as_user "):
+            continue
+        words = s.split()
+        cmd = words[0]
+        if (cmd in WRITERS and SCRIPT_HOME.search(s)) or re.search(r">>?\s*\"?\$\{?(home|userdir|checks|envfile)\b", s):
+            found.append(s)
+    return found
+
+
+class NoRootWriteIntoTheAccountsHome(unittest.TestCase):
+    """money r2 on pd#471: root reads the account's files at most; any write there runs as the account."""
+
+    DOCS = sorted([ROOT / "README.md", *ROOT.glob("docs/**/*.md")])
+    ROOT_SCRIPTS = [SYS / "install-system-checks.sh"]
+
+    def test_the_scanners_see_a_root_write_and_pass_the_account_run_form(self):
+        bad = "> (for example `sudo install -o jp -g jp -m 0600 /etc/palace-daemon/env\n>   ~jp/.config/palace-daemon/env`)"
+        self.assertEqual(len(root_writes_in_doc(bad)), 1)
+        for b in ("`sudo cp /etc/x $HOME/.config/x`", "`sudo tee /home/jp/.config/x < /etc/x`",
+                  "`sudo sh -c 'cat /etc/x > ~/.config/x'`", "`sudo -u root rm ~/.config/x`"):
+            with self.subTest(bad=b):
+                self.assertEqual(len(root_writes_in_doc(b)), 1)
+        for ok in ("`sudo cat /etc/palace-daemon/env | (umask 077; cat > ~/.config/palace-daemon/env)`",
+                   "`sudo -u jp install -m 0600 /tmp/x ~/.config/x`",
+                   "`sudo python3 -I scripts/systemd/root_env.py ensure --src ~ACCOUNT/.config/x/env`",
+                   "`sudo stat -c '%n' /etc/palace-daemon`"):
+            with self.subTest(ok=ok):
+                self.assertEqual(root_writes_in_doc(ok), [])
+        self.assertEqual(len(root_writes_in_script('    rm -f -- "$userdir/$svc"\n')), 1)
+        self.assertEqual(len(root_writes_in_script('echo x > "$checks/line"\n')), 1)
+        self.assertEqual(root_writes_in_script('as_user mkdir -p -m 0700 "$checks"\n'), [])
+
+    def test_no_doc_has_root_write_under_a_home(self):
+        self.assertGreater(len(self.DOCS), 5)
+        for doc in self.DOCS:
+            with self.subTest(doc=str(doc.relative_to(ROOT))):
+                self.assertEqual(root_writes_in_doc(doc.read_text()), [])
+
+    def test_no_root_run_installer_line_writes_under_the_home_except_as_the_account(self):
+        for script in self.ROOT_SCRIPTS:
+            with self.subTest(script=script.name):
+                self.assertEqual(root_writes_in_script(script.read_text()), [])
+
+    def test_the_runbook_restores_the_full_home_file_as_the_account(self):
+        text = (ROOT / "docs/ops/palace-daemon-unit.md").read_text()
+        self.assertIn("sudo cat /etc/palace-daemon/env | (umask 077; cat > ~/.config/palace-daemon/env)", text)
+
+
+class RootEnvSaysHowManyKeysItCopied(unittest.TestCase):
+    """money r2 on pd#471 (optional note): a copy made from a trimmed home file shows itself by its key count."""
+
+    def test_created_prints_the_key_count_and_no_value(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "env"
+            src.write_text(f"# comment\n{KEY_NAME}={FAKE}\nexport PALACE_CHECKS_DIR=/srv/checks\n\nBAD LINE\n")
+            dest = Path(d) / "etc" / "env"
+            r = subprocess.run([sys.executable, "-I", str(HELPER), "ensure", "--src", str(src), "--dest", str(dest),
+                                "--src-uid", str(os.getuid()), "--owner", f"{os.getuid()}:{os.getgid()}"],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("(2 keys)", r.stdout)
+            self.assertNotIn("fake-value", r.stdout + r.stderr)
+            r = subprocess.run([sys.executable, "-I", str(HELPER), "ensure", "--src", str(src), "--dest", str(dest),
+                                "--src-uid", str(os.getuid()), "--owner", f"{os.getuid()}:{os.getgid()}"],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("kept as it is", r.stdout)
+
+
+class BackupCheckDocNamesTheRootEnvFile(unittest.TestCase):
+    def test_the_module_doc_names_the_file_the_system_unit_loads(self):
+        doc = (ROOT / "scripts/checks/palace_backup.py").read_text().split('"""')[1]
+        self.assertIn("/etc/palace-checks/env", doc)
+        self.assertNotIn("~/.config/palace-checks/env", doc)
+
+
 class DaemonInstallerMakesTheRootCopy(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location("install_daemon_unit", SYS / "install_daemon_unit.py")
