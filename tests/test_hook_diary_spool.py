@@ -438,5 +438,148 @@ class TestSetAsideEntries(_Harness):
         self.assertEqual(len(self.daemon.rows), 1)
 
 
+class TestMalformedSpoolRecords(_Harness):
+    """CodeRabbit 5083514802 (Major): a readable record with bad fields (``"args": null``, ``"attempts": "bad"``)
+    raised out of the drain, so one bad a.json stopped a valid z.json from replaying. The whole record is checked
+    inside the guarded read: a malformed one is set aside and the drain goes on."""
+
+    def test_a_malformed_record_is_set_aside_and_the_next_one_replays(self):
+        good = {"args": self.args(session="s-z"), "attempts": 0, "spooled_at": "2026-12-27T21:43:00"}
+        for bad in ({"args": None, "attempts": 0}, {"args": self.args(), "attempts": "bad"},
+                    {"args": self.args(), "attempts": True}, {"args": self.args(), "attempts": -1},
+                    {"args": "not a dict", "attempts": 0}, {"attempts": 0}, ["a", "list"]):
+            with self.subTest(bad=bad):
+                d = hook._diary_spool_dir()
+                shutil.rmtree(d, ignore_errors=True)
+                d.mkdir(parents=True)
+                (d / "a.json").write_text(json.dumps(bad))
+                (d / "z.json").write_text(json.dumps(good))
+                self.daemon.mode = "ok"
+                before = len(self.daemon.requests)
+                self.assertEqual(hook._drain_diary_spool(URL, None), 1)
+                self.assertEqual([f.name for f in self.spooled()], [])
+                self.assertEqual(sorted(f.name for f in (d / "failed").glob("*.json")), ["a.json"])
+                sent = [r["params"]["arguments"]["session_id"] for r in self.daemon.requests[before:]]
+                self.assertEqual(sent, ["s-z"], "the malformed record was sent, or the valid one was not")
+
+    def test_control_a_record_without_attempts_is_not_malformed_it_is_written_with_them(self):
+        d = hook._diary_spool_dir()
+        d.mkdir(parents=True)
+        self.daemon.mode = "refused"
+        hook._save_diary_entry(URL, self.args())
+        rec = json.loads(self.spooled()[0].read_text())
+        self.assertIs(type(rec["attempts"]), int)
+        self.assertIsInstance(rec["args"], dict)
+
+
+class TestSpoolFileIsSynced(_Harness):
+    """CodeRabbit 5083514795: the spool file was renamed into place unsynced, so a power loss could leave it empty
+    and the write it kept could not replay. It is flushed and fsynced before the rename, as the journal writer does;
+    an fsync error propagates, so the save says NOT spooled."""
+
+    def test_fsync_comes_before_the_rename(self):
+        order = []
+        real_fsync, real_replace = os.fsync, os.replace
+        with patch.object(hook.os, "fsync", side_effect=lambda fd: (order.append("fsync"), real_fsync(fd))[1]), \
+                patch.object(hook.os, "replace", side_effect=lambda a, b: (order.append("replace"), real_replace(a, b))[1]):
+            self.daemon.mode = "refused"
+            ok, detail = hook._save_diary_entry(URL, self.args())
+        self.assertFalse(ok)
+        self.assertIn("spooled for replay", detail)
+        self.assertEqual(order[:2], ["fsync", "replace"], order)
+
+    def test_an_fsync_error_is_not_spooled_and_leaves_no_temp_file(self):
+        with patch.object(hook.os, "fsync", side_effect=OSError(5, "Input/output error")):
+            self.daemon.mode = "refused"
+            ok, detail = hook._save_diary_entry(URL, self.args())
+        self.assertFalse(ok)
+        self.assertIn("NOT spooled", detail)
+        self.assertEqual(self.spooled(), [])
+        self.assertEqual(list(hook._diary_spool_dir().glob(".spool-*")), [])
+
+
+class TestTotalDeadline(unittest.TestCase):
+    """CodeRabbit 5083514791: urlopen(timeout=) bounds each socket operation, not the exchange, so an answer that
+    trickles in kept the replay (and the host drain lock) past its deadline. With a deadline the exchange is bounded
+    as a whole: connect, headers and body. A real socket here; no daemon."""
+
+    def setUp(self):
+        import socket
+        import threading
+
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(1)
+        self.addCleanup(self.srv.close)
+        self.port = self.srv.getsockname()[1]
+        self.stop = threading.Event()
+        self.addCleanup(self.stop.set)
+        self.trickle = True
+
+        def serve():
+            import time as _t
+
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            with conn:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                head, _, rest = buf.partition(b"\r\n\r\n")
+                n = int([ln.split(b":")[1] for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")][0])
+                while len(rest) < n:
+                    rest += conn.recv(4096)
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [
+                    {"type": "text", "text": json.dumps({"success": True, "entry_id": "diary_w_0"})}]}}).encode()
+                try:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                 b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n")
+                    for i in range(len(body)):
+                        if self.stop.is_set():
+                            return
+                        conn.sendall(body[i:i + 1])
+                        if self.trickle:
+                            _t.sleep(0.05)
+                except OSError:
+                    return
+
+        threading.Thread(target=serve, daemon=True).start()
+        p = patch.object(hook, "DIARY_SEND_MIN_S", 0.05)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(hook, "_log")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def args(self):
+        return {"agent_name": "claude", "entry": "x", "topic": "checkpoint", "wing": "w", "session_id": "s-1",
+                "idempotency_key": "k"}
+
+    def test_an_answer_that_trickles_in_is_cut_at_the_deadline(self):
+        import time as _t
+
+        t0 = _t.monotonic()
+        ok, detail = hook._write_diary(f"http://127.0.0.1:{self.port}", self.args(), _t.monotonic() + 0.5)
+        took = _t.monotonic() - t0
+        self.assertFalse(ok, detail)
+        self.assertLess(took, 2.0, f"the exchange ran {took:.1f}s past a 0.5s deadline")
+
+    def test_control_a_prompt_answer_lands_and_leaves_no_alarm_armed(self):
+        import signal
+        import time as _t
+
+        self.trickle = False
+        before = signal.getsignal(signal.SIGALRM)
+        ok, detail = hook._write_diary(f"http://127.0.0.1:{self.port}", self.args(), _t.monotonic() + 5)
+        self.assertTrue(ok, detail)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        self.assertIs(signal.getsignal(signal.SIGALRM), before)
+
+
 if __name__ == "__main__":
     unittest.main()
