@@ -180,7 +180,7 @@ class Window(unittest.TestCase):
 
     def test_short_and_long_values_share_one_bound(self):
         mixed = [{"note": v} for i in range(3) for v in (f"plain {i}", f"{i} {self.LONG}")]
-        with mock.patch.object(sd, "_KEEP_ENTRIES", 4):
+        with mock.patch.object(sd, "_KEEP_ENTRIES", 5):  # four values and the key "note", judged as a string too
             self.metas(*mixed, *mixed[2:], *mixed[:2])  # all six, the last four again, then the two pushed out
         self.assertEqual([self.asked[repr([m])] for m in mixed], [2, 2, 1, 1, 1, 1])
 

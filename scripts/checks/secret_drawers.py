@@ -30,7 +30,6 @@ import bisect
 import collections
 import contextlib
 import datetime as dt
-import functools
 import hashlib
 import http.client
 import json
@@ -322,10 +321,11 @@ def _as_judged(text: str, place: tuple | None, redact, redact_metadatas, names: 
 # One run judges a metadata string once for each place it stands in (_judge_once). Every call of the write path's
 # functions costs about 0.2 ms however short the text (they look at the rules' files first), and a drawer holds some
 # thirty strings, nearly all of them the last drawer's: judged one by one they cost nine times what an 800-character
-# drawer's own text does, and took the check past its unit's 15 min (Flow da26f153). The most recent _KEEP_ENTRIES are
-# kept. Of a string longer than _KEEP_CHARS only the sha256 is kept, and only when it is clean: the whole text of a
-# split diary entry is copied onto each of its chunks (aaak_source, some 24,000 characters at 54 ms), and judging it for
-# every chunk was 252 s of a 614 s scan (12-27). One with a hit is judged each time, so what is kept stays small.
+# drawer's own text does, and took the check past its unit's 15 min (Flow da26f153). The last _KEEP_ENTRIES
+# used are kept. Of a string longer than _KEEP_CHARS with its key only a sha256 is kept, and only when it is clean: the
+# whole text of a split diary entry is copied onto each of its chunks (aaak_source, some 24,000 characters at 54 ms), and
+# judging it for every chunk was 252 s of a 614 s scan (12-27). One with a hit is judged each time, so what is kept stays
+# small.
 _KEEP_ENTRIES = 1 << 16
 _KEEP_CHARS = 512
 
@@ -335,23 +335,20 @@ def _judge_once(redact, redact_metadatas, names: re.Pattern):
     value can be clean under one key and a hit under another. A value is judged by the rules of the moment it is
     first seen, so a vault value that changes during the run is not looked for in the strings already judged."""
 
-    @functools.lru_cache(maxsize=_KEEP_ENTRIES)
-    def kept(text: str, place: tuple | None) -> str:
-        return _as_judged(text, place, redact, redact_metadatas, names)
-
-    clean: dict[tuple[bytes, tuple | None], None] = {}  # the long ones, oldest first
+    seen: dict = {}  # least recently used first: (text, place) to its judgement, or the digest of a long pair to None
 
     def judge(text: str, place: tuple | None) -> str:
-        if len(text) <= _KEEP_CHARS:
-            return kept(text, place)
-        key = (hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest(), place)
-        if key in clean:
-            return text
+        asked = (text, place)
+        long = len(text) + len(str(place[0]) if place else "") > _KEEP_CHARS
+        key = hashlib.sha256(repr(asked).encode()).digest() if long else asked
+        if key in seen:
+            out = seen[key] = seen.pop(key)  # now the last one used
+            return text if long else out
         out = _as_judged(text, place, redact, redact_metadatas, names)
-        if out == text:
-            clean[key] = None
-            if len(clean) > _KEEP_ENTRIES:
-                del clean[next(iter(clean))]
+        if not long or out == text:
+            seen[key] = None if long else out
+            if len(seen) > _KEEP_ENTRIES:
+                del seen[next(iter(seen))]
         return out
 
     return judge
@@ -435,13 +432,17 @@ class Workers:
     def __init__(self, count: int, work: dict) -> None:
         ctx = multiprocessing.get_context("fork")
         self.procs, self.conns = [], []
-        for _ in range(count):
-            ours, theirs = ctx.Pipe()
-            proc = ctx.Process(target=_serve, args=(theirs, [*self.conns, ours], work), daemon=True)
-            proc.start()
-            theirs.close()
-            self.procs.append(proc)
-            self.conns.append(ours)
+        try:
+            for _ in range(count):
+                ours, theirs = ctx.Pipe()
+                self.conns.append(ours)
+                with theirs:  # the worker holds its own copy
+                    proc = ctx.Process(target=_serve, args=(theirs, list(self.conns), work), daemon=True)
+                    proc.start()
+                self.procs.append(proc)
+        except BaseException:
+            self.close()  # no one else can: the caller has no object
+            raise
 
     def __enter__(self):
         return self

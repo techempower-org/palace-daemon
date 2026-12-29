@@ -9,15 +9,15 @@
   some thirty strings, most of them the same as the last drawer's.
 - `scan_window` now keeps the judgement of a string for the run, under its text and its whole place (its key, whether that
   is a top-level one, the keys above it), since the same value can be clean in one place and a hit in another. Every drawer
-  that holds a hit is still counted. The last 65,536 are kept.
-- A string over 512 characters is judged once too, while it is clean: only its sha256 is kept, with its place. A split
+  that holds a hit is still counted. The last 65,536 used are kept in each worker, short and long together.
+- A string over 512 characters with its key is judged once too, while it is clean: only a sha256 of both is kept. A split
   diary entry's whole text is copied onto each of its chunks (`aaak_source`), and on a real window judging it every time
   was 252 s of a 614 s scan. One with a hit is judged for each drawer.
 - The redactions run in 4 worker processes (`WORKERS`), for the window scan and the split pass: one process judged 6 of 46
   wings of a 255,916-drawer window in the 12 min. The parent alone reads the database, keeps the deadline and counts. The
   workers are forked before the database connection and before any thread. A worker that dies or raises is a **fail**
-  ("so not every drawer was judged"), and a page still out at the deadline counts as not judged. The line is the one a
-  single process writes. Cost: up to 4 cores at nice 10 while it runs, about 7 MB of memory a worker on made-up drawers.
+  ("so not every drawer was judged"), and a page still out at the deadline counts as not judged. When one cannot start,
+  those already started are stopped. The line is the one a single process writes. Cost: up to 4 cores at nice 10 while it runs, about 7 MB of memory a worker on made-up drawers.
 - No rule is skipped: a write runs every rule on metadata, the PIN one too (`redact_metadatas` calls `redact()`), so the
   check does as well.
 - A vault value that changes during a run is not looked for in the metadata strings already judged in that run.
