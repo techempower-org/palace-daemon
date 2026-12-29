@@ -91,6 +91,12 @@ class IdsFromTheScans(unittest.TestCase):
         raw = sd.scan_window([("w1", NEW, f"a {CANARY}")], stub, LOADED, ids=[])[0]
         assert raw == {("w1", "litellm"): 1}
 
+    def test_each_field_is_one_plain_field(self):
+        """A missing table or id is ``-``; no field can break a line or a column."""
+        text = sd.ids_text([("raw", None, None, "w", "a\tb\nc"), ("older", "t", "x y", "w", "k")], "test")
+        body = [ln for ln in text.splitlines() if not ln.startswith("#")]
+        assert body == ["raw\t-\t-\tw\ta?b?c", "older\tt\t?\tw\tk"], body
+
     def test_a_straddle_and_an_ambiguous_run_name_their_parent_ids(self):
         rows = [
             ("p1", 0, "w1", NEW, "clean text then CANARYSE", "mempalace_drawers"),
@@ -294,6 +300,39 @@ class IdsFile(unittest.TestCase):
         window, split = self.hits()
         line = self.run_check(window, split)
         assert "[ids not saved: " in line, line
+        assert not list(self.ids_path.parent.glob("*.ids.*")), "a save that failed leaves no temp file"
+
+    def test_a_link_at_the_temp_name_is_never_written_through(self):
+        """The temp name is removed before it is opened; one put back in between (here: the removal does nothing)
+        makes the save fail, and the file the link names is untouched."""
+        target = self.tmp / "target"
+        target.write_text("kept\n")
+        state = self.tmp / "state"
+        state.mkdir()
+        (state / f"palace-secret-drawers.ids.{os.getpid()}.tmp").symlink_to(target)
+        window, split = self.hits()
+        with mock.patch.object(Path, "unlink", lambda self, missing_ok=False: None):
+            line = self.run_check(window, split)
+        assert "[ids not saved: " in line, line
+        assert target.read_text() == "kept\n"
+
+    def test_a_temp_file_a_crash_left_does_not_stop_the_save(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        (state / f"palace-secret-drawers.ids.{os.getpid()}.tmp").write_text("left by a crash\n")
+        window, split = self.hits()
+        line = self.run_check(window, split)
+        assert "[ids not saved" not in line, line
+        assert self.ids_lines() and not list(state.glob("*.ids.*")), "saved, and the old temp is gone"
+
+    def test_the_split_query_carries_the_table_to_the_rows(self):
+        window, split = self.hits()
+        self.run_check(window, split)
+        q = [s for s in self.sql if "parent_drawer_id" in s][0]
+        assert q.startswith("select p, i, wing, f, case when big then null else document end, big, t from ("), q
+        assert "> %s big, t from (" in q, q
+        for t in sd.TABLES:
+            assert f"select metadata, wing, document, '{t}' t from {t} " in q, q
 
 
 if __name__ == "__main__":
