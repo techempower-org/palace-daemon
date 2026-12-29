@@ -265,17 +265,40 @@ class ResumeCutWindow(unittest.TestCase):
         _, seen = self.run_at(NIGHT + 49 * HOUR)
         self.assertEqual(seen, [d.doc for d in self.palace[1:]])
 
+    # --- the clock was set back: a carried window begins inside the run's own, which has no upper end
+
+    def test_after_the_clock_was_set_back_the_run_s_own_window_judges_what_a_cut_run_left(self):
+        self.palace = drawers("w1", 3) + drawers("w2", 3, hours_ago=1)  # w2: filed after the second run's clock
+        self.run_at(NIGHT, budget=1)
+        line, seen = self.run_at(NIGHT - 2 * HOUR)
+        self.assertEqual(seen, [d.doc for d in self.palace])
+        self.assertIn(" ok · ", line)
+        self.assertFalse(self.state.exists())
+
+    def test_a_cut_run_whose_clock_was_set_back_keeps_the_later_end(self):
+        self.palace = drawers("w1", 3) + drawers("w2", 3, hours_ago=1)
+        self.run_at(NIGHT, budget=1)
+        self.run_at(NIGHT - 2 * HOUR, budget=1)
+        _, seen = self.run_at(NIGHT + 25 * HOUR)  # its own window begins after every one of them
+        self.assertEqual(seen, [d.doc for d in self.palace[1:]])
+
     # --- answers come in any order from the workers
 
     def test_the_position_kept_is_before_the_first_drawer_without_an_answer(self):
+        for order in ((3, 0, 1, 4), (3, 1, 0, 4)):  # 2 is still out at the deadline; 0 last moves it past 1 as well
+            with self.subTest(order):
+                self.assertEqual(self.position_after(order), [(SHARED, "w1", "t", "id1")])
+
+    def position_after(self, order):
+        """What is left of a window of five drawers when only those of ``order`` were answered, in that order."""
         window = sd.Window(NIGHT - 24 * HOUR, NIGHT)
 
         class Workers:
             def map(self, kind, jobs, deadline):
                 keeps = [keep for keep, _job in jobs]
-                for i in (3, 0, 1, 4):  # 2 is still out at the deadline
+                for i in order:
                     yield keeps[i], (0, {})
-                yield keeps[2], sd.LATE
+                yield keeps[min(set(range(5)) - set(order))], sd.LATE
 
         progress = sd.WindowProgress([window])
         rows = []
@@ -287,10 +310,9 @@ class ResumeCutWindow(unittest.TestCase):
                 yield "w1", "2026-12-27T10:00:00Z", "x", None
 
         *_, n = sd.scan_window(stream(), str, None, progress=progress, workers=Workers())
-        self.assertEqual(n, 4)
+        self.assertEqual(n, len(order))
         self.assertTrue(progress.late)
-        left = progress.left()
-        self.assertEqual([w.at for w in left], [(SHARED, "w1", "t", "id1")])
+        return [w.at for w in progress.left()]
 
     # --- the file
 
