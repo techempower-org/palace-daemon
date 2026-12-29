@@ -14,7 +14,8 @@ in this repo that names an env file or credential under a home.
 
 The account keeps **`~/.config/palace-daemon/env`** as its own client copy. The MCP wrapper, hooks, checks and
 scripts read it as the account, and none of them changed. Only the clients' keys need to be in it:
-`PALACE_API_KEY`, `PALACE_DAEMON_URL` and `MEMPALACE_POSTGRES_DSN`.
+`PALACE_API_KEY`, `PALACE_DAEMON_URL` and `MEMPALACE_POSTGRES_DSN`. Trim it to those **only as the last step of
+the move**, below ([The move to /etc, in order](#the-move-to-etc-in-order)).
 
 **A key rotation updates both files:** `/etc/palace-daemon/env` (as root, `sudoedit`; then restart the daemon in a
 quiet window) and `~/.config/palace-daemon/env` (as the account). The installer makes the `/etc` file only when it
@@ -37,7 +38,7 @@ Edit `palace-daemon.service` here, by PR, then install it (below). Do not add a 
 
 On the palace host, from the synced tree after it is aligned to `main`:
 
-    sudo python3 scripts/systemd/install_daemon_unit.py [--expect Environment]
+    sudo python3 -I scripts/systemd/install_daemon_unit.py [--expect Environment]
 
 00. If `/etc/palace-daemon/env` is absent, it makes it from the `User=` account's `~/.config/palace-daemon/env`
     (`scripts/systemd/root_env.py`). The source must be a regular file the account owns; it is never followed
@@ -66,14 +67,50 @@ On the palace host, from the synced tree after it is aligned to `main`:
 
 Then:
 
-- The move to `/etc/palace-daemon/env` shows as an effective change in `EnvironmentFiles` (exit 3 with the restore
-  command). That is the expected result of this one install; `--expect` accepts only `Environment` (Sen's #349
-  ruling), so it is not waved through. It takes effect at the next restart.
 - Restart only if the change needs one (an `Environment=` or `ExecStart=` change does). Never between 01:00 and
   03:00, the nightly dump.
 - Run `systemctl --user start palace-check-unit-drift.service`. The line should read `ok`.
 
-**Rollback:** `sudo python3 scripts/systemd/install_daemon_unit.py --restore <backup dir>`.
+## The move to /etc, in order
+
+The first install of the unit that loads `/etc/palace-daemon/env` is a move, done once, in an announced window, in
+this order. Each step must pass before the next one. No step prints a value.
+
+1. **Install.** `sudo python3 -I scripts/systemd/install_daemon_unit.py`. Expect **exit 3**, and read the message:
+   it must name `EnvironmentFiles` as the only effective change. `--expect` accepts only `Environment` (Sen's #349
+   ruling), so this change is not waved through. Exit 3 has a second meaning: a unit or drop-in that is a symlink is
+   refused, and nothing changed. If the message says that, or names any other key, stop; after an effective change,
+   run the `--restore` it prints. Exit 7 means the `/etc` copy was refused (named), and nothing changed.
+2. **Stat the /etc files, no values.**
+   `sudo stat -c '%n %U:%G %a' /etc/palace-daemon /etc/palace-daemon/env` must print `root:root 700` for the dir and
+   `root:root 600` for the file, and `sudo test -s /etc/palace-daemon/env` must succeed.
+3. **Compare key names, never values.** The two files must hold the same names:
+
+       diff <(sudo sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' /etc/palace-daemon/env | sort) \
+            <(sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' ~/.config/palace-daemon/env | sort)
+
+   No output. An `/etc` file that existed before the install is kept, not refreshed: if a name differs, fix the
+   `/etc` file with `sudoedit` before going on.
+4. **One restart, in the window** (never 01:00–03:00): `sudo systemctl restart palace-daemon`. Then
+   `systemctl show palace-daemon -p EnvironmentFiles` names `/etc/palace-daemon/env`.
+5. **Health.** `/health` answers 200, and one authenticated request succeeds.
+6. **Trim the home copy, last.** Only now cut `~/.config/palace-daemon/env` to `PALACE_API_KEY`,
+   `PALACE_DAEMON_URL` and `MEMPALACE_POSTGRES_DSN`. Check names only: `grep -c '=' ~/.config/palace-daemon/env` is 3.
+7. Run `systemctl --user start palace-check-unit-drift.service`. The line should read `ok`.
+
+> [!WARNING]
+> **After step 6 the home copy is no longer a full env file.**
+>
+> - A `--restore` puts back the old unit, which loads the home file. Put the full file back in the home **first**
+>   (for example `sudo install -o <account> -g <account> -m 0600 /etc/palace-daemon/env
+>   ~<account>/.config/palace-daemon/env`), or the daemon's next start (any crash, under `Restart=always`) runs
+>   without every setting that was only in it.
+> - **Never rebuild a lost `/etc/palace-daemon/env` from the trimmed home copy.** The installer copies whatever the
+>   home file holds when `/etc` is absent and reports success; it cannot tell a trimmed file from a full one. Restore
+>   the full file from the vault or a backup with `sudoedit`, and only then run the installer.
+
+**Rollback:** `sudo python3 -I scripts/systemd/install_daemon_unit.py --restore <backup dir>`. After the move's step 6,
+read the warning above first.
 
 - It checks every manifest row first. Each backup copy must exist and match its recorded sha256, and a drop-in
   already back must have the same bytes. If any row fails, it changes nothing and exits 4.

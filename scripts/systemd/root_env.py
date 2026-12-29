@@ -16,8 +16,11 @@ ensure:
 - an absent one is made from the source: the source must be a regular file, not a symlink, owned by the account
   (``--src-uid``), opened with O_NOFOLLOW and checked again on the open descriptor; the copy is written to an
   exclusive temp file in the destination dir, mode 0600, fsynced, then hard-linked into place (which fails rather
-  than replace a file that appeared meanwhile).
-get: prints the value of one allowlisted, non-secret key (the checks' line dir), never any other.
+  than replace a file that appeared meanwhile);
+- either way, a temp copy an interrupted run left beside the destination (``.<name>.<16 hex>``, root's 0600 regular
+  file) is removed first; no other name or kind of file is touched.
+get: prints the value of one allowlisted, non-secret key (the checks' line dir), never any other. A file that is not
+  UTF-8 is refused (exit 4) with its path only.
 No value is ever printed; messages name paths only. Stdlib only.
 """
 
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import secrets
 import stat
 import sys
@@ -32,6 +36,7 @@ from pathlib import Path
 
 GETTABLE = frozenset({"PALACE_CHECKS_DIR"})
 MAX_BYTES = 1 << 20
+TEMP_HEX = 16  # secrets.token_hex(8)
 
 
 class RootEnvError(Exception):
@@ -83,11 +88,37 @@ def _read_source(src: Path, src_uid: int) -> bytes:
         os.close(fd)
 
 
+def _temp_name(dest: Path) -> str:
+    return f".{dest.name}.{secrets.token_hex(TEMP_HEX // 2)}"
+
+
+def _sweep_stale_temps(dest: Path, owner: tuple[int, int]) -> int:
+    """Remove temp copies an interrupted ``ensure`` left beside ``dest``; return how many.
+
+    A crash between the temp file's create and its unlink leaves a copy of the secrets. Only a name this helper
+    makes (``.<dest name>.<16 lower-case hex>``) that is a regular file of ``owner`` with no group or other bits is
+    removed; anything else under such a name (a link, a dir, another owner's file) is left alone. Runs only after
+    the dir has been checked as root's private dir, so only root could have put a file there.
+    """
+    pattern = re.compile(rf"\.{re.escape(dest.name)}\.[0-9a-f]{{{TEMP_HEX}}}")
+    removed = 0
+    for name in os.listdir(dest.parent):
+        if not pattern.fullmatch(name):
+            continue
+        p = dest.parent / name
+        st = os.lstat(p)
+        if stat.S_ISREG(st.st_mode) and _private(st, owner):
+            os.unlink(p)
+            removed += 1
+    return removed
+
+
 def ensure(src: Path, dest: Path, src_uid: int, owner: tuple[int, int] = (0, 0)) -> str:
     """'kept' when ``dest`` already exists (checked, never written), 'created' when it was made from ``src``."""
     src, dest = Path(src), Path(dest)
     if os.path.lexists(dest):
         _check_dest(dest, owner)
+        _sweep_stale_temps(dest, owner)
         return "kept"
     data = _read_source(src, src_uid)
     d = dest.parent
@@ -96,7 +127,8 @@ def ensure(src: Path, dest: Path, src_uid: int, owner: tuple[int, int] = (0, 0))
         os.chown(d, *owner)
         os.chmod(d, 0o700)
     _check_dir(d, owner)
-    tmp = d / f".{dest.name}.{secrets.token_hex(8)}"
+    _sweep_stale_temps(dest, owner)
+    tmp = d / _temp_name(dest)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         try:
@@ -126,12 +158,15 @@ def get(dest: Path, key: str) -> str:
     if key not in GETTABLE:
         raise RootEnvError(f"{key} is not a key this helper prints")
     fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    with os.fdopen(fd, encoding="utf-8") as f:
-        value = ""
-        for ln in f:
-            name, eq, val = ln.strip().partition("=")
-            if eq and name.strip() == key:
-                value = val.strip().strip('"').strip("'")
+    try:
+        with os.fdopen(fd, encoding="utf-8") as f:
+            value = ""
+            for ln in f:
+                name, eq, val = ln.strip().partition("=")
+                if eq and name.strip() == key:
+                    value = val.strip().strip('"').strip("'")
+    except ValueError:  # UnicodeDecodeError: its text carries a byte and a position; say neither
+        raise RootEnvError(f"{dest} is not valid UTF-8; refused") from None
     return value
 
 

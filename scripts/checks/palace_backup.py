@@ -320,7 +320,7 @@ def unreadable(path: Path) -> str | None:
 def body(do_integrity: bool) -> None:
     raw = os.environ.get("PALACE_BACKUP_DIR", "")
     if not raw:
-        emit(NAME, line(NAME, "fail", "PALACE_BACKUP_DIR is not set in ~/.config/palace-checks/env"))
+        emit(NAME, line(NAME, "fail", "PALACE_BACKUP_DIR is not set in /etc/palace-checks/env (the system unit's env file)"))
         return
     directory = Path(raw)
     try:
