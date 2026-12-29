@@ -3,7 +3,8 @@
 Fail closed stays as Sen ruled 2026-12-26 10:51: while any hold file is unreadable, every wing write is refused with
 ``wing_held`` until the file is readable or removed. These tests are about what an operator SEES:
 
-1. ``/health`` and ``bench_lock_active``'s reason say a hold is unreadable and name its path (never its contents).
+1. ``/health`` counts the unreadable holds. The authenticated ``/mine/status``, the log and ``bench_lock_active``'s
+   reason name them by path (never by contents).
 2. ``scripts/bench-lock.sh status`` lists a broken-symlink ``*.hold`` as unreadable (it skipped it).
 3. A hold removed between the listing and the read is gone, not unreadable: only ENOENT on a name that no longer
    exists. A dangling symlink is still there (it pauses mining), so it stays unreadable; every other error too.
@@ -50,7 +51,7 @@ class _LockDir(unittest.TestCase):
         return p
 
 
-# ── 1. /health and bench_lock_active name an unreadable hold ───────────────
+# ── 1. /health counts unreadable holds; /mine/status, the log and the lock reason name them ──
 
 
 class UnreadableIsVisible(_LockDir):
@@ -77,27 +78,48 @@ class UnreadableIsVisible(_LockDir):
         self.assertIn(f"unreadable={p}", why)
         self.assertNotIn("secret-looking", why)
 
-    def test_health_lists_unreadable_holds(self):
-        p = self.unreadable()
+    def health(self):
         with (
             mock.patch.object(main._mp, "handle_request", return_value={"jsonrpc": "2.0", "id": 1, "result": {}}),
             mock.patch.object(main._mp, "_get_collection", return_value=mock.MagicMock()),
             mock.patch.object(main, "_memcg_snapshot", return_value=None),
         ):
             out = asyncio.run(main.health())
-        payload = out if isinstance(out, dict) else json.loads(out.body)
-        self.assertEqual(payload["unreadable_holds"], [str(p)])
+        return out if isinstance(out, dict) else json.loads(out.body)
 
-    def test_health_lists_none_when_every_hold_reads(self):
+    def test_health_counts_unreadable_holds(self):
+        self.unreadable()
+        self.dangling("lane-two")
+        payload = self.health()
+        self.assertEqual(payload["unreadable_holds"], 2)
+        text = json.dumps(payload)
+        for part in (str(self.dir), self.dir.name, HOLD, "lane-two", ".hold"):
+            self.assertNotIn(part, text)
+
+    def test_health_counts_zero_when_every_hold_reads(self):
         (self.dir / f"{HOLD}.hold").write_text("why\n", encoding="utf-8")
-        with (
-            mock.patch.object(main._mp, "handle_request", return_value={"jsonrpc": "2.0", "id": 1, "result": {}}),
-            mock.patch.object(main._mp, "_get_collection", return_value=mock.MagicMock()),
-            mock.patch.object(main, "_memcg_snapshot", return_value=None),
-        ):
-            out = asyncio.run(main.health())
-        payload = out if isinstance(out, dict) else json.loads(out.body)
-        self.assertEqual(payload["unreadable_holds"], [])
+        self.assertIs(type(self.health()["unreadable_holds"]), int)
+        self.assertEqual(self.health()["unreadable_holds"], 0)
+
+    def test_mine_status_names_the_unreadable_holds(self):
+        p = self.unreadable()
+        out = asyncio.run(main.mine_status(x_api_key=None))
+        self.assertEqual(out["unreadable_holds"], [str(p)])
+
+    def test_mine_status_wants_the_key(self):
+        self.unreadable()
+        with mock.patch.dict(os.environ, {"PALACE_API_KEY": "k"}):
+            with self.assertRaises(main.HTTPException) as cm:
+                asyncio.run(main.mine_status(x_api_key=None))
+        self.assertEqual(cm.exception.status_code, 401)
+
+    def test_the_log_names_the_unreadable_hold_path(self):
+        p = self.unreadable()
+        bench_lock._WARNED_UNREADABLE.clear()
+        self.addCleanup(bench_lock._WARNED_UNREADABLE.clear)
+        with self.assertLogs("bench_lock", level="WARNING") as cm:
+            bench_lock.held_wings()
+        self.assertIn(str(p), cm.output[0])
 
 
 # ── 2. bench-lock.sh status lists a broken-symlink hold as unreadable ──────
