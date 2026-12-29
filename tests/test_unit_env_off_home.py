@@ -731,6 +731,11 @@ class RootEnvSaysWhetherAKeyIsSet(unittest.TestCase):
         self.assertEqual(rc, 4, out)
         self.assertIn("NUL", out)
 
+    def test_a_file_larger_than_an_env_file_is_refused(self):
+        rc, out = self.run_set(f"{KEY_NAME}={FAKE}\n" + "#" * (1 << 20) + "\n")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("larger than an env file", out)
+
     def test_the_move_checks_the_key_before_the_restart_and_refuses_a_keyless_request_after(self):
         text = RUNBOOK.read_text()
         check = "sudo python3 -I -B scripts/systemd/root_env.py set --dest /etc/palace-daemon/env PALACE_API_KEY"
@@ -779,6 +784,14 @@ SYSTEMD_255 = [
     ("K='a\\'\nK=v\n", {'K': 'v'}),
     ('K\nA=1\n', {'A': '1'}),
     ('1K=v\nK=w\n', {'K': 'w'}),
+    ('K=\\ a\n', {'K': ' a'}),
+    ('K=\\\nA=1\n', {'K': 'A=1'}),
+    ('K="a\\b"\n', {'K': 'a\\b'}),
+    ('# c\nK=v\n', {'K': 'v'}),
+    ('K=v  ', {'K': 'v'}),
+    ('K=a#b\n', {'K': 'a#b'}),
+    ('K="a\\$"\n', {'K': 'a$'}),
+    ('K=\tv\t\n', {'K': 'v'}),
 ]
 
 
