@@ -60,7 +60,7 @@ class TestPostCompact(unittest.TestCase):
              patch.object(hook, "_detach_for_async_work", return_value=True), \
              patch.object(hook, "_project_wing", return_value="memorypalace"), \
              patch.object(hook, "_post_mcp", side_effect=fake_post), \
-             patch.object(hook, "_spool_diary", return_value=None), \
+             patch.object(hook, "_spool_diary", return_value=(None, False)), \
              patch.object(hook, "_desktop_notify"):
             hook.hook_postcompact(data, "claude-code")
         return logged, output, post_calls

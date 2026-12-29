@@ -1460,21 +1460,24 @@ def _write_diary(daemon_url: str, args: dict, deadline: float | None = None) -> 
     return False, str(detail)
 
 
-def _spool_diary(args: dict) -> Path | None:
-    """Keep a diary write that really failed, under its key, for the drain to replay. Atomic; one file per key."""
+def _spool_diary(args: dict) -> tuple[Path | None, bool]:
+    """Keep a diary write that really failed, under its key, for the drain to replay. Atomic; one file per key.
+    Returns ``(path, synced)``: path None when nothing was kept; synced False when the rename is in place but the
+    directory sync after it failed (CodeRabbit 5091955325)."""
     key = str(args.get("idempotency_key") or "")
     name = hashlib.sha256((key or json.dumps(args, sort_keys=True)).encode("utf-8")).hexdigest()[:24] + ".json"
     d = _diary_spool_dir()
     try:
         d.mkdir(parents=True, exist_ok=True)
-        _write_json_atomic(d / name, {"args": args, "attempts": 0, "spooled_at": datetime.now().isoformat()})
-        return d / name
+        synced = _write_json_atomic(d / name, {"args": args, "attempts": 0, "spooled_at": datetime.now().isoformat()})
+        return d / name, synced
     except Exception as e:
         _log(f"diary spool write FAILED (the entry is not kept anywhere): key={key!r}: {e}")
-        return None
+        return None, False
 
 
-def _write_json_atomic(path: Path, obj: dict) -> None:
+def _write_json_atomic(path: Path, obj: dict) -> bool:
+    """Write ``obj`` to ``path`` whole or not at all. True when the directory sync after the rename held too."""
     fd, tmp = tempfile.mkstemp(prefix=".spool-", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1490,10 +1493,10 @@ def _write_json_atomic(path: Path, obj: dict) -> None:
         except OSError:
             pass
         raise
-    _sync_dir(path.parent)
+    return _sync_dir(path.parent)
 
 
-def _sync_dir(d: Path) -> None:
+def _sync_dir(d: Path) -> bool:
     """fsync a directory after a rename into it, so a power loss cannot leave only the temp name (CodeRabbit
     5090256572 on pd#493). The rename has happened, so a failure is logged and not raised: the entry is in place and
     the next drain reads it; only its survival of a power loss is not certain."""
@@ -1503,9 +1506,11 @@ def _sync_dir(d: Path) -> None:
             os.fsync(dfd)
         finally:
             os.close(dfd)
+        return True
     except OSError as e:
         _log(f"diary spool: directory sync failed after the rename (the entry is in place, but a power loss "
              f"may drop it): {d}: {e}")
+        return False
 
 
 def _save_diary_entry(daemon_url: str, args: dict) -> tuple[bool, str]:
@@ -1514,10 +1519,11 @@ def _save_diary_entry(daemon_url: str, args: dict) -> tuple[bool, str]:
     ok, detail = _write_diary(daemon_url, args)
     if not ok:
         # the detail says whether the spool file exists: callers log it as it is (CodeRabbit 5071074983)
-        path = _spool_diary(args)
+        path, synced = _spool_diary(args)
         if path is not None:
             _log(f"diary write spooled for replay: {path.name} ({detail})")
-            detail = f"{detail} (spooled for replay)"
+            # the entry is kept and replays; only a power loss before the next sync could drop it (5091955325)
+            detail = f"{detail} (spooled for replay{'' if synced else '; dir sync failed, not crash-durable'})"
         else:
             detail = f"{detail} (NOT spooled: the spool could not be written; this entry is not kept)"
     return ok, detail
