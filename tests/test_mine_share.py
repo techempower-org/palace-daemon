@@ -52,9 +52,14 @@ class _Stub(BaseHTTPRequestHandler):
         from urllib.parse import parse_qs, urlsplit
 
         u = urlsplit(self.path)
-        path = parse_qs(u.query).get("path", [""])[0]
+        query = parse_qs(u.query)
+        path = query.get("path", [""])[0]
         self.server.gets.append((u.path, path))
         status, doc = self.server.status(path)
+        if query.get("any_path") == ["true"] and status == 200 and isinstance(doc, dict) and self.server.any_path:
+            # as the daemon does: each source path that holds drawers under this session's file name, this one included
+            n = doc.get("drawers")
+            doc = {"session_paths": {path: n} if type(n) is int and n > 0 else {}, **doc}
         raw = json.dumps(doc).encode()
         self.send_response(status)
         if status in (301, 302, 307):
@@ -73,6 +78,7 @@ class TestMineShare(unittest.TestCase):
         self.srv = HTTPServer(("127.0.0.1", 0), _Stub)
         self.srv.seen = []
         self.srv.gets = []
+        self.srv.any_path = True  # False: a daemon from before /status/source took any_path
         self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
         self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -484,6 +490,115 @@ class TestMineShare(unittest.TestCase):
         self.assertIn("aaaa", out)
         self.assertIn("91930", out)
         self.assertNotIn(KEY, out + err)
+
+    # Drawers of the session under any other source path (Flow 104ffdd8), and a finished drain mine (Flow 28b20196)
+
+    def elsewhere(self, paths: dict):
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 0, "session_paths": paths})
+
+    def test_a_session_with_drawers_under_a_differently_encoded_project_dir_is_not_posted(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        other = str(self.local / "-home-other-raven" / "aaaa.jsonl")
+        self.elsewhere({other: 412})
+        rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.posted(), [])
+        self.assertIn(f"the palace holds 412 drawers from {other}", out)
+        self.assertEqual(self.recorded()["_checks"]["aaaa.jsonl"]["held"], 412)
+
+    def test_a_session_with_drawers_under_another_hosts_share_path_is_not_posted(self):
+        """What the drain filed for a queued copy that has gone since, or a mine whose record was lost."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-b", raven, "aaaa.jsonl")
+        self.elsewhere({str(self.share / "lane-a" / self.enc(raven) / "aaaa.jsonl"): 7})
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.posted(), [])
+
+    def test_a_copys_own_drawers_do_not_hold_it_back(self):
+        """Its record was lost: the miner files the same path again without duplicates, and the record returns."""
+        f = self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.elsewhere({str(f): 9})
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.posted(), [str(f)])
+        self.assertIn(str(f), self.recorded())
+
+    def test_a_copy_with_its_own_record_is_refreshed_whatever_other_paths_hold(self):
+        raven = self.home / "Projects" / "raven"
+        f = self.put("lane-a", raven, "aaaa.jsonl")
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps({str(f): [1, 1]}))
+        self.elsewhere({str(self.share / "lane-b" / self.enc(raven) / "aaaa.jsonl"): 9})
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.posted(), [str(f)])
+
+    def test_a_daemon_that_cannot_look_up_other_paths_stops_the_run_and_backs_off_no_session(self):
+        """The script is newer than the running daemon: true of every session, like a 503."""
+        raven = self.home / "Projects" / "raven"
+        for i in range(3):
+            self.put(f"lane-{i}", raven, f"s{i}.jsonl", mtime=OLD + i)
+        self.srv.any_path = False
+        rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(self.posted(), [])
+        self.assertEqual(self.recorded().get("_checks", {}), {})
+        self.assertIn("restart", err)
+
+    def test_session_paths_that_are_not_counts_are_a_failed_check_not_a_mine(self):
+        for paths in ([], None, "x", {"/p/aaaa.jsonl": True}, {"/p/aaaa.jsonl": -1}, {"/p/aaaa.jsonl": "3"}):
+            with self.subTest(paths=paths):
+                if self.state.exists():
+                    self.state.unlink()
+                self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+                self.elsewhere(paths)
+                self.assertEqual(self.run_sweep()[0], 1)
+                self.assertEqual(self.posted(), [])
+                self.assertIs(self.recorded()["_checks"]["aaaa.jsonl"].get("failed"), True)
+
+    def test_a_skip_that_says_already_mined_records_ownership(self):
+        """An oversized copy the drain has finished: recorded as mined, so a later copy from another host is not
+        mined under its own path, not even once this one has gone."""
+        raven = self.home / "Projects" / "raven"
+        first = self.put("lane-a", raven, "aaaa.jsonl")
+        self.srv.answer = lambda body: (202, {"queued": True, "reason": "oversized", "outcome": "queued"})
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.srv.answer = lambda body: (200, {"skipped": True, "reason": "unchanged", "outcome": "already_mined"})
+        with self.later(mine_share.QUEUED_RECHECK_S + 60):
+            rc, out, err = self.run_sweep()
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.posted(), [str(first)] * 2)
+            st = first.stat()
+            self.assertEqual(self.recorded()[str(first)], [st.st_size, st.st_mtime_ns])
+            self.assertIn("already mined", out)
+            first.unlink()
+            self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
+            self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.posted(), [str(first)] * 2)
+
+    def test_an_already_mined_record_that_cannot_be_written_stops_the_run(self):
+        self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.put("lane-a", self.home / "Projects" / "raven", "bbbb.jsonl", mtime=OLD + 5)
+        self.srv.answer = lambda body: (200, {"skipped": True, "reason": "unchanged", "outcome": "already_mined"})
+        real, calls = mine_share._save_state, []
+
+        def save(path, state):
+            calls.append(1)
+            if len(calls) == 2:  # the first is the drawer check's
+                raise OSError(28, "No space left on device")
+            real(path, state)
+
+        with patch.object(mine_share, "_save_state", save):
+            rc, _, err = self.run_sweep()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.posted()), 1)
+        self.assertIn("not written", err)
+
+    def test_a_skip_with_any_other_outcome_records_nothing(self):
+        f = self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        for outcome in ("skipped", None, True, "mined"):
+            self.srv.answer = lambda body, o=outcome: (200, {"skipped": True, "reason": "low disk", "outcome": o})
+            self.assertEqual(self.run_sweep()[0], 0)
+            self.assertNotIn(str(f), self.recorded())
 
     def test_one_copy_of_a_session_per_run(self):
         raven = self.home / "Projects" / "raven"

@@ -1,0 +1,172 @@
+"""GET /status/source?any_path=true: a session's drawers under every source path (Flow 104ffdd8).
+
+Copies of one session lie under differently encoded project dirs, and the drain files a share copy under its share
+path. The path index finds one path at a time, so the daemon walks its distinct values, keeps the transcripts' paths
+for ten minutes, and adds each path it mines itself. Claims:
+  - every path with the session's file name that holds drawers is answered with its count, and no other;
+  - one walk serves many sessions, a path mined since is found without another, and a mine never waits for a walk;
+  - a walk that fails is a 503 (true of every session), a plain /status/source never walks.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import unittest
+from unittest.mock import patch
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+import instruments  # noqa: E402
+
+HOME = "/h/.claude/projects/-h-raven/aaaa.jsonl"
+OTHER = "/h/.claude/projects/-other-raven/aaaa.jsonl"
+SHARE = "/srv/fleet/transcripts/lane-a/-h-raven/aaaa.jsonl"
+
+
+class _Palace:
+    """drawers per source path, behind a DB-API connection; counts the walks."""
+
+    def __init__(self, drawers):
+        self.drawers = drawers
+        self.walks = 0
+        self.fail = None
+        self.during = lambda: None
+
+    def connect(self):
+        return self
+
+    cursor = connect
+
+    def execute(self, sql, params=None):
+        self.rows = []
+        if "RECURSIVE" in sql:
+            self.walks += 1
+            if self.fail:
+                raise self.fail
+            self.rows = [(p,) for p, n in sorted(self.drawers.items()) if n and p.endswith(".jsonl")]
+            self.during()
+        elif params:
+            self.rows = [("2026-12-23T07:00:00",)] * self.drawers.get(params[0], 0)
+
+    def fetchall(self):
+        return self.rows
+
+    def rollback(self):
+        pass
+
+    close = rollback
+
+
+class TestSessionPaths(unittest.TestCase):
+    def setUp(self):
+        instruments.forget_sources()
+        self.addCleanup(instruments.forget_sources)
+
+    def test_every_path_with_the_sessions_file_name_is_counted_and_no_other(self):
+        db = _Palace({HOME: 3, OTHER: 4, SHARE: 5, "/h/.claude/projects/-h-raven/bbbb.jsonl": 6,
+                      "/h/xaaaa.jsonl": 7, "/h/aaaa.jsonl/notes.md": 8})
+        self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3, OTHER: 4, SHARE: 5})
+
+    def test_a_session_with_no_drawers_is_an_empty_answer(self):
+        self.assertEqual(instruments.session_paths(HOME, _Palace({}).connect), {})
+
+    def test_one_walk_serves_every_session_until_it_is_old(self):
+        db = _Palace({HOME: 3, "/h/bbbb.jsonl": 2})
+        instruments.session_paths(HOME, db.connect)
+        self.assertEqual(instruments.session_paths("/x/bbbb.jsonl", db.connect), {"/h/bbbb.jsonl": 2})
+        self.assertEqual(db.walks, 1)
+        with patch.object(instruments, "_SOURCE_CACHE_TTL_S", 0):
+            instruments.session_paths(HOME, db.connect)
+        self.assertEqual(db.walks, 2)
+
+    def test_a_path_mined_since_the_walk_is_found_without_another(self):
+        db = _Palace({HOME: 3})
+        instruments.session_paths(HOME, db.connect)
+        db.drawers[SHARE] = 5
+        instruments.invalidate_source(SHARE)  # what the daemon calls after each mine
+        self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3, SHARE: 5})
+        self.assertEqual(db.walks, 1)
+
+    def test_a_path_mined_during_the_walk_is_found(self):
+        db = _Palace({HOME: 3})
+
+        def mine():
+            db.drawers[SHARE] = 5
+            instruments.invalidate_source(SHARE)
+
+        db.during = mine
+        self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3, SHARE: 5})
+
+    def test_a_mine_does_not_wait_for_a_walk(self):
+        db = _Palace({HOME: 3})
+        done = threading.Event()
+
+        def mine():
+            t = threading.Thread(target=lambda: (instruments.invalidate_source(SHARE), done.set()), daemon=True)
+            t.start()
+            t.join(5)
+
+        db.during = mine
+        instruments.session_paths(HOME, db.connect)
+        self.assertTrue(done.is_set())
+
+    def test_the_paths_mined_since_are_forgotten_once_every_walk_in_use_has_seen_them(self):
+        with patch.object(instruments.time, "monotonic", return_value=1000.0):
+            instruments.invalidate_source("/h/old.jsonl")
+            instruments.invalidate_source("/h/a-directory")
+        with patch.object(instruments.time, "monotonic", return_value=1001.0 + instruments._SOURCE_CACHE_TTL_S):
+            instruments.invalidate_source(SHARE)
+        self.assertEqual(list(instruments._MINED_SINCE), [SHARE])
+
+    def test_a_failed_walk_is_its_own_error_and_is_tried_again(self):
+        db = _Palace({HOME: 3})
+        db.fail = RuntimeError("canceling statement due to statement timeout")
+        with self.assertRaises(instruments.SessionLookupUnavailable):
+            instruments.session_paths(HOME, db.connect)
+        db.fail = None
+        self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3})
+
+
+class TestAnyPathRoute(unittest.TestCase):
+    def setUp(self):
+        from fastapi.testclient import TestClient
+
+        import main
+
+        instruments.forget_sources()
+        self.addCleanup(instruments.forget_sources)
+        self.path = os.path.join(instruments.SOURCE_ROOT, "-h-raven", "aaaa.jsonl")
+        self.db = _Palace({self.path: 2, SHARE: 5})
+        for p in (patch.dict(os.environ, {"PALACE_API_KEY": "k"}), patch.object(main, "_postgres_dsn", lambda: "dsn"),
+                  patch("psycopg2.connect", lambda *a, **k: self.db)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = TestClient(main.app)
+
+    def get(self, **params):
+        return self.client.get("/status/source", params={"path": self.path, **params}, headers={"X-API-Key": "k"})
+
+    def test_any_path_adds_the_count_of_each_path(self):
+        r = self.get(any_path="true")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["drawers"], 2)
+        self.assertEqual(r.json()["session_paths"], {self.path: 2, SHARE: 5})
+
+    def test_without_it_nothing_is_walked(self):
+        r = self.get()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn("session_paths", r.json())
+        self.assertEqual(self.db.walks, 0)
+
+    def test_a_failed_walk_is_a_503_that_carries_no_driver_text(self):
+        self.db.fail = RuntimeError("secret-dsn-text")
+        r = self.get(any_path="true")
+        self.assertEqual(r.status_code, 503)
+        self.assertNotIn("secret-dsn-text", r.text)
+
+
+if __name__ == "__main__":
+    unittest.main()
