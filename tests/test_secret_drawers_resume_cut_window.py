@@ -363,6 +363,7 @@ class ResumeCutWindow(unittest.TestCase):
             line, _ = self.run_at(NIGHT, budget=1)
         self.assertIn("the rest of the window not judged and NOT kept for the next run", line)
         self.assertNotIn("the next run judges the rest first", line)
+        self.assertNotIn("could not be updated", line)  # said once, in the words of a cut run
 
     def test_a_file_that_cannot_be_removed_is_said_and_never_ok(self):
         self.palace = drawers("w1", 3)
