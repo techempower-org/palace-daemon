@@ -41,6 +41,11 @@ CRED_KEYS = ("EnvironmentFile", "LoadCredential", "LoadCredentialEncrypted", "Se
 HOME_LIKE = re.compile(r"(^|[\s=:-])(/home/|/root/|%h|@HOME@|~)")
 
 
+def cred_path_ok(key: str, value: str) -> bool:
+    """A system unit's credential setting names no path under a home."""
+    return HOME_LIKE.search(value) is None
+
+
 def unit_files() -> list[Path]:
     found = sorted(ROOT.glob("*.service")) + sorted((ROOT / "scripts").rglob("*.service")) \
         + sorted((ROOT / "scripts").rglob("*.service.in"))
@@ -106,6 +111,25 @@ class SystemUnitsLoadNothingFromHome(unittest.TestCase):
             for k, v in keyed(p, CRED_KEYS):
                 with self.subTest(unit=p.name, key=k):
                     self.assertIsNone(HOME_LIKE.search(v), f"{p.name}: {k}={v} is under a home")
+
+    def test_every_system_credential_path_is_under_etc_or_the_credstore(self):
+        # CodeRabbit 5086390635 on pd#471: a home outside HOME_LIKE's prefixes (/srv/jp) is caught by an allowlist
+        for p in system_units():
+            for k, v in keyed(p, CRED_KEYS):
+                with self.subTest(unit=p.name, key=k):
+                    self.assertTrue(cred_path_ok(k, v), f"{p.name}: {k}={v}")
+
+    def test_the_credential_allowlist_sees_a_nonstandard_home(self):  # its positive and negative controls
+        for k, v in (("LoadCredential", "k:/srv/jp/secret"), ("EnvironmentFile", "/srv/jp/.config/env"),
+                     ("EnvironmentFile", "-/var/home/jp/env"), ("LoadCredentialEncrypted", "k:/opt/jp/k.cred"),
+                     ("LoadCredential", "k:relative/k"), ("LoadCredential", "k:/etc/../srv/jp/k")):
+            with self.subTest(bad=f"{k}={v}"):
+                self.assertFalse(cred_path_ok(k, v))
+        for k, v in (("LoadCredential", "k:/etc/credstore/k"), ("EnvironmentFile", "-/etc/palace-checks/env"),
+                     ("LoadCredential", "k"), ("LoadCredentialEncrypted", "k:/run/credstore.encrypted/k"),
+                     ("ImportCredential", "palace.*"), ("SetCredentialEncrypted", "k:AAAA")):
+            with self.subTest(ok=f"{k}={v}"):
+                self.assertTrue(cred_path_ok(k, v))
 
     def test_every_system_env_file_is_under_etc(self):
         for p in system_units():
@@ -482,6 +506,21 @@ class NoRootWriteIntoTheAccountsHome(unittest.TestCase):
                    'rm -rf -- "${work:?}"', 'PROBE=\'res=$1; for f; do echo "w $f"; done > "$res"\''):
             with self.subTest(ok=ok):
                 self.assertEqual(root_writes_in_script(ok + "\n"), [])
+        # CodeRabbit 5086390646: a root write through a shell, eval, xargs, find or a wrapper, or continued on the
+        # next line, and the same forms run as the account
+        for b in ('sh -c "rm -f $userdir/x"', 'bash -c "cp /etc/x $home/y"', 'eval "rm -f $marker"',
+                  'printf \'%s\\n\' "$userdir/x" | xargs rm -f', 'find "$userdir" -name x -delete',
+                  'find "$checks" -type f -exec rm -f {} +', 'rm -f \\\n    "$userdir/x"',
+                  'timeout -k 5 60 rm -f "$userdir/x"', 'env A=1 nice -n 15 cp /etc/x "$home/y"',
+                  'sh -c \'rm -f "$1"\' sh "$userdir/x"'):
+            with self.subTest(bad=b):
+                self.assertEqual(len(root_writes_in_script(b + "\n")), 1)
+        for ok in ('as_user sh -c "rm -f $userdir/x"', 'as_user find "$userdir" -name x -delete',
+                   'printf \'%s\\n\' "$userdir/x" | as_user xargs rm -f', 'find "$userdir" -name x -print',
+                   'as_user rm -f \\\n    "$userdir/x"', 'as_user timeout 5 rm -f "$userdir/x"',
+                   'rw_paths() { grep -E \'^ReadWritePaths=\' "$1" | cut -d= -f2- | xargs -n1 printf \'%s\\n\'; }'):
+            with self.subTest(ok=ok):
+                self.assertEqual(root_writes_in_script(ok + "\n"), [])
 
     def test_no_doc_has_root_write_under_a_home(self):
         self.assertGreater(len(self.DOCS), 5)
@@ -496,8 +535,9 @@ class NoRootWriteIntoTheAccountsHome(unittest.TestCase):
 
     def test_the_runbook_restores_the_full_home_file_as_the_account(self):
         text = (ROOT / "docs/ops/palace-daemon-unit.md").read_text()
-        self.assertIn("sudo cat /etc/palace-daemon/env | (umask 077; cat > ~/.config/palace-daemon/env && "
-                      "chmod 600 ~/.config/palace-daemon/env)", text)  # money r3: an existing file keeps its mode
+        # root only reads; the account's own shell writes (money r2), and chmod 600 covers an existing file (money r3)
+        self.assertIn("sudo cat /etc/palace-daemon/env | cat > ~/.config/palace-daemon/env.new", text)
+        self.assertIn("chmod 600 ~/.config/palace-daemon/env.new", text)
 
     def test_the_runbook_compares_the_restored_count_with_a_command_it_names(self):
         text = (ROOT / "docs/ops/palace-daemon-unit.md").read_text()
@@ -587,6 +627,126 @@ class DaemonInstallerMakesTheRootCopy(unittest.TestCase):
         rc, out = self.main()
         self.assertEqual(rc, 0, out)
         self.assertEqual((self.root / "etc/palace-daemon/env").read_text(), SECRET)
+
+
+
+RUNBOOK = ROOT / "docs/ops/palace-daemon-unit.md"
+CLIENT_KEYS = ("PALACE_API_KEY", "PALACE_DAEMON_URL", "MEMPALACE_POSTGRES_DSN")
+CLIENT_OVERRIDES = ("PALACE_MCP_MODE", "PALACE_MCP_TIMEOUT", "MEMPALACE_CONFIG")
+
+
+class RootEnvSaysWhetherAKeyIsSet(unittest.TestCase):
+    """CodeRabbit 5084725466 on pd#471 (Major): an empty PALACE_API_KEY turns auth off (auth.check_auth), so the move
+    checks the root file holds a non-empty key before the restart, by exit code, never printing the value."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.dest = self.tmp / "env"
+
+    def run_set(self, text, key=KEY_NAME, dest=None):
+        if text is not None:
+            self.dest.write_text(text)
+        r = subprocess.run([sys.executable, "-I", "-B", str(HELPER), "set", "--dest", str(dest or self.dest), key],
+                           capture_output=True, text=True, timeout=60)
+        self.assertNotIn("fake-value", r.stdout + r.stderr)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_a_non_empty_key_is_set(self):
+        for text in (SECRET, f'{KEY_NAME}="{FAKE}"\n', f"{KEY_NAME}=\n{KEY_NAME}={FAKE}\n"):
+            with self.subTest(text=text.replace(FAKE, "<fake>")):
+                rc, out = self.run_set(text)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"{KEY_NAME} is set", out)
+
+    def test_an_empty_or_missing_key_is_not_set(self):
+        for text in (f"{KEY_NAME}=\n", f'{KEY_NAME}=""\n', f"{KEY_NAME}=''\n", f"{KEY_NAME}=   \n",
+                     "PALACE_CHECKS_DIR=/srv/checks\n", f"{KEY_NAME}={FAKE}\n{KEY_NAME}=\n", f"# {KEY_NAME}={FAKE}\n",
+                     f"export {KEY_NAME}={FAKE}\n"):  # systemd 255 ignores an export line: the daemon sees no key
+            with self.subTest(text=text.replace(FAKE, "<fake>")):
+                rc, out = self.run_set(text)
+                self.assertEqual(rc, 5, out)
+                self.assertIn(f"{KEY_NAME} is empty or not set", out)
+
+    def test_a_symlinked_file_is_refused(self):
+        real = self.tmp / "real"
+        real.write_text(SECRET)
+        self.dest.symlink_to(real)
+        rc, out = self.run_set(None)
+        self.assertEqual(rc, 4, out)
+
+    def test_the_move_checks_the_key_before_the_restart_and_refuses_a_keyless_request_after(self):
+        text = RUNBOOK.read_text()
+        check = "sudo python3 -I -B scripts/systemd/root_env.py set --dest /etc/palace-daemon/env PALACE_API_KEY"
+        self.assertIn(check, text)
+        self.assertLess(text.index(check), text.index("sudo systemctl restart palace-daemon"))
+        self.assertIn('"method":"tools/list"', text)
+        self.assertIn("answers `401`", text)
+
+
+class RunbookKeepsTheClientsSettings(unittest.TestCase):
+    """CodeRabbit 5084725473 and 5086390630 on pd#471: the rollback never truncates the home file on a failed read,
+    and the trim keeps the client's own overrides."""
+
+    def test_the_restore_writes_a_temp_file_and_replaces_only_after_a_good_read(self):
+        text = RUNBOOK.read_text()
+        self.assertNotIn("| (umask 077; cat > ~/.config/palace-daemon/env &&", text)
+        self.assertIn("(set -o pipefail; umask 077; sudo cat /etc/palace-daemon/env | cat > "
+                      "~/.config/palace-daemon/env.new) && test -s ~/.config/palace-daemon/env.new && "
+                      "chmod 600 ~/.config/palace-daemon/env.new && "
+                      "mv ~/.config/palace-daemon/env.new ~/.config/palace-daemon/env || "
+                      "rm -f ~/.config/palace-daemon/env.new", text)
+
+    def test_the_restore_keeps_the_home_file_when_the_read_fails(self):
+        """The runbook's command, run with a sudo that fails: the home file is untouched and no temp file is left."""
+        text = RUNBOOK.read_text()
+        cmd = re.search(r"`(\(set -o pipefail;[^`]*)`", text).group(1)
+        with tempfile.TemporaryDirectory() as d:
+            home, bin_ = Path(d) / "home", Path(d) / "bin"
+            (home / ".config/palace-daemon").mkdir(parents=True)
+            env = home / ".config/palace-daemon/env"
+            env.write_text("PALACE_MCP_MODE=cli-only\n")
+            bin_.mkdir()
+            for name, body in (("sudo", "#!/bin/sh\nexit 1\n"), ("sudo-ok", '#!/bin/sh\nshift\nprintf "A=1\\n"\n')):
+                (bin_ / name).write_text(body)
+                (bin_ / name).chmod(0o755)
+            run = {"HOME": str(home), "PATH": f"{bin_}:/usr/bin:/bin"}
+            subprocess.run(["bash", "-c", cmd], env=run, capture_output=True, timeout=60)
+            self.assertEqual(env.read_text(), "PALACE_MCP_MODE=cli-only\n")
+            self.assertFalse((home / ".config/palace-daemon/env.new").exists())
+            (bin_ / "sudo").unlink()
+            (bin_ / "sudo-ok").rename(bin_ / "sudo")  # the positive control: a good read replaces it
+            subprocess.run(["bash", "-c", cmd], env=run, capture_output=True, timeout=60)
+            self.assertEqual(env.read_text(), "A=1\n")
+            self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+
+    def test_the_trim_keeps_the_client_overrides(self):
+        text = RUNBOOK.read_text()
+        self.assertNotIn("is 3.", text)
+        for key in CLIENT_KEYS + CLIENT_OVERRIDES:
+            with self.subTest(key=key):
+                self.assertIn(key, text.split("**Trim the home copy, last.**", 1)[1].split("\n7.", 1)[0])
+
+
+class DaemonInstallerWritesNoBytecode(unittest.TestCase):
+    """CodeRabbit 5084725486 on pd#471: `sudo python3 -I` still writes bytecode; the installer's import of root_env.py
+    must leave no root-owned __pycache__ in the account's checkout."""
+
+    def test_loading_the_installer_writes_no_pycache(self):
+        with tempfile.TemporaryDirectory() as d:
+            sysdir = Path(d) / "repo/scripts/systemd"
+            sysdir.mkdir(parents=True)
+            for name in ("install_daemon_unit.py", "root_env.py"):
+                shutil.copy2(SYS / name, sysdir / name)
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+            r = subprocess.run([sys.executable, "-I", str(sysdir / "install_daemon_unit.py"), "--help"], env=env,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            self.assertEqual([p.name for p in sysdir.iterdir() if p.name == "__pycache__"], [])
+            # the positive control: a plain import of the same helper does write bytecode here
+            subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import root_env",
+                            str(sysdir)], env=env, capture_output=True, timeout=60)
+            self.assertTrue((sysdir / "__pycache__").is_dir())
 
 
 if __name__ == "__main__":
