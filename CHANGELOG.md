@@ -23,6 +23,16 @@
   failure line says whether the entry was spooled.
 - Tests: `tests/test_hook_diary_spool.py` (stub daemon, no network). The diary fakes in
   `tests/test_hook_postcompact.py` and `tests/test_session_id_field.py` accept the `timeout=` keyword.
+### Fixed — *`mempalace_graph_stats` is answered from a single-flight TTL cache* (Flow fd306ee7)
+
+- CHECK pg-timeouts failed 2026-12-27 22:07 (60 kg-cypher and 2 diary-insert statement timeouts, 21:20-21:49). In that
+  window `mempalace_graph_stats` ran 124 times, each a slow-path tool call: unlike `kg_stats` (#290) it had no fast path
+  and no cache. An argument-free `mempalace_graph_stats` through `_call` (`/mcp`'s fall-through, `GET /stats`, `/graph`)
+  is now computed once per `PALACE_GRAPH_STATS_TTL` seconds (default 120, `0` turns the cache off). Callers that arrive
+  while it runs await the same computation; a failure is never cached (a JSON-RPC error, or a tool's own error result:
+  `isError`, an `error` key in its payload, or `"success": false` there); each caller gets its own deep copy with its own id.
+- Tests: `tests/test_graph_stats_cache.py`. `tests/test_save_lane.py` runs with the TTL at 0 (graph_stats is its parking
+  read, one slot per call) and `tests/test_stats_intercept.py` clears the cache per test.
 
 ### Tests — *a real `/mine` preview, side by side with a real mine of the same directory* (Flow 370a9f55)
 
