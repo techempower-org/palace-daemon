@@ -23,15 +23,18 @@ Settings: ~/.mempalace/hook_settings.json
 """
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1295,8 +1298,38 @@ def _request_headers() -> dict:
     return headers
 
 
-def _post_mcp(daemon_url: str, tool_name: str, params: dict, timeout: float = 30):
-    """POST a JSON-RPC tool call to /mcp.
+class _ExchangeDeadline(TimeoutError):
+    """A caller's deadline passed during one /mcp exchange (CodeRabbit 5083514791 on pd#493)."""
+
+
+@contextlib.contextmanager
+def _exchange_deadline(deadline: float | None):
+    """Bound one HTTP exchange as a whole, connect, headers and body, by ``deadline`` (``_monotonic`` time).
+
+    ``urlopen(timeout=)`` bounds each socket operation, so an answer that trickles in can run past any deadline,
+    holding the host drain lock (CodeRabbit 5083514791). A SIGALRM interval timer raises _ExchangeDeadline where the
+    exchange is; PEP 475 lets a handler's exception interrupt a blocked recv. Signals reach only the main thread,
+    where every drain runs: anywhere else nothing is armed and each operation keeps its own timeout. The timer and
+    the previous handler are restored on the way out."""
+    if deadline is None or threading.current_thread() is not threading.main_thread() \
+            or not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def _fire(signum, frame):
+        raise _ExchangeDeadline("the drain's deadline passed during the exchange")
+
+    old = signal.signal(signal.SIGALRM, _fire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, max(deadline - _monotonic(), 0.001))
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def _post_mcp(daemon_url: str, tool_name: str, params: dict, timeout: float = 30, deadline: float | None = None):
+    """POST a JSON-RPC tool call to /mcp. With ``deadline`` the whole exchange ends by it (_exchange_deadline).
 
     Returns ``(ok, response_dict_or_failure_reason)`` so callers can render
     themed feedback based on what actually happened — not just yes/no.
@@ -1325,11 +1358,13 @@ def _post_mcp(daemon_url: str, tool_name: str, params: dict, timeout: float = 30
         # "timed out" message. Real daemon hangs still surface; the wait
         # is only displaced, not hidden.
         # A diary write passes DIARY_WRITE_TIMEOUT_S (Flow 60c93fdc).
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _exchange_deadline(deadline), urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return False, {"error": f"HTTP {resp.status}"}
             try:
                 body = json.loads(resp.read().decode("utf-8"))
+            except _ExchangeDeadline:
+                raise  # a cut-off answer is no answer, never an unparsed success
             except Exception:
                 body = None
             return True, body
@@ -1398,7 +1433,7 @@ def _write_diary(daemon_url: str, args: dict, deadline: float | None = None) -> 
     wait = _send_timeout(deadline)
     if wait is None:
         return False, DIARY_NOT_SENT
-    rpc_ok, resp = _post_mcp(daemon_url, "mempalace_diary_write", args, timeout=wait)
+    rpc_ok, resp = _post_mcp(daemon_url, "mempalace_diary_write", args, timeout=wait, deadline=deadline)
     if rpc_ok and "idempotency_key" in args and _UNKNOWN_KEY_MARK in _rpc_error_message(resp):
         wait = _send_timeout(deadline)
         if wait is None:
@@ -1406,7 +1441,7 @@ def _write_diary(daemon_url: str, args: dict, deadline: float | None = None) -> 
         _log("diary write: this mempalace does not take idempotency_key; writing without it")
         rpc_ok, resp = _post_mcp(daemon_url, "mempalace_diary_write",
                                  {k: v for k, v in args.items() if k != "idempotency_key"},
-                                 timeout=wait)
+                                 timeout=wait, deadline=deadline)
     inner = _extract_inner(resp) if rpc_ok else {}
     if rpc_ok and inner.get("success"):
         return True, str(inner.get("entry_id") or "")
@@ -1435,6 +1470,10 @@ def _write_json_atomic(path: Path, obj: dict) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f)
+            # on disk before the rename, as the journal writer does: a power loss must not leave an empty entry
+            # (CodeRabbit 5083514795). An fsync error propagates: the caller says NOT spooled.
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -1483,6 +1522,12 @@ def _drain_diary_spool(daemon_url: str, deadline: float | None) -> int | None:
             break
         try:
             obj = json.loads(path.read_text(encoding="utf-8"))
+            # the whole record, inside this guard (CodeRabbit 5083514802): a bad field set aside here, not raised
+            # later from the send or the attempt count, where it stopped every entry after it
+            if not isinstance(obj, dict) or not isinstance(obj.get("args"), dict):
+                raise ValueError("malformed record: args is not an object")
+            if type(obj.get("attempts")) is not int or obj["attempts"] < 0:
+                raise ValueError("malformed record: attempts is not a count")
             args = obj["args"]
         except Exception as e:
             _log(f"diary spool entry unreadable, set aside: {path.name}: {e}")
@@ -1499,7 +1544,7 @@ def _drain_diary_spool(daemon_url: str, deadline: float | None) -> int | None:
             landed += 1
             _log(f"diary spool replay OK: {path.name} -> {detail}")
             continue
-        obj["attempts"] = int(obj.get("attempts") or 0) + 1
+        obj["attempts"] += 1
         obj["last_error"] = detail
         try:
             _write_json_atomic(path, obj)

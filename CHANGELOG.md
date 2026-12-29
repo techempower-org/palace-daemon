@@ -21,7 +21,11 @@
   resend without the key included, starts only with `DIARY_SEND_MIN_S` (10 s) of it left and waits no longer than
   what is left; a send not made is no attempt. A spool that cannot be written is logged as not kept, and the save's
   failure line says whether the entry was spooled.
-- Tests: `tests/test_hook_diary_spool.py` (stub daemon, no network). The diary fakes in
+- Review round 3 (CodeRabbit on pd#493): a spool record is checked whole when read (`args` an object, `attempts` a
+  count), so a malformed one is set aside and the entries after it still replay. The spool file is fsynced before
+  its rename. With a deadline, one `/mcp` exchange is bounded as a whole (connect, headers and body) by a SIGALRM
+  interval timer, so an answer that trickles in cannot hold the host drain lock past it.
+- Tests: `tests/test_hook_diary_spool.py` (stub daemon, no network; one loopback socket for the trickle). The diary fakes in
   `tests/test_hook_postcompact.py` and `tests/test_session_id_field.py` accept the `timeout=` keyword.
 ### Fixed — *One changed drawer no longer leaves a whole night's hits raw* (Flow 5f5264de)
 
