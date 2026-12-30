@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,7 +34,7 @@ class StatusReadsWhatTheDaemonReads(unittest.TestCase):
         return subprocess.run(
             ["/bin/bash", str(SCRIPT), "status"],
             env={**os.environ, "PALACE_BENCH_LOCK_PATH": str(self.dir), "PALACE_BENCH_MANAGE_EXTRACTOR": "0", **env},
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=10,
         )
 
     def line(self, **env):
@@ -72,6 +73,45 @@ class StatusReadsWhatTheDaemonReads(unittest.TestCase):
         self.check(b"why\nwings: money, other\n", ["money", "other"])
         self.check(b"pause the drain\n", [])
 
+    def changed_before_the_read(self, change: str) -> str:
+        """The hold's status line when ``change`` (shell, ``$1`` the hold) runs after status looked at the file and
+        before it reads it: a ``python3`` first on PATH does it, then runs the real one."""
+        self.hold.write_bytes(b"why\nwings: money\n")
+        bindir = self.dir / "bin"
+        bindir.mkdir()
+        shim = bindir / "python3"
+        shim.write_text(f'#!/bin/bash\nset -- "{self.hold}" "$@"\n{change}\nshift\nexec {sys.executable} "$@"\n')
+        shim.chmod(0o755)
+        return self.line(PATH=f"{bindir}:{os.environ['PATH']}")
+
+    def test_a_hold_that_became_a_pipe_does_not_hang_status(self):
+        line = self.changed_before_the_read('rm "$1"; mkfifo "$1"')
+        self.assertIn("unreadable: every wing write refused (not a regular file)", line)
+        self.assertNotIn("python3", line)
+
+    def test_a_hold_that_became_a_directory(self):
+        line = self.changed_before_the_read('rm "$1"; mkdir "$1"')
+        self.assertIn("unreadable: every wing write refused (not a regular file)", line)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_a_permission_error_is_named_as_one(self):
+        line = self.changed_before_the_read('chmod 000 "$1"')
+        self.assertIn("unreadable: every wing write refused (permission denied)", line)
+        self.assertNotIn("python3", line)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_the_cause_is_named_before_the_read_too(self):
+        self.hold.write_bytes(b"wings: money\n")
+        self.hold.chmod(0)
+        self.assertIn("unreadable: every wing write refused (permission denied)", self.line())
+        self.hold.unlink()
+        os.mkfifo(self.hold)
+        self.assertIn("unreadable: every wing write refused (not a regular file)", self.line())
+
+    def test_a_python_that_fails_is_not_a_missing_one(self):
+        line = self.changed_before_the_read("exit 1")
+        self.assertIn("wings not read (python3 failed)", line)
+
     def test_without_python_status_says_it_did_not_look(self):
         """Never a guess: a hold shown with no wings reads as mining-only."""
         self.hold.write_bytes(b"why\nwings: money\n")
@@ -80,7 +120,7 @@ class StatusReadsWhatTheDaemonReads(unittest.TestCase):
         for tool in ("date", "stat", "basename", "id", "sed", "tr", "paste", "rm"):
             (bindir / tool).symlink_to(next(p for d in ("/usr/bin", "/bin") if (p := Path(d, tool)).exists()))
         line = self.line(PATH=str(bindir))
-        self.assertIn("wings not read", line)
+        self.assertIn("wings not read (needs python3)", line)
 
 
 if __name__ == "__main__":
