@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import sys
+import threading
 import unittest
 from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,6 +20,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import main  # noqa: E402
+import search_sanitize  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from mempalace.query_sanitizer import sanitize_query  # noqa: E402
@@ -93,6 +95,12 @@ class SearchFastOverHttp(unittest.TestCase):
         self.assertNotIn(self.FLAG, resp.headers)
         self.assertNotIn(self.COUNTS, resp.headers)
 
+    def test_trimmed_edge_whitespace_is_searched_trimmed_and_not_reported(self):
+        """mempalace's own rule: whitespace at the ends carries no intent, so trimming it is no change to report."""
+        resp, searched = self._get("  pjsip registration \n")
+        self.assertEqual(searched, "pjsip registration")
+        self.assertNotIn(self.FLAG, resp.headers)
+
     def test_no_header_carries_query_text(self):
         resp, _ = self._get(RAW)
         self.assertIn(self.COUNTS, resp.headers)
@@ -165,6 +173,18 @@ class SearchHybrid(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["sanitizer"]["clean_length"], 10)
         self.assertEqual(out["sanitizer"]["original_length"], len(RAW))
 
+    async def test_the_rerank_uses_the_query_the_tool_searched(self):
+        again = {"method": "question_extraction", "original_length": len(CLEAN), "clean_length": 10,
+                 "clean_query": "the config"}
+        await self._run({"query": RAW}, _tool_result(query_sanitized=True, sanitizer=again))
+        self.assertEqual(self.rerank.call_args.args[0], "the config")
+
+    async def test_a_tool_report_without_a_query_leaves_the_rerank_on_the_cleaned_one(self):
+        for again in ({"method": "x"}, {"clean_query": None}, {"clean_query": ""}, "text"):
+            with self.subTest(again=again):
+                await self._run({"query": RAW}, _tool_result(sanitizer=again))
+                self.assertEqual(self.rerank.call_args.args[0], CLEAN)
+
     async def test_a_refusal_envelope_is_passed_on_unchanged(self):
         busy = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32003, "message": "daemon busy"}}
         out = await self._run({"query": RAW}, dict(busy))
@@ -179,6 +199,63 @@ class SearchHybrid(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sanitizer", ctx.exception.detail)
         self.assertEqual(self.sent, [])
         self.bm25.assert_not_awaited()
+
+
+class OffTheLoop(unittest.IsolatedAsyncioTestCase):
+    """A long query can take the sanitizer a second: the event loop must go on meanwhile (CodeRabbit 5068325814)."""
+
+    def setUp(self):
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+        self.held = []  # per long query: did the loop get to run while it was being sanitized?
+
+        def slow(query):
+            if len(query) > 1000:
+                self.held.append(self.release.wait(2))
+            return "clean", None
+
+        config = type("FakeConfig", (), {"backend": "postgres", "palace_path": "/srv/test"})()
+        self.bm25 = AsyncMock(return_value=list(HITS))
+        for p in (patch.object(search_sanitize, "sanitize", slow), patch.object(main, "_check_auth"),
+                  patch.object(main._mp, "_config", config), patch.object(main, "bm25_fast", self.bm25),
+                  patch.object(main, "_call", AsyncMock(return_value=_tool_result())),
+                  patch.object(main._rerank, "rerank_response", lambda q, r, enabled=None: r)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _fast(self, q):
+        return asyncio.ensure_future(main.search_fast(q=q, limit=5, wing=None, x_api_key=None))
+
+    async def test_the_loop_runs_while_a_long_query_is_sanitized(self):
+        for name, start in (
+            ("fast", lambda: self._fast(RAW)),
+            ("hybrid", lambda: asyncio.ensure_future(main.search_hybrid(SearchHybridBody(query=RAW), x_api_key="k"))),
+        ):
+            with self.subTest(route=name):
+                self.release.clear()
+                self.held.clear()
+                task = start()
+                await asyncio.sleep(0.05)
+                self.release.set()
+                self.assertTrue(await task)
+                self.assertEqual(self.held, [True])
+
+    async def test_a_short_query_never_waits_behind_long_ones(self):
+        long_ones = [self._fast(RAW) for _ in range(8)]
+        await asyncio.sleep(0.05)
+        hits = await asyncio.wait_for(self._fast("pjsip registration"), 1)
+        self.assertFalse(self.release.is_set())
+        self.assertEqual(hits, HITS)
+        self.release.set()
+        await asyncio.gather(*long_ones)
+        self.assertEqual(self.held, [True] * 8)
+
+    async def test_long_queries_use_no_thread_of_another_pool(self):
+        names = []
+        with patch.object(search_sanitize, "sanitize",
+                          lambda q: (names.append(threading.current_thread().name), ("clean", None))[1]):
+            await self._fast(RAW)
+        self.assertTrue(names[0].startswith("palace-sanitize"), names)
 
 
 if __name__ == "__main__":
