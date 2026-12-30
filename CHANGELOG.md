@@ -9,6 +9,7 @@
   It now slugs first and strips every leading `wing_`; "Wing Wing Money" is `money` on every pass. Every caller (write
   bodies, read filters, the hold gates) uses this one function. Behaviour change: a name with a space or other separator, such as
   "wing money" or "Wing Wing Money", now reads as `money` (it was `wing_money`). Stacked on #465. Tests: `tests/test_wing_slug_idempotent.py`.
+- **Behaviour change:** agents `Wing Ops` and `Ops` now share a hold. Both diaries normalize to `ops`; #464 kept the first apart as `wing_ops`. A hold may refuse one agent too many, never one too few.
 
 ### Fixed — *a wing with edge whitespace is stripped before it is slugged*
 
