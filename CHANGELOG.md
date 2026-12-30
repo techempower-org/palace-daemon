@@ -13,6 +13,27 @@ Fail closed stays as Sen ruled (2026-12-26 10:51): while any hold file is unread
 - CodeRabbit on #499: a hold is read only when it is a regular file or a link to one. A pipe is unreadable and never makes the daemon wait. A hold removed during the scan is not named in the lock reason and does not pause mining. When the lock directory cannot be listed, `unreadable_holds` is `null` and the log says why, not `0` or `[]`.
 - **Known limit (L7):** the held-wing drawer lookup for update and rate runs on its own executor (`_HOLD_EXECUTOR`) inside the write slot, and is given up after the tool timeout when one is set. It is outside the in-flight counter, and giving it up ends the wait but not the thread, so the slot can be freed while the thread runs. The reason is written at `_drawer_wing_of`.
 
+### Fixed — *CHECK palace-secret-drawers finishes the window of a run that was cut* (Flow 74811eb2)
+
+- A run stops at 12 min. The next one looked at a fresh 24 h only, so drawers the cut run had not reached could age out
+  without ever being judged, and a later `ok` replaced the warning.
+- A cut run now keeps its window and the last drawer up to which every one was judged, in
+  `palace-secret-drawers.carried.json` in the line dir (0600; times, a wing and a drawer id, no text). The next run judges
+  the rest of that window first, then its own. A backlog of several cut runs is worked off oldest first.
+- The window is read by wing, `filed_at` and id, so one position covers every wing. Workers answer in any order: the
+  position is the last drawer with no unanswered one before it, and a drawer judged after it is judged again.
+- No drawer is counted twice in a run: a carried window ends where the run's own begins.
+  The exception is a drawer whose time cannot be read, when two carried windows both reach it.
+- A carried window that begins later than the run's own (the clock was set back) lies in the run's own whole. If that run
+  is cut too, it keeps the later of the two ends.
+- The line says `n drawers filed since … and n left by a cut run (filed since …)`, and a cut line says whether the rest is
+  kept. Without a cut run it reads as before. A file that cannot be read is a **warn**, once; one that a finished
+  run cannot update is a **warn** too.
+- Only a run that stopped at its deadline leaves a window. One that failed, or that systemd killed, does not keep its own,
+  and leaves the file as it was.
+- Cost: a sort of the window. On a throwaway Postgres with 100,000 made-up drawers it added about 1 s to 4.6 s.
+- Tests: `tests/test_secret_drawers_resume_cut_window.py`.
+
 ### Security — *system units load their env from root-owned /etc, never from the account's home* (raven 103 b; Flow 01969745)
 
 - PID 1 reads a system unit's `EnvironmentFile=` as root before `User=` applies. `palace-daemon.service` named
