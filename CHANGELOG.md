@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixed — *`mine_share` orders by a persisted first-seen time, and renews its receipts against their drawers* (Flow 58796d03)
+
+- The check order for a session never asked was its file's mtime, and a copy keeps its old mtime: a stream of
+  copies with older mtimes, arriving faster than `--max-checks` per run, held a waiting session (xreview r6 at
+  ecc1f511 on #435). The state file now keeps `_first_seen`, per session the run a copy of it was first in the
+  share (restamped when it lies in the future or is not finite, dropped when no copy is left), and the order is
+  the last check, or else that time. One rule decides a usable recorded time for the order, the first-seen stamp
+  and every age: an int or float, finite, not in the future (NaN and -inf were kept; nebula r1 on #496).
+- A mined record vetoed the session's other copies, and its own unchanged file, for ever (CodeRabbit (b) on #435).
+  It is now a receipt, renewed every `RECEIPT_RENEW_S` (24 h) against the drawers under its path through
+  `GET /mine/drain-state`, for a session with a copy in the share, at most `--max-renewals` (20) per run. Drawers
+  there renew it. None, with the drain done or dropped, drops it, and the session may be mined again. Pending holds
+  it. No usable answer holds it and the run exits 1. A mine confirms its receipt; receipt times live under
+  `_receipts` in the state file.
+- Tests: `TestFirstSeenOrder` and `TestReceiptRenewal` in `tests/test_mine_share.py`.
+
 ### Fixed — *mine_share asks the drain about a gone queued copy instead of guessing from its absence* (Flow 26367afd)
 
 - pd#437 r1 #3 (CodeRabbit on 1f3745ff). A share copy the daemon queued for its drain (202) holds the session's other

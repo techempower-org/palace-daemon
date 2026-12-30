@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import sys
 import tempfile
@@ -291,7 +292,8 @@ class TestMineShare(unittest.TestCase):
     def test_a_state_path_that_cannot_be_written_is_one_line_with_no_key(self):
         """xreview r7 on #382: a state file that cannot be written, in a directory whose name holds the key (here
         read-only, so the load finds nothing and the first save fails). One redacted line and exit 1, no traceback;
-        since #435 the first save is the drawer check's, so nothing is posted."""
+        since Flow 58796d03 the first save is the first-seen stamp's, before any check, so nothing is asked or
+        posted."""
         self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
         d = self.root / KEY
         d.mkdir()
@@ -302,7 +304,7 @@ class TestMineShare(unittest.TestCase):
         self.assertNotIn(KEY, p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
         self.assertIn("not written", p.stderr)
-        self.assertEqual(len(self.srv.gets), 1)
+        self.assertEqual(len(self.srv.gets), 0)
         self.assertEqual(len(self.srv.seen), 0)
 
     def test_guarded_prints_an_uncaught_exception_by_type_only(self):
@@ -533,6 +535,8 @@ class TestMineShare(unittest.TestCase):
         a = self.put("lane-a", raven, "aaaa.jsonl")
         b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 100)
         rec = {str(p): [p.stat().st_size, p.stat().st_mtime_ns] for p in (a, b)}
+        # both copies were mined, so drawers are under each path: their receipts are renewed, not dropped (58796d03)
+        self.srv.drain = lambda path: (200, {"state": "done", "drawers": 3})
         self.state.parent.mkdir(parents=True)
         self.state.write_text(json.dumps(rec))
         b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 200, data='{"type":"user"}\n{"type":"assistant"}\n')
@@ -1284,6 +1288,204 @@ class TestMineShare(unittest.TestCase):
         rc, _, err = self.run_sweep("--share", str(self.root / "nope"))
         self.assertEqual(rc, 2)
         self.assertIn("nope", err)
+
+
+class TestFirstSeenOrder(unittest.TestCase):
+    """Flow 58796d03 (xreview r6 at ecc1f511 on #435): a session never asked was ordered by its file's mtime, and a
+    copy keeps its old mtime, so new copies with older mtimes, arriving faster than --max-checks per run, went first
+    for as long as they kept coming. Now the order is one persisted clock: when a session was last asked, or else
+    when this sweep first saw a copy of it (state["_first_seen"], apart from the check records)."""
+    setUp = TestMineShare.setUp
+    enc = TestMineShare.enc
+    put = TestMineShare.put
+    run_sweep = TestMineShare.run_sweep
+    posted = TestMineShare.posted
+    recorded = TestMineShare.recorded
+
+
+    def later(self, seconds: float):
+        return patch.object(mine_share, "_now", return_value=time.time() + seconds)
+
+    def test_copies_with_older_mtimes_arriving_later_do_not_go_before_a_waiting_session(self):
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-x", raven, "xxxx.jsonl", mtime=OLD)
+        self.put("lane-w", raven, "wwww.jsonl", mtime=OLD + 100)
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 5})  # every session held: nothing posted
+        with self.later(1):
+            self.run_sweep("--max-checks", "1")
+        self.assertEqual([p for _, p in self.srv.gets if p.endswith("wwww.jsonl")], [], "w was asked in run 0")
+        for run in (1, 2):
+            self.put(f"lane-n{run}", raven, f"new{run}.jsonl", mtime=OLD - 1000 * run)
+            with self.later(run * 3600 + 1):
+                self.run_sweep("--max-checks", "1")
+            if [p for _, p in self.srv.gets if p.endswith("wwww.jsonl")]:
+                break
+        self.assertTrue([p for _, p in self.srv.gets if p.endswith("wwww.jsonl")],
+                        f"a stream of older-mtime copies held the waiting session: {self.srv.gets}")
+
+    def test_the_first_seen_time_is_kept_and_goes_when_the_session_leaves_the_share(self):
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-x", raven, "xxxx.jsonl", mtime=OLD)
+        w = self.put("lane-w", raven, "wwww.jsonl", mtime=OLD + 100)
+        self.srv.status = lambda path: (200, {"path": path, "drawers": 5})
+        with self.later(1):
+            self.run_sweep("--max-checks", "1")
+        self.assertNotIn("wwww.jsonl", self.recorded()["_checks"], "w was asked")
+        first = self.recorded()["_first_seen"]["wwww.jsonl"]
+        with self.later(3600):
+            self.run_sweep("--max-checks", "0")
+        self.assertEqual(self.recorded()["_first_seen"]["wwww.jsonl"], first, "restamped on a later run")
+        w.unlink()
+        with self.later(7200):
+            self.run_sweep("--max-checks", "0")
+        self.assertNotIn("wwww.jsonl", self.recorded()["_first_seen"], "a session gone from the share kept its time")
+
+    def test_a_first_seen_time_in_the_future_is_restamped(self):
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-w", raven, "wwww.jsonl", mtime=OLD)
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"_first_seen": {"wwww.jsonl": time.time() + 10 ** 9}}))
+        with self.later(1):
+            self.run_sweep("--max-checks", "0")
+        self.assertLessEqual(self.recorded()["_first_seen"]["wwww.jsonl"], time.time() + 60)
+
+    def test_a_first_seen_time_that_is_not_finite_is_restamped(self):
+        """nebula r1 nit 2 on #496: NaN (``nan > now`` is false) and -inf were kept, so the session's place in the
+        order was undefined, or first for ever. Only a finite time that is not in the future is kept."""
+        raven = self.home / "Projects" / "raven"
+        self.put("lane-w", raven, "wwww.jsonl", mtime=OLD)
+        for bad in (float("nan"), float("-inf"), float("inf")):
+            with self.subTest(bad=bad):
+                self.state.parent.mkdir(parents=True, exist_ok=True)
+                self.state.write_text(json.dumps({"_first_seen": {"wwww.jsonl": bad}}))
+                with self.later(1):
+                    self.run_sweep("--max-checks", "0")
+                at = self.recorded()["_first_seen"]["wwww.jsonl"]
+                self.assertTrue(math.isfinite(at), at)
+                self.assertLessEqual(at, time.time() + 60)
+
+    def test_a_time_that_is_not_finite_is_no_usable_time_for_the_order_or_an_age(self):
+        now = time.time()
+        for bad in (float("nan"), float("-inf"), float("inf")):
+            with self.subTest(bad=bad):
+                self.assertEqual(mine_share._last_asked({"s": {"asked": bad}}, "s", now, 5.0), 5.0)
+                self.assertEqual(mine_share._age(now, bad), float("inf"))
+        self.assertEqual(mine_share._last_asked({"s": {"asked": now - 9}}, "s", now, 5.0), now - 9)  # control
+        self.assertEqual(mine_share._age(now, now - 9), 9)
+
+    def test_a_dry_run_records_no_first_seen_time(self):
+        self.put("lane-w", self.home / "Projects" / "raven", "wwww.jsonl", mtime=OLD)
+        self.run_sweep("--dry-run", "--max-checks", "0")
+        self.assertFalse(self.state.exists())
+
+
+class TestReceiptRenewal(unittest.TestCase):
+    """Flow 58796d03, the receipt half (CodeRabbit (b) on pd#435): a mined record is a receipt, and it vetoed every
+    other copy of its session, and itself, for ever, with no renewal against the drawers it stands for. Now a
+    receipt whose session has a copy in the share is renewed every RECEIPT_RENEW_S against the drawers under its
+    path (GET /mine/drain-state): drawers there, renewed; none, and the drain owes nothing, dropped, so the session
+    can be mined again; no usable answer, it holds and the run exits 1."""
+    setUp = TestMineShare.setUp
+    enc = TestMineShare.enc
+    put = TestMineShare.put
+    run_sweep = TestMineShare.run_sweep
+    posted = TestMineShare.posted
+    recorded = TestMineShare.recorded
+
+
+    def later(self, seconds: float):
+        return patch.object(mine_share, "_now", return_value=time.time() + seconds)
+
+    def mine_one(self):
+        raven = self.home / "Projects" / "raven"
+        a = self.put("lane-a", raven, "aaaa.jsonl")
+        rc, _, err = self.run_sweep()
+        self.assertEqual((rc, self.posted()), (0, [str(a)]), err)
+        b = self.put("lane-b", raven, "aaaa.jsonl", mtime=OLD + 50)
+        return a, b
+
+    def drain_gets(self):
+        return [p for u, p in self.srv.gets if u == "/mine/drain-state"]
+
+    def test_a_receipt_whose_drawers_are_gone_is_dropped_and_the_session_mined_again(self):
+        a, b = self.mine_one()
+        self.srv.drain = lambda path: (200, {"state": "done", "drawers": 0})
+        with self.later(mine_share.RECEIPT_RENEW_S + 60):
+            rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(str(a), self.drain_gets())
+        self.assertEqual(len(self.posted()), 2, "the session was not mined again")
+        self.assertIn("receipt", out)
+
+    def test_a_receipt_whose_drawers_are_there_is_renewed_and_vetoes_as_before(self):
+        a, b = self.mine_one()
+        self.srv.drain = lambda path: (200, {"state": "done", "drawers": 12})
+        with self.later(mine_share.RECEIPT_RENEW_S + 60):
+            rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.posted(), [str(a)])
+        asked = len(self.drain_gets())
+        self.assertEqual(asked, 1)
+        with self.later(mine_share.RECEIPT_RENEW_S + 3600):
+            self.run_sweep()
+        self.assertEqual(len(self.drain_gets()), asked, "a receipt renewed an hour ago was asked again")
+
+    def test_a_receipt_is_not_asked_about_before_it_is_due(self):
+        self.mine_one()
+        with self.later(mine_share.RECEIPT_RENEW_S - 3600):
+            self.run_sweep()
+        self.assertEqual(self.drain_gets(), [])
+
+    def test_a_renewal_with_no_usable_answer_holds_the_receipt_and_fails_the_run(self):
+        a, b = self.mine_one()
+        for doc in ((500, {"detail": "slow"}), (200, {"state": "done"}), (200, {"state": "done", "drawers": True})):
+            with self.subTest(doc=doc):
+                self.srv.drain = lambda path, doc=doc: doc
+                with self.later(mine_share.RECEIPT_RENEW_S + 60):
+                    rc, out, err = self.run_sweep()
+                self.assertEqual(rc, 1, out + err)
+                self.assertEqual(self.posted(), [str(a)])
+                self.assertEqual(self.recorded()[str(a)], [a.stat().st_size, a.stat().st_mtime_ns])
+
+    def test_a_receipt_the_drain_may_still_refile_is_held_not_dropped(self):
+        a, b = self.mine_one()
+        self.srv.drain = lambda path: (200, {"state": "pending", "drawers": 0})
+        with self.later(mine_share.RECEIPT_RENEW_S + 60):
+            rc, out, err = self.run_sweep()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.posted(), [str(a)])
+        self.assertIn(str(a), self.recorded())
+
+    def test_a_receipt_with_no_copy_in_the_share_is_not_asked_about(self):
+        a, b = self.mine_one()
+        a.unlink()
+        b.unlink()
+        with self.later(mine_share.RECEIPT_RENEW_S + 60):
+            self.run_sweep()
+        self.assertEqual(self.drain_gets(), [])
+
+    def test_renewals_are_capped_per_run(self):
+        raven = self.home / "Projects" / "raven"
+        for i in range(3):
+            self.put(f"lane-{i}", raven, f"s{i}.jsonl", mtime=OLD + i)
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(len(self.posted()), 3)
+        self.srv.drain = lambda path: (200, {"state": "done", "drawers": 4})
+        with self.later(mine_share.RECEIPT_RENEW_S + 60):
+            rc, out, _ = self.run_sweep("--max-renewals", "2")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.drain_gets()), 2)
+
+    def test_a_dry_run_asks_and_writes_nothing(self):
+        a, b = self.mine_one()
+        before = self.state.read_text()
+        self.srv.drain = lambda path: (200, {"state": "done", "drawers": 0})
+        with self.later(mine_share.RECEIPT_RENEW_S + 60):
+            rc, out, _ = self.run_sweep("--dry-run")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(str(a), self.drain_gets())
+        self.assertEqual(self.state.read_text(), before)
+        self.assertEqual(self.posted(), [str(a)])
 
 
 if __name__ == "__main__":
