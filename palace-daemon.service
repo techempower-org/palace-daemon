@@ -55,7 +55,10 @@ Environment=MALLOC_ARENA_MAX=2
 # ONNX Runtime in this process and in every mine child, so it is set here whatever the import order. The mine
 # child's environment allowlist (main.py) passes it on.
 Environment=ORT_DISABLE_TELEMETRY=1
-EnvironmentFile=/home/jp/.config/palace-daemon/env
+# Root's file, not the account's (Flow 01969745): PID 1 reads EnvironmentFile= as root before User= applies, and
+# a file under the account's home can be swapped for a symlink to anything root reads. The account keeps its own
+# copy at ~/.config/palace-daemon/env for its clients; a key rotation updates both (docs/ops/palace-daemon-unit.md).
+EnvironmentFile=/etc/palace-daemon/env
 Restart=always
 RestartSec=10
 TimeoutStopSec=30
