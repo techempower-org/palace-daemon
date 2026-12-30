@@ -47,7 +47,11 @@ class StatusReadsWhatTheDaemonReads(unittest.TestCase):
         self.hold.write_bytes(data)
         with mock.patch.dict(os.environ, {"PALACE_BENCH_LOCK_PATH": str(self.dir)}):
             self.assertEqual(sorted(bench_lock.held_wings()), sorted(wings), "the case is not what the daemon does")
-        m = re.search(r"writes held: (.*)$", self.line(**env))
+        line = self.line(**env)
+        # a line that says the hold could not be read has no "writes held" either: it is no proof of "no wings"
+        self.assertNotIn("unreadable", line)
+        self.assertNotIn("not read", line)
+        m = re.search(r"writes held: (.*)$", line)
         self.assertEqual(sorted(m[1].split(", ")) if m else [], sorted(wings))
 
     def test_a_wings_line_past_the_prefix_is_not_reported(self):
@@ -68,6 +72,18 @@ class StatusReadsWhatTheDaemonReads(unittest.TestCase):
 
     def test_bytes_that_are_not_text_and_cr_line_ends(self):
         self.check(b"\xff\xfe\x00 why\r\nWings = Money, sdp_spending\r\n", ["money", "sdp_spending"])
+
+    def test_a_nul_is_not_a_space(self):
+        """The daemon reads a NUL as a character of the text, so none of these lines names a wing (CodeRabbit on #474)."""
+        for data in (b"wings\x00: money\n", b"\x00wings: money\n", b"why\n\x00 wings = money\n"):
+            with self.subTest(data=data):
+                self.check(data, [])
+
+    def test_a_nul_inside_a_name_does_not_make_two_names(self):
+        self.hold.write_bytes(b"wings: mo\x00ney\n")
+        with mock.patch.dict(os.environ, {"PALACE_BENCH_LOCK_PATH": str(self.dir)}):
+            self.assertEqual(list(bench_lock.held_wings()), ["mo\x00ney"])
+        self.assertTrue(self.line().endswith("; writes held: mo\ufffdney"), self.line())
 
     def test_a_short_hold_is_as_before(self):
         self.check(b"why\nwings: money, other\n", ["money", "other"])
