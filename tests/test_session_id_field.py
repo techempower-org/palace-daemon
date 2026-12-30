@@ -27,7 +27,7 @@ class TestTheHookSendsTheSessionId(unittest.TestCase):
     def setUp(self):
         self.posts = []
 
-        def fake_post(daemon_url, tool, params):
+        def fake_post(daemon_url, tool, params, **kw):  # a diary write passes timeout= (Flow 60c93fdc)
             self.posts.append((tool, params))
             return _diary_ok()
 

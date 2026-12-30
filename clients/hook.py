@@ -23,15 +23,18 @@ Settings: ~/.mempalace/hook_settings.json
 """
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -816,9 +819,9 @@ def _spawn_journal_drain() -> bool:
     ``hook.py --hook drain-journal`` as its own process in a new session with no stdio, and return at once; it runs
     the save children's drain (host lock, 15-min cooldown, cap, budget) with no harness waiting on it."""
     try:
-        if not PENDING_DIR.is_dir() or not (
+        if not (PENDING_DIR.is_dir() and (
             any(PENDING_DIR.glob("*.jsonl")) or any(PENDING_DIR.glob("*.jsonl" + DRAINING_SUFFIX))
-        ):
+        )) and not (_diary_spool_dir().is_dir() and any(_diary_spool_dir().glob("*.json"))):
             return False
         subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), "--hook", "drain-journal", "--harness", "palace"],
@@ -859,9 +862,11 @@ def _maybe_drain_journal(daemon_url: str, now: float | None = None) -> bool:
         return False
     marker = STATE_DIR / DRAIN_MARKER_NAME
     try:
-        if not PENDING_DIR.is_dir() or not (
+        journal = PENDING_DIR.is_dir() and (
             any(PENDING_DIR.glob("*.jsonl")) or any(PENDING_DIR.glob("*.jsonl" + DRAINING_SUFFIX))
-        ):
+        )
+        spool = _diary_spool_dir().is_dir() and any(_diary_spool_dir().glob("*.json"))
+        if not journal and not spool:
             return False
         with _Flock(STATE_DIR / DRAIN_LOCK_NAME, blocking=False) as lk:
             if not lk.ok:
@@ -873,7 +878,14 @@ def _maybe_drain_journal(daemon_url: str, now: float | None = None) -> bool:
             except FileNotFoundError:
                 pass
             _log(f"Journal drain (from a save child): up to {DRAIN_MAX_ENTRIES} entries, {DRAIN_BUDGET_S:.0f} s")
-            done = _drain_locked(daemon_url, DRAIN_MAX_ENTRIES, time.monotonic() + DRAIN_BUDGET_S)
+            deadline = time.monotonic() + DRAIN_BUDGET_S
+            done = _drain_locked(daemon_url, DRAIN_MAX_ENTRIES, deadline) if journal else None
+            if spool and (done is not None or _daemon_healthy(daemon_url, timeout=2.0)):
+                # Flow 60c93fdc. Its own deadline, after the journal's (CodeRabbit 5071074979): a journal backlog that
+                # spends its budget no longer starves the diary replay. The lock is held up to both budgets; other
+                # sessions skip the drain rather than wait for it.
+                replayed = _drain_diary_spool(daemon_url, _monotonic() + DIARY_DRAIN_BUDGET_S)
+                done = (done or 0) + (replayed or 0)
             if done is None:
                 return False  # the daemon did not answer: no cooldown, the next save child tries again
             marker.touch()
@@ -1286,8 +1298,38 @@ def _request_headers() -> dict:
     return headers
 
 
-def _post_mcp(daemon_url: str, tool_name: str, params: dict):
-    """POST a JSON-RPC tool call to /mcp.
+class _ExchangeDeadline(TimeoutError):
+    """A caller's deadline passed during one /mcp exchange (CodeRabbit 5083514791 on pd#493)."""
+
+
+@contextlib.contextmanager
+def _exchange_deadline(deadline: float | None):
+    """Bound one HTTP exchange as a whole, connect, headers and body, by ``deadline`` (``_monotonic`` time).
+
+    ``urlopen(timeout=)`` bounds each socket operation, so an answer that trickles in can run past any deadline,
+    holding the host drain lock (CodeRabbit 5083514791). A SIGALRM interval timer raises _ExchangeDeadline where the
+    exchange is; PEP 475 lets a handler's exception interrupt a blocked recv. Signals reach only the main thread,
+    where every drain runs: anywhere else nothing is armed and each operation keeps its own timeout. The timer and
+    the previous handler are restored on the way out."""
+    if deadline is None or threading.current_thread() is not threading.main_thread() \
+            or not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def _fire(signum, frame):
+        raise _ExchangeDeadline("the deadline passed during the exchange (the send's wait, or the drain's)")
+
+    old = signal.signal(signal.SIGALRM, _fire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, max(deadline - _monotonic(), 0.001))
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def _post_mcp(daemon_url: str, tool_name: str, params: dict, timeout: float = 30, deadline: float | None = None):
+    """POST a JSON-RPC tool call to /mcp. With ``deadline`` the whole exchange ends by it (_exchange_deadline).
 
     Returns ``(ok, response_dict_or_failure_reason)`` so callers can render
     themed feedback based on what actually happened — not just yes/no.
@@ -1315,11 +1357,14 @@ def _post_mcp(daemon_url: str, tool_name: str, params: dict):
         # 30s lets a queue of ~5-6 saves complete before we surface a
         # "timed out" message. Real daemon hangs still surface; the wait
         # is only displaced, not hidden.
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        # A diary write passes DIARY_WRITE_TIMEOUT_S (Flow 60c93fdc).
+        with _exchange_deadline(deadline), urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return False, {"error": f"HTTP {resp.status}"}
             try:
                 body = json.loads(resp.read().decode("utf-8"))
+            except _ExchangeDeadline:
+                raise  # a cut-off answer is no answer, never an unparsed success
             except Exception:
                 body = None
             return True, body
@@ -1329,6 +1374,229 @@ def _post_mcp(daemon_url: str, tool_name: str, params: dict):
     except Exception as e:
         _log(f"mcp via daemon failed (network/transport): {e}")
         return False, {"error": f"network/transport: {e}"}
+
+
+# Diary writes (Flow 60c93fdc). The daemon gives a tool call PALACE_MCP_TOOL_TIMEOUT_SECONDS (60 s); the hook waited
+# 30 s, so a slow write that landed read as FAILED (21:43/21:48 2026-12-27). Both diary writes run in a detached child,
+# so the longer wait is invisible.
+DIARY_WRITE_TIMEOUT_S = 75
+DIARY_SPOOL_DIR_NAME = "diary_spool"   # under STATE_DIR, resolved per call (tests move STATE_DIR); not PENDING_DIR
+# Replays before an entry is set aside in diary_spool/failed/: kept, never deleted, and never replayed again by itself.
+# To replay one, move it back into diary_spool/ (nebula N2 on pd#493): the next drain tries it once more, and sets it
+# aside again if that fails too.
+DIARY_SPOOL_MAX_ATTEMPTS = 20
+DIARY_SPOOL_MAX_PER_DRAIN = 20         # replays tried per drain (entries too fresh to replay do not count)
+DIARY_DRAIN_BUDGET_S = 120.0           # the spool replay's own deadline, after the journal drain's (CodeRabbit 5071074979)
+DIARY_SEND_MIN_S = 10.0                # a send (or the resend without the key) starts only with this much left (N3)
+# An entry is replayed no sooner than this after it was spooled (CodeRabbit 5071074988): a write that timed out may
+# still land in the daemon meanwhile, and the drain's 15-minute cooldown counts from the last drain, not the write.
+DIARY_SPOOL_MIN_AGE_S = DRAIN_EVERY_S
+DIARY_NOT_SENT = "not sent: the drain's deadline is too close"
+_UNKNOWN_KEY_MARK = "'idempotency_key'"
+
+
+def _diary_spool_dir() -> Path:
+    return STATE_DIR / DIARY_SPOOL_DIR_NAME
+
+
+def _diary_idempotency_key(session_id: str, trigger: str, ts: str) -> str:
+    """The key a diary write is filed under once: the session, the trigger and the hook's own timestamp. The daemon
+    makes the entry id, so the hook cannot look its write up by id; it can name it."""
+    return f"{session_id or 'no-session'}|{trigger}|{ts}"
+
+
+def _rpc_error_message(resp) -> str:
+    if isinstance(resp, dict) and isinstance(resp.get("error"), dict):
+        return str(resp["error"].get("message") or "")
+    return ""
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _send_timeout(deadline: float | None) -> float | None:
+    """The wait for one diary send: DIARY_WRITE_TIMEOUT_S, cut to what is left before ``deadline``; None when less
+    than DIARY_SEND_MIN_S is left (the send is not made). nebula N3 on pd#493."""
+    if deadline is None:
+        return DIARY_WRITE_TIMEOUT_S
+    left = deadline - _monotonic()
+    return None if left < DIARY_SEND_MIN_S else min(float(DIARY_WRITE_TIMEOUT_S), left)
+
+
+def _send_deadline(wait: float, deadline: float | None) -> float:
+    """The end of one diary send's exchange: its own ``wait`` from now, never past ``deadline`` (the drain's).
+    CodeRabbit 5085444660 on pd#493: an initial save has no deadline and a replay's is up to 120 s away, so the
+    exchange timer armed from the deadline alone let a trickled answer run past the send's wait."""
+    end = _monotonic() + wait
+    return end if deadline is None else min(end, deadline)
+
+
+def _write_diary(daemon_url: str, args: dict, deadline: float | None = None) -> tuple[bool, str]:
+    """One ``mempalace_diary_write`` over /mcp with the long wait. Returns ``(ok, detail)``; never spools.
+
+    A mempalace without the ``idempotency_key`` parameter answers -32602 naming it: the write is sent again without
+    the key (no dedupe on that side, but no lost write either). With a ``deadline`` (a replay), each send starts only
+    with DIARY_SEND_MIN_S left and waits no longer than what is left; a send not made answers DIARY_NOT_SENT."""
+    wait = _send_timeout(deadline)
+    if wait is None:
+        return False, DIARY_NOT_SENT
+    rpc_ok, resp = _post_mcp(daemon_url, "mempalace_diary_write", args, timeout=wait,
+                             deadline=_send_deadline(wait, deadline))
+    if rpc_ok and "idempotency_key" in args and _UNKNOWN_KEY_MARK in _rpc_error_message(resp):
+        wait = _send_timeout(deadline)
+        if wait is None:
+            return False, DIARY_NOT_SENT  # the first send filed nothing (it was refused for the key)
+        _log("diary write: this mempalace does not take idempotency_key; writing without it")
+        rpc_ok, resp = _post_mcp(daemon_url, "mempalace_diary_write",
+                                 {k: v for k, v in args.items() if k != "idempotency_key"},
+                                 timeout=wait, deadline=_send_deadline(wait, deadline))
+    inner = _extract_inner(resp) if rpc_ok else {}
+    if rpc_ok and inner.get("success"):
+        return True, str(inner.get("entry_id") or "")
+    detail = (inner.get("error") or _rpc_error_message(resp)
+              or (resp.get("error") if isinstance(resp, dict) else str(resp))
+              or "no success flag in response")
+    return False, str(detail)
+
+
+def _spool_diary(args: dict) -> tuple[Path | None, bool]:
+    """Keep a diary write that really failed, under its key, for the drain to replay. Atomic; one file per key.
+    Returns ``(path, synced)``: path None when nothing was kept; synced False when the rename is in place but the
+    directory sync after it failed (CodeRabbit 5091955325)."""
+    key = str(args.get("idempotency_key") or "")
+    name = hashlib.sha256((key or json.dumps(args, sort_keys=True)).encode("utf-8")).hexdigest()[:24] + ".json"
+    d = _diary_spool_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        synced = _write_json_atomic(d / name, {"args": args, "attempts": 0, "spooled_at": datetime.now().isoformat()})
+        return d / name, synced
+    except Exception as e:
+        _log(f"diary spool write FAILED (the entry is not kept anywhere): key={key!r}: {e}")
+        return None, False
+
+
+def _write_json_atomic(path: Path, obj: dict) -> bool:
+    """Write ``obj`` to ``path`` whole or not at all. True when the directory sync after the rename held too."""
+    fd, tmp = tempfile.mkstemp(prefix=".spool-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+            # on disk before the rename, as the journal writer does: a power loss must not leave an empty entry
+            # (CodeRabbit 5083514795). An fsync error propagates: the caller says NOT spooled.
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return _sync_dir(path.parent)
+
+
+def _sync_dir(d: Path) -> bool:
+    """fsync a directory after a rename into it, so a power loss cannot leave only the temp name (CodeRabbit
+    5090256572 on pd#493). The rename has happened, so a failure is logged and not raised: the entry is in place and
+    the next drain reads it; only its survival of a power loss is not certain."""
+    try:
+        dfd = os.open(str(d), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        return True
+    except OSError as e:
+        _log(f"diary spool: directory sync failed after the rename (the entry is in place, but a power loss "
+             f"may drop it): {d}: {e}")
+        return False
+
+
+def _save_diary_entry(daemon_url: str, args: dict) -> tuple[bool, str]:
+    """A hook diary write: the long wait, the key in ``args``, and a spool for a real failure (transport error or
+    timeout, 5xx, success=false). Returns ``(ok, entry_id_or_error)``."""
+    ok, detail = _write_diary(daemon_url, args)
+    if not ok:
+        # the detail says whether the spool file exists: callers log it as it is (CodeRabbit 5071074983)
+        path, synced = _spool_diary(args)
+        if path is not None:
+            _log(f"diary write spooled for replay: {path.name} ({detail})")
+            # the entry is kept and replays; only a power loss before the next sync could drop it (5091955325)
+            detail = f"{detail} (spooled for replay{'' if synced else '; dir sync failed, not crash-durable'})"
+        else:
+            detail = f"{detail} (NOT spooled: the spool could not be written; this entry is not kept)"
+    return ok, detail
+
+
+def _spooled_long_enough(spooled_at) -> bool:
+    """Whether an entry spooled at ``spooled_at`` (ISO, local) may be replayed: DIARY_SPOOL_MIN_AGE_S old. A time
+    that cannot be read, or lies ahead (a clock set back), never strands an entry: it may."""
+    try:
+        age = (datetime.now() - datetime.fromisoformat(spooled_at)).total_seconds()
+    except (TypeError, ValueError):
+        return True
+    return age < 0 or age >= DIARY_SPOOL_MIN_AGE_S
+
+
+def _drain_diary_spool(daemon_url: str, deadline: float | None) -> int | None:
+    """Replay spooled diary writes; the caller holds the host drain lock and has seen /health answer. A replay of a
+    write that landed meanwhile files nothing (the tool finds its key). Returns the number replayed OK, None when
+    there was nothing to replay."""
+    d = _diary_spool_dir()
+    files = sorted(d.glob("*.json")) if d.is_dir() else []
+    if not files:
+        return None
+    landed = tried = 0
+    for path in files:
+        if tried >= DIARY_SPOOL_MAX_PER_DRAIN or (deadline is not None and _send_timeout(deadline) is None):
+            break
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            # the whole record, inside this guard (CodeRabbit 5083514802): a bad field set aside here, not raised
+            # later from the send or the attempt count, where it stopped every entry after it
+            if not isinstance(obj, dict) or not isinstance(obj.get("args"), dict):
+                raise ValueError("malformed record: args is not an object")
+            if type(obj.get("attempts")) is not int or obj["attempts"] < 0:
+                raise ValueError("malformed record: attempts is not a count")
+            args = obj["args"]
+        except Exception as e:
+            _log(f"diary spool entry unreadable, set aside: {path.name}: {e}")
+            _set_aside(path)
+            continue
+        if not _spooled_long_enough(obj.get("spooled_at")):
+            continue  # kept for a later drain (CodeRabbit 5071074988); not a try
+        tried += 1
+        ok, detail = _write_diary(daemon_url, args, deadline)
+        if not ok and detail == DIARY_NOT_SENT:
+            break  # nothing was sent: the entry is kept as it was, and so is every later one
+        if ok:
+            path.unlink(missing_ok=True)
+            landed += 1
+            _log(f"diary spool replay OK: {path.name} -> {detail}")
+            continue
+        obj["attempts"] += 1
+        obj["last_error"] = detail
+        try:
+            _write_json_atomic(path, obj)
+        except Exception as e:
+            _log(f"diary spool entry not updated (kept as it was): {path.name}: {e}")
+        if obj["attempts"] >= DIARY_SPOOL_MAX_ATTEMPTS:
+            _log(f"diary spool entry set aside after {obj['attempts']} replays: {path.name} ({detail}); it is never "
+                 f"replayed again by itself: move it back into {path.parent} to try it once more")
+            _set_aside(path)
+        else:
+            _log(f"diary spool replay failed (kept, attempt {obj['attempts']}): {path.name} ({detail})")
+    return landed
+
+
+def _set_aside(path: Path) -> None:
+    aside = path.parent / "failed"
+    try:
+        aside.mkdir(exist_ok=True)
+        os.replace(path, aside / path.name)
+    except OSError as e:
+        _log(f"diary spool entry not set aside (left in place): {path.name}: {e}")
 
 
 def _post_mine(daemon_url: str, mine_dir: str, timeout: int = 60,
@@ -2399,23 +2667,18 @@ def hook_stop(data: dict, harness: str):
         # arguments through and mempalace_diary_write declares session_id,
         # so it lands in the drawer's metadata, where a session index (#240)
         # can find it. The entry text keeps its AUTO-SAVE:<id> prefix.
-        rpc_ok, diary_resp = _post_mcp(daemon_url, "mempalace_diary_write", {
+        # The 75 s wait, the idempotency key and the spool: _save_diary_entry (Flow 60c93fdc).
+        diary_ok, detail = _save_diary_entry(daemon_url, {
             "agent_name": harness,
             "entry": entry,
             "topic": CHECKPOINT_TOPIC,
             "wing": wing,
             **_session_id_field(session_id),
+            "idempotency_key": _diary_idempotency_key(session_id, trigger, datetime.now().isoformat()),
         })
-        # _post_mcp only fails on transport errors; tool-level failure is a
-        # success=False inside the JSON-RPC envelope — unwrap and check both.
-        inner = _extract_inner(diary_resp) if rpc_ok else {}
-        diary_ok = bool(rpc_ok and inner.get("success"))
         if diary_ok:
             _log(f"Diary checkpoint saved at exchange {exchange_count} → {wing}")
         else:
-            detail = inner.get("error") or (
-                diary_resp.get("error") if isinstance(diary_resp, dict) else str(diary_resp)
-            ) or "no success flag in response"
             _log(f"Diary checkpoint FAILED at exchange {exchange_count} → {wing}: {detail}")
         # Wake-on-demand + replay journal live entirely in this detached
         # child: a connection-level failure (host asleep) triggers the
@@ -2595,22 +2858,17 @@ def hook_postcompact(data: dict, harness: str):
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     entry = f"COMPACTION:{session_id}|{trigger}|{ts}\n\n{compact_summary}"
-    rpc_ok, diary_resp = _post_mcp(daemon_url, "mempalace_diary_write", {
+    saved, detail = _save_diary_entry(daemon_url, {
         "agent_name": harness,
         "entry": entry,
         "topic": COMPACTION_TOPIC,
         "wing": wing,
         **_session_id_field(session_id),  # a field too (#259), as in the Stop checkpoint
+        "idempotency_key": _diary_idempotency_key(session_id, f"postcompact-{trigger}", datetime.now().isoformat()),
     })
-    # _post_mcp only fails on transport errors; a tool-level failure is a
-    # success=False inside the JSON-RPC envelope — unwrap and check both.
-    inner = _extract_inner(diary_resp) if rpc_ok else {}
-    if rpc_ok and inner.get("success"):
+    if saved:
         _log(f"Post-compact summary saved → {wing} ({len(compact_summary)} chars)")
     else:
-        detail = inner.get("error") or (
-            diary_resp.get("error") if isinstance(diary_resp, dict) else str(diary_resp)
-        ) or "no success flag in response"
         _log(f"Post-compact summary save FAILED → {wing}: {detail}")
     if toast:
         _desktop_notify("MemPalace", f"Compaction summary saved ({trigger})")
