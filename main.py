@@ -5638,7 +5638,7 @@ async def search_fast(
     The sanitized query is searched. When sanitizing changed it, the headers say so
     (``X-Palace-Query-Sanitized``, ``X-Palace-Sanitizer``); the body stays the bare list."""
     _check_auth(x_api_key)
-    clean, report = search_sanitize.sanitize(q)
+    clean, report = await search_sanitize.sanitize_off_loop(q)
     # wing already canonicalized by dependency (palace-daemon#179).
     hits = await bm25_fast(clean, limit, wing, all_classes)
     if report is not None and response is not None:  # an in-process caller passes no response

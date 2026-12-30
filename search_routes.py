@@ -368,7 +368,7 @@ async def search_hybrid(
             status_code=503,
             detail="/search/hybrid requires MEMPALACE_BACKEND=postgres; daemon is on chroma.",
         )
-    clean, report = search_sanitize.sanitize(body.query)
+    clean, report = await search_sanitize.sanitize_off_loop(body.query)
     body = body.model_copy(update={"query": clean})  # nothing below sees the raw query
     # palace-daemon#179: body fields (query, wing, room, limit,
     # include_trace, fusion_mode, candidate_strategy, search_endpoint)
@@ -443,7 +443,9 @@ async def search_hybrid(
         return search_sanitize.attach_report(degraded, report)
 
     t1 = time.monotonic()
-    response = main._rerank.rerank_response(body.query, main._unwrap(result), enabled=body.rerank)
+    payload = main._unwrap(result)
+    searched = search_sanitize.searched_query(payload, clean)
+    response = main._rerank.rerank_response(searched, payload, enabled=body.rerank)
     rerank_ms = _ms(time.monotonic() - t1)
     total_ms = _ms(time.monotonic() - t0)
     _log.info(
