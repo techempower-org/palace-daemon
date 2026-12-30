@@ -127,15 +127,19 @@ class TheHelper(_LockDir):
         self.assertEqual(bench_lock.wing_spellings("   "), [])
 
     def test_an_agent_whose_name_starts_with_wing(self):
-        # tool_diary_write files agent "Wing Ops" in wing_wing_ops, which normalizes to wing_ops (one prefix off),
-        # not ops: the agent's name is slugged with the prefix the tool gives it, never on its own
-        self.assertEqual(bench_lock.wing_spellings("Wing Ops", agent=True), ["wing_ops"])
-        # both spellings carry the prefix: without it on the raw slug, "Wing_Ops" would also be checked as ops
-        self.assertEqual(bench_lock.wing_spellings("Wing_Ops", agent=True), ["wing_ops"])
-        self.hold(text="why\nwings: wing_wing_ops\n")
-        got = bench_lock.refuse_if_held([bench_lock.wing_spellings("Wing Ops", agent=True)])
-        self.assertIsInstance(got, bench_lock.WingHeld)
-        self.assertIsNone(bench_lock.refuse_if_held([bench_lock.wing_spellings("Ops", agent=True)]))
+        # tool_diary_write files agent "Wing Ops" in wing_wing_ops, which normalizes to ops: every leading wing_ goes
+        # (Flow 31a3cd82). So agents "Wing Ops" and "Ops" share a hold, however the hold spells the wing: it may
+        # refuse one agent too many, never one too few.
+        for name in ("Wing Ops", "Wing_Ops", "Ops"):
+            self.assertEqual(bench_lock.wing_spellings(name, agent=True), ["ops"], name)
+        for wing in ("wing_wing_ops", "wing_ops", "ops"):
+            self.hold(text=f"why\nwings: {wing}\n")
+            for name in ("Wing Ops", "Ops"):
+                with self.subTest(hold=wing, agent=name):
+                    got = bench_lock.refuse_if_held([bench_lock.wing_spellings(name, agent=True)])
+                    self.assertIsInstance(got, bench_lock.WingHeld)
+            # only the prefix goes: another agent is still free to write
+            self.assertIsNone(bench_lock.refuse_if_held([bench_lock.wing_spellings("Wing Opsy", agent=True)]))
 
     def test_a_hold_on_the_raw_slug_refuses_the_write(self):
         # POST /memory slugs the raw name: "mo<0x01>ney" is filed in mo_ney there, so a hold on mo_ney (the second

@@ -304,8 +304,8 @@ def wing_spellings(name, *, agent: bool = False) -> list[str]:
     name with control characters stripped as mempalace's ``sanitize_write_name`` strips them, after cutting the
     unstripped name at its length cap, as the store does (Oracle r1-r2 on #459), then the raw name's slug, which
     the slugging endpoints file to. ``agent``: the name is an agent's, which tool_diary_write files in
-    ``wing_<agent>``: it is slugged with that prefix, so agent "Wing Ops" is wing_wing_ops, normalized wing_ops
-    (the slug turns spaces into underscores). [] for no name. The one copy of this rule (#459 had it in main.py)."""
+    ``wing_<agent>``: it is slugged with that prefix, so agent "Wing Ops" is wing_wing_ops, normalized ops like
+    agent "Ops" (the slug drops every leading wing_): the two share a hold. [] for no name. The one copy of this rule (#459 had it in main.py)."""
     from rooms import normalize_wing_slug
 
     given = "" if name is None else str(name)

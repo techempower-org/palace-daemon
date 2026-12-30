@@ -43,9 +43,12 @@ def normalize_wing_slug(s: str) -> str:
     # Edge whitespace is not part of a name: every character outside [a-z0-9_] becomes "_" below, so "money "
     # would be "money_", which the store rejects and no hold on money would match (pd#465).
     s = s.strip().lower()  # "" afterwards falls to "unknown" at the end
-    if s.startswith("wing_"):
-        s = s[5:]
+    # Slug first, THEN strip: "Wing Wing Money" is "wing_wing_money" only after the substitution, and stripping a
+    # single prefix before it made a second pass strip another (Flow 31a3cd82). Every leading "wing_" goes, so
+    # normalizing a normalized slug changes nothing.
     s = re.sub(r"[^a-z0-9_]", "_", s)
+    while s.startswith("wing_"):
+        s = s[5:]
     return s or "unknown"
 
 
