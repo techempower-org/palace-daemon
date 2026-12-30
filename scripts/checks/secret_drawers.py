@@ -24,6 +24,8 @@ Which drawers the line counts is in ``palace-secret-drawers.ids`` beside it (060
 tab-separated line per drawer and reason (raw, older, straddle, ambiguous, unscanned) with the table, the drawer
 id (a split drawer's parent id), the wing and the kinds. Ids only: no text, fragment, offset or hash.
 
+A run that reaches its deadline keeps what it left of the window; the next run judges that first (``Window``).
+
 The miss behind it (2026-11-14): a LiteLLM key fragment printed into a transcript was found by
 a person reading the transcript, not by anything watching the palace.
 """
@@ -50,6 +52,7 @@ import urllib.request
 import uuid
 from collections.abc import Iterable
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from checklib import checks_dir, emit, exc_reason, label, line, read_var, run
@@ -264,6 +267,7 @@ _END = object()
 RUN_DEADLINE_S = 12 * 60
 PROCESS_STARTED = time.monotonic()  # at import: the unit runs this file as __main__, so the process's start
 DEADLINE_STEP = "palace lane: the window outgrew the run deadline; judge the rest of it"
+KEPT_STEP = "palace lane: the window outgrew the run deadline; the next run judges the rest first"
 
 
 def _deadlines(process_started: float, body_started: float) -> tuple[float, float]:
@@ -273,14 +277,132 @@ def _deadlines(process_started: float, body_started: float) -> tuple[float, floa
     return run_deadline, min(body_started + SPLIT_DEADLINE_S, run_deadline)
 
 
-class WindowProgress:
-    """How far the window got. ``late``: the scan stopped at the deadline. ``judged``: drawers judged, by wing.
-    ``totals``: the window's drawers by wing, counted before the scan (None when the count itself was cut)."""
+# What a cut run did not judge is carried: its window and a position in it go to CARRIED_FILE, and the next run reads
+# the rest of that window before its own (Flow 74811eb2). Before, the next run's fresh 24 h was all it looked at, so
+# those drawers could age out unjudged. Only a run that stopped at its deadline leaves one; a run that failed leaves
+# the file as it found it, and its line says fail.
+CARRIED_FILE = "palace-secret-drawers.carried.json"
+STAMP_SLACK = dt.timedelta(hours=14)  # filed_at is text, "…Z" or naive local: read this much wider, then cut exactly
 
-    def __init__(self) -> None:
+
+class Window(NamedTuple):
+    """The drawers filed in [start, end), and how far they are judged. ``at``: (table, wing, filed_at, id) of a drawer
+    up to which every one is judged, None for none. The tables are read in ``TABLES``' order, each by wing, filed_at
+    and id, so this one position says it for every wing: those before it are finished, those after it not begun."""
+
+    start: dt.datetime
+    end: dt.datetime
+    at: tuple[str, str, str, str] | None = None
+
+    def rest(self):
+        """(table, position or None) for each table that may still hold drawers to judge."""
+        first = TABLES.index(self.at[0]) if self.at else 0
+        for i, table in enumerate(TABLES[first:]):
+            yield table, self.at if i == 0 else None
+
+
+def _save_json(path: Path, data) -> None:
+    """Replace ``path`` by ``data`` in one step, readable by the owner only. Raises OSError."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")  # its own name: overlapping runs never share one
+    try:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            f.write(json.dumps(data))
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def load_carried(path: Path) -> list[Window] | None:
+    """The windows cut runs left, oldest first; None when there is a file that cannot be read as such."""
+
+    def instant(text) -> dt.datetime:
+        when = dt.datetime.fromisoformat(text)
+        if when.tzinfo is None:
+            raise ValueError("no time zone")
+        return when
+
+    try:
+        out = []
+        for item in json.loads(path.read_text(encoding="utf-8"))["windows"]:
+            at = item["at"]
+            if at is not None:
+                table, wing, stamp, key = at
+                if table not in TABLES or not all(isinstance(v, str) for v in (wing, stamp, key)):
+                    raise ValueError("not a position")
+                at = (table, wing, stamp, key)
+            out.append(Window(instant(item["start"]), instant(item["end"]), at))
+        return sorted(out, key=lambda w: w.start)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def save_carried(path: Path, took: list[Window], left: list[Window]) -> bool:
+    """Put ``left`` in the place of the windows this run ``took`` from the file; False when it cannot be written. The
+    file is read again first, so a window that another run added meanwhile stays."""
+    now = load_carried(path)
+    keep = [w for w in now or [] if w not in took] + left
+    try:
+        if keep:
+            rows = [{"start": w.start.isoformat(), "end": w.end.isoformat(), "at": w.at} for w in keep]
+            _save_json(path, {"windows": rows})
+        elif now != []:
+            path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
+
+
+class WindowProgress:
+    """How far the run got in its ``windows``: the carried ones, oldest first, then its own, the last. ``late``: the
+    scan stopped at the deadline. ``judged``: drawers judged, by wing. ``totals``: the windows' drawers by wing, counted
+    before the scan (None when the count itself was cut). ``carried`` and ``carried_total``: the drawers of the carried
+    windows among them. ``kept``: whether what is left was saved for the next run (None: nothing was)."""
+
+    def __init__(self, windows: list[Window] | None = None) -> None:
         self.late = False
         self.judged: collections.Counter = collections.Counter()
         self.totals: collections.Counter | None = None
+        self.windows = windows or []
+        self.carried = self.carried_total = 0
+        self.kept: bool | None = None
+        self._next = 0  # the first drawer handed out that has no answer, by its number in the stream
+        self._handed = 0
+        self._out: dict[int, tuple[Window, tuple]] = {}  # number -> its window and position, from _next on
+        self._answered: set[int] = set()  # the numbers past _next that have one: workers answer in any order
+        self._reached: tuple[Window, tuple] | None = None  # the last drawer before _next
+
+    def handed(self, window: Window, at: tuple) -> None:
+        """The next drawer of the stream: called for each, in its order, before the drawer is given to a judge."""
+        self._out[self._handed] = (window, at)
+        self._handed += 1
+
+    def answered(self, number: int, wing: str) -> None:
+        """Drawer ``number`` of the stream was judged."""
+        self.judged[wing] += 1
+        if number not in self._out:
+            return  # a caller that keeps no positions
+        self.carried += self._out[number][0] is not self.windows[-1]
+        self._answered.add(number)
+        while self._next in self._answered:
+            self._answered.remove(self._next)
+            self._reached = self._out.pop(self._next)
+            self._next += 1
+
+    def left(self) -> list[Window]:
+        """What the next run must judge: nothing unless the run was cut. A drawer judged after one that was not is
+        judged again."""
+        if not self.late:
+            return []
+        if self._reached is None:
+            return list(self.windows)
+        window, at = self._reached
+        i = next(i for i, w in enumerate(self.windows) if w is window)
+        return [window._replace(at=at), *self.windows[i + 1 :]]
 
 
 def _close(rows) -> None:
@@ -561,9 +683,9 @@ def scan_window(
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
     n = 0
-    jobs = (((wing, stamp, rest[1:2]), (doc, *rest[:1])) for wing, stamp, doc, *rest in rows)
+    jobs = (((i, wing, stamp, rest[1:2]), (doc, *rest[:1])) for i, (wing, stamp, doc, *rest) in enumerate(rows))
     work = judges(redact, redact_metadatas, names)
-    for (wing, stamp, ref), answer in judged("drawer", jobs, deadline, work, workers):
+    for (i, wing, stamp, ref), answer in judged("drawer", jobs, deadline, work, workers):
         if answer == LATE:
             if progress is not None:
                 progress.late = True
@@ -571,7 +693,7 @@ def scan_window(
             break
         n += 1
         if progress is not None:
-            progress.judged[wing] += 1
+            progress.answered(i, wing)
         when = filed(stamp)
         bucket = older if skew or (rules_since and when and when < rules_since) else raw
         unhashed += answer[0]
@@ -969,15 +1091,7 @@ def skew_age(state: Path, loaded: str | None, disk: str | None, now: dt.datetime
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
     try:
-        state.parent.mkdir(parents=True, exist_ok=True)
-        tmp = state.with_name(f"{state.name}.{uuid.uuid4().hex}.tmp")  # its own name: overlapping runs never share one
-        try:
-            tmp.write_text(json.dumps({"loaded": loaded, "disk": disk, "since": since.isoformat()}), encoding="utf-8")
-            os.replace(tmp, state)
-        except OSError:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-            raise
+        _save_json(state, {"loaded": loaded, "disk": disk, "since": since.isoformat()})
     except OSError:
         return None
     return now - since
@@ -994,28 +1108,41 @@ def assess(
     skew: bool = False,
     skew_age: dt.timedelta | None = None,
     cut: WindowProgress | None = None,
+    unreadable: bool = False,
+    not_updated: bool = False,
 ) -> str:
     """``split`` is what ``scan_split_drawers`` returned: (drawers joined, boundaries joined, not joined).
     ``skew``: palace-daemon runs another redactor than the disk's (rules_since_for), said first, with its age
     (``skew_age``: since the check first saw this pair of shas; None when that cannot be known). Under skew every
     scanner puts its hits in ``older``, so ``raw`` is empty and the line could never fail: a skew older than
     SKEW_FAIL_AFTER fails instead, hits or not. ``cut``: how far the window got; when the run stopped at its
-    deadline the line says so first and is a warn at least, never ok."""
+    deadline the line says so first and is a warn at least, never ok. ``unreadable``: there was a file of windows that
+    cut runs left, and it could not be read, so what they hold is not judged: a warn at least.
+    ``not_updated``: a run that was not cut could not take what it judged out of that file: a warn at least."""
     late = cut is not None and cut.late
+    carried = cut.carried if cut else 0
     deadline = ""
+    totals = cut.totals if cut else None
+
+    def counted_of(k: int, total: int) -> str:
+        return f"{k} of {'?' if totals is None else total}" if late else str(k)
+
+    own_total = 0 if totals is None else sum(totals.values()) - cut.carried_total
+    window = f"{counted_of(n - carried, own_total)} drawers filed since {since:%a %H:%M}"
+    if cut and len(cut.windows) > 1:
+        oldest = cut.windows[0].start.astimezone(since.tzinfo)
+        window += f" and {counted_of(carried, cut.carried_total)} left by a cut run (filed since {oldest:%a %H:%M})"
     if late:
-        totals = cut.totals
-        window = f"{n} of {'?' if totals is None else sum(totals.values())} drawers filed since {since:%a %H:%M}"
         wings = (
             "wings finished unknown"
             if totals is None
             else f"{sum(1 for w, k in totals.items() if cut.judged[w] >= k)} of {len(totals)} wings finished"
         )
         deadline = f"run deadline ({RUN_DEADLINE_S // 60} min) reached: {wings}, the rest of the window not judged"
+        if cut.kept is not None:
+            deadline += ", kept for the next run" if cut.kept else " and NOT kept for the next run (its file)"
         if split is None:
             deadline += " and the split drawers not joined"
-    else:
-        window = f"{n} drawers filed since {since:%a %H:%M}"
     unjoined: collections.Counter = collections.Counter()
     if split is not None:
         drawers, joined, unjoined = split
@@ -1045,6 +1172,9 @@ def assess(
         if unscanned
         else ""
     )
+    lost = "what an earlier cut run left cannot be read, so it is not judged" if unreadable else ""
+    stale = "the file of what cut runs left could not be updated, so the next run judges it again" if not_updated else ""
+    deadline_step = KEPT_STEP if late and cut.kept else DEADLINE_STEP
     # A straddle is not a rule added since: it is a secret a split cut in two before redaction. An older
     # one gets its own words (xreview r1): the rules did not change, the drawer was stored in pieces.
     older_split = {k: v for k, v in older.items() if k[1].startswith(f"{STRADDLE}.")}
@@ -1054,11 +1184,11 @@ def assess(
     if raw:
         # Coverage that was incomplete is said even when the line fails, and before the per-wing details,
         # so a long wing list cannot push it past the line's length (CodeRabbit on b070e32a).
-        coverage = "".join(f" [{also}]" for also in (deadline, not_joined, partial) if also)
+        coverage = "".join(f" [{also}]" for also in (deadline, lost, stale, not_joined, partial) if also)
         fact = f"{sum(raw.values())} raw secret-shaped run(s) in {window}{coverage}: {_by_wing(raw)}{gloss}"
         nxt = "owner palace lane: redact those drawers in place and find the writer that skipped redaction"
         if late:
-            nxt = f"{DEADLINE_STEP}; {nxt}"
+            nxt = f"{deadline_step}; {nxt}"
         if older_split:
             fact += (
                 f"; also {sum(older_split.values())} secret run(s) cut in two by a chunk split in drawers "
@@ -1067,7 +1197,7 @@ def assess(
         if partial:
             nxt += "; look at the unscanned drawers' metadata"
         return line(NAME, "fail", fact, nxt)
-    warns = [also for also in (deadline, not_joined, partial) if also]  # coverage first, before the per-wing lists
+    warns = [also for also in (deadline, lost, stale, not_joined, partial) if also]  # coverage first, before the per-wing lists
     skew_failed = skew and skew_age is not None and skew_age >= SKEW_FAIL_AFTER
     if skew:
         why = f"; failing: skew for over {SKEW_FAIL_AFTER.total_seconds() / 3600:g} h" if skew_failed else ""
@@ -1092,7 +1222,11 @@ def assess(
     if warns:
         steps = [SKEW_STEP] if skew else []
         if late:
-            steps.append(DEADLINE_STEP)
+            steps.append(deadline_step)
+        if lost:
+            steps.append("palace lane: check the days before by hand (palace_secrets.py --refile --as-check --since)")
+        if stale:
+            steps.append(f"palace lane: see why {CARRIED_FILE} in the line dir cannot be changed")
         if (
             new or older or older_split
         ):  # the wording the line had before unscanned drawers were reported
@@ -1308,8 +1442,16 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
     loaded_sha, disk_sha = daemon_redact_sha(), redact_source_sha(_redact_mod)
     rules_since, skew = rules_since_for(daemon_start(), loaded_sha, disk_sha)
     age = skew_age(checks_dir() / SKEW_STATE_FILE, loaded_sha, disk_sha, now)
-    # filed_at is ISO text, "…Z" or naive local: fetch 14 h wide, then parse and cut exactly.
-    stamp = (since - dt.timedelta(hours=14)).strftime("%Y-%m-%dT%H:%M")
+    carried_file = checks_dir() / CARRIED_FILE
+    took = load_carried(carried_file)
+    unreadable = took is None
+    took = took or []
+    # The run's own window is read without an upper end; its ``end`` is only what is saved when the run is cut. A clock
+    # that was set back puts a carried end after now: the later one is kept, or what was filed between is lost.
+    own = Window(since, max([now, *(w.end for w in took)]))
+    # A carried window ends where this run's own begins: what lies in both is judged once, in its own. One that begins
+    # there or later (the clock again) lies in the own window whole.
+    windows = [w._replace(end=min(w.end, since)) for w in took if w.start < since] + [own]
     try:
         with psycopg.connect(dsn, connect_timeout=20) as conn:
             conn.read_only = True  # a check only reads
@@ -1325,10 +1467,32 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
                 )
                 hashed += cur.fetchall()
 
-            def in_window(when) -> bool:
-                return (filed(when) or now) >= since
+            def asked_from(window: Window) -> str:
+                return (window.start - STAMP_SLACK).strftime("%Y-%m-%dT%H:%M")
 
-            progress = WindowProgress()
+            def in_window(window: Window, stamp) -> bool:
+                when = filed(stamp)
+                if window is own:
+                    return (when or now) >= since
+                if when is None:  # its stamp sorts below what the own window asks for: only a carried one gets it
+                    return str(stamp) < asked_from(own)
+                return window.start <= when < window.end
+
+            def bounds(window: Window, at) -> tuple[str, dict]:
+                """The condition and its parameters for what is left of ``window`` in one table."""
+                named = {"low": asked_from(window)}
+                sql = "metadata->>'filed_at' >= %(low)s"
+                if window is not own:
+                    # "~" sorts after any fraction. At least up to where the own window's read begins, so a drawer with
+                    # no readable time sorts into one of the two (in_window cuts the others by their time).
+                    named["high"] = max((window.end + STAMP_SLACK).strftime("%Y-%m-%dT%H:%M:%S~"), asked_from(own))
+                    sql += " and metadata->>'filed_at' < %(high)s"
+                if at:
+                    named.update(zip(("wing", "filed", "id"), at[1:]))
+                    sql += " and (wing, metadata->>'filed_at', id) > (%(wing)s, %(filed)s, %(id)s)"
+                return sql, named
+
+            progress = WindowProgress(windows)
 
             def expired() -> bool:
                 # Checked on every row a cursor hands out, BEFORE the window cut: the SQL fetches 14 h wider,
@@ -1338,43 +1502,53 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
                     progress.late = True
                 return progress.late
 
-            def window_wings():
+            def window_wings(window: Window):
                 # The window's drawers by wing, without their text, so a run cut at the deadline can say
                 # how far it got. The same rows the window scan reads, cut by the same rule.
-                for table in TABLES:
+                for table, at in window.rest():
                     with conn.cursor(name=f"secret_drawers_count_{table}") as cur:
                         cur.itersize = 5000
-                        cur.execute(
-                            f"select wing, metadata->>'filed_at' from {table} where metadata->>'filed_at' >= %s",
-                            (stamp,),
-                        )
+                        where, named = bounds(window, at)
+                        cur.execute(f"select wing, metadata->>'filed_at' from {table} where {where}", named)
                         for row in cur:
                             if expired():
                                 return
-                            if in_window(row[1]):
+                            if in_window(window, row[1]):
                                 yield row[0], row[1]
 
-            totals = count_window(window_wings(), run_deadline)
-            progress.totals = None if progress.late else totals
+            totals: collections.Counter = collections.Counter()
+            for w in windows:
+                counted = count_window(window_wings(w), run_deadline)
+                if counted is None or progress.late:
+                    break
+                totals += counted
+                if w is not own:
+                    progress.carried_total += sum(counted.values())
+            else:
+                progress.totals = totals
 
             def window():
                 # Streamed (a server-side cursor), and a metadata value over _META_TEXT_MAX is sent
-                # as NULL with a flag rather than fetched: memory holds a page, not the window.
-                for table in TABLES:
-                    with conn.cursor(name=f"secret_drawers_{table}") as cur:
-                        cur.itersize = 500
-                        cur.execute(
-                            f"select wing, metadata->>'filed_at', document, "
-                            f"case when octet_length(metadata::text) > %s then null else metadata end, "
-                            f"octet_length(metadata::text) > %s, id "
-                            f"from {table} where metadata->>'filed_at' >= %s",
-                            (_META_TEXT_MAX, _META_TEXT_MAX, stamp),
-                        )
-                        for wing, when, doc, meta, too_big, *ident in cur:
-                            if expired():
-                                return
-                            if in_window(when):
-                                yield wing, when, doc, TOO_BIG if too_big else meta, (table, (ident or [None])[0])
+                # as NULL with a flag rather than fetched: memory holds a page, not the window. Ordered, so a run
+                # that is cut can say up to which drawer every one is judged (Window.at).
+                for w in windows:
+                    for table, at in w.rest():
+                        with conn.cursor(name=f"secret_drawers_{table}") as cur:
+                            cur.itersize = 500
+                            where, named = bounds(w, at)
+                            cur.execute(
+                                f"select wing, metadata->>'filed_at', document, "
+                                f"case when octet_length(metadata::text) > %(max)s then null else metadata end, "
+                                f"octet_length(metadata::text) > %(max)s, id "
+                                f"from {table} where {where} order by wing, metadata->>'filed_at', id",
+                                {"max": _META_TEXT_MAX, **named},
+                            )
+                            for wing, when, doc, meta, too_big, key in cur:
+                                if expired():
+                                    return
+                                if in_window(w, when):
+                                    progress.handed(w, (table, wing, when, key))
+                                    yield wing, when, doc, TOO_BIG if too_big else meta, (table, key)
 
             if progress.totals is None:
                 # The count itself ran into the deadline: the scan is not started (CodeRabbit on #486).
@@ -1442,6 +1616,8 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
             note=f"{'workers' if isinstance(exc, WorkerFailed) else 'query'} failed: nothing listed",
         )
         return
+    saved = save_carried(carried_file, took, progress.left())
+    progress.kept = saved if progress.late else None
     _emit(
         NAME,
         assess(
@@ -1457,6 +1633,8 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
             skew,
             age,
             cut=progress,
+            unreadable=unreadable,
+            not_updated=not (saved or progress.late or unreadable),
         ),
         ids,
         f"read {now.astimezone():%H:%M}",
