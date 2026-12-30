@@ -173,7 +173,7 @@ _SOURCE_LOCK = threading.Lock()
 # second walk. Both under _SOURCE_LOCK, which no query is made under: invalidate_source runs on the event loop.
 _WALK: "tuple[float, dict[str, list[str]]] | None" = None
 _MINED_SINCE: "dict[str, float]" = {}
-_WALK_LOCK = threading.Lock()  # one walk at a time; held for as long as it takes
+_WALK_LOCK = threading.Lock()  # one walk at a time; held for as long as it takes, so never waited for
 _WALK_TIMEOUT_S = 25  # under mine_share's 30 s wait for an answer
 
 # No index finds a path by its file name. This steps through the distinct values of the source_file index the miner
@@ -190,7 +190,7 @@ _SOURCE_PATHS_SQL = (
 
 
 class SessionLookupUnavailable(RuntimeError):
-    """The walk over the source paths failed: true of every session, not of the one asked about."""
+    """The walk over the source paths failed, or another is running: true of every session, not of the one asked about."""
 
 
 def forget_sources() -> None:
@@ -202,15 +202,27 @@ def forget_sources() -> None:
         _WALK = None
 
 
+def _fresh_walk() -> "dict[str, list[str]] | None":
+    with _SOURCE_LOCK:
+        walk = _WALK
+    return walk[1] if walk is not None and time.monotonic() - walk[0] < _SOURCE_CACHE_TTL_S else None
+
+
 def _walked_paths(connect) -> "dict[str, list[str]]":
-    """Every transcript path that holds drawers, by file name; from the last walk while it is fresh."""
+    """Every transcript path that holds drawers, by file name; from the last walk while it is fresh. While another
+    thread walks this raises at once: the daemon reads sources on two threads, and one that waited here would leave a
+    plain /status/source none."""
     global _WALK
-    with _WALK_LOCK:
+    fresh = _fresh_walk()
+    if fresh is not None:
+        return fresh
+    if not _WALK_LOCK.acquire(blocking=False):
+        raise SessionLookupUnavailable("another walk is running")
+    try:
+        fresh = _fresh_walk()  # a walk may have ended since the look above
+        if fresh is not None:
+            return fresh
         started = time.monotonic()
-        with _SOURCE_LOCK:
-            walk = _WALK
-        if walk is not None and started - walk[0] < _SOURCE_CACHE_TTL_S:
-            return walk[1]
         try:
             conn = connect()
             try:
@@ -229,6 +241,8 @@ def _walked_paths(connect) -> "dict[str, list[str]]":
         with _SOURCE_LOCK:
             _WALK = (started, by_name)
         return by_name
+    finally:
+        _WALK_LOCK.release()
 
 
 def session_paths(path: str, connect) -> "dict[str, int]":

@@ -156,6 +156,21 @@ class TestSessionPaths(unittest.TestCase):
             got = self.in_a_thread(lambda: instruments.session_paths(HOME, db.connect))
         self.assertEqual(got, [{HOME: 3}])
 
+    def test_a_walk_that_ended_just_before_the_lock_was_free_is_used(self):
+        db = _Palace({HOME: 3})
+
+        class Lock:
+            def acquire(self, blocking=True):
+                instruments._WALK = (instruments.time.monotonic(), {"aaaa.jsonl": [HOME]})
+                return True
+
+            def release(self):
+                pass
+
+        with patch.object(instruments, "_WALK_LOCK", Lock()):
+            self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3})
+        self.assertEqual(db.walks, 0)
+
     def test_the_paths_mined_since_are_forgotten_once_every_walk_in_use_has_seen_them(self):
         with patch.object(instruments.time, "monotonic", return_value=1000.0):
             instruments.invalidate_source("/h/old.jsonl")

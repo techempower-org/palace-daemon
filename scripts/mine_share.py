@@ -253,7 +253,8 @@ def _held_drawers(f: Path, chosen: bool) -> tuple[int, int | None, str]:
     """(HTTP status, drawers the palace holds from this session, the path that holds them). The count is None when the
     daemon could not say (status 0 = not asked at all). First the session's own transcript path, the one the Stop hook
     mines here, built from the home dir like the wing (never from --local); then, unless this copy is the one
-    ``chosen`` before (it has a record), whichever other path but its own holds most."""
+    ``chosen`` before (it has a record), whichever other path but its own holds most: of equal ones the first in the
+    daemon's answer. When none holds any, the count is 0 and the path means nothing."""
     own = str(Path.home() / ".claude" / "projects" / f.parent.name / f.name)
     params = {"path": own} if chosen else {"path": own, "any_path": "true"}
     status, doc = get_json("/status/source", params, timeout=CHECK_TIMEOUT_S, who=WHO)

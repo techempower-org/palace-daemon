@@ -8,7 +8,8 @@
   is answered `skipped` with `outcome: already_mined`; it used to be queued again each time, and dropped by the drain.
 - `GET /status/source?any_path=true` adds `session_paths`: the drawer count of every source path with that file name.
   It steps through the distinct values of the `source_file` index at most once in ten minutes, and adds the paths the
-  daemon mines in between. A failed lookup is a 503. Without the flag nothing changes.
+  daemon mines in between. A failed lookup is a 503, and so is one asked while another runs: it never waits, so a
+  plain `/status/source` is not held up. Without the flag nothing changes.
 - `scripts/mine_share.py` skips a session that holds drawers under any other path (a differently encoded project dir,
   another host's share path), and records an `already_mined` copy as mined, so no other copy is.
 - Deploy: restart the daemon before the next sweep. A sweep that meets the older daemon stops with exit 1, posts

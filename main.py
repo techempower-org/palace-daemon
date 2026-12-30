@@ -5580,7 +5580,8 @@ async def status_source(path: str, any_path: bool = False, x_api_key: str | None
     reaching the palace whatever the mines report (instruments.source_status).
 
     ``?any_path=true`` adds ``session_paths``: ``{source path: drawers}`` for every path with this file name
-    that holds any (instruments.session_paths; mine_share asks). A 503 when that lookup failed.
+    that holds any (instruments.session_paths; mine_share asks). A 503 when that lookup failed, or while another
+    request makes it: it never waits.
     """
     _check_auth(x_api_key)
     if _instruments.resolve_source_path(path) is None:
