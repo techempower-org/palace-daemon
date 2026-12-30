@@ -55,16 +55,23 @@ _canonical_rooms_cache: set[str] | None = None
 
 
 def canonical_rooms() -> set[str]:
-    """Read the configurable room set from mempalace_canonical_rooms.
+    """Read the configurable room set from mempalace_canonical_rooms, once: cached for the daemon's lifetime
+    (``read_canonical_rooms`` is the read)."""
+    global _canonical_rooms_cache
+    if _canonical_rooms_cache is not None:
+        return _canonical_rooms_cache
+    _canonical_rooms_cache = read_canonical_rooms()
+    return _canonical_rooms_cache
+
+
+def read_canonical_rooms() -> set[str]:
+    """The room set as the database has it now, without touching the cache (POST /admin/refresh-rooms?dry_run=true
+    reads it this way, Flow 1ab8da94).
 
     Falls back to the spec's default 7 when the lookup table is absent
     or the backend isn't postgres (legacy chroma path doesn't have the
     FK lookup; validate against the spec defaults).
     """
-    global _canonical_rooms_cache
-    if _canonical_rooms_cache is not None:
-        return _canonical_rooms_cache
-
     DEFAULTS = {"architecture", "decisions", "problems", "planning",
                 "sessions", "references", "discoveries"}
 
@@ -74,28 +81,22 @@ def canonical_rooms() -> set[str]:
         # import graph just for tests that don't need it.
         import mempalace.mcp_server as _mp
         if _mp._config.backend != "postgres":
-            _canonical_rooms_cache = DEFAULTS
-            return _canonical_rooms_cache
+            return DEFAULTS
         import psycopg2
         dsn = os.environ.get("MEMPALACE_POSTGRES_DSN")
         if not dsn:
-            _canonical_rooms_cache = DEFAULTS
-            return _canonical_rooms_cache
+            return DEFAULTS
         with psycopg2.connect(dsn) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT name FROM mempalace_canonical_rooms")
                 rows = cur.fetchall()
-        if rows:
-            _canonical_rooms_cache = {r[0] for r in rows}
-        else:
-            _canonical_rooms_cache = DEFAULTS
+        return {r[0] for r in rows} if rows else DEFAULTS
     except Exception as e:
         # Schema drift / postgres unavailable — fall back to spec defaults.
         # Log so the underlying issue surfaces (lesson from #157: silent
         # except: pass hides bugs for weeks).
         _log.warning("canonical_rooms: lookup failed, falling back to spec defaults: %s", e)
-        _canonical_rooms_cache = DEFAULTS
-    return _canonical_rooms_cache
+        return DEFAULTS
 
 
 # Cached set of rooms that actually HOLD drawers. Unlike the canonical

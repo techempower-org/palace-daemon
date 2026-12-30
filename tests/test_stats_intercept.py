@@ -44,6 +44,8 @@ class _Harness(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         fast_intercept.kg_stats_cache_clear()
+        main._graph_stats_cache_clear()  # each test counts graph_stats reaching handle_request (Flow fd306ee7)
+        self.addCleanup(main._graph_stats_cache_clear)
         self.seen: list = []
         self.park = threading.Event()
 
