@@ -15,6 +15,36 @@
 - Deploy: restart the daemon before the next sweep. A sweep that meets the older daemon stops with exit 1, posts
   nothing and records nothing.
 
+### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
+
+- 2026-12-27 21:43/21:48: two Stop-hook diary saves were logged FAILED during a statement-timeout burst. The hook
+  waited 30 s on `/mcp`; the daemon gives a tool call 60 s (`PALACE_MCP_TOOL_TIMEOUT_SECONDS`). A real failure was
+  only logged, never retried.
+- `clients/hook.py`: both diary writes (the Stop checkpoint and the post-compact summary) go through
+  `_save_diary_entry`. It waits `DIARY_WRITE_TIMEOUT_S` (75 s; the save runs in a detached child). It sends an
+  `idempotency_key` (session, trigger, the hook's own timestamp); a mempalace that does not take the parameter
+  (-32602) gets the write again without it. A transport error or timeout, a 5xx or `success: false` is spooled under
+  `hook_state/diary_spool/` with its key. The save child's journal drain (and session start's spawned drain) replays
+  it: a write that landed meanwhile is filed once, by the key, on a mempalace that takes it. After
+  `DIARY_SPOOL_MAX_ATTEMPTS` (20) replays an entry is moved to `diary_spool/failed/`, never deleted and never replayed
+  again by itself; moved back into `diary_spool/`, it is tried once more (the set-aside log line says so).
+- The replay (review of pd#493): an entry waits `DIARY_SPOOL_MIN_AGE_S` (15 min) after its spool before a replay (a
+  write that timed out may still land), and fresh entries do not use the per-drain cap. The replay has its own
+  `DIARY_DRAIN_BUDGET_S` (120 s) after the journal drain's, so a journal backlog cannot starve it. Each send, the
+  resend without the key included, starts only with `DIARY_SEND_MIN_S` (10 s) of it left and waits no longer than
+  what is left; a send not made is no attempt. A spool that cannot be written is logged as not kept, and the save's
+  failure line says whether the entry was spooled.
+- Review round 3 (CodeRabbit on pd#493): a spool record is checked whole when read (`args` an object, `attempts` a
+  count), so a malformed one is set aside and the entries after it still replay. The spool file is fsynced before
+  its rename. With a deadline, one `/mcp` exchange is bounded as a whole (connect, headers and body) by a SIGALRM
+  interval timer, so an answer that trickles in cannot hold the host drain lock past it.
+- Review round 4 (CodeRabbit on pd#493): each send's exchange ends by its own wait, the drain's deadline only an
+  upper bound, so an initial save (no deadline) and a replay (a 120 s deadline) both stop at the send's wait. The
+  spool directory is fsynced after the rename; a failed directory sync is logged, and the entry it kept is still
+  reported as spooled, its detail adding "dir sync failed, not crash-durable".
+- Tests: `tests/test_hook_diary_spool.py` (stub daemon, no network; one loopback socket for the trickle). The diary fakes in
+  `tests/test_hook_postcompact.py` and `tests/test_session_id_field.py` accept the `timeout=` keyword.
+
 ### Fixed — *CHECK palace-secret-drawers finishes the window of a run that was cut* (Flow 74811eb2)
 
 - A run stops at 12 min. The next one looked at a fresh 24 h only, so drawers the cut run had not reached could age out
