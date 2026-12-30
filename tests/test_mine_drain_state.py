@@ -191,6 +191,21 @@ class TestTheInput(_Base):
                     await self.ask(path, key="wrong")
                 self.assertEqual(cm.exception.status_code, 401)
 
+    async def test_over_http_a_request_with_no_path_is_refused_by_auth_first(self):
+        """CodeRabbit 5087713630 on pd#495: with ``path`` required in the signature, FastAPI answered 422 before
+        _check_auth ran. Through the app's routing: no key and no path is 401; the right key and no path is 422."""
+        from fastapi.testclient import TestClient
+
+        key = "test-only-" + "k" * 24
+        with patch.dict(os.environ, {"PALACE_API_KEY": key}):
+            client = TestClient(main.app)
+            self.assertEqual(client.get("/mine/drain-state").status_code, 401)
+            self.assertEqual(client.get("/mine/drain-state", params={"mode": "convos"}).status_code, 401)
+            self.assertEqual(client.get("/mine/drain-state", headers={"x-api-key": "wrong"}).status_code, 401)
+            r = client.get("/mine/drain-state", headers={"x-api-key": key})
+            self.assertEqual(r.status_code, 422, r.text)
+            self.assertIn("path must be absolute", r.text)
+
 
 class TestWhileAPassRuns(_Base):
     """The pass moves a line from ``.processing`` to memory at each boundary and writes it out at the pass's end;
