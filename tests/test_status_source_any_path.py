@@ -217,6 +217,18 @@ class TestSessionPaths(unittest.TestCase):
             instruments.session_paths(HOME, down)
         self.assertEqual(db.walks, 1)
 
+    def test_any_driver_error_in_a_count_after_a_cached_walk_is_the_lookup_failing(self):
+        db = _Palace({HOME: 3, OTHER: 4})
+        instruments.session_paths(HOME, db.connect)
+        with instruments._SOURCE_LOCK:
+            instruments._SOURCE_CACHE.clear()
+
+        def timed_out():
+            raise RuntimeError("canceling statement due to statement timeout")
+
+        with self.assertRaises(instruments.SessionLookupUnavailable):
+            instruments.session_paths(HOME, timed_out)
+
     def test_a_failed_walk_is_its_own_error_and_is_tried_again(self):
         db = _Palace({HOME: 3})
         db.fail = RuntimeError("canceling statement due to statement timeout")
@@ -265,6 +277,15 @@ class TestAnyPathRoute(unittest.TestCase):
     def test_without_exclude_every_path_is_answered(self):
         self.db.drawers["/daemon/share/lane-a/-h-raven/aaaa.jsonl"] = 4
         r = self.get(any_path="true")
+        self.assertEqual(
+            r.json()["session_paths"], {self.path: 2, SHARE: 5, "/daemon/share/lane-a/-h-raven/aaaa.jsonl": 4}
+        )
+
+    def test_without_exclude_a_path_map_filters_nothing(self):
+        self.db.drawers["/daemon/share/lane-a/-h-raven/aaaa.jsonl"] = 4
+        with patch.dict(os.environ, {"PALACE_DAEMON_PATH_MAP": "/srv/fleet/transcripts/=/daemon/share/"}):
+            r = self.get(any_path="true")
+        self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(
             r.json()["session_paths"], {self.path: 2, SHARE: 5, "/daemon/share/lane-a/-h-raven/aaaa.jsonl": 4}
         )

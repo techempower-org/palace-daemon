@@ -18,8 +18,8 @@
   `exclude`, so the copy's own partial drawers never count as held elsewhere.
 - Deploy: restart the daemon before the next sweep. A sweep that asks the older daemon about a copy with no record
   stops with exit 1, posts nothing and records nothing. A copy with its own record is refreshed as before: its check
-  asks about its home path alone, which every daemon answers. A count that fails after a cached walk is the lookup's
-  503 too, not a 500.
+  asks about its home path alone, which every daemon answers. Another path's count that fails after a cached walk
+  is the lookup's 503 too, not a 500. The home path's own count failing is a 500, as on the plain route.
 
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 
