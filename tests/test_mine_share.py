@@ -56,6 +56,8 @@ class _Stub(BaseHTTPRequestHandler):
         path = query.get("path", [""])[0]
         self.server.gets.append((u.path, path))
         status, doc = self.server.status(path)
+        if query.get("any_path") == ["true"] and self.server.walk_fails:
+            status, doc = 503, {"detail": "the lookup of a session's other paths failed"}
         if query.get("any_path") == ["true"] and status == 200 and isinstance(doc, dict) and self.server.any_path:
             # as the daemon does: each source path that holds drawers under this session's file name, this one included
             n = doc.get("drawers")
@@ -78,6 +80,7 @@ class TestMineShare(unittest.TestCase):
         self.srv = HTTPServer(("127.0.0.1", 0), _Stub)
         self.srv.seen = []
         self.srv.gets = []
+        self.srv.walk_fails = False  # True: the daemon cannot look up a session's other paths
         self.srv.any_path = True  # False: a daemon from before /status/source took any_path
         self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
         self.srv.answer = lambda body: (200, {"returncode": 0, "stdout": "3 drawer(s).", "stderr": ""})
@@ -529,6 +532,19 @@ class TestMineShare(unittest.TestCase):
         self.state.write_text(json.dumps({str(f): [1, 1]}))
         self.elsewhere({str(self.share / "lane-b" / self.enc(raven) / "aaaa.jsonl"): 9})
         self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.posted(), [str(f)])
+
+    def test_a_copy_with_its_own_record_does_not_need_the_other_paths(self):
+        """It asks about the home path alone, so a lookup that fails stops the run for a session without a record only."""
+        raven = self.home / "Projects" / "raven"
+        f = self.put("lane-a", raven, "aaaa.jsonl")
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps({str(f): [1, 1]}))
+        self.srv.walk_fails = True
+        self.assertEqual(self.run_sweep()[0], 0)
+        self.assertEqual(self.posted(), [str(f)])
+        self.put("lane-a", raven, "bbbb.jsonl")
+        self.assertEqual(self.run_sweep()[0], 1)
         self.assertEqual(self.posted(), [str(f)])
 
     def test_a_daemon_that_cannot_look_up_other_paths_stops_the_run_and_backs_off_no_session(self):

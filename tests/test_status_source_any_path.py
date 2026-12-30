@@ -5,7 +5,8 @@ path. The path index finds one path at a time, so the daemon walks its distinct 
 for ten minutes, and adds each path it mines itself. Claims:
   - every path with the session's file name that holds drawers is answered with its count, and no other;
   - one walk serves many sessions, a path mined since is found without another, and a mine never waits for a walk;
-  - a walk that fails is a 503 (true of every session), a plain /status/source never walks.
+  - a walk that fails is a 503 (true of every session), a plain /status/source never walks;
+  - no request waits for another's walk, so a walk never holds up a plain /status/source.
 """
 from __future__ import annotations
 
@@ -46,8 +47,9 @@ class _Palace:
             self.walks += 1
             if self.fail:
                 raise self.fail
-            self.rows = [(p,) for p, n in sorted(self.drawers.items()) if n and p.endswith(".jsonl")]
-            self.during()
+            rows = [(p,) for p, n in sorted(self.drawers.items()) if n and p.endswith(".jsonl")]
+            self.during()  # may ask this palace something itself
+            self.rows = rows
         elif params:
             self.rows = [("2026-12-23T07:00:00",)] * self.drawers.get(params[0], 0)
 
@@ -118,6 +120,42 @@ class TestSessionPaths(unittest.TestCase):
         instruments.session_paths(HOME, db.connect)
         self.assertTrue(done.is_set())
 
+    def in_a_thread(self, call):
+        """What ``call`` returned or raised within 2 s, as a list; empty when it is still waiting then."""
+        out = []
+
+        def run():
+            try:
+                out.append(call())
+            except Exception as exc:  # noqa: BLE001 -- the test looks at it
+                out.append(exc)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(2)
+        return list(out)
+
+    def test_a_second_lookup_during_a_walk_is_refused_at_once(self):
+        db = _Palace({HOME: 3})
+        got = []
+
+        def ask():
+            db.during = lambda: None
+            got.extend(self.in_a_thread(lambda: instruments.session_paths(HOME, db.connect)))
+
+        db.during = ask
+        self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3})
+        self.assertEqual([type(x) for x in got], [instruments.SessionLookupUnavailable])
+        self.assertEqual(db.walks, 1)
+        self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3})
+
+    def test_a_fresh_walk_is_answered_from_whoever_holds_the_lock(self):
+        db = _Palace({HOME: 3})
+        instruments.session_paths(HOME, db.connect)
+        with instruments._WALK_LOCK:
+            got = self.in_a_thread(lambda: instruments.session_paths(HOME, db.connect))
+        self.assertEqual(got, [{HOME: 3}])
+
     def test_the_paths_mined_since_are_forgotten_once_every_walk_in_use_has_seen_them(self):
         with patch.object(instruments.time, "monotonic", return_value=1000.0):
             instruments.invalidate_source("/h/old.jsonl")
@@ -166,6 +204,27 @@ class TestAnyPathRoute(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertNotIn("session_paths", r.json())
         self.assertEqual(self.db.walks, 0)
+
+    def test_a_plain_request_is_answered_while_lookups_ask_during_a_walk(self):
+        # The daemon reads sources on two threads: one walks, and a lookup that waited for it would hold the other.
+        got = {}
+
+        def ask():
+            self.db.during = lambda: None
+
+            def get(name, **params):
+                got[name] = self.get(**params).status_code
+
+            for name, params in (("lookup", {"any_path": "true"}), ("plain", {})):
+                t = threading.Thread(target=get, args=(name,), kwargs=params, daemon=True)
+                t.start()
+                t.join(3)
+            seen.update(got)
+
+        seen = {}
+        self.db.during = ask
+        self.assertEqual(self.get(any_path="true").status_code, 200)
+        self.assertEqual(seen, {"lookup": 503, "plain": 200})
 
     def test_a_failed_walk_is_a_503_that_carries_no_driver_text(self):
         self.db.fail = RuntimeError("secret-dsn-text")
