@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import importlib
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ import sqlite3
 import sys
 import threading
 import concurrent.futures as _futures
+import copy
 import errno
 import fcntl
 import fnmatch
@@ -1236,7 +1238,9 @@ def _drain_batch_size() -> int:
 _DRAIN_SMALL_MODES = frozenset({"projects"})
 # Wings whose mines are small whatever their mode: CHECK palace-secrets' miner control files a two-line
 # transcript into palace_probe and waits for it. Queued behind whole-transcript re-mines it was not filed
-# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result.
+# within its 20 min on 2026-11-18/19, so the check reported "not measured" instead of a result. The check's own
+# transcript in this wing ranks -1, ahead of even the 5-pass escape (Flow 31d7d1dc); other entries in it rank 1:
+# see _drain_entry_priority.
 _DRAIN_SMALL_WINGS = frozenset({"palace_probe"})
 
 # A low-priority entry deferred this many passes outranks everything.
@@ -1640,15 +1644,47 @@ async def _drain_settle_burst() -> None:
     _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 
 
+def _probe_state_dir() -> str:
+    """CHECK palace-secrets' probe dir, as the check computes it (palace_secrets.py state_dir("probe")): the
+    check runs as the daemon's user with the same HOME. Read per call, no disk access."""
+    root = os.environ.get("PALACE_SECRETS_STATE_DIR") or "~/.local/state/palace-secrets"
+    return os.path.normpath(os.path.join(os.path.expanduser(root), "probe"))
+
+
+def _is_probe_transcript(payload: dict) -> bool:
+    """The check's own miner control: wing palace_probe and a dir that is one ``.jsonl`` directly under the probe
+    dir, written as probe_start writes it (an absolute, normalised path: no ``..``, ``.`` or doubled slash)."""
+    if payload.get("wing") not in _DRAIN_SMALL_WINGS:
+        return False
+    d = payload.get("dir")
+    if not isinstance(d, str) or not os.path.isabs(d) or os.path.normpath(d) != d:
+        return False
+    head, name = os.path.split(d)
+    return name.endswith(".jsonl") and name != ".jsonl" and head == _probe_state_dir()
+
+
 def _drain_entry_priority(entry: dict) -> int:
-    """Sort key for one queue entry; lower runs first."""
+    """Sort key for one queue entry; lower runs first.
+
+    -1 the check's probe transcript, 0 an entry deferred _DRAIN_PRIORITY_ESCAPE_DEFERRALS passes, 1 a small
+    mode or another palace_probe entry, 2 the rest, 3 the re-mine tail.
+    """
+    payload = entry.get("payload") or {}
+    # Flow 31d7d1dc: ahead of the escape. At 1 the probe sorted behind every escaped entry (0), so 20 or more
+    # of them filled a pass ahead of it and a deep backlog could outlast the check's PROBE_WAIT_S. Only the
+    # check's own transcript (a .jsonl directly under its probe dir) ranks -1: any key holder can file wing
+    # palace_probe, and when every such entry ranked -1 a flood of them kept escaped entries out of every pass
+    # (pd#482 Oracle r1: 25 of them + 5 escaped, batch 20, 0 escaped taken). The residual: a key holder who
+    # posts dirs under the probe dir still ranks -1; such a mine reads a file there or fails at once, and a
+    # palace_probe drawer whose source file is under the probe dir is deleted by the check's next cleanup.
+    if _is_probe_transcript(payload):
+        return -1
     if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
         return 0
     # The re-mine tail pass (Flow b459078a) fills idle time: behind every hook entry, still under the
     # escape hatch above, so it cannot starve.
     if entry.get("origin") == _REMINE_ORIGIN:
         return 3
-    payload = entry.get("payload") or {}
     if payload.get("wing") in _DRAIN_SMALL_WINGS:
         return 1
     return 1 if payload.get("mode", "convos") in _DRAIN_SMALL_MODES else 2
@@ -1846,6 +1882,19 @@ def _miner_takes_max_new_bytes() -> bool:
     except Exception:
         return False
     return callable(getattr(_jc, "read_bounded", None))
+
+
+def _miner_confines_preview_checkpoints() -> bool:
+    """Whether the installed mempalace keeps a preview's checkpoints where ``MEMPALACE_MINE_CHECKPOINT_DIR`` says
+    (Flow b2dc41c2): the fork's ``mempalace.jsonl_checkpoint.checkpoint_dir()`` reads it, and no PyPI release has
+    the module (docs/mine-preview-wheel-matrix.md). The preview child runs this same venv's mempalace, as for
+    ``_miner_takes_max_new_bytes``. ``importlib`` so the module is looked up by its full name."""
+    try:
+        _jc = importlib.import_module("mempalace.jsonl_checkpoint")
+    except Exception as e:  # the 409 is the caller's report; the cause goes to the journal (palace-daemon#169)
+        _log.warning("mine preview refused: mempalace.jsonl_checkpoint did not import: %s: %s", type(e).__name__, e)
+        return False
+    return callable(getattr(_jc, "checkpoint_dir", None))
 
 
 _STAT_HERE = object()  # _oversized_for_drain's default: no witness was captured, stat the file now
@@ -3646,8 +3695,138 @@ async def _write_hold(tool, arguments, read_drawer: bool = True) -> "WingHeld | 
     return _refuse_if_held(targets, held=held)
 
 
-async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None) -> dict:
+async def _mcp_refusal(tool, arguments, read_drawer: bool = True) -> "dict | None":
+    """What a refused tools/call answers instead of running, or None when it may run.
+
+    First the wing holds (``_write_hold``: ``error_code`` wing_held). Then an MCP mine pauses on whatever pauses POST
+    /mine, the drain and the watcher: any hold, a bench lock, or PALACE_DISABLE_AUTOMINE (``mining_paused``, Flow
+    dd1b5e86). A dry-run mine pauses too, as POST /mine's does. Nothing is queued: the caller mines again later.
+    ``skipped`` is the field POST /mine answers with."""
+    held = await _write_hold(tool, arguments, read_drawer=read_drawer)
+    if tool != "mempalace_mine":
+        return held.payload() if held is not None else None
+    if held is not None:
+        return {**held.payload(), "skipped": True}
+    problem = _mine_pause_problem()
+    if problem is None:
+        return None
+    message = f"mining is paused: {problem}. Nothing was mined or queued"
+    return {
+        "success": False,
+        "held": True,
+        "skipped": True,
+        "error_code": "mining_paused",
+        "error": message,
+        "warnings": [],
+        "errors": [message],
+    }
+
+
+# ── graph_stats cache + single flight (Flow fd306ee7) ─────────────────────────
+# pg-timeouts 2026-12-27 22:07 FAILed: in a 21:20-21:49 burst, per-turn hook calls asked mempalace_graph_stats 124
+# times. Unlike kg_stats (#290, fast_intercept) it has no fast SQL payload, so every call took a tool slot and ran the
+# tool's full read. An argument-free graph_stats through _call (/mcp's fall-through, /stats, /graph) is now answered
+# from one computation per PALACE_GRAPH_STATS_TTL seconds (default 120, 0 or less turns the cache off); callers that
+# arrive while it runs await the same computation; a failure is never cached. Like kg_stats it is an overview of the
+# palace's rooms and tunnels: two minutes stale is fine for every caller on this path.
+_GRAPH_STATS_TOOL = "mempalace_graph_stats"
+_GRAPH_STATS_TTL_DEFAULT = 120.0
+_graph_stats_cache: dict = {"result": None, "at": 0.0}
+_graph_stats_inflight: dict = {}  # event loop -> the task computing graph_stats on it
+
+
+def _graph_stats_ttl() -> float:
+    try:
+        ttl = float(os.environ.get("PALACE_GRAPH_STATS_TTL", "").strip() or _GRAPH_STATS_TTL_DEFAULT)
+    except ValueError:
+        return _GRAPH_STATS_TTL_DEFAULT
+    return max(ttl, 0.0) if math.isfinite(ttl) else _GRAPH_STATS_TTL_DEFAULT
+
+
+def _graph_stats_cache_clear() -> None:
+    """Forget the cached graph_stats (tests; an operator who wants a fresh read sets the TTL to 0)."""
+    _graph_stats_cache["result"] = None
+    _graph_stats_cache["at"] = 0.0
+
+
+def _graph_stats_cacheable(request_dict: dict) -> bool:
+    params = request_dict.get("params")
+    if not isinstance(params, dict):
+        return False
+    args = params.get("arguments")
+    # The tool takes none: only omitted, null or {} is the call that was cached. [], false, 0 and "" are falsy but go
+    # to the tool, whose validator answers them -32602 (CodeRabbit 5080738696); a warm cache must not hide that.
+    return (
+        request_dict.get("method") == "tools/call"
+        and params.get("name") == _GRAPH_STATS_TOOL
+        and (args is None or (isinstance(args, dict) and not args))
+        and _graph_stats_ttl() > 0
+    )
+
+
+def _graph_stats_result_cacheable(result) -> bool:
+    """Only a success is cached. A JSON-RPC error has a top-level ``error``; a tool reports its own failure as a
+    result, with ``isError`` true, an ``error`` key in its JSON text (``{"error": "No palace found", ...}``, Oracle
+    N1 on #491), or a ``"success"`` there that is not exactly ``true`` (CodeRabbit 5072883655; 0, null and "false" too,
+    Oracle delta read 8164806854). Only an answer with ONE content item is cached: a second item may carry the failure.
+    A text that is not a JSON object cannot be told from a failure, so it is not cached either. A failure nested deeper
+    in the payload cannot be told from data and is not looked for."""
+    if not isinstance(result, dict) or "error" in result or not isinstance(result.get("result"), dict):
+        return False
+    body = result["result"]
+    if body.get("isError"):
+        return False
+    content = body.get("content")
+    if not isinstance(content, list) or len(content) != 1:
+        return False
+    try:
+        payload = json.loads(content[0]["text"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+    return isinstance(payload, dict) and "error" not in payload and payload.get("success", True) is True
+
+
+def _with_id(envelope: dict, request_dict: dict) -> dict:
+    """A copy for one caller, with its own request id: callers share the cached envelope and must not share edits."""
+    return {**copy.deepcopy(envelope), "id": request_dict.get("id")}
+
+
+async def _call_graph_stats_cached(request_dict: dict, retry_on_hnsw: bool, box: dict | None) -> dict:
+    ttl = _graph_stats_ttl()
+    cached, at = _graph_stats_cache["result"], _graph_stats_cache["at"]
+    if cached is not None and (_time.monotonic() - at) < ttl:
+        _log.info("_call: tool=%s cached (%.0f s old)", _GRAPH_STATS_TOOL, _time.monotonic() - at)
+        return _with_id(cached, request_dict)
+    loop = asyncio.get_running_loop()
+    task = _graph_stats_inflight.get(loop)
+    if task is None:
+        # The leader's box gets the slow path's timing stamps; a caller that joins its computation gets none.
+        task = asyncio.ensure_future(_call(request_dict, retry_on_hnsw, box, _graph_cache=False))
+        _graph_stats_inflight[loop] = task
+
+        def _done(t, _loop=loop):
+            if _graph_stats_inflight.get(_loop) is t:
+                del _graph_stats_inflight[_loop]
+            if t.cancelled() or t.exception() is not None:
+                return
+            result = t.result()
+            if _graph_stats_result_cacheable(result):
+                _graph_stats_cache["result"] = dict(result)
+                _graph_stats_cache["at"] = _time.monotonic()
+
+        task.add_done_callback(_done)
+    # shielded: a caller that goes away (a client timeout) does not cancel the computation the others await
+    result = await asyncio.shield(task)
+    return _with_id(result, request_dict) if isinstance(result, dict) else result
+
+
+async def _call(
+    request_dict: dict, retry_on_hnsw: bool = True, box: dict | None = None, *, _graph_cache: bool = True
+) -> dict:
     """Run one JSON-RPC request through the fast intercept or the bounded slow path.
+
+    An argument-free ``mempalace_graph_stats`` is answered from its TTL cache first (Flow fd306ee7); the cache's one
+    computation is this same call with ``_graph_cache=False``.
 
     ``box`` (#284): a caller that wants the daemon-side timing split passes a
     dict. The slow path stamps ``entered`` (before the read semaphore),
@@ -3655,6 +3834,8 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
     ``time.monotonic()``; the worker thread stamps ``started`` (monotonic) and
     ``done`` (True). A fast-intercept answer stamps nothing.
     """
+    if _graph_cache and isinstance(request_dict, dict) and _graph_stats_cacheable(request_dict):
+        return await _call_graph_stats_cached(request_dict, retry_on_hnsw, box)
     # #299: intercept BEFORE the semaphore, the in-flight ceiling and the
     # tool executor — none of which the fast SQL payloads need, and all of
     # which are what a parked `tool_kg_stats` exhausts. Every internal caller
@@ -3670,11 +3851,12 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
                 return _fast_failure_envelope(request_dict.get("id"), _tool, _payload)
             return _fast_result_envelope(request_dict.get("id"), _payload)
         # A hold that names a wing this write files into refuses it before the semaphore and the tool executor:
-        # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239).
-        _held = await _write_hold(_tool, _params.get("arguments"), read_drawer=False)
-        if _held is not None:
-            _log.warning("%s refused: %s", _tool, _held.message)
-            return _fast_result_envelope(request_dict.get("id"), _held.payload())
+        # nothing is written and nothing is queued (ruling (a) on da26f153; every writer, row b67aa239). Any hold at
+        # all pauses a mine (Flow dd1b5e86).
+        _refused = await _mcp_refusal(_tool, _params.get("arguments"), read_drawer=False)
+        if _refused is not None:
+            _log.warning("%s refused: %s", _tool, _refused["error"])
+            return _fast_result_envelope(request_dict.get("id"), _refused)
     if box is None:
         box = {}
     box["entered"] = _time.monotonic()
@@ -3682,10 +3864,10 @@ async def _call(request_dict: dict, retry_on_hnsw: bool = True, box: dict | None
         # again inside the slot: a hold written while this call waited for it still refuses the write, as
         # /silent-save re-checks in _do_silent_save_write under its slot (Oracle r1 L6 on #464)
         if request_dict.get("method") == "tools/call" and isinstance(_params, dict):
-            _held = await _write_hold(_params.get("name"), _params.get("arguments"))
-            if _held is not None:
-                _log.warning("%s refused in its slot: %s", _params.get("name"), _held.message)
-                return _fast_result_envelope(request_dict.get("id"), _held.payload())
+            _refused = await _mcp_refusal(_params.get("name"), _params.get("arguments"))
+            if _refused is not None:
+                _log.warning("%s refused in its slot: %s", _params.get("name"), _refused["error"])
+                return _fast_result_envelope(request_dict.get("id"), _refused)
         loop = asyncio.get_running_loop()
         # JSON-RPC params can be a dict, an array, or null; only the dict
         # form has a tool name. Be defensive so malformed requests turn
@@ -4345,6 +4527,7 @@ _STATUS_SNAPSHOT = _status_snapshot.SnapshotCache(
 @app.post("/mcp")
 async def mcp_proxy(request: Request, x_api_key: str | None = Header(default=None)) -> JSONResponse:
     _check_auth(x_api_key)
+    _refuse_preview(_dry_run_given(request))  # a passthrough: the preview belongs to the tool (nebula N1 on pd#494)
     try:
         body = await request.json()
     except Exception:
@@ -4806,6 +4989,26 @@ async def list_drawers(
     return _unwrap(result)
 
 
+def _dry_run_given(request: Request) -> bool:
+    """Whether the request carries a ``dry_run`` parameter at all, in any spelling (``?dry_run`` alone included).
+    A stand-in request without query parameters (a handler called directly, as tests and internal callers do)
+    carries none; every HTTP request has them."""
+    params = getattr(request, "query_params", None)
+    return params is not None and "dry_run" in params
+
+
+def _refuse_preview(given: bool) -> None:
+    """For a route with no preview: a ``dry_run`` parameter is a 422 that runs nothing, never ignored (nebula N1 on
+    pd#494: ``POST /mcp?dry_run=true`` dispatched a real write). Called after the auth check, like _preview_flag.
+    Only a resolved True refuses: a handler called directly (tests, internal callers) gets the ``Depends`` default,
+    which is not a request's flag."""
+    if given is True:
+        raise HTTPException(
+            status_code=422,
+            detail="this route has no dry_run preview: call it without dry_run (the README names the routes that have one)",
+        )
+
+
 def _dry_run_param(request: Request) -> bool | None:
     """``?dry_run=`` parsed strictly (#329, review round 1): exactly ``true`` or ``false``, at most once.
 
@@ -4884,15 +5087,26 @@ def _drawer_found_in(col: Any, drawer_id: str) -> bool:
 
 
 @app.patch("/memory/{drawer_id}")
-async def update_memory(drawer_id: str, request: Request, x_api_key: str | None = Header(default=None)):
+async def update_memory(
+    drawer_id: str,
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
     """Update a drawer's content/wing/room. Wraps mempalace_update_drawer.
 
     Body keys (all optional, but at least one is required): ``content``,
     ``wing``, ``room``. Only supplied keys are forwarded to the underlying
     tool. An empty body returns 400 — that's an ambiguous no-op rather
     than something we should silently let through to mempalace.
+
+    ``?dry_run=true`` updates nothing (Flow 1ab8da94): after the same body and room checks it answers the fields a
+    write would change, whether the drawer is found (read as DELETE's preview reads it: from the already-open
+    collection, ``found: null`` and ``collection_open: false`` on a cold daemon), and whether a hold on the target
+    wing would refuse it. It never reads the drawer's text or place.
     """
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)
     try:
         body = await request.json()
     except json.JSONDecodeError as exc:
@@ -4914,6 +5128,21 @@ async def update_memory(drawer_id: str, request: Request, x_api_key: str | None 
     # endpoints.
     if "room" in args:
         _rooms.validate_room_or_raise(args["room"])
+    if dry_run:
+        # read_drawer False: the hold check reads no drawer (a cold daemon's preview opens nothing); it judges the
+        # target wing only
+        held = await _write_hold("mempalace_update_drawer", args, read_drawer=False)
+        would = {"drawer_id": drawer_id, "found": None, "fields": sorted(k for k in args if k != "drawer_id")}
+        answer = {"dry_run": True, "held": held is not None, "would_update": would}
+        col = _open_collection_or_none()
+        if col is None:
+            return {**answer, "collection_open": False}
+        try:
+            would["found"] = await asyncio.get_running_loop().run_in_executor(None, _drawer_found_in, col, drawer_id)
+        except Exception as exc:  # a failed read is said, by class, never guessed
+            _log.warning("PATCH /memory preview: the drawer read failed (%s)", type(exc).__name__)
+            return {**answer, "read_failed": True}
+        return answer
     result = await _call({
         "jsonrpc": "2.0", "id": 1,
         "method": "tools/call",
@@ -4955,8 +5184,16 @@ def _raise_if_held(unwrapped) -> None:
 
 
 @app.post("/memory")
-async def store_memory(body: MemoryBody, x_api_key: str | None = Header(default=None)):
+async def store_memory(
+    body: MemoryBody,
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
+    """Store a drawer (mempalace_add_drawer). ``?dry_run=true`` files nothing and scores nothing (Flow 1ab8da94): it
+    answers the wing and room the drawer would be filed under (as validated and normalized), the content's length,
+    and whether a hold would refuse the write."""
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)
     # palace-daemon#179: content/wing/room already validated +
     # canonicalized by MemoryBody at parse time. Empty wing coerces to
     # 'unknown' then normalizes; empty room coerces to 'discoveries'
@@ -4965,6 +5202,10 @@ async def store_memory(body: MemoryBody, x_api_key: str | None = Header(default=
     content = body.content
     wing = body.wing
     room = body.room
+    if dry_run:
+        held = await _write_hold("mempalace_add_drawer", {"wing": wing, "room": room, "content": content})
+        return {"dry_run": True, "held": held is not None,
+                "would_add": {"wing": wing, "room": room, "chars": len(content)}}
 
     # Novelty scoring runs in parallel with the write — the score is
     # informational metadata, not a gate.  Fire both concurrently so NCD
@@ -4994,7 +5235,10 @@ async def store_memory(body: MemoryBody, x_api_key: str | None = Header(default=
 
 
 @app.post("/admin/refresh-rooms")
-async def refresh_rooms(x_api_key: str | None = Header(default=None)):
+async def refresh_rooms(
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
     """Clear the canonical-rooms cache and rebuild it from the database.
 
     The /memory write boundary validates ``room`` against a cached set
@@ -5014,8 +5258,18 @@ async def refresh_rooms(x_api_key: str | None = Header(default=None)):
     Auth: standard ``X-API-Key`` (same ``PALACE_API_KEY`` as every other
     endpoint — palace-daemon has a single API-key model rather than a
     separate admin token).
+
+    ``?dry_run=true`` reads the room set the way a refresh would and keeps the cache (Flow 1ab8da94): it answers the
+    rooms, their count, and the rooms the refresh would add to or remove from the cached set.
     """
     _check_auth(x_api_key)
+    if _preview_flag(dry_run):
+        cached = _rooms._canonical_rooms_cache
+        fresh = set(_rooms.read_canonical_rooms())
+        before = set(cached) if cached is not None else set()
+        return {"dry_run": True, "would_refresh": {
+            "rooms": sorted(fresh), "count": len(fresh),
+            "added": sorted(fresh - before), "removed": sorted(before - fresh)}}
     # #101 twelfth slice: the cache lives in rooms.py now. Mutate it
     # through the module so the live binding (not a re-exported alias)
     # is cleared.
@@ -5253,8 +5507,9 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         # Flow b459078a: the last re-mine tail pass (counts and skip reasons; no paths).
         "remine": dict(_REMINE_STATUS) or {"enabled": False},
         "next": _peek(path) + _peek(proc_path),
-        # #344 r1: the probe drains at priority 1, so its timing no longer shows the transcript backlog;
-        # these do (entries per drain priority, and the oldest waiting entry's age per priority, seconds).
+        # #344 r1: the probe drains first (priority -1, Flow 31d7d1dc), so its timing no longer shows the
+        # transcript backlog; these do (entries per drain priority, and the oldest waiting entry's age per
+        # priority, seconds).
         "queued_by_priority": by_prio,
         "oldest_waiting_s": oldest,
         # #344 r4: queue files that exist but could not be read; > 0 means the two maps above are partial.
@@ -5464,6 +5719,142 @@ async def bm25_fast(
         raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/search/fast"))
 
 
+# ── The companion's health probe (Flow a9c8ec64) ─────────────────────
+#
+# The companion checks search with GET /search?q=_health_probe&limit=1 every 1-5 min. That request took the whole
+# search path: _read_sem (PALACE_MAX_READ_CONCURRENCY slots shared with every read), the tool executor, the embedder,
+# pgvector, BM25 and the graph, then the reranker, all under the 60 s tool timeout. Under load it passed the companion's
+# 10 s budget and the companion served 503 for 70 s. The exact probe request is answered here instead: one indexed
+# keyword lookup on doc_tsv under statement_timeout, on its own two threads, never queued behind _read_sem and never
+# embedded. It stays honest: a database that cannot connect, a table that is gone, a statement cancelled at its cap or
+# a lookup that outlives PALACE_HEALTH_PROBE_TIMEOUT_S is a 503, never a 200. What it does not prove: that the
+# embedder or the graph answer (a real search does both).
+#
+# The worker ends at the same deadline as the request (pd#480 CodeRabbit 5066515339): the lookup runs on an async
+# psycopg2 connection that this thread polls with that deadline, and closes it when the deadline passes. A blocking
+# lookup outlived asyncio.wait_for, so two stalled backends held both threads and every later probe timed out in the
+# queue without reaching the database. Not bounded by the deadline: resolving a host NAME in the DSN (libpq does that
+# synchronously before the first poll).
+HEALTH_PROBE_QUERY = "_health_probe"
+
+
+def _health_probe_timeout_s(raw) -> float:
+    """PALACE_HEALTH_PROBE_TIMEOUT_S: a positive finite number of seconds; anything else is 5 (0, a negative number,
+    nan, inf or text would make every probe a 503 or take its cap away)."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 5.0
+    return value if math.isfinite(value) and value > 0 else 5.0
+
+
+PALACE_HEALTH_PROBE_TIMEOUT_S = _health_probe_timeout_s(os.getenv("PALACE_HEALTH_PROBE_TIMEOUT_S", "5"))
+_HEALTH_PROBE_STATEMENT_TIMEOUT = "3s"
+_HEALTH_PROBE_CONNECT_TIMEOUT_S = 3
+# Its own name: _PROBE_EXECUTOR is the memcg probe's one-thread pool (pd#480 CodeRabbit 5066515336).
+_SEARCH_PROBE_EXECUTOR = _futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="palace-search-probe")
+
+
+class _HealthProbeDeadline(Exception):
+    """The probe's worker gave up at its deadline and closed its connection."""
+
+
+def is_health_probe(q, limit, kind, wing, room, all_classes) -> bool:
+    """The companion's exact probe request and nothing else: a near-miss (case, spaces, another limit or any filter)
+    takes the normal search path, so the bounded path never answers a request a user could mean as a search."""
+    return (
+        q == HEALTH_PROBE_QUERY and limit == 1 and kind == "content" and not wing and not room and not all_classes
+        and getattr(_mp._config, "backend", None) == "postgres"
+    )
+
+
+def _health_probe_lookup(dsn: str, deadline: float) -> bool:
+    """The probe's one keyword lookup, on a search-probe thread, given up at ``deadline`` (time.monotonic()).
+
+    The deadline is the request's, fixed before submit (pd#480 Oracle r1): a job queued behind busy workers is
+    cancelled when wait_for gives up, but one a worker takes just before that cancel lands used to start a full cap
+    of its own after its request had been answered 503. Past its deadline it now never connects."""
+    import select
+
+    import psycopg2
+    import psycopg2.extensions as _ext
+
+    if _time.monotonic() >= deadline:
+        raise _HealthProbeDeadline()
+
+    def _settle(conn) -> None:
+        # The async connection's poll loop, every wait bounded by the deadline (poll(2), so no fd-number limit).
+        while True:
+            state = conn.poll()
+            if state == _ext.POLL_OK:
+                return
+            left = deadline - _time.monotonic()
+            if left <= 0:
+                raise _HealthProbeDeadline()
+            waiter = select.poll()
+            waiter.register(conn.fileno(), select.POLLIN if state == _ext.POLL_READ else select.POLLOUT)
+            waiter.poll(max(1, int(left * 1000)))
+
+    conn = None
+    try:
+        conn = psycopg2.connect(dsn, connect_timeout=_HEALTH_PROBE_CONNECT_TIMEOUT_S, async_=1)
+        _settle(conn)
+    except psycopg2.OperationalError as e:
+        _record_db_error(e, secrets=_class_only_errors.dsn_secrets(lambda: dsn))
+        if conn is not None:
+            conn.close()
+        raise
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
+    try:
+        cur = conn.cursor()
+        # A session setting on a connection closed below (an async connection has no transaction for SET LOCAL).
+        cur.execute(f"SET statement_timeout = '{_HEALTH_PROBE_STATEMENT_TIMEOUT}'")
+        _settle(conn)
+        cur.execute(
+            "SELECT id FROM mempalace_drawers WHERE doc_tsv @@ plainto_tsquery('english', %s) LIMIT 1",
+            [HEALTH_PROBE_QUERY],
+        )
+        _settle(conn)
+        return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+async def search_health_probe() -> dict:
+    """Answer the probe from one capped keyword lookup; 503 when the database cannot answer it in time."""
+    dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(_mp._config, "postgres_dsn", None)
+    if not dsn:
+        raise HTTPException(status_code=503, detail="search probe: postgres backend not configured")
+
+    cap = PALACE_HEALTH_PROBE_TIMEOUT_S
+    loop = asyncio.get_running_loop()
+    t0 = _time.monotonic()
+    deadline = t0 + cap
+    try:
+        matched = await asyncio.wait_for(
+            loop.run_in_executor(_SEARCH_PROBE_EXECUTOR, _health_probe_lookup, dsn, deadline), cap
+        )
+    except (asyncio.TimeoutError, _HealthProbeDeadline):
+        _log.warning("search probe: no answer in %.1fs", cap)
+        raise HTTPException(status_code=503, detail=f"search probe: no answer in {cap:g}s")
+    except Exception as e:
+        _log.warning("search probe failed: %s", type(e).__name__)
+        # CodeRabbit 5067999971: client_detail records nothing, so a failure after connect (a statement cancelled at
+        # its cap, a lost connection, a missing table) is recorded here for /health db_errors; a connect failure,
+        # already recorded where it was caught, is not counted twice.
+        _class_only_errors.record_driver_error(e, lambda: dsn)
+        raise HTTPException(status_code=503, detail=_class_only_errors.client_detail(e, "GET", "/search"))
+    ms = round((_time.monotonic() - t0) * 1000, 1)
+    return {
+        "query": HEALTH_PROBE_QUERY,
+        "results": [],
+        "health_probe": {"ok": True, "path": "bounded", "matched": bool(matched), "ms": ms},
+    }
+
+
 # ── Postgres-native helper endpoints ────────────────────────────────
 #
 # These two endpoints expose Postgres-backend value-adds that don't have
@@ -5496,6 +5887,7 @@ async def cypher_query(request: Request, x_api_key: str | None = Header(default=
     isn't on postgres backend.
     """
     _check_auth(x_api_key)
+    _refuse_preview(_dry_run_given(request))
     if _mp._config.backend != "postgres":
         raise HTTPException(
             status_code=503,
@@ -5708,6 +6100,7 @@ async def embed_text(request: Request, x_api_key: str | None = Header(default=No
     function is backend-independent.
     """
     _check_auth(x_api_key)
+    _refuse_preview(_dry_run_given(request))
     body = await request.json()
     texts = body.get("texts")
     if not isinstance(texts, list) or not texts:
@@ -6003,8 +6396,12 @@ async def graph_structural_stats_compute(
             "refresh."
         ),
     ),
+    dry_run: bool | None = Depends(_dry_run_param),
 ):
     """Compute + cache the full-graph Cat 5/8 stats. HEAVY + GATED.
+
+    ``?dry_run=true`` computes nothing and keeps the cache (Flow 1ab8da94): it answers whether stats are cached and
+    whether the bench lock would refuse the compute.
 
     ⚠️ Reads ALL ~1.9M RELATION edge endpoint pairs and runs WCC (dependency-
     free union-find) + Louvain modularity (networkx) in-process — a GB-RAM /
@@ -6022,6 +6419,10 @@ async def graph_structural_stats_compute(
     _check_auth(x_api_key)
 
     active, why = _bench_lock_active()
+    if _preview_flag(dry_run):
+        return {"dry_run": True, "would_compute": {
+            "with_modularity": bool(with_modularity), "cached": _STRUCTURAL_STATS_CACHE is not None,
+            "refused_by_bench_lock": bool(active)}}
     if active:
         raise HTTPException(
             status_code=409,
@@ -6096,7 +6497,9 @@ async def viz(
 
 
 @app.post("/viz/session")
-async def viz_session(x_api_key: str | None = Header(default=None)):
+async def viz_session(
+    x_api_key: str | None = Header(default=None), dry_run_given: bool = Depends(_dry_run_given),
+):
     """Exchange a valid ``X-Api-Key`` header for a short-lived HttpOnly viz
     session cookie, so /viz can be bookmarked without the key in the URL.
 
@@ -6104,6 +6507,7 @@ async def viz_session(x_api_key: str | None = Header(default=None)):
     PALACE_API_KEY is unset, auth is a no-op and no cookie is set (the
     dashboard already works unauthenticated)."""
     _check_auth(x_api_key)
+    _refuse_preview(dry_run_given)
     key = os.getenv("PALACE_API_KEY", "")
     resp = JSONResponse({"authenticated": bool(key),
                          "ttl": PALACE_VIZ_SESSION_TTL_SECONDS if key else 0})
@@ -6121,9 +6525,18 @@ async def viz_session(x_api_key: str | None = Header(default=None)):
 
 
 @app.post("/flush")
-async def flush_palace(x_api_key: str | None = Header(default=None)):
-    """Manually trigger a checkpoint/flush of memories to disk."""
+async def flush_palace(
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
+    """Manually trigger a checkpoint/flush of memories to disk.
+
+    The tool (mempalace_memories_filed_away) reads the last checkpoint's acknowledgement file and removes it.
+    ``?dry_run=true`` reads it and keeps it (Flow 1ab8da94); the file is read only when it is a regular file, never
+    through a symlink."""
     _check_auth(x_api_key)
+    if _preview_flag(dry_run):
+        return {"dry_run": True, "would_acknowledge": _checkpoint_ack_preview()}
     result = await _call({
         "jsonrpc": "2.0", "id": 1,
         "method": "tools/call",
@@ -6132,17 +6545,53 @@ async def flush_palace(x_api_key: str | None = Header(default=None)):
     return _unwrap(result)
 
 
+def _checkpoint_ack_preview() -> dict:
+    """What mempalace_memories_filed_away would acknowledge, read without removing the file (its path is the tool's:
+    ``~/.mempalace/hook_state/last_checkpoint``). Not a regular file, unreadable, or not a JSON object: said, never
+    guessed."""
+    path = Path.home() / ".mempalace" / "hook_state" / "last_checkpoint"
+    unreadable = {"pending": True, "count": None, "timestamp": None, "unreadable": True}
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {"pending": False, "count": 0, "timestamp": None}
+    except OSError:
+        return unreadable
+    if not stat.S_ISREG(st.st_mode):
+        return unreadable
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            data = json.loads(f.read(1 << 16))
+    except (OSError, ValueError):
+        return unreadable
+    if not isinstance(data, dict):
+        return unreadable
+    return {"pending": True, "count": data.get("msgs", 0), "timestamp": data.get("ts")}
+
+
 @app.post("/reload")
-async def reload_palace(x_api_key: str | None = Header(default=None)):
-    """Force the daemon to reconnect to the database and refresh its index."""
+async def reload_palace(
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
+    """Force the daemon to reconnect to the database and refresh its index. ``?dry_run=true`` clears nothing: it
+    answers which of the two caches a reload would clear (Flow 1ab8da94)."""
     _check_auth(x_api_key)
+    if _preview_flag(dry_run):
+        return {"dry_run": True, "would_clear": {
+            "client_cache": getattr(_mp, "_client_cache", None) is not None,
+            "collection_cache": getattr(_mp, "_collection_cache", None) is not None}}
     # _mp._get_client uses a cache; we clear it to force a fresh PersistentClient
     _mp._client_cache = None; _mp._collection_cache = None
     return {"status": "reloaded", "message": "Palace client cache cleared"}
 
 
 @app.post("/backup")
-async def create_backup(x_api_key: str | None = Header(default=None)):
+async def create_backup(
+    x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
+):
     """
     Perform a verified atomic backup of the palace database.
 
@@ -6155,10 +6604,16 @@ async def create_backup(x_api_key: str | None = Header(default=None)):
     The backup is kept even when verification fails so operators can
     inspect it; the response flags the failure via ``integrity`` /
     ``smoke_test`` fields.
+
+    ``?dry_run=true`` snapshots nothing and creates no directory (Flow 1ab8da94): it answers whether the source
+    database exists, and names no server path.
     """
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)
     palace_path = _mp._config.palace_path
     db_path = os.path.join(palace_path, "chroma.sqlite3")
+    if dry_run:
+        return {"dry_run": True, "would_backup": {"source_exists": os.path.isfile(db_path)}}
 
     backup_dir = os.path.join(os.path.dirname(palace_path), "palace.backup")
     os.makedirs(backup_dir, mode=0o700, exist_ok=True)
@@ -6370,6 +6825,16 @@ async def mine(
         # Only the file modes' --dry-run is proven to write nothing (tests: TestRealDryRunMineWritesNothing);
         # a source mine is not covered, so it gets no preview (review round 1).
         raise HTTPException(status_code=400, detail="'dry_run' is for file mines only: drop 'source'")
+    if dry_run and not _miner_confines_preview_checkpoints():
+        # The throwaway store below is only an environment variable; a miner that does not read it would keep the
+        # preview's checkpoints in its real store (Flow b2dc41c2). Refused before anything runs or is made.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "a preview needs a mempalace whose miner keeps its checkpoints in a throwaway directory "
+                "(mempalace.jsonl_checkpoint with checkpoint_dir); the installed one has none, so nothing was run"
+            ),
+        )
 
     _amd, _amd_why = _automine_disabled()
     _blk, _blk_why = _bench_lock_active()
@@ -6674,6 +7139,7 @@ from search_models import SilentSaveBody  # noqa: E402
 async def silent_save(
     body: SilentSaveBody,
     x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_param),
 ):
     """
     Silent Stop-hook save path. Writes a diary checkpoint during normal ops;
@@ -6686,8 +7152,12 @@ async def silent_save(
       themes?: [...],       # for the returned systemMessage tag
       message_count?: int,  # count the hook wants displayed (often len(messages))
     }
+
+    ``?dry_run=true`` neither writes nor queues (Flow 1ab8da94): it answers ``would`` ("write", "queue" during a
+    rebuild, or "held"), the wing the entry would be filed under, and the entry's length.
     """
     _check_auth(x_api_key)
+    dry_run = _preview_flag(dry_run)
     # palace-daemon#179: body fields (entry, wing, topic, agent_name,
     # themes, message_count, session_id) already validated +
     # wing-canonicalized by SilentSaveBody at parse time.
@@ -6727,6 +7197,15 @@ async def silent_save(
     held = await _write_hold(
         "mempalace_diary_write", {"wing": _silent_save_wing(body.wing), "agent_name": body.agent_name}
     )
+    if dry_run:
+        if held is not None:
+            would = "held"
+        elif _repair_state["in_progress"] and _repair_state.get("mode") == "rebuild":
+            would = "queue"
+        else:
+            would = "write"
+        return _ensure_warnings_fields({"dry_run": True, "would": would, "wing": _silent_save_wing(body.wing),
+                                        "chars": len(body.entry), "warnings": daemon_warnings})
     if held is not None:
         return _held_answer(held.message)
 

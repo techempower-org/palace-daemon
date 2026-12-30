@@ -911,6 +911,23 @@ class PalaceChecks(unittest.TestCase):
         out = secrets.assess([], raw, _o, 0, 0, NOW, split)
         assert out.startswith("CHECK palace-secret-drawers warn") and "ambiguous 1" in out
 
+    def test_the_step_for_a_boundary_not_joined_fits_its_reason(self):
+        """An ambiguous drawer's chunks are in order and complete, so its step is to redact it whole; the
+        indices and sizes explain the other reasons. Each step is named only when its reason is there."""
+        whole = "redact those drawers whole"
+        shape = "look at the split drawers' chunk indices and sizes"
+        for unjoined, steps in (
+            ({"ambiguous": 2}, (True, False)),
+            ({"ambiguous": 2, "gap": 1}, (True, True)),
+            ({"gap": 1}, (False, True)),
+            ({secrets.SPLIT_UNREAD: 1}, (False, True)),
+            ({}, (False, False)),
+        ):
+            with self.subTest(unjoined=unjoined):
+                out = secrets.assess([], {}, {}, 0, 0, NOW, (1, 1, collections.Counter(unjoined)))
+                assert out.startswith(f"CHECK palace-secret-drawers {'warn' if unjoined else 'ok'} "), out
+                assert (whole in out, shape in out) == steps, out
+
     def test_equal_redacted_text_is_not_taken_for_equal_coverage(self):
         """xreview r2, the exact counterexample: chunks xaa|aay, whole xaaaay -> xPaPy, chunks xPa + Py. The
         outputs join to the same string, yet the whole may hide [2, 3), which the chunks leave raw. Placement
@@ -1151,7 +1168,8 @@ class PalaceChecks(unittest.TestCase):
                 if "parent_drawer_id" in sql:  # the one split-drawer stream, over both tables
                     self.rows = [r + (False,) for r in straddle_rows]  # the query's too-big flag
                 elif "mempalace_private_drawers" not in sql:
-                    self.rows = list(window_rows)
+                    ids = [(f"d{i:05d}",) for i in range(len(window_rows))]
+                    self.rows = [r + i if "document" in sql else r[:2] for r, i in zip(window_rows, ids)]
 
             def __iter__(self):
                 return iter(self.rows)
@@ -2647,15 +2665,17 @@ class PalaceSecretsProbeWait(unittest.TestCase):
         self.assertLessEqual(reads.call_count, 4)
 
     def test_an_ok_probe_names_its_lane_the_backlog_and_the_request_path_instrument(self):
-        # review #344 r1 (1)+(3): priority 1 hides the p2 backlog unless the line names it; the request path is
+        # review #344 r1 (1)+(3): the probe lane (p-1 since Flow 31d7d1dc, p1 before) hides the p2 backlog unless
+        # the line names it; the request path is
         # the daemon watchdog's job, not this probe's
-        txt = psec.lane_text({"queued_by_priority": {"2": 14, "1": 0}, "oldest_waiting_s": {"2": 1800},
+        txt = psec.lane_text({"queued_by_priority": {"2": 14, "-1": 0}, "oldest_waiting_s": {"2": 1800},
                               "queue_read_errors": 0})
-        self.assertEqual(txt, "probe lane p1 · queue depth 14 · oldest p2 item waiting 1800s · request path: daemon watchdog")
+        self.assertEqual(txt, "probe lane p-1 · queue depth 14 · oldest p2 item waiting 1800s · request path: daemon watchdog")
         self.assertIn("no p2 item waiting", psec.lane_text({"queued_by_priority": {}, "oldest_waiting_s": {}, "queue_read_errors": 0}))
         self.assertIn("queue: unavailable (incomplete status)", psec.lane_text(None))
+        self.assertTrue(psec.lane_text(None).startswith("probe lane p-1 · "))
         out = psec.assess({}, 0, 0, 10, 0, 0, ("ok", txt), True)
-        self.assertIn("miner redaction: ok (probe lane p1 · queue depth 14", out)
+        self.assertIn("miner redaction: ok (probe lane p-1 · queue depth 14", out)
 
     def test_an_unavailable_queue_snapshot_is_warn_never_depth_0(self):
         # review #344 r2: a 503 (or timeout, or a body without the fields) must not read as an empty queue

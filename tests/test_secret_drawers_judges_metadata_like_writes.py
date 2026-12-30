@@ -65,7 +65,7 @@ class LikeWrites(unittest.TestCase):
     def check(self, *metas, doc="a plain line"):
         """The CHECK line body() writes over drawers with this metadata, filed now."""
         now = dt.datetime.now(dt.timezone.utc).isoformat()
-        rows = [("fake", now, doc, m, False) for m in metas]
+        rows = [("fake", now, doc, m, False, f"d{i:05d}") for i, m in enumerate(metas)]
 
         class Cur:
             def __init__(self, rows):
@@ -78,7 +78,7 @@ class LikeWrites(unittest.TestCase):
                 return False
 
             def execute(self, sql, params=None):
-                pass
+                pass  # the count's cursor has another name and gets no rows
 
             def __iter__(self):
                 return iter(self.rows)

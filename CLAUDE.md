@@ -12,6 +12,7 @@
 
 ### 3. Service Management
 - **System Service Only:** ALWAYS manage `palace-daemon` via `sudo systemctl [start|stop|restart] palace-daemon`.
+- **Two env files:** the system unit loads root-owned `/etc/palace-daemon/env` (and the system checks `/etc/palace-checks/env`), never a file in the account's home, which PID 1 would read as root through a planted symlink (Flow 01969745). The account's clients read `~/.config/palace-daemon/env`. A key rotation updates both (`docs/ops/palace-daemon-unit.md`); the installers make the `/etc` copy only when it is absent.
 - **No Manual Starts:** NEVER start the daemon manually via `python3 main.py`. Manual startup is blocked by default and requires the `--manual` flag; only use this for isolated debugging.
 
 ### 4. Memory Protocol

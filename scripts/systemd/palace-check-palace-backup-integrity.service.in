@@ -20,7 +20,7 @@ Environment=HOME=@HOME@
 # exist before this unit is installed: systemd refuses to start a unit whose supplementary group is unknown.
 SupplementaryGroups=palace-dumps
 # Paths and hosts only (PALACE_BACKUP_DIR). Never a secrets file: systemd logs a line it cannot parse in full.
-EnvironmentFile=@HOME@/.config/palace-checks/env
+EnvironmentFile=/etc/palace-checks/env
 ExecStart=@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/palace_backup.py --integrity
 Nice=15
 IOSchedulingClass=idle
