@@ -265,7 +265,12 @@ def session_paths(path: str, connect) -> "dict[str, int]":
     walk, mined = _walked_paths(connect)
     paths = set(walk.get(name, ()))
     paths.update(p for p in mined if os.path.basename(p) == name)
-    counts = {p: _drawer_side(p, connect)[0] for p in sorted(paths)}
+    try:
+        counts = {p: _drawer_side(p, connect)[0] for p in sorted(paths)}
+    except Exception as exc:
+        # The counts reach the backend even when the walk came from the cache: a failure there (a dropped connection,
+        # a statement timeout) is the lookup failing, the same 503 as a failed walk, never a 500.
+        raise SessionLookupUnavailable(type(exc).__name__) from exc
     return {p: n for p, n in counts.items() if n}
 
 

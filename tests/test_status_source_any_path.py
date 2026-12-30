@@ -204,6 +204,19 @@ class TestSessionPaths(unittest.TestCase):
                 self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3, SHARE: 5})
         self.assertEqual(db.walks, 1)
 
+    def test_a_count_that_fails_after_a_cached_walk_is_the_lookup_failing(self):
+        db = _Palace({HOME: 3, OTHER: 4})
+        instruments.session_paths(HOME, db.connect)  # the walk is cached now
+        with instruments._SOURCE_LOCK:
+            instruments._SOURCE_CACHE.clear()  # the counts must reach the backend again; the walk stays
+
+        def down():
+            raise ConnectionError("server closed the connection unexpectedly")
+
+        with self.assertRaises(instruments.SessionLookupUnavailable):
+            instruments.session_paths(HOME, down)
+        self.assertEqual(db.walks, 1)
+
     def test_a_failed_walk_is_its_own_error_and_is_tried_again(self):
         db = _Palace({HOME: 3})
         db.fail = RuntimeError("canceling statement due to statement timeout")
@@ -282,6 +295,19 @@ class TestAnyPathRoute(unittest.TestCase):
         self.db.during = ask
         self.assertEqual(self.get(any_path="true").status_code, 200)
         self.assertEqual(seen, {"lookup": 503, "plain": 200})
+
+    def test_a_count_that_fails_after_a_cached_walk_is_a_503_too(self):
+        self.assertEqual(self.get(any_path="true").status_code, 200)  # caches the walk and the home path's count
+        with instruments._SOURCE_LOCK:
+            instruments._SOURCE_CACHE.pop(SHARE)  # another path's count must reach the backend again
+
+        def down(*a, **k):
+            raise ConnectionError("server closed the connection unexpectedly")
+
+        with patch("psycopg2.connect", down):
+            r = self.get(any_path="true")
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertNotIn("server closed", r.text)
 
     def test_a_failed_walk_is_a_503_that_carries_no_driver_text(self):
         self.db.fail = RuntimeError("secret-dsn-text")

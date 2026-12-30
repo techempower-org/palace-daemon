@@ -16,8 +16,10 @@
 - `scripts/mine_share.py` skips a session that holds drawers under any other path (a differently encoded project dir,
   another host's share path), and records an `already_mined` copy as mined, so no other copy is. It names the copy in
   `exclude`, so the copy's own partial drawers never count as held elsewhere.
-- Deploy: restart the daemon before the next sweep. A sweep that meets the older daemon stops with exit 1, posts
-  nothing and records nothing.
+- Deploy: restart the daemon before the next sweep. A sweep that asks the older daemon about a copy with no record
+  stops with exit 1, posts nothing and records nothing. A copy with its own record is refreshed as before: its check
+  asks about its home path alone, which every daemon answers. A count that fails after a cached walk is the lookup's
+  503 too, not a 500.
 
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 
