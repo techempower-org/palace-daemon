@@ -47,7 +47,7 @@ from typing import Any
 
 import bg_cache
 
-from fastapi import APIRouter, Body, Cookie, Header, HTTPException, Request
+from fastapi import APIRouter, Body, Cookie, Depends, Header, HTTPException, Request
 
 from db_errors import record_db_error as _record_db_error
 from search_models import BackfillAgeBody
@@ -278,6 +278,27 @@ def _redact(text: str, secrets: list[str]) -> str:
     return text
 
 
+def _dry_run_dep(request: Request) -> bool | None:
+    """main._dry_run_param (#418's strict grammar), resolved at request time: main imports this module."""
+    import main
+
+    return main._dry_run_param(request)
+
+
+def _backfill_flags(body: BackfillAgeBody) -> list[str]:
+    """The backfill child's option flags from the body (no DSN: that goes in its environment)."""
+    flags: list[str] = []
+    if body.wing:
+        flags += ["--wing", body.wing]
+    if body.skip_palace:
+        flags.append("--skip-palace")
+    if body.skip_entities:
+        flags.append("--skip-entities")
+    if body.restart:
+        flags.append("--restart")
+    return flags
+
+
 # Shared run-state for the at-most-one-at-a-time backfill subprocess.
 _backfill_state: dict[str, Any] = {"in_progress": False}
 _backfill_lock = asyncio.Lock()
@@ -288,6 +309,7 @@ async def backfill_age(
     request: Request,
     body: BackfillAgeBody = Body(default_factory=BackfillAgeBody),
     x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_dep),
 ):
     """Trigger AGE graph backfill from existing drawer rows.
 
@@ -305,12 +327,22 @@ async def backfill_age(
         }
 
     Requires MEMPALACE_BACKEND=postgres.
+
+    ``?dry_run=true`` starts nothing, probes nothing and leaves the run state alone (Flow 1ab8da94): it answers
+    whether a backfill would start or one is already running, whether a DSN is available (never the DSN), and the
+    child's flags.
     """
     import main
 
     main._check_auth(x_api_key)
+    dry_run = main._preview_flag(dry_run)
     if main._mp._config.backend != "postgres":
         raise HTTPException(status_code=503, detail="backfill-age requires postgres backend")
+    if dry_run:
+        dsn = os.environ.get("MEMPALACE_POSTGRES_DSN") or getattr(main._mp.MempalaceConfig(), "postgres_dsn", None)
+        running = bool(_backfill_state["in_progress"])
+        return {"dry_run": True, "would_start": not running and bool(dsn), "already_running": running,
+                "dsn_available": bool(dsn), "flags": _backfill_flags(body)}
 
     async with _backfill_lock:
         if _backfill_state["in_progress"]:
@@ -343,15 +375,7 @@ async def backfill_age(
                 detail="the installed mempalace cannot take the DSN from its environment; upgrade mempalace",
             )
         secrets = _dsn_secrets(dsn)
-        cmd = [sys.executable, *_CHILD_PY_FLAGS, "-m", "mempalace.backfill_age"]
-        if body.wing:
-            cmd += ["--wing", body.wing]
-        if body.skip_palace:
-            cmd.append("--skip-palace")
-        if body.skip_entities:
-            cmd.append("--skip-entities")
-        if body.restart:
-            cmd.append("--restart")
+        cmd = [sys.executable, *_CHILD_PY_FLAGS, "-m", "mempalace.backfill_age", *_backfill_flags(body)]
 
         _backfill_state["in_progress"] = True
         _backfill_state["started_at"] = _time.monotonic()
@@ -455,6 +479,7 @@ def _existing_age_indexes(conn) -> set[str]:
 @router.post("/backfill-age/indexes")
 async def backfill_age_indexes(
     x_api_key: str | None = Header(default=None),
+    dry_run: bool | None = Depends(_dry_run_dep),
 ):
     """Ensure the AGE edge-endpoint indexes exist (Cat 7b graph-walk latency).
 
@@ -474,10 +499,14 @@ async def backfill_age_indexes(
     Requires ``MEMPALACE_BACKEND=postgres``. CONCURRENTLY cannot run inside a
     transaction block, so each statement runs on an autocommit connection;
     a failure on one index does not roll back the others.
+
+    ``?dry_run=true`` runs no DDL (Flow 1ab8da94): it reads the catalog as the build does and answers
+    ``already_present`` and ``would_create``.
     """
     import main
 
     main._check_auth(x_api_key)
+    dry_run = main._preview_flag(dry_run)
     if main._mp._config.backend != "postgres":
         raise HTTPException(status_code=503, detail="backfill-age/indexes requires postgres backend")
 
@@ -486,6 +515,34 @@ async def backfill_age_indexes(
     )
     if not dsn:
         raise HTTPException(status_code=500, detail="no postgres DSN available")
+
+    def _preview() -> dict:
+        import psycopg2
+
+        conn = None
+        try:
+            try:
+                conn = psycopg2.connect(dsn, connect_timeout=5)
+            except psycopg2.OperationalError as e:
+                _record_db_error(e, secrets=_dsn_secrets(dsn))
+                raise
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("LOAD 'age'")
+                cur.execute('SET search_path = ag_catalog, "$user", public')
+            present = _existing_age_indexes(conn)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return {"dry_run": True,
+                "already_present": [n for n, _ in _AGE_INDEX_DDL if n in present],
+                "would_create": [n for n, _ in _AGE_INDEX_DDL if n not in present]}
+
+    if dry_run:
+        return await asyncio.to_thread(_preview)
 
     def _run() -> dict:
         import psycopg2

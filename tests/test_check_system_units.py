@@ -25,7 +25,7 @@ SYS = _ROOT / "scripts" / "systemd"
 CHECKS = _ROOT / "scripts" / "checks"
 INSTALLER = SYS / "install-system-checks.sh"
 
-MIGRATED = ("palace-backup", "palace-backup-integrity", "palace-secrets", "secret-drawers", "unit-drift")
+MIGRATED = ("palace-backup", "palace-backup-integrity", "palace-secrets", "refile-zero", "secret-drawers", "unit-drift")
 PY = "@HOME@/.local/share/palace-daemon/venv/bin/python @HOME@/Projects/palace-daemon/scripts/checks/"
 VAULT_RW = '"-@HOME@/.config/Bitwarden CLI" -/run/user/@UID@/vault-cli.lock -/run/user/@UID@/vault-calls.log'
 # /run/user is a tmpfs: the two allowlisted runtime files are made before every run by palace-vault-files.service, as
@@ -49,7 +49,8 @@ COMMON = {
     "Type": ["oneshot"],
     "User": ["@USER@"],
     "Environment": ["PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin", "HOME=@HOME@"],
-    "EnvironmentFile": ["@HOME@/.config/palace-checks/env"],
+    # root-owned: PID 1 reads it as root, so never a file the account could swap for a symlink (Flow 01969745)
+    "EnvironmentFile": ["/etc/palace-checks/env"],
     "IOSchedulingClass": ["idle"],
     "UMask": ["0077"],
     "LimitCORE": ["0"],
@@ -78,6 +79,10 @@ PER_UNIT = {
                        "ExecStopPost": [PY + "palace_secrets.py --stopped"],
                        "Nice": ["10"], "TimeoutStartSec": ["120min"],
                        "ReadWritePaths": ["@HOME@/.local/state/checks @HOME@/.local/state/palace-secrets " + VAULT_RW]},
+    "refile-zero": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ReadOnlyPaths": TOKEN_RO, "ExecStart": [PY + "refile_zero.py"],
+                    "ExecStopPost": [PY + "refile_zero.py --stopped"], "Nice": ["10"],
+                    "TimeoutStartSec": ["120min"],
+                    "ReadWritePaths": ["@HOME@/.local/state/checks " + VAULT_RW]},
     "secret-drawers": {"Requires": VAULT_DEP, "After": VAULT_DEP, "ReadOnlyPaths": TOKEN_RO, "ExecStart": [PY + "secret_drawers.py"], "Nice": ["10"],
                        "TimeoutStartSec": ["15min"],
                        "ReadWritePaths": ["@HOME@/.local/state/checks " + VAULT_RW]},
@@ -89,6 +94,7 @@ TIMERS = {
     "palace-backup": ("*-*-* 03:10", "5min"),
     "palace-backup-integrity": ("Sun *-*-* 03:40", "10min"),
     "palace-secrets": ("*-*-* 06:55:00", "60"),
+    "refile-zero": ("*-*-* 05:10:00", "60"),
     "secret-drawers": ("*-*-* 04:35:00", "60"),
     "unit-drift": ("*-*-* 07:05", "5min"),
 }
@@ -144,7 +150,7 @@ class SystemUnits(unittest.TestCase):
     def test_the_five_ask_only_the_system_manager(self):
         # a system unit cannot reach the user manager: a `systemctl --user` call here would read "not loaded"
         scripts = {"palace-backup": "palace_backup.py", "palace-backup-integrity": "palace_backup.py",
-                   "palace-secrets": "palace_secrets.py", "secret-drawers": "secret_drawers.py",
+                   "palace-secrets": "palace_secrets.py", "refile-zero": "refile_zero.py", "secret-drawers": "secret_drawers.py",
                    "unit-drift": "unit_drift.py"}
         for n, s in scripts.items():
             with self.subTest(check=n):
@@ -155,7 +161,7 @@ class SystemUnits(unittest.TestCase):
         # mempalace.redact loads the needles through the vault CLI: only the checks that import it get its paths
         for n in MIGRATED:
             rw = PER_UNIT[n]["ReadWritePaths"][0]
-            uses_redact = n in ("palace-secrets", "secret-drawers")
+            uses_redact = n in ("palace-secrets", "refile-zero", "secret-drawers")
             with self.subTest(check=n):
                 self.assertEqual("Bitwarden CLI" in rw, uses_redact)
                 self.assertEqual("/run/user/@UID@/vault-cli.lock -/run/user/@UID@/vault-calls.log" in rw, uses_redact)
@@ -365,6 +371,15 @@ class NeedleProbe(unittest.TestCase):
 # State lives in files under STUB_DIR/state: "<scope>.<unit>" holds "enabled active", "disabled inactive", ...; a
 # system service's runs in "sys.<unit>.run" ("<inactive-enter counter> <result>").
 STUBS = {
+    # python3 -I root_env.py ...: the real helper, with /etc/palace-checks mapped under STUB_DIR, the account's uid
+    # (4242 here) mapped to the test's own, and the copy owned by the test's user instead of root
+    "python3": r"""
+        echo "python3 $*" >> "$STUB_LOG"
+        mkdir -p "$STUB_DIR/etc"
+        a=(); for x; do x="${x//\/etc\/palace-checks/$STUB_DIR/etc/palace-checks}"; [ "$x" = 4242 ] && x="$(/usr/bin/id -u)"; a+=("$x"); done
+        case " $* " in *" ensure "*) a+=(--owner "$(/usr/bin/id -u):$(/usr/bin/id -g)") ;; esac
+        exec /usr/bin/python3 "${a[@]}"
+    """,
     "id": """
         case "$*" in
           "-u") echo "${STUB_UID0:-0}" ;;
@@ -669,7 +684,7 @@ class InstallerRun(unittest.TestCase):
         log = self.lines()
         first_install = next(i for i, x in enumerate(log) if x.startswith("install -o root"))
         probes = [i for i, x in enumerate(log) if x.startswith("systemd-run")]
-        self.assertEqual(len(probes), len(MIGRATED) + 2)  # one write probe each, and a needle probe for the two
+        self.assertEqual(len(probes), len(MIGRATED) + 3)  # one write probe each, and a needle probe for the three
         self.assertLess(max(probes), first_install)  # every probe before any file is installed
         vfiles = next(i for i, x in enumerate(log) if x.startswith("runuser") and "palace-vault-files.sh" in x)
         self.assertLess(vfiles, min(probes))  # the runtime files are checked and made before the probes
@@ -683,7 +698,7 @@ class InstallerRun(unittest.TestCase):
                                              "_SYSTEMD_INVOCATION_ID=") for x in log), n)
         self.assertEqual(sorted(p.name for p in (self.home / ".local/state/checks").iterdir()),
                          sorted({"palace-backup.line", "palace-secrets.line", "palace-secret-drawers.line",
-                                 "palace-unit-drift.line"}))
+                                 "palace-refile-zero.line", "palace-unit-drift.line"}))
         reload_ = log.index("systemctl daemon-reload")
         shows = [i for i, x in enumerate(log) if x.startswith("systemctl show palace-") and "FragmentPath" in x]
         self.assertEqual(len(shows), 2 * len(MIGRATED) + 1)  # the service and timer of each, and palace-vault-files
@@ -716,7 +731,7 @@ class InstallerRun(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         probe, needle = [x for x in self.lines() if x.startswith("systemd-run")]
         for want in ("-p User=tester", "-p ProtectHome=read-only", "-p ProtectSystem=strict",
-                     f"-p EnvironmentFile={self.home}/.config/palace-checks/env",
+                     "-p EnvironmentFile=/etc/palace-checks/env",
                      f"-p ReadWritePaths={self.home}/.local/state/checks \"-{self.home}/.config/Bitwarden CLI\" "
                      "-/run/user/4242/vault-cli.lock -/run/user/4242/vault-calls.log"):
             self.assertIn(want, probe)
@@ -732,7 +747,7 @@ class InstallerRun(unittest.TestCase):
         a = src.index("line_of() {")
         fn = src[a: src.index("\n}\n", a) + 3]
         scripts = {"palace-backup": "palace_backup.py", "palace-backup-integrity": "palace_backup.py",
-                   "palace-secrets": "palace_secrets.py", "secret-drawers": "secret_drawers.py",
+                   "palace-secrets": "palace_secrets.py", "refile-zero": "refile_zero.py", "secret-drawers": "secret_drawers.py",
                    "unit-drift": "unit_drift.py", "nvme-endurance": "nvme_endurance.py",
                    "roadmap-sync": "roadmap_sync.py"}
         for n, s in scripts.items():
@@ -751,6 +766,40 @@ class InstallerRun(unittest.TestCase):
         self.assertTrue(self.no_install())
         self.env_file.unlink()
         self.assertEqual(self.run_installer("unit-drift").returncode, 4)
+
+    def test_the_root_copy_is_made_before_any_probe_and_a_symlinked_source_is_refused(self):
+        r = self.run_installer("unit-drift")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        copy = self.tmp / "etc/palace-checks/env"
+        self.assertEqual(copy.read_text(), self.env_file.read_text())
+        log = self.lines()
+        made = next(i for i, x in enumerate(log) if x.startswith("python3 -I ") and " ensure " in x)
+        self.assertLess(made, min(i for i, x in enumerate(log) if x.startswith("systemd-run")))
+        self.assertIn(f"--src {self.env_file} --dest /etc/palace-checks/env --src-uid 4242", log[made])
+        # a symlink at the account's file: refused, nothing installed
+        shutil.rmtree(self.tmp / "etc")
+        self.reset()
+        real = self.tmp / "planted"
+        real.write_text(self.env_file.read_text())
+        self.env_file.unlink()
+        self.env_file.symlink_to(real)
+        r = self.run_installer("unit-drift")
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("could not be made from", r.stderr)
+        self.assertFalse(copy.exists())
+        self.assertTrue(self.no_install())
+
+    def test_the_line_dir_is_read_from_the_root_copy_which_is_never_overwritten(self):
+        etc = self.tmp / "etc/palace-checks"
+        etc.mkdir(parents=True, mode=0o700)
+        copy = etc / "env"
+        copy.write_text("PALACE_CHECKS_DIR=/elsewhere\n")
+        copy.chmod(0o600)
+        r = self.run_installer("unit-drift")  # the account's copy names the right dir; root's copy is what counts
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("PALACE_CHECKS_DIR must be", r.stderr)
+        self.assertEqual(copy.read_text(), "PALACE_CHECKS_DIR=/elsewhere\n")
+        self.assertTrue(self.no_install())
 
     def test_a_user_manager_that_does_not_answer_changes_nothing(self):
         r = self.run_installer(*MIGRATED, STUB_USERMGR="down")

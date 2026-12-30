@@ -40,34 +40,49 @@ def fake_redact(text):
     return text.replace(NEEDLE, "[redacted fake]")
 
 
-class FullRedactValue(unittest.TestCase):
+def fake_metas(metas):
+    """The write path's metadata redactor over the fake needle: string values at any depth, never a key."""
+
+    def walk(v):
+        if isinstance(v, str):
+            return fake_redact(v)
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        return [walk(x) for x in v] if isinstance(v, list) else v
+
+    return [walk(m) for m in metas]
+
+
+def setUpModule():
+    # never this host's redactor (its config, a locked vault); the real one is tested in
+    # test_refile_judges_metadata_like_writes.py
+    patch = mock.patch.object(psec, "meta_redactor", lambda: fake_metas)
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
+
+
+class RefileMeta(unittest.TestCase):
     def test_every_string_at_any_depth_and_every_key_is_redacted(self):
         meta = {
             "aaak_source": f"line with {NEEDLE}",
             "nested": {"list": ["ok", f"x{NEEDLE}y"], f"k{NEEDLE}": 1},
             "n": 3,
         }
-        out, n = psec.full_redact_value(meta, fake_redact)
-        self.assertEqual(n, 3)
+        out, kinds = psec.refile_meta(meta, fake_redact)
+        self.assertEqual(kinds, collections.Counter({"fake": 3}))
         self.assertEqual(out["aaak_source"], "line with [redacted fake]")
         self.assertEqual(out["nested"]["list"], ["ok", "x[redacted fake]y"])
         self.assertIn("k[redacted fake]", out["nested"])
         self.assertEqual(out["n"], 3)
         self.assertNotIn(NEEDLE, repr(out))
 
-    def test_the_two_exempt_shapes_stay_and_any_other_value_in_them_is_redacted(self):
-        h = "a" * 64
-
-        def r(text):  # a redactor that would change a hash and a path if asked
-            return "[redacted fake]" if text in (h, "/home/x/notes.md", f"not a path {NEEDLE}") else text
-
-        out, n = psec.full_redact_value({"content_hash": h, "source_file": "/home/x/notes.md"}, r)
-        self.assertEqual((out, n), ({"content_hash": h, "source_file": "/home/x/notes.md"}, 0))
-        out, n = psec.full_redact_value({"source_file": f"not a path {NEEDLE}"}, r)
-        self.assertEqual((out["source_file"], n), ("[redacted fake]", 1))
+    def test_metadata_that_is_not_an_object_is_judged_as_one_value(self):
+        self.assertEqual(psec.refile_meta(None, fake_redact), (None, collections.Counter()))
+        out, kinds = psec.refile_meta([f"x {NEEDLE}"], fake_redact)
+        self.assertEqual((out, kinds), (["x [redacted fake]"], collections.Counter({"fake": 1})))
 
     def test_a_redacted_key_that_collides_keeps_both(self):
-        out, _n = psec.full_redact_value({NEEDLE: 1, "[redacted fake]": 2}, fake_redact)
+        out, _n = psec.refile_meta({NEEDLE: 1, "[redacted fake]": 2}, fake_redact)
         self.assertEqual(sorted(out.values()), [1, 2])
 
 
@@ -245,9 +260,8 @@ class RealRedactor(unittest.TestCase):
         strong, _k = psec.strong_redact(text, passes, placeholder)
         if "4821" not in strong:
             self.skipTest("strong passes already take this PIN")
-        out, n = psec.full_redact_value(text, psec.full_redactor())
+        out = psec.full_redactor()(text)
         self.assertNotIn("4821", out)
-        self.assertEqual(n, 1)
         self.assertTrue(hasattr(R, "redact"))
 
 
