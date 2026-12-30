@@ -55,6 +55,9 @@ class _LaneHarness(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "_save_sem", asyncio.Semaphore(2)),
             patch.object(main, "_write_sem", asyncio.Semaphore(2)),
             patch.object(main, "_read_sem", asyncio.Semaphore(4)),
+            # graph_stats is these tests' parking read: each call must take its own slot, so its TTL cache and
+            # single flight (Flow fd306ee7) are off here
+            patch.dict(os.environ, {"PALACE_GRAPH_STATS_TTL": "0"}),
         ]
         for p in self._sems:
             p.start()

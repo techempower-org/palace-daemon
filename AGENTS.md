@@ -46,7 +46,9 @@ These guide review priorities and PR decisions.
   generic success messages.
 - **Auth on every endpoint that touches data.** Every endpoint takes
   `X-API-Key` and validates against `PALACE_API_KEY` from env or
-  `~/.config/palace-daemon/env`. `/health` is the only exception. New
+  `~/.config/palace-daemon/env`. The daemon's unit loads its env from
+  root-owned `/etc/palace-daemon/env`, never from a home (a key rotation
+  updates both: docs/ops/palace-daemon-unit.md). `/health` is the only exception. New
   endpoints that bypass `_check_auth(x_api_key)` are bugs.
 
 ## Style + structure
