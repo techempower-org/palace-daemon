@@ -10,8 +10,12 @@
   It steps through the distinct values of the `source_file` index at most once in ten minutes, and adds the paths the
   daemon mines in between. A failed lookup is a 503, and so is one asked while another runs: it never waits, so a
   plain `/status/source` is not held up. Without the flag nothing changes.
+  The walk and the paths mined since it are read in one lock hold, so a prune between them cannot drop a path the walk
+  lacks. `&exclude=<client path>` leaves that path out of `session_paths`, as sent and as `PALACE_DAEMON_PATH_MAP`
+  stores it.
 - `scripts/mine_share.py` skips a session that holds drawers under any other path (a differently encoded project dir,
-  another host's share path), and records an `already_mined` copy as mined, so no other copy is.
+  another host's share path), and records an `already_mined` copy as mined, so no other copy is. It names the copy in
+  `exclude`, so the copy's own partial drawers never count as held elsewhere.
 - Deploy: restart the daemon before the next sweep. A sweep that meets the older daemon stops with exit 1, posts
   nothing and records nothing.
 

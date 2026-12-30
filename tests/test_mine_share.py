@@ -55,6 +55,7 @@ class _Stub(BaseHTTPRequestHandler):
         query = parse_qs(u.query)
         path = query.get("path", [""])[0]
         self.server.gets.append((u.path, path))
+        self.server.queries.append(query)
         status, doc = self.server.status(path)
         if query.get("any_path") == ["true"] and self.server.walk_fails:
             status, doc = 503, {"detail": "the lookup of a session's other paths failed"}
@@ -80,6 +81,7 @@ class TestMineShare(unittest.TestCase):
         self.srv = HTTPServer(("127.0.0.1", 0), _Stub)
         self.srv.seen = []
         self.srv.gets = []
+        self.srv.queries = []
         self.srv.walk_fails = False  # True: the daemon cannot look up a session's other paths
         self.srv.any_path = True  # False: a daemon from before /status/source took any_path
         self.srv.status = lambda path: (200, {"path": path, "exists": False, "drawers": 0})
@@ -524,6 +526,15 @@ class TestMineShare(unittest.TestCase):
         self.assertEqual(self.run_sweep()[0], 0)
         self.assertEqual(self.posted(), [str(f)])
         self.assertIn(str(f), self.recorded())
+
+    def test_the_other_paths_are_asked_for_without_the_copy_itself(self):
+        """The daemon stores a copy's drawers under its path map; only it can leave that stored form out, so the
+        sweep names the copy in ``exclude`` when it asks for the session's other paths."""
+        f = self.put("lane-a", self.home / "Projects" / "raven", "aaaa.jsonl")
+        self.assertEqual(self.run_sweep()[0], 0)
+        asked = [q for q in self.srv.queries if q.get("any_path") == ["true"]]
+        self.assertTrue(asked)
+        self.assertEqual([q.get("exclude") for q in asked], [[str(f)]] * len(asked))
 
     def test_a_copy_with_its_own_record_is_refreshed_whatever_other_paths_hold(self):
         raven = self.home / "Projects" / "raven"

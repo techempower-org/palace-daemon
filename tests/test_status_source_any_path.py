@@ -180,6 +180,30 @@ class TestSessionPaths(unittest.TestCase):
             instruments.invalidate_source("/h/b-directory")  # never noted: only a transcript is looked up
         self.assertEqual(list(instruments._MINED_SINCE), [SHARE])
 
+    def test_a_prune_after_the_walk_is_taken_keeps_a_path_mined_since_that_walk(self):
+        """The walk and the paths mined since it come from one moment. A walk taken just before it ages out is still
+        used after a later mine prunes the paths noted before that walk aged out; a path mined after the walk began,
+        which the walk lacks, must still be answered."""
+        now = [1000.0]
+        db = _Palace({HOME: 3})
+        with patch.object(instruments.time, "monotonic", side_effect=lambda: now[0]):
+            instruments.session_paths(HOME, db.connect)  # the walk, at 1000: no SHARE in it
+            now[0] = 1001.0
+            db.drawers[SHARE] = 5
+            instruments.invalidate_source(SHARE)  # a mine that ended after the walk began
+            now[0] = 999.0 + instruments._SOURCE_CACHE_TTL_S  # the walk is still fresh
+            taken = instruments._walked_paths
+
+            def taken_then_pruned(connect):
+                got = taken(connect)
+                now[0] = 1002.0 + instruments._SOURCE_CACHE_TTL_S  # a stall: the walk has aged out meanwhile
+                instruments.invalidate_source("/h/other.jsonl")  # another mine ends, pruning SHARE's note
+                return got
+
+            with patch.object(instruments, "_walked_paths", taken_then_pruned):
+                self.assertEqual(instruments.session_paths(HOME, db.connect), {HOME: 3, SHARE: 5})
+        self.assertEqual(db.walks, 1)
+
     def test_a_failed_walk_is_its_own_error_and_is_tried_again(self):
         db = _Palace({HOME: 3})
         db.fail = RuntimeError("canceling statement due to statement timeout")
@@ -213,6 +237,24 @@ class TestAnyPathRoute(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["drawers"], 2)
         self.assertEqual(r.json()["session_paths"], {self.path: 2, SHARE: 5})
+
+    def test_exclude_leaves_out_the_path_as_sent_and_as_the_path_map_stores_it(self):
+        mapped = "/daemon/share/lane-a/-h-raven/aaaa.jsonl"
+        self.db.drawers.update({mapped: 4, "/srv/fleet/transcripts/lane-b/-h-raven/aaaa.jsonl": 6})
+        with patch.dict(os.environ, {"PALACE_DAEMON_PATH_MAP": "/srv/fleet/transcripts/=/daemon/share/"}):
+            r = self.get(any_path="true", exclude=SHARE)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            r.json()["session_paths"],
+            {self.path: 2, "/srv/fleet/transcripts/lane-b/-h-raven/aaaa.jsonl": 6},
+        )
+
+    def test_without_exclude_every_path_is_answered(self):
+        self.db.drawers["/daemon/share/lane-a/-h-raven/aaaa.jsonl"] = 4
+        r = self.get(any_path="true")
+        self.assertEqual(
+            r.json()["session_paths"], {self.path: 2, SHARE: 5, "/daemon/share/lane-a/-h-raven/aaaa.jsonl": 4}
+        )
 
     def test_without_it_nothing_is_walked(self):
         r = self.get()

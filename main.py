@@ -5572,7 +5572,12 @@ async def status_fast(x_api_key: str | None = Header(default=None)):
 
 
 @app.get("/status/source")
-async def status_source(path: str, any_path: bool = False, x_api_key: str | None = Header(default=None)):
+async def status_source(
+    path: str,
+    any_path: bool = False,
+    exclude: str | None = None,
+    x_api_key: str | None = Header(default=None),
+):
     """What the palace holds from one transcript, against the file itself.
 
     For the SessionStart line: a session's own transcript whose newest drawer
@@ -5581,7 +5586,9 @@ async def status_source(path: str, any_path: bool = False, x_api_key: str | None
 
     ``?any_path=true`` adds ``session_paths``: ``{source path: drawers}`` for every path with this file name
     that holds any (instruments.session_paths; mine_share asks). A 503 when that lookup failed, or while another
-    request makes it: it never waits.
+    request makes it: it never waits. ``exclude`` (a client path) leaves that path out of ``session_paths``, as sent
+    and as ``POST /mine`` stores it after ``PALACE_DAEMON_PATH_MAP``: mine_share asks for a share copy's session
+    without the copy itself, whose own partial drawers are not held elsewhere.
     """
     _check_auth(x_api_key)
     if _instruments.resolve_source_path(path) is None:
@@ -5599,7 +5606,11 @@ async def status_source(path: str, any_path: bool = False, x_api_key: str | None
     def _read() -> dict:
         out = _instruments.source_status(path, _connect)
         if any_path:
-            out["session_paths"] = _instruments.session_paths(path, _connect)
+            held = _instruments.session_paths(path, _connect)
+            if exclude:
+                for own in {exclude, _translate_client_path(exclude)}:
+                    held.pop(own, None)
+            out["session_paths"] = held
         return out
 
     loop = asyncio.get_running_loop()

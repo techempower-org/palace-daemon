@@ -256,7 +256,9 @@ def _held_drawers(f: Path, chosen: bool) -> tuple[int, int | None, str]:
     ``chosen`` before (it has a record), whichever other path but its own holds most: of equal ones the first in the
     daemon's answer. When none holds any, the count is 0 and the path means nothing."""
     own = str(Path.home() / ".claude" / "projects" / f.parent.name / f.name)
-    params = {"path": own} if chosen else {"path": own, "any_path": "true"}
+    # exclude: the daemon leaves this copy out of session_paths as /mine stores it, after its path map; the filter below
+    # still drops the untranslated path for a daemon that does not know the parameter.
+    params = {"path": own} if chosen else {"path": own, "any_path": "true", "exclude": str(f)}
     status, doc = get_json("/status/source", params, timeout=CHECK_TIMEOUT_S, who=WHO)
     doc = doc or {}
     n = doc.get("drawers")

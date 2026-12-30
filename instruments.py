@@ -202,16 +202,24 @@ def forget_sources() -> None:
         _WALK = None
 
 
-def _fresh_walk() -> "dict[str, list[str]] | None":
+def _fresh_walk() -> "tuple[dict[str, list[str]], list[str]] | None":
+    """(the last walk, the transcript paths noted as mined) from ONE _SOURCE_LOCK hold, while the walk is fresh.
+
+    One hold, because invalidate_source prunes a noted path once it is older than _SOURCE_CACHE_TTL_S, on the ground
+    that every walk still in use began after it. That holds only at the moment the walk is judged fresh: a walk taken
+    in one hold and the noted paths read in a later one could meet a prune in between, losing a path mined after the
+    walk began, which the walk lacks."""
     with _SOURCE_LOCK:
         walk = _WALK
-    return walk[1] if walk is not None and time.monotonic() - walk[0] < _SOURCE_CACHE_TTL_S else None
+        if walk is None or time.monotonic() - walk[0] >= _SOURCE_CACHE_TTL_S:
+            return None
+        return walk[1], list(_MINED_SINCE)
 
 
-def _walked_paths(connect) -> "dict[str, list[str]]":
-    """Every transcript path that holds drawers, by file name; from the last walk while it is fresh. While another
-    thread walks this raises at once: the daemon reads sources on two threads, and one that waited here would leave a
-    plain /status/source none."""
+def _walked_paths(connect) -> "tuple[dict[str, list[str]], list[str]]":
+    """(every transcript path that holds drawers, by file name; the transcript paths noted as mined), both from one
+    moment (_fresh_walk). The walk is the last one while it is fresh. While another thread walks this raises at once:
+    the daemon reads sources on two threads, and one that waited here would leave a plain /status/source none."""
     global _WALK
     fresh = _fresh_walk()
     if fresh is not None:
@@ -240,7 +248,8 @@ def _walked_paths(connect) -> "dict[str, list[str]]":
             by_name.setdefault(os.path.basename(path), []).append(path)
         with _SOURCE_LOCK:
             _WALK = (started, by_name)
-        return by_name
+            mined = list(_MINED_SINCE)  # in the hold that stores the walk: no prune between them
+        return by_name, mined
     finally:
         _WALK_LOCK.release()
 
@@ -253,9 +262,9 @@ def session_paths(path: str, connect) -> "dict[str, int]":
     mine of a whole directory, has filed is found up to _SOURCE_CACHE_TTL_S late. Raises SessionLookupUnavailable.
     """
     name = os.path.basename(path)
-    paths = set(_walked_paths(connect).get(name, ()))
-    with _SOURCE_LOCK:
-        paths.update(p for p in _MINED_SINCE if os.path.basename(p) == name)
+    walk, mined = _walked_paths(connect)
+    paths = set(walk.get(name, ()))
+    paths.update(p for p in mined if os.path.basename(p) == name)
     counts = {p: _drawer_side(p, connect)[0] for p in sorted(paths)}
     return {p: n for p, n in counts.items() if n}
 
