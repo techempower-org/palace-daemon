@@ -126,8 +126,10 @@ def _refcount_active(dir_path: str, max_age: float, reap: bool = True) -> tuple[
     now = _time.time()
     try:
         entries = os.listdir(dir_path)
-    except OSError as e:
+    except FileNotFoundError as e:  # removed since the caller's stat: nothing is held
         return (False, f"listdir failed: {e}")
+    except OSError as e:  # what it holds cannot be known: paused, as for an unreadable hold
+        return (True, f"listdir failed: {e}")
 
     live = 0
     reaped = 0
@@ -186,15 +188,15 @@ def bench_lock_active(_config_provider=None) -> tuple[bool, str]:
     max_age = _max_age_seconds()
     try:
         st = os.stat(path)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return (False, "no lock file")
     except OSError as e:
-        # Any other stat failure (permissions, ENOTDIR) should not block
-        # auto-mine — surface it in the reason but treat as inactive.
-        return (False, f"stat failed: {e}")
+        # Any other failure (permissions, I/O): a hold may stand there, so mining pauses, as it does for a hold
+        # that cannot be read (fail closed, Sen 2026-12-26 10:51). The reason says why.
+        return (True, f"stat failed: {e}")
 
-    # Refcount mode: directory of per-bench PID markers.
-    if os.path.isdir(path):
+    # Refcount mode: directory of per-bench PID markers. Judged from the stat above: a second one can fail.
+    if stat.S_ISDIR(st.st_mode):
         return _refcount_active(path, max_age)
 
     # Legacy single-file mutex: a fresh file means active.
@@ -271,15 +273,20 @@ def held_wings(_config_provider=None) -> dict[str, list[str]]:
     An unreadable hold is listed under ``UNREADABLE``: its wings cannot be known, and it pauses mining
     (``bench_lock_active`` counts it by name), so every wing write is refused while it stands (fail closed, Sen
     2026-12-26 10:51, Oracle r1 M2 on #464). It is logged once per name until it is read or gone. A hold removed
-    between the listing and the read is gone (``_read_hold``). No directory at all holds nothing."""
+    between the listing and the read is gone (``_read_hold``). No directory at all holds nothing; one that cannot
+    be listed is ``UNREADABLE`` too, logged once until it is listed."""
     path = bench_lock_path(_config_provider=_config_provider)
-    if not os.path.isdir(path):
-        _WARNED_UNREADABLE.clear()
-        return {}
     try:
         entries = sorted(os.listdir(path))
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):  # no directory, or a plain-file lock
+        _WARNED_UNREADABLE.clear()
         return {}
+    except OSError as exc:
+        if path not in _WARNED_UNREADABLE:  # a path has a slash: never the name of a hold in it
+            _WARNED_UNREADABLE.add(path)
+            _log.warning("hold directory %s unreadable (%s): every wing write is refused until it can be listed",
+                         path, type(exc).__name__)
+        return {UNREADABLE: [HOLD_DIR]}
     _WARNED_UNREADABLE.intersection_update(entries)  # a hold that is gone is forgotten (Oracle r1 L3 on #464)
     out: dict[str, list[str]] = {}
     for name in entries:
@@ -317,6 +324,8 @@ def held_wings(_config_provider=None) -> dict[str, list[str]]:
 WING_HELD = "wing_held"  # the one named error every refused writer answers with
 ANY_WING = "*"  # a target whose wing cannot be known: any wing hold refuses it; a "wings: *" line holds all wings
 UNREADABLE = "* unreadable"  # held_wings' key for unreadable holds (a space: no wings-line token can spell it)
+HOLD_DIR = "the hold directory"  # what a refusal names when the directory itself cannot be listed (never its path)
+HOLD_CHECK = "the hold check failed"  # and when the check raised
 
 
 class WingHeld(Exception):
@@ -395,8 +404,8 @@ def refuse_if_held(targets, held: dict | None = None) -> WingHeld | None:
     ``held_wings()`` when the caller has read it already. A hold with no wings line refuses nothing (it pauses
     mining only). A ``wings: *`` hold (``held[ANY_WING]``) refuses every write that names a wing, as does an
     unreadable hold file (``held[UNREADABLE]``): fail closed,
-    as it pauses mining (Sen 2026-12-26 10:51). A failure to read the lock directory itself lets the write
-    through, as a lock that cannot be stat'ed lets mining through, and is logged."""
+    as it pauses mining (Sen 2026-12-26 10:51). So does a hold directory that cannot be listed, and a hold check
+    that fails, which is logged."""
     targets = [list(t) for t in targets if t]
     if not targets:
         return None
@@ -404,8 +413,8 @@ def refuse_if_held(targets, held: dict | None = None) -> WingHeld | None:
         try:
             held = held_wings()
         except Exception as exc:  # noqa: BLE001
-            _log.warning("hold check failed (%s): the write goes ahead", type(exc).__name__)
-            return None
+            _log.warning("hold check failed (%s): every wing write is refused", type(exc).__name__)
+            held = {UNREADABLE: [HOLD_CHECK]}
     if not held:
         return None
     unreadable = held.get(UNREADABLE)
