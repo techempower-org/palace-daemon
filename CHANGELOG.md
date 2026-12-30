@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Holds: a hold directory that cannot be read is treated like an unreadable hold (stacked on #499)
+
+- When the hold directory cannot be listed, or the hold check fails, every wing write is refused with `wing_held` and `unreadable: true`, as for an unreadable hold file. A queued save it refuses stays queued. The log names the directory once until it can be listed again.
+- Mining pauses while the lock path cannot be stat'ed or the directory cannot be listed; the reason says why.
+- No directory, a path with no directory above it, or a plain-file lock: unchanged, no wing is held.
+
 ### Hold visibility (Flow a930b6e9; the pd#464 Oracle round 2 lows)
 
 Fail closed stays as Sen ruled (2026-12-26 10:51): while any hold file is unreadable, every wing write is refused with `wing_held` until the file is readable or removed. What changes is what an operator sees.

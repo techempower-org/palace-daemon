@@ -3647,8 +3647,9 @@ async def _write_hold(tool, arguments, read_drawer: bool = True) -> "WingHeld | 
     try:
         held = _held_wings()
     except Exception as exc:  # noqa: BLE001
-        _log.warning("hold check failed (%s): the write goes ahead", type(exc).__name__)
-        return None
+        # what is held cannot be known: judged as an unreadable hold, which refuses every wing write (fail closed)
+        _log.warning("hold check failed (%s): every wing write is refused", type(exc).__name__)
+        held = {_UNREADABLE: [_HOLD_CHECK]}
     if not held:
         return None
     targets: list[list[str]] = []
@@ -5322,6 +5323,8 @@ from bench_lock import automine_disabled as _automine_disabled  # noqa: E402 (#1
 from bench_lock import held_wings as _held_wings  # noqa: E402 (ruling (a) on da26f153)
 from bench_lock import unreadable_holds as _unreadable_holds  # noqa: E402 (Flow a930b6e9)
 from bench_lock import ANY_WING as _ANY_WING  # noqa: E402 (row b67aa239)
+from bench_lock import HOLD_CHECK as _HOLD_CHECK  # noqa: E402
+from bench_lock import UNREADABLE as _UNREADABLE  # noqa: E402
 from bench_lock import WING_HELD as _WING_HELD  # noqa: E402
 from bench_lock import WingHeld  # noqa: E402
 from bench_lock import refuse_if_held as _refuse_if_held  # noqa: E402
