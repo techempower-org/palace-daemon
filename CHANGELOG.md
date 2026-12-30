@@ -8,6 +8,8 @@
   showed as "writes held" while the daemon paused mining only. Status now reads the same characters, with `python3`
   (a cut in bytes would hide wings the daemon does hold in a file that is not plain ASCII). Without `python3` it says
   "wings not read" instead of showing the hold as mining-only. Status only reports; what the daemon refuses is unchanged.
+- A hold that turns into a pipe between status's look and its read does not hang status, and an unreadable hold says why:
+  "not a regular file", "permission denied" or "read error". "needs python3" is said only when there is none.
 
 ### Fixed — *CHECK palace-secret-drawers finishes the window of a run that was cut* (Flow 74811eb2)
 

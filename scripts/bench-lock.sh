@@ -226,11 +226,21 @@ release() {
 # The part of a hold the daemon reads (bench_lock.held_wings): its first 65536 characters, not bytes, so python3
 # decodes it the same way; `head -c` would cut non-ASCII text earlier and hide wings the daemon does hold. Keep the
 # number equal to bench_lock._HOLD_READ_MAX (tests/test_bench_lock_status_prefix.py compares the two readers).
+# The file can change after status looked at it, so it is opened without waiting (a pipe may have no writer) and judged
+# once open. Exit: 3 not a regular file, 4 permission denied, 5 any other error; 127 no python3.
 _hold_prefix() {
     python3 -I -c '
-import sys
-with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
-    text = f.read(65536)
+import os, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        sys.exit(3)
+    with open(fd, encoding="utf-8", errors="replace") as f:
+        text = f.read(65536)
+except PermissionError:
+    sys.exit(4)
+except OSError:
+    sys.exit(5)
 sys.stdout.buffer.write(text.replace("\0", " ").encode("utf-8"))
 ' "$1" 2>/dev/null
 }
@@ -254,20 +264,34 @@ status() {
         for m in "$LOCK_PATH"/*.hold; do
             [ -e "$m" ] || [ -L "$m" ] || continue
             holds_shown=1
-            local wings text
-            if ! { [ -f "$m" ] && [ -r "$m" ]; }; then
+            local wings text rc=0 cause=""
+            if [ ! -f "$m" ]; then
+                cause="not a regular file"
+            elif [ ! -r "$m" ]; then
+                cause="permission denied"
+            else
+                text=$(_hold_prefix "$m") || rc=$?
+                case "$rc" in
+                    0) ;;
+                    3) cause="not a regular file" ;;
+                    4) cause="permission denied" ;;
+                    5) cause="read error" ;;
+                    *)
+                        if [ "$rc" -eq 127 ]; then cause="needs python3"; else cause="python3 failed"; fi
+                        printf '  - hold %s (never ages; remove the file to lift it); wings not read (%s)\n' \
+                            "$(basename "${m%.hold}")" "$cause"
+                        continue
+                        ;;
+                esac
+            fi
+            if [ -n "$cause" ]; then
                 # A hold that cannot be read: its wings cannot be known, so a daemon that cannot read it refuses
                 # every wing write (fail closed, Sen 2026-12-26 10:51). Reading it here killed status (sed, exit 4).
-                printf '  - hold %s (never ages; remove the file to lift it); unreadable: every wing write refused\n' \
-                    "$(basename "${m%.hold}")"
+                printf '  - hold %s (never ages; remove the file to lift it); unreadable: every wing write refused (%s)\n' \
+                    "$(basename "${m%.hold}")" "$cause"
                 continue
             fi
             # A "wings: a, b" line keeps every writer out of those wings too (bench_lock.refuse_if_held).
-            if ! text=$(_hold_prefix "$m"); then
-                printf '  - hold %s (never ages; remove the file to lift it); wings not read (needs python3)\n' \
-                    "$(basename "${m%.hold}")"
-                continue
-            fi
             wings=$(printf '%s\n' "$text" \
                 | sed -nE 's/^[[:space:]]*[Ww][Ii][Nn][Gg][Ss][[:space:]]*[:=][[:space:]]*(.*)$/\1/p' \
                 | tr -s ' \t,' '\n' | sed '/^$/d' | tr 'A-Z' 'a-z' | paste -sd, - | sed 's/,/, /g')
