@@ -324,6 +324,53 @@ class TestStatusSourceRoute(unittest.TestCase):
         self.assertIs(r.json()["exists"], False)
 
 
+class TestTheDrawerCountForARelease(unittest.TestCase):
+    """CodeRabbit 5087713607 on pd#495: GET /mine/drain-state's count decides whether a share copy filed nothing
+    (scripts/mine_share.py releases it). A lookup in flight across invalidate_source can store a stale zero in the
+    cache, so the count is read fresh each time and never from (or into) the cache."""
+
+    class _CountConn:
+        def __init__(self, n, log):
+            self.n, self.log = n, log
+
+        def cursor(self):
+            conn = self
+
+            class Cur:
+                def execute(self, sql, params=None):
+                    conn.log.append((sql, params))
+
+                def fetchone(self):
+                    return (conn.n,)
+
+                def fetchall(self):
+                    return [("2026-12-28T00:00:00",)] * conn.n
+
+            return Cur()
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    def setUp(self):
+        instruments._SOURCE_CACHE.clear()
+        self.addCleanup(instruments._SOURCE_CACHE.clear)
+        self.log = []
+
+    def test_a_cached_zero_is_not_the_answer(self):
+        path = "/s/a.jsonl"
+        instruments._SOURCE_CACHE[path] = (time.monotonic(), 0, None)  # the stale zero a raced lookup stored
+        n = instruments.drawer_count(path, lambda: self._CountConn(3, self.log))
+        self.assertEqual(n, 3)
+        self.assertEqual([p for _, p in self.log if p], [(path,)])
+
+    def test_the_count_does_not_fill_the_cache(self):
+        instruments.drawer_count("/s/b.jsonl", lambda: self._CountConn(2, self.log))
+        self.assertNotIn("/s/b.jsonl", instruments._SOURCE_CACHE)
+
+
 class TestSourceCache(unittest.TestCase):
     def setUp(self):
         instruments._SOURCE_CACHE.clear()

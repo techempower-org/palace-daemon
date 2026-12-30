@@ -219,12 +219,15 @@ PALACE_API_KEY=$(openssl rand -hex 32) python main.py --palace /srv/mempalace-da
 ### Run (systemd system service — preferred)
 
 ```bash
-sudo cp palace-daemon.service /etc/systemd/system/
-sudo systemctl daemon-reload
+sudo python3 -I scripts/systemd/install_daemon_unit.py
 sudo systemctl enable --now palace-daemon
 ```
 
-Edit the unit file to set `User=`, `Group=`, the `ExecStart=` venv path, `PALACE_API_KEY`, `MEMPALACE_PALACE`, and any custom args before installing.
+The installer makes the unit's root-owned env file, `/etc/palace-daemon/env`, from the account's
+`~/.config/palace-daemon/env` when it is absent (a unit copied by hand would not start without it), backs up any unit
+it replaces and reloads systemd; it never starts or restarts the daemon. Settings change in `palace-daemon.service`
+by PR. The steps, the exit codes, the first move to `/etc` and its rollback are in
+[docs/ops/palace-daemon-unit.md](docs/ops/palace-daemon-unit.md).
 
 System unit is the only supported configuration. Per `CLAUDE.md` "Service Management" rule: `sudo systemctl [start|stop|restart] palace-daemon` is the canonical control path.
 

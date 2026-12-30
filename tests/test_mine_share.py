@@ -797,6 +797,27 @@ class TestMineShare(unittest.TestCase):
                 self.assertIn("aaaa", err)
                 self.srv.drain = lambda path: (200, {"state": "dropped", "drawers": 0})
 
+    def test_a_hold_state_with_a_count_that_cannot_be_used_holds_and_fails_the_run(self):
+        """CodeRabbit 5087713641 on pd#495: pending, active or unknown with a missing, null, negative or boolean
+        count is an answer that cannot be used, so the run exits 1 (the record still holds) as it does for a
+        dropped one; with a usable count the hold exits 0 (the test above)."""
+        bad = ({}, {"drawers": None}, {"drawers": -1}, {"drawers": True})
+        for state in ("pending", "active", "unknown"):
+            for extra in bad:
+                with self.subTest(state=state, doc=extra):
+                    self.srv.seen.clear()
+                    if self.state.exists():
+                        self.state.unlink()
+                    first = self.queue_then_remove()
+                    self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)
+                    self.srv.drain = lambda path, st=state, e=extra: (200, {"state": st, **e})
+                    rc, out, err = self.run_sweep()
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertEqual(self.posted(), [str(first)])
+                    self.assertIsInstance(self.recorded()[str(first)], dict)
+                    self.assertIn("aaaa", err)
+                    self.srv.drain = lambda path: (200, {"state": "dropped", "drawers": 0})
+
     def test_a_dry_run_asks_the_drain_and_writes_nothing(self):
         first = self.queue_then_remove()
         second = self.put("lane-b", self.home / "Projects" / "raven", "aaaa.jsonl", mtime=OLD + 100)

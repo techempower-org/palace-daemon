@@ -375,15 +375,17 @@ def main(argv: list[str]) -> int:
         status, verdict, n = _drain_verdict(recorded)
         if status == REFUSED:
             return 1  # not sent: as on the drawer check
-        if verdict in ("pending", "active", "unknown"):
-            say(f"  holding {recorded}: queued and its share file gone, and the drain says {verdict}")
-            continue
+        # An unusable answer fails the run before the hold shortcut (CodeRabbit 5087713641): a hold state with a
+        # missing, null, negative or boolean count holds too, but is not a good answer.
         if verdict is None or n is None:
             failed += 1
             say(f"{WHO}: {recorded}: queued and its share file gone, and the drain's state for it could not be read "
                 f"(status {status}); it keeps holding", err=True)
             if status == 0:
                 break  # sent and no answer: the rest would fail the same way
+            continue
+        if verdict in ("pending", "active", "unknown"):
+            say(f"  holding {recorded}: queued and its share file gone, and the drain says {verdict}")
             continue
         if n > 0:
             state[recorded] = _as_mined(state[recorded])
