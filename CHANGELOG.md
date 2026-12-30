@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added — *CHECK palace-secret-drawers lists the drawers it counts, ids only* (Flow da60fb92)
+
+- The line names wings, kinds and counts but no drawer, so every fail needed a hand probe to find its drawers, and the
+  step for an "ambiguous" split-drawer run ("redact those drawers whole") named none.
+- Each run now replaces `palace-secret-drawers.ids` beside the line: one tab-separated line per drawer and reason (`raw`,
+  `older`, `straddle`, `ambiguous`, `unscanned`) with the table, the drawer id (a split drawer's parent id, and every
+  table its chunks are in), the wing and the kinds. Never text, a fragment, an offset or a hash; an id that is not a
+  plain name is written as `?`. The file is 0600 from its creation (the open's mode, never a chmod after), written
+  aside and renamed; a run that judges nothing (a failed query, no DSN) replaces it with its header alone. A file that
+  cannot be saved is said on the line (`[ids not saved: …]`).
+- `tests/test_secret_drawers_ids.py`.
+
 ### Fixed — *CHECK palace-secret-drawers finishes the window of a run that was cut* (Flow 74811eb2)
 
 - A run stops at 12 min. The next one looked at a fresh 24 h only, so drawers the cut run had not reached could age out

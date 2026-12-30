@@ -20,6 +20,10 @@ recurs in many drawers; what matters is a hash the palace has never held before.
 - **ok** otherwise; the line still counts the window's unhashed redactions (``assignment``,
   ``code``, ``custom``: guessable values carry no hash, so they cannot be told apart).
 
+Which drawers the line counts is in ``palace-secret-drawers.ids`` beside it (0600, replaced each run): one
+tab-separated line per drawer and reason (raw, older, straddle, ambiguous, unscanned) with the table, the drawer
+id (a split drawer's parent id), the wing and the kinds. Ids only: no text, fragment, offset or hash.
+
 A run that reaches its deadline keeps what it left of the window; the next run judges that first (``Window``).
 
 The miss behind it (2026-11-14): a LiteLLM key fragment printed into a transcript was found by
@@ -662,9 +666,10 @@ def scan_window(
     deadline: float | None = None,
     progress: WindowProgress | None = None,
     workers: Workers | None = None,
+    ids: list | None = None,
 ):
     """(raw hits since the rules loaded, raw hits in older drawers, unhashed redactions, rows)
-    from (wing, filed_at, document[, metadata]); the hits by (wing, kind), a metadata hit as
+    from (wing, filed_at, document[, metadata[, (table, drawer id)]]); the hits by (wing, kind), a metadata hit as
     ``<field>.<kind>`` (field from ``_NAMED_META`` or "other_metadata"), and a metadata walk cut short
     as ``other_metadata.unscanned``. ``redact_metadatas`` is the write path's function for metadata values;
     without it (a test of the walk alone) they are judged by ``redact``. ``names`` tells a key that names a
@@ -672,14 +677,15 @@ def scan_window(
     counts as current. With ``skew`` (the daemon runs another redactor than the disk's) every hit is older, timed or
     not (CodeRabbit on #458). Past ``deadline`` (a ``time.monotonic()`` value, checked before each drawer is
     judged) the stream is closed and ``progress.late`` set; ``progress.judged`` counts the drawers judged, by wing.
-    With ``workers`` the drawers are judged there, by the functions they were made with."""
+    With ``workers`` the drawers are judged there, by the functions they were made with. With ``ids`` (a list)
+    each drawer counted is appended to it (see ``_note_window``)."""
     raw: dict[tuple[str, str], int] = collections.Counter()
     older: dict[tuple[str, str], int] = collections.Counter()
     unhashed = 0
     n = 0
-    jobs = (((i, wing, stamp), (doc, *meta[:1])) for i, (wing, stamp, doc, *meta) in enumerate(rows))
+    jobs = (((i, wing, stamp, rest[1:2]), (doc, *rest[:1])) for i, (wing, stamp, doc, *rest) in enumerate(rows))
     work = judges(redact, redact_metadatas, names)
-    for (i, wing, stamp), answer in judged("drawer", jobs, deadline, work, workers):
+    for (i, wing, stamp, ref), answer in judged("drawer", jobs, deadline, work, workers):
         if answer == LATE:
             if progress is not None:
                 progress.late = True
@@ -693,7 +699,60 @@ def scan_window(
         unhashed += answer[0]
         for label, k in answer[1].items():
             bucket[(wing, label)] += k
+        if ids is not None and answer[1]:
+            _note_window(ids, "raw" if bucket is raw else "older", (ref or [None])[0], wing, answer[1])
     return raw, older, unhashed, n
+
+
+# The ids file: which drawers the line counts, so a fail needs no hand probe to find them (Flow da60fb92). One
+# tab-separated line per drawer and reason: reason, table, drawer id (a split drawer's parent id), wing, kinds.
+# Never text, a fragment, an offset into text or a hash: the file holds names the palace gave, nothing it was given.
+IDS_FILE = f"{NAME}.ids"
+_PLAIN_ID = re.compile(r"[A-Za-z0-9_.:@+-]{1,200}")
+
+
+def _note_window(ids: list, reason: str, ref, wing: str, found: dict) -> None:
+    """A window drawer's entries: its hits under ``reason`` (raw or older), and "unscanned" when its metadata
+    walk was cut short. ``ref`` is (table, drawer id), or None when the row carried none."""
+    table, ident = ref if ref else (None, None)
+    kinds = sorted(k for k in found if k != UNSCANNED)
+    if kinds:
+        ids.append((reason, table, ident, wing, ",".join(kinds)))
+    if UNSCANNED in found:
+        ids.append(("unscanned", table, ident, wing, UNSCANNED.split(".")[0]))
+
+
+def ids_text(entries: Iterable[tuple], note: str) -> str:
+    """The ids file's text: a header with ``note``, then one line per entry. An id that is not a plain name is
+    written as ``?`` (it could carry text); a wing as the line writes it (``label``)."""
+    out = [f"# {NAME} {note}: reason, table, drawer id (a split drawer's parent id), wing, kinds; ids only"]
+    for reason, table, ident, wing, kinds in entries:
+        plain = ident if isinstance(ident, str) and _PLAIN_ID.fullmatch(ident) else "?"
+        out.append("\t".join((reason, table or "-", plain if ident is not None else "-", label(wing),
+                              re.sub(r"[^A-Za-z0-9_., -]", "?", kinds)[:200])))
+    return "\n".join(out) + "\n"
+
+
+def save_ids(entries: Iterable[tuple], note: str) -> str:
+    """Replace the ids file: written aside, 0600 from its creation (the mode is the open's, never a chmod after),
+    then renamed over the old one. "" when saved, else the words the line carries to say it was not."""
+    tmp = None
+    try:
+        out = checks_dir()
+        out.mkdir(parents=True, exist_ok=True)
+        tmp = out / f"{IDS_FILE}.{os.getpid()}.tmp"
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(ids_text(entries, note))
+        os.replace(tmp, out / IDS_FILE)
+        return ""
+    except OSError as exc:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        return f" [ids not saved: {type(exc).__name__}]"
 
 
 # A drawer above chunk_size is stored as chunks, and each stored row was redacted on its own: a secret
@@ -861,10 +920,11 @@ def scan_split_drawers(
     deadline: float | None = None,
     skew: bool = False,
     workers: Workers | None = None,
+    ids: list | None = None,
 ):
     """Join each split drawer and scan it. Returns (drawers joined, chunk boundaries joined, not joined).
 
-    ``rows`` are (parent, chunk_index, wing, filed_at, document) for every chunk row of both tables, in ONE
+    ``rows`` are (parent, chunk_index, wing, filed_at, document[, table]) for every chunk row of both tables, in ONE
     stream ordered by parent then index: a drawer's chunks can sit in both tables (2 drawers did, 12-19), so
     the tables are not scanned apart. ``chunk_index`` is None when it was not a plain number; ``document``
     is ``TOO_BIG`` when the query found the drawer over ``SPLIT_MAX_CHARS`` and did not send its text. A
@@ -875,14 +935,15 @@ def scan_split_drawers(
     ``time.monotonic()`` value). Past the deadline the stream is closed, and ``not joined[SPLIT_UNREAD]`` is
     1. Hits go to ``raw`` or ``older`` as ``(wing, "straddle.<kind>")``; every run of a drawer is dated by
     the drawer's latest chunk, from all its chunks, against ``rules_since``; with ``skew`` every run is older.
-    With ``workers`` the runs are judged there."""
+    With ``workers`` the runs are judged there. With ``ids`` (a list) each drawer with a straddle or an ambiguous
+    run is appended to it, by its parent id and the tables its chunks are in."""
     unjoined: collections.Counter = collections.Counter()
     drawers = joined = 0
 
     def late() -> bool:
         return deadline is not None and time.monotonic() > deadline
 
-    def flush(chunks, size):
+    def flush(chunks, size, ref=None):
         """The drawer's job, at most one: ((its bucket, its runs' (wing, boundaries)), (its runs' documents, deadline))."""
         if not chunks:
             return
@@ -922,11 +983,11 @@ def scan_split_drawers(
         runs = [r for r in runs if len(r) > 1]
         if runs:
             keep = [(r[-1][1], len(r) - 1) for r in runs]
-            yield (bucket, keep), ([[d or "" for *_x, d in r] for r in runs], deadline)
+            yield (bucket, keep, ref), ([[d or "" for *_x, d in r] for r in runs], deadline)
 
     def jobs():
-        current, chunks, size = None, [], 0
-        for parent, idx, wing, stamp, doc in rows:
+        current, chunks, size, tables = None, [], 0, set()
+        for parent, idx, wing, stamp, doc, *table in rows:
             if parent is None:
                 continue
             if late():
@@ -940,19 +1001,21 @@ def scan_split_drawers(
                 _close(rows)
                 return
             if parent != current:
-                yield from flush(chunks, size)
-                current, chunks, size = parent, [], 0
+                yield from flush(chunks, size, (current, tables))
+                current, chunks, size, tables = parent, [], 0, set()
+            tables.update(t for t in table[:1] if t)
             if doc is TOO_BIG:
                 size = SPLIT_MAX_CHARS + 1
             elif size <= SPLIT_MAX_CHARS:
                 size += len(doc or "")
             # Past the cap the text is not kept: the rows are still counted, so too_big reports their boundaries.
             chunks.append((idx, wing, stamp, doc if size <= SPLIT_MAX_CHARS else None))
-        yield from flush(chunks, size)
+        yield from flush(chunks, size, (current, tables))
 
     # Here the job itself reads the clock, before each run and inside it; workers.map must also stop waiting.
-    for (bucket, runs), answer in judged("runs", jobs(), deadline if workers else None, judges(redact), workers):
+    for (bucket, runs, ref), answer in judged("runs", jobs(), deadline if workers else None, judges(redact), workers):
         scanned = False
+        noted: dict = {}  # (reason, wing) -> kinds, for the ids
         for (wing, cuts), found in zip(runs, [LATE] * len(runs) if answer == LATE else answer):
             if found == LATE:
                 unjoined["out_of_time"] += cuts
@@ -962,12 +1025,18 @@ def scan_split_drawers(
             # behind "ambiguous".
             for kind, k in kinds.items():
                 bucket[(wing, f"{STRADDLE}.{kind}")] += k
+                noted.setdefault((STRADDLE, wing), set()).add(kind)
             if uncertain:
                 unjoined["ambiguous"] += cuts
+                noted.setdefault(("ambiguous", wing), set())
                 continue
             scanned = True
             joined += cuts
         drawers += scanned
+        if ids is not None and ref:
+            parent, tables = ref
+            for (reason, wing), kinds in noted.items():
+                ids.append((reason, "+".join(sorted(tables)), parent, wing, ",".join(sorted(kinds)) or "-"))
     return drawers, joined, unjoined
 
 
@@ -1318,7 +1387,7 @@ def body() -> None:
         import psycopg
         from mempalace.redact import redact, redact_metadatas
     except ImportError as exc:
-        emit(
+        _emit(
             NAME,
             line(
                 NAME,
@@ -1335,7 +1404,7 @@ def body() -> None:
     ).expanduser()
     dsn = read_var(dsn_file, "MEMPALACE_POSTGRES_DSN")
     if not dsn:
-        emit(
+        _emit(
             NAME,
             line(
                 NAME,
@@ -1360,8 +1429,15 @@ def body() -> None:
         _check(now, since, run_deadline, split_deadline, psycopg, dsn, _redact_mod, workers)
 
 
+def _emit(name: str, text: str, entries: Iterable[tuple] = (), note: str = "nothing judged: nothing listed") -> None:
+    """Replace the ids file with ``entries`` (none: a run that judged nothing leaves no ids from the run before),
+    then emit the line, which says when the ids file could not be saved."""
+    emit(name, text + save_ids(entries, note))
+
+
 def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn: str, _redact_mod, workers) -> None:
     """The run itself, once its imports, its DSN and its ``workers`` (None: judge here) are there."""
+    ids: list = []  # the drawers counted, for the ids file (Flow da60fb92)
     redact, redact_metadatas = _redact_mod.redact, _redact_mod.redact_metadatas
     loaded_sha, disk_sha = daemon_redact_sha(), redact_source_sha(_redact_mod)
     rules_since, skew = rules_since_for(daemon_start(), loaded_sha, disk_sha)
@@ -1472,7 +1548,7 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
                                     return
                                 if in_window(w, when):
                                     progress.handed(w, (table, wing, when, key))
-                                    yield wing, when, doc, TOO_BIG if too_big else meta
+                                    yield wing, when, doc, TOO_BIG if too_big else meta, (table, key)
 
             if progress.totals is None:
                 # The count itself ran into the deadline: the scan is not started (CodeRabbit on #486).
@@ -1489,6 +1565,7 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
                     deadline=run_deadline,
                     progress=progress,
                     workers=workers,
+                    ids=ids,
                 )
 
             def split_rows():
@@ -1499,21 +1576,22 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
                     # A drawer over the cap is flagged by the database and its text not sent, so the client
                     # never holds it (length() counts characters, as the cap does).
                     cur.execute(
-                        "select p, i, wing, f, case when big then null else document end, big from ("
+                        "select p, i, wing, f, case when big then null else document end, big, t from ("
                         "select metadata->>'parent_drawer_id' p, "
                         "case when metadata->>'chunk_index' ~ '^[0-9]{1,9}$' "
                         "then (metadata->>'chunk_index')::int end i, wing, metadata->>'filed_at' f, document, "
                         "sum(length(coalesce(document, ''))) over (partition by metadata->>'parent_drawer_id') "
-                        "> %s big from ("
+                        "> %s big, t from ("
                         + " union all ".join(
-                            f"select metadata, wing, document from {table} where metadata ? 'parent_drawer_id'"
+                            f"select metadata, wing, document, '{table}' t from {table} "
+                            f"where metadata ? 'parent_drawer_id'"
                             for table in TABLES
                         )
                         + ") x) y order by 1, 2",
                         (SPLIT_MAX_CHARS,),
                     )
-                    for parent, idx, wing, stamp, doc, big in cur:
-                        yield parent, idx, wing, stamp, TOO_BIG if big else doc
+                    for parent, idx, wing, stamp, doc, big, *table in cur:
+                        yield parent, idx, wing, stamp, TOO_BIG if big else doc, *table[:1]
 
             if progress.late:
                 # Past the run deadline already: the split query (a sort over every chunk) is not even sent,
@@ -1521,10 +1599,11 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
                 split = None
             else:
                 split = scan_split_drawers(
-                    split_rows(), redact, rules_since, raw, older, deadline=split_deadline, skew=skew, workers=workers
+                    split_rows(), redact, rules_since, raw, older, deadline=split_deadline, skew=skew, workers=workers,
+                    ids=ids,
                 )
     except Exception as exc:  # noqa: BLE001 -- a check reports, it never raises
-        emit(
+        _emit(
             NAME,
             line(
                 NAME,
@@ -1534,11 +1613,12 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
                 else f"query failed: {exc_reason(exc)} (read {now.astimezone():%H:%M})",
                 "owner palace lane",
             ),
+            note=f"{'workers' if isinstance(exc, WorkerFailed) else 'query'} failed: nothing listed",
         )
         return
     saved = save_carried(carried_file, took, progress.left())
     progress.kept = saved if progress.late else None
-    emit(
+    _emit(
         NAME,
         assess(
             new_secrets(
@@ -1556,6 +1636,8 @@ def _check(now, since, run_deadline: float, split_deadline: float, psycopg, dsn:
             unreadable=unreadable,
             not_updated=not (saved or progress.late or unreadable),
         ),
+        ids,
+        f"read {now.astimezone():%H:%M}",
     )
 
 
