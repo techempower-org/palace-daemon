@@ -10,6 +10,7 @@ line.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import unittest
 from pathlib import Path
@@ -289,6 +290,33 @@ class ALineThatIsNotUtf8CostsNoOther(_Orphan):
         self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
         self.assertEqual(self.quarantined_bytes(), BAD + b"\n")
         self.assertFalse(self.requeue.exists())
+
+
+class AValidSaveWithNonAsciiTextIsFiled(_Orphan):
+    """oracle 507 on #473 (8209272782): a drain decoding lines as ASCII passed every row above, since each valid save
+    there is ASCII. A save written with raw UTF-8 bytes (json.dumps with ensure_ascii=False) is valid and is filed."""
+
+    TEXT = "caf\u00e9 \u2713 \u65e5\u672c"
+
+    def raw_line(self):
+        return json.dumps(
+            {"payload": {"wing": "palace_nemotron", "entry": self.TEXT, "agent_name": "c"}}, ensure_ascii=False
+        ).encode("utf-8")
+
+    def test_in_the_pending_file_it_is_filed_not_quarantined(self):
+        line = self.raw_line()
+        self.assertNotEqual(line, line.decode("utf-8").encode("ascii", "backslashreplace"))  # raw bytes, not escapes
+        self.pending.write_bytes(self.lines[0].encode() + b"\n" + line + b"\n")
+        self.assertEqual(self.drain(), 2)
+        self.assertEqual(self.filed(), sorted(["text 0", self.TEXT]))
+        self.assertEqual(self.quarantined(), [])
+
+    def test_in_a_batch_left_behind_it_is_filed_not_quarantined(self):
+        self.processing.write_bytes(self.raw_line() + b"\n")
+        self.queued(self.lines[:1])
+        self.assertEqual(self.drain(), 2)
+        self.assertEqual(self.filed(), sorted(["text 0", self.TEXT]))
+        self.assertEqual(self.quarantined(), [])
 
 
 if __name__ == "__main__":
