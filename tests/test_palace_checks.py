@@ -1168,7 +1168,8 @@ class PalaceChecks(unittest.TestCase):
                 if "parent_drawer_id" in sql:  # the one split-drawer stream, over both tables
                     self.rows = [r + (False,) for r in straddle_rows]  # the query's too-big flag
                 elif "mempalace_private_drawers" not in sql:
-                    self.rows = list(window_rows)
+                    ids = [(f"d{i:05d}",) for i in range(len(window_rows))]
+                    self.rows = [r + i if "document" in sql else r[:2] for r, i in zip(window_rows, ids)]
 
             def __iter__(self):
                 return iter(self.rows)
