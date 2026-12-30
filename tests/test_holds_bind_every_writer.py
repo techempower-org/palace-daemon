@@ -3,7 +3,7 @@
 #459 kept the diary path out of a held wing. Every other writer still filed into it: POST /memory and the MCP
 ``mempalace_add_drawer`` tool, ``mempalace_update_drawer`` (PATCH /memory/{id}), ``mempalace_checkpoint``,
 ``mempalace_rename_wing``, ``mempalace_rate_memory`` (a metadata upsert) and the MCP ``mempalace_mine`` tool,
-which no mining pause reaches. Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary
+which no mining pause reached then (it does since Flow dd1b5e86). Sen's ruling: "a wing hold binds EVERY writer: POST /memory, add_drawer, the diary
 path and any upsert refuse a held wing with one named error, via bench_lock in ONE shared helper, not per
 endpoint; red test per path ...; the lead-run refile is the one flagged exception."
 
@@ -312,7 +312,7 @@ class McpWriteToolsControls(_LockDir):
         ("mempalace_rate_memory", {"drawer_id": "d1", "useful": True}),
         ("mempalace_checkpoint", {"items": [{"wing": "palace_nemotron", "room": "r", "content": "a"}]}),
         ("mempalace_rename_wing", {"from_wing": "a", "to_wing": "b"}),
-        ("mempalace_mine", {"source": "/x", "wing": "palace_nemotron"}),
+        # not mempalace_mine: any hold pauses it, whatever its wing (Flow dd1b5e86, test_mcp_mine_honours_holds)
         ("mempalace_diary_write", {"agent_name": "claude", "entry": "x", "wing": "palace_nemotron"}),
         ("mempalace_create_tunnel", {"source_wing": "a", "source_room": "r", "target_wing": "b", "target_room": "r", "label": "x"}),
     ]
@@ -325,7 +325,7 @@ class McpWriteToolsControls(_LockDir):
 
     def test_a_mining_only_hold_blocks_no_writer(self):
         self.mining_only_hold()
-        for tool, args in self.CASES + [("mempalace_mine", {"source": "/x"})]:
+        for tool, args in self.CASES:
             held_args = {**args, "wing": "money"} if "wing" in args else args
             with self.subTest(tool=tool), self.assertRaises(_Reached):
                 self.call(tool, held_args, drawer_wing="money")

@@ -281,6 +281,26 @@ class Kinds(Cli):
             self.run_cli(conn, "--slice", "1/1", "--skip-kind", "code", "--commit")
         self.assertEqual(self.written, ["d2"])
 
+    def test_as_check_is_the_nightly_checks_own_choice(self):
+        rows = [row("w1", PIN), row("w2", TOKEN), *(row(f"f{i}", PIN, w) for i, w in enumerate(("money", "squire", "ha")))]
+        spelled = [f"--full-wing={w}" for w in ("money", "squire", "ha")]
+        for scope in self.SCOPES:
+            outs = []
+            for flags in (["--as-check"], ["--skip-kind", "code", *spelled]):
+                with self.subTest(scope=scope, flags=flags):
+                    self.batches.clear()
+                    rc, out, _e = self.run_cli(Conn(rows), *scope, *flags, "--commit")
+                    self.assertEqual((rc, self.written), (0, ["f0", "f1", "f2", "w2"]))
+                    outs.append(out)
+            self.assertEqual(outs[0], outs[-1])
+
+    def test_as_check_takes_no_flag_that_would_change_it(self):
+        for extra in (["--skip-kind", "code"], ["--full-wing", "money"]):
+            with self.subTest(extra=extra):
+                rc, _o, err = self.run_cli(Conn([]), "--slice", "1/1", "--as-check", *extra)
+                self.assertEqual(rc, 2)
+                self.assertIn("--as-check takes no", err)
+
     def test_only_code_can_be_skipped(self):
         rc, _o, err = self.run_cli(Conn([]), "--slice", "1/1", "--skip-kind", "cod")
         self.assertEqual(rc, 2)

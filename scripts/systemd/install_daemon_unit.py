@@ -8,6 +8,12 @@ Run-book: docs/ops/palace-daemon-unit.md. Stdlib only. **It never restarts the d
 `systemctl daemon-reload` and nothing else, so a change that needs a restart waits for one you choose.
 
 Install:
+00. The unit loads its environment from ``/etc/palace-daemon/env`` (root:root 0600 in a 0700 dir), never from the
+    account's home, which PID 1 would read as root through any symlink the account planted (Flow 01969745). When
+    that file is absent it is made from the account's ``~/.config/palace-daemon/env`` by ``root_env.py`` (a regular
+    file the account owns, never a symlink, read with O_NOFOLLOW; no value printed); an existing one is kept as it
+    is, never overwritten. A refusal there changes nothing and exits 7. This runs before the "nothing to do" check,
+    so a host whose unit already matches still gets the file it needs to start. ``--restore`` leaves it in place.
 0. Refused before anything changes: an ``--expect`` key outside the allowlist (only ``Environment``; exit 2),
    and a unit or drop-in that is a symlink (a byte backup would restore it as a file; exit 3, naming it).
 1. If the installed unit already equals the repo's byte for byte and no drop-in file exists in either drop-in
@@ -42,7 +48,9 @@ import argparse
 import contextlib
 import datetime as dt
 import hashlib
+import importlib.util
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -52,6 +60,25 @@ from pathlib import Path
 
 UNIT = "palace-daemon.service"
 REPO_UNIT = Path(__file__).resolve().parents[2] / UNIT
+ENV_REL = Path("etc/palace-daemon/env")
+ACCOUNT_ENV = Path(".config/palace-daemon/env")  # under the unit's User= home: the account's own client copy
+
+
+def _load_root_env():
+    """root_env.py beside this file, by path: under ``python3 -I`` the script dir is not on sys.path. Loaded with
+    bytecode writes off: ``-I`` does not imply ``-B``, and root must write no __pycache__ in the account's checkout
+    (CodeRabbit 5084725486 on pd#471)."""
+    spec = importlib.util.spec_from_file_location("root_env", Path(__file__).resolve().parent / "root_env.py")
+    mod = importlib.util.module_from_spec(spec)
+    dwb, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = dwb
+    return mod
+
+
+root_env = _load_root_env()
 UNIT_REL = Path("etc/systemd/system") / UNIT
 DROPIN_RELS = (Path("etc/systemd/system") / f"{UNIT}.d", Path("etc/systemd/system.control") / f"{UNIT}.d")
 # The unit's own source and its docs link. Everything else, Environment included (it changes the next start), is
@@ -143,8 +170,25 @@ def write_atomic(dest: Path, data: bytes) -> None:
         raise
 
 
+def ensure_env(root: Path, env: tuple) -> int | None:
+    """Step 00: ``env`` is (source, the account's uid, (owner uid, gid)). None when the file is there; 7 refused."""
+    src, src_uid, owner = env
+    try:
+        done = root_env.ensure(src, root / ENV_REL, src_uid, owner)
+    except (root_env.RootEnvError, OSError) as exc:
+        why = str(exc) if isinstance(exc, root_env.RootEnvError) else type(exc).__name__
+        print(f"install: /{ENV_REL} could not be made ({why}); nothing changed", file=sys.stderr)
+        return 7
+    if done != "created":
+        print(f"install: /{ENV_REL} exists; kept as it is")
+        return None
+    n = root_env.key_count(root / ENV_REL)  # names counted, no value read out: a trimmed source shows itself here
+    print(f"install: /{ENV_REL} made from {src} ({n} key{'' if n == 1 else 's'})")
+    return None
+
+
 def install(root: Path, backup_root: Path, systemctl: str, now: dt.datetime | None = None,
-            expect: frozenset = frozenset()) -> int:
+            expect: frozenset = frozenset(), env: tuple | None = None) -> int:
     unit = root / UNIT_REL
     repo = REPO_UNIT.read_bytes()
     found = dropins(root)
@@ -158,6 +202,10 @@ def install(root: Path, backup_root: Path, systemctl: str, now: dt.datetime | No
         print(f"install: symlink(s), refused (a backup would restore them as files): "
               f"{', '.join('/' + str(p.relative_to(root)) for p in links)}; nothing changed", file=sys.stderr)
         return 3
+    if env is not None:
+        rc = ensure_env(root, env)
+        if rc is not None:
+            return rc
     if unit.is_file() and unit.read_bytes() == repo and not found:
         if show(systemctl).get("NeedDaemonReload") == "yes":  # a reload that never happened (or failed) last time
             reload(systemctl)
@@ -269,10 +317,27 @@ def main(argv=None) -> int:
                     help="a systemctl show key this install is meant to change; still printed")
     ap.add_argument("--root", type=Path, default=Path("/"), help=argparse.SUPPRESS)  # tests
     ap.add_argument("--systemctl", default="systemctl", help=argparse.SUPPRESS)  # tests
+    ap.add_argument("--env-source", type=Path, help=argparse.SUPPRESS)  # tests
+    ap.add_argument("--env-src-uid", type=int, help=argparse.SUPPRESS)  # tests
+    ap.add_argument("--env-owner", help=argparse.SUPPRESS)  # tests: uid:gid of the copy (root's by default)
     a = ap.parse_args(argv)
     if a.restore:
         return restore(a.root, a.restore, a.systemctl)
-    return install(a.root, a.backup_root, a.systemctl, expect=frozenset(a.expect))
+    if a.env_source is not None and a.env_src_uid is not None:
+        src, src_uid = a.env_source, a.env_src_uid
+    else:
+        account = pwd.getpwnam(unit_user(REPO_UNIT.read_text(encoding="utf-8")))
+        src, src_uid = a.root / account.pw_dir.lstrip("/") / ACCOUNT_ENV, account.pw_uid
+    owner = tuple(int(x) for x in a.env_owner.split(":")) if a.env_owner else (0, 0)
+    return install(a.root, a.backup_root, a.systemctl, expect=frozenset(a.expect), env=(src, src_uid, owner))
+
+
+def unit_user(text: str) -> str:
+    """The unit's User= (the account whose copy the root file is made from)."""
+    users = [ln.split("=", 1)[1].strip() for ln in text.splitlines() if ln.startswith("User=")]
+    if len(users) != 1 or not users[0]:
+        raise SystemExit(f"install: {UNIT} must have exactly one User= line")
+    return users[0]
 
 
 if __name__ == "__main__":

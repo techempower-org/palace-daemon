@@ -56,8 +56,8 @@ def automine_disabled() -> tuple[bool, str]:
     This is the absolute gate. When ``PALACE_DISABLE_AUTOMINE`` is truthy
     (1/true/yes/on, case-insensitive) the watcher spawns NO auto-mine for
     the lifetime of the process — set it in the daemon env, restart, run
-    the bench, revert. Explicit ``POST /mine`` is unaffected (user-driven;
-    a bench that wants zero mining simply doesn't call it).
+    the bench, revert. The drain, ``POST /mine`` and the MCP
+    ``mempalace_mine`` tool honour it too.
 
     Returns ``(is_disabled, reason_string)`` — same shape as
     :func:`bench_lock_active` so the watcher can log either gate uniformly.
