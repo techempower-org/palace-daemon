@@ -10,6 +10,8 @@
   "wings not read" instead of showing the hold as mining-only. Status only reports; what the daemon refuses is unchanged.
 - A hold that turns into a pipe between status's look and its read does not hang status, and an unreadable hold says why:
   "not a regular file", "permission denied" or "read error". "needs python3" is said only when there is none.
+- A NUL byte in a hold shows as `�`, not a space: a space turned `wings<NUL>: money` into a wings line, which it is not for
+  the daemon (CodeRabbit on #474).
 
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 

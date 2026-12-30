@@ -241,7 +241,8 @@ except PermissionError:
     sys.exit(4)
 except OSError:
     sys.exit(5)
-sys.stdout.buffer.write(text.replace("\0", " ").encode("utf-8"))
+# the shell drops a NUL; a space would make "wings<NUL>: x" a wings line, which it is not for the daemon
+sys.stdout.buffer.write(text.replace("\0", "\ufffd").encode("utf-8"))
 ' "$1" 2>/dev/null
 }
 
