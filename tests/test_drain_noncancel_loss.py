@@ -8,9 +8,11 @@ L4: no test used a real ``Task.cancel()``.
 """
 import asyncio
 import builtins
+import fcntl
 import gc
 import json
 import os
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -117,6 +119,45 @@ class TestCancelFallbackFilters(unittest.TestCase):
                 main._drain_write_owed_on_cancel(path, proc, failed, requeue)
             with open(proc) as f:
                 self.assertEqual(f.read().split(), ["held-line", "owed", "new-failed"])  # held-line once
+
+
+class TestCancelFallbackUnderTheLock(unittest.TestCase):
+    """The merge with #447: the fallback runs inside the pending-mines lock and after the superseded filter."""
+
+    def test_a_failed_owed_write_lands_in_processing_without_the_superseded_line(self):
+        def line(d, **extra):
+            return json.dumps({"payload": {"dir": d, "wing": "w", "mode": "convos"}, **extra})
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "q")
+        proc = path + ".processing"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(line("/a", limit=9) + "\n")  # a newer request for /a landed while its older line was owed
+        open(proc, "w").close()
+        real_open, locked = builtins.open, []
+
+        def open_(file, mode="r", *a, **k):
+            if "a" in mode and str(file) == path:
+                raise OSError("disk full")
+            if "a" in mode and str(file) == proc:
+                fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked.append(False)
+                except BlockingIOError:
+                    locked.append(True)
+                finally:
+                    os.close(fd)
+            return real_open(file, mode, *a, **k)
+
+        requeue = [line("/a"), line("/b", pieces=2)]
+        with patch("builtins.open", side_effect=open_):
+            main._drain_write_owed_on_cancel(path, proc, [], requeue)
+        with open(proc, encoding="utf-8") as f:
+            self.assertEqual([json.loads(ln) for ln in f], [json.loads(line("/b", pieces=2))])
+        self.assertEqual(locked, [True])
+        self.assertEqual(requeue, [])
 
 
 class TestWatcherTaskIsReferenced(unittest.IsolatedAsyncioTestCase):
