@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed — *a wing with edge whitespace is stripped before it is slugged*
+
+- `normalize_wing_slug` turns every character outside `[a-z0-9_]` into `_`, so a wing with edge whitespace slugged to
+  `"money_"`: POST `/silent-save` answered 500 ("name contains invalid characters": the store rejects an edge
+  underscore) and the hold gate saw `money_`, not `money`. `normalize_wing_slug` now strips first, at the source, so
+  every caller is covered: the write bodies (`MineBody`, `MemoryBody`, `SilentSaveBody`), the read-filter bodies and
+  the GET query filters (`wing_filter_dep` on /list, /search/fast, /search, /window). `"money "` is `money`, and a hold
+  on money refuses it with `held: true`. A whitespace-only filter is now no filter (it was `_`/`__`). The strips in
+  `search_models` stay as an explicit, harmless second line. Known and left: zero-width characters and a BOM at the
+  edges are not whitespace to `str.strip` and still slug to `_` (pre-existing; it fails closed).
+  Tests: `tests/test_padded_wing.py`.
+
 ### Fixed — *CHECK palace-secret-drawers finishes the window of a run that was cut* (Flow 74811eb2)
 
 - A run stops at 12 min. The next one looked at a fresh 24 h only, so drawers the cut run had not reached could age out
