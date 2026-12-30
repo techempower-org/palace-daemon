@@ -11,6 +11,99 @@
   and `--dry-run` the opt-in, so a prefix there can only reach the dry run or a bounded number.
 - Tests: `tests/test_palace_secrets_refile.py` (`RefileCli`).
 
+### Fixed — *CHECK palace-secret-drawers finishes the window of a run that was cut* (Flow 74811eb2)
+
+- A run stops at 12 min. The next one looked at a fresh 24 h only, so drawers the cut run had not reached could age out
+  without ever being judged, and a later `ok` replaced the warning.
+- A cut run now keeps its window and the last drawer up to which every one was judged, in
+  `palace-secret-drawers.carried.json` in the line dir (0600; times, a wing and a drawer id, no text). The next run judges
+  the rest of that window first, then its own. A backlog of several cut runs is worked off oldest first.
+- The window is read by wing, `filed_at` and id, so one position covers every wing. Workers answer in any order: the
+  position is the last drawer with no unanswered one before it, and a drawer judged after it is judged again.
+- No drawer is counted twice in a run: a carried window ends where the run's own begins.
+  The exception is a drawer whose time cannot be read, when two carried windows both reach it.
+- A carried window that begins later than the run's own (the clock was set back) lies in the run's own whole. If that run
+  is cut too, it keeps the later of the two ends.
+- The line says `n drawers filed since … and n left by a cut run (filed since …)`, and a cut line says whether the rest is
+  kept. Without a cut run it reads as before. A file that cannot be read is a **warn**, once; one that a finished
+  run cannot update is a **warn** too.
+- Only a run that stopped at its deadline leaves a window. One that failed, or that systemd killed, does not keep its own,
+  and leaves the file as it was.
+- Cost: a sort of the window. On a throwaway Postgres with 100,000 made-up drawers it added about 1 s to 4.6 s.
+- Tests: `tests/test_secret_drawers_resume_cut_window.py`.
+
+### Security — *system units load their env from root-owned /etc, never from the account's home* (raven 103 b; Flow 01969745)
+
+- PID 1 reads a system unit's `EnvironmentFile=` as root before `User=` applies. `palace-daemon.service` named
+  `/home/jp/.config/palace-daemon/env` and seven system checks (with refile-zero, which main added after this change was written) `@HOME@/.config/palace-checks/env`, files the account can
+  swap for a symlink to anything root reads; with `Restart=always` the account only had to kill its own daemon. They
+  now name `/etc/palace-daemon/env` and `/etc/palace-checks/env` (root:root 0600 in 0700 dirs).
+- Both installers make the `/etc` file from the account's copy when it is absent (`scripts/systemd/root_env.py`:
+  a regular file the account owns, O_NOFOLLOW, no value printed) and never overwrite an existing one. The account's
+  `~/.config/palace-daemon/env` stays as its clients' copy (no reader changed); a key rotation updates both.
+- `tests/test_unit_env_off_home.py` fails on any system unit that names an env file or credential under a home;
+  the user units (outline/slack/calls/share mines, install-checks.sh's checks) stay allowed.
+- Root never writes in the account's home: `install-system-checks.sh` deletes and reads its sandbox probe files
+  through `as_user`, and the runbook's restore runs as the account (0600 also on an existing file). The test scans
+  every command on an installer line, not only the first. `install_daemon_unit.py` says how many keys it copied.
+- CodeRabbit on #471:
+  - The move checks the root file's `PALACE_API_KEY` is not empty before the restart. An empty key turns the
+    daemon's auth off. `root_env.py set` answers by exit code and prints no value; an `export` line counts as
+    missing, as systemd ignores it. After the restart, a request without the key must answer 401.
+  - The rollback restores the home file through a temp file, so a failed read leaves the file as it was.
+  - The trim keeps the client's own overrides (`PALACE_MCP_MODE`, `PALACE_MCP_TIMEOUT`, `MEMPALACE_CONFIG`).
+  - The installer loads `root_env.py` with bytecode writes off, so root writes no `__pycache__` in the checkout.
+  - The test allows a credential path only under `/etc/` or the credential stores, so a home anywhere is caught.
+  - The script scan reads a continued line whole, looks through wrappers, and sees a root `sh -c`, `eval`,
+    `xargs` or `find -delete`.
+  - `root_env.py` reads an env file with systemd's own rules, not line by line. A quoted value can run over lines,
+    so a `PALACE_API_KEY=` line inside another key's quotes counts as missing. A file holding a NUL is refused. The
+    test pins 44 cases recorded from systemd 255.
+  - The runbook's intro names the client overrides the trim keeps. The trim checks each required name, not a count.
+    Step 5 says a `000` means the daemon is not listening, and a key count is not taken as proof that a file is full.
+
+### Added — *a `dry_run` preview on every other mutating route* (#329, Flow 1ab8da94)
+
+- #418 gave `DELETE /memory/{id}`, `/repair` and `/mine` a `?dry_run=true` preview. The rest of the routes that change
+  something now take it too, with #418's strict grammar: `POST /memory`, `PATCH /memory/{id}`, `POST /silent-save`,
+  `/flush`, `/reload`, `/backup`, `/admin/refresh-rooms`, `/graph/structural-stats`, `/backfill-age` and
+  `/backfill-age/indexes`. Each answers 200 with what the call would do: no tool dispatched, no file written or
+  removed, no cache touched, no subprocess, no DDL. No preview returns drawer text, a server path or the DSN.
+- `rooms.read_canonical_rooms()` is the uncached read `canonical_rooms()` now caches; the refresh-rooms preview uses
+  it. `/backfill-age` builds its child's flags in one helper for the route and its preview.
+- The seven POST routes without a preview (`/mcp`, `/cypher`, `/embed`, `/viz/session`, `/search/hybrid`,
+  `/search/keyword`, `/search/age-fused`) refuse a `dry_run` parameter in any spelling with a 422 that runs nothing,
+  after auth (nebula N1: `POST /mcp?dry_run=true` dispatched a real add-drawer write, the flag ignored).
+- README: the route table names each preview, and a note names the seven routes that refuse the flag and why.
+- Tests: `tests/test_dry_run_write_routes.py`, a preview and a control per route, the grammar on every one, and the
+  refusal on the seven.
+
+### Fixed — *CHECK palace-secret-drawers judges a repeated metadata string once per run* (Flow da26f153)
+
+- Judging metadata as a write does (#478) took the check past its unit's 15 min: on a real 24 h window (192,742 drawers) it
+  ran over 1800 s. Each call of the write path's functions costs about 0.2 ms however short the text, and a drawer holds
+  some thirty strings, most of them the same as the last drawer's.
+- `scan_window` now keeps the judgement of a string for the run, under its text and its whole place (its key, whether that
+  is a top-level one, the keys above it), since the same value can be clean in one place and a hit in another. Every drawer
+  that holds a hit is still counted. The last 65,536 used are kept in each worker, short and long together.
+- A string over 512 characters with its key is judged once too, while it is clean: only a sha256 of both is kept. A split
+  diary entry's whole text is copied onto each of its chunks (`aaak_source`), and on a real window judging it every time
+  was 252 s of a 614 s scan. One with a hit is judged for each drawer.
+- The redactions run in 4 worker processes (`WORKERS`), for the window scan and the split pass: one process judged 6 of 46
+  wings of a 255,916-drawer window in the 12 min. The parent alone reads the database, keeps the deadline and counts. The
+  workers are forked before the database connection and before any thread; if another Python thread is already
+  running then, the run judges in one process and says so on stderr. A worker that dies or raises is a **fail**
+  ("so not every drawer was judged"), and a page still out at the deadline counts as not judged. When one cannot start,
+  those already started are stopped. The line is the one a single process writes. Cost: up to 4 cores at nice 10 while it runs, about 7 MB of memory a worker on made-up drawers.
+- No rule is skipped: a write runs every rule on metadata, the PIN one too (`redact_metadatas` calls `redact()`), so the
+  check does as well.
+- A vault value that changes during a run is not looked for in the metadata strings already judged in that run.
+- The warn line's step for an `ambiguous` chunk boundary is now "redact those drawers whole". It said to look at the
+  chunk indices and sizes, which are in order there; that step stays for the other reasons.
+- Measured on made-up drawers with 800-character texts: 11.7 → 1.4 ms each, so about 270 s for that window, not 2250.
+- Tests: `tests/test_secret_drawers_window_time.py`; 50,000 drawers must be judged within 90 s (29 s measured).
+  `tests/test_secret_drawers_workers.py`: the same answer as one process, a dead worker, the deadline inside a page.
+
 ### Fixed — *CHECK palace-secret-drawers judges metadata as a write does; it called clean drawers raw* (Flow 0346b107)
 
 - The check ran the full `redact()` on each metadata string, with two exemptions of its own (a 64-hex `content_hash`, a
@@ -28,6 +121,135 @@
 - A token under `id`, `ids` or `drawer_id` stays clean on purpose: a write keeps it, since those hold generated ids.
 - A provider key inside a `source_file` path is now reported; it was an accepted blind spot.
 - Tests: `tests/test_secret_drawers_judges_metadata_like_writes.py` runs `body()` with the real redactor and an empty HOME.
+
+### Fixed — *One changed drawer no longer leaves a whole night's hits raw* (Flow 5f5264de)
+
+- The nightly palace-secrets redaction wrote all its hits in one transaction. A row that changed during the probe wait (up to
+  20 minutes) failed all of them, and with two shards the same rows were read again two days later. When that transaction fails,
+  each drawer is now tried in one of its own; none is started after 5 minutes. A split's chunks stay together, and so do a closet and the
+  drawers it links to by a redacted `source_file`.
+- The table and id of each hit not written are kept in `run/not-redacted.json` (0600, never any text). The next run reads those
+  rows by id, whatever its shard. They are saved before the probe wait, so a run stopped there or in the write leaves its hits
+  to the next one too, and the next run tries them before its own. A report-only run counts them and leaves the file
+  alone.
+- A list that cannot be read, wholly or in part, is a **fail** and is kept, never replaced by that night's; so is a hit
+  whose id could not be saved. Redaction goes on either way. One run at a time writes the list (a lock), and it is on
+  disk before it replaces the old one. Reading the carried rows, and the rows linked to a hit, has 60 s of its own
+  when the scan used up its budget.
+- The line is still a **fail** when a hit was not written. `--refile` is unchanged: a page is written whole or not at all.
+- Tests: `tests/test_palace_secrets_nightly_retry.py`, an embedder that raises something other than `RuntimeError` included.
+### Fixed — *`mempalace_graph_stats` is answered from a single-flight TTL cache* (Flow fd306ee7)
+
+- CHECK pg-timeouts failed 2026-12-27 22:07 (60 kg-cypher and 2 diary-insert statement timeouts, 21:20-21:49). In that
+  window `mempalace_graph_stats` ran 124 times, each a slow-path tool call: unlike `kg_stats` (#290) it had no fast path
+  and no cache. An argument-free `mempalace_graph_stats` through `_call` (`/mcp`'s fall-through, `GET /stats`, `/graph`)
+  is now computed once per `PALACE_GRAPH_STATS_TTL` seconds (default 120, `0` turns the cache off). Callers that arrive
+  while it runs await the same computation; a failure is never cached (a JSON-RPC error, or a tool's own error result:
+  `isError`, an `error` key in its payload, or `"success": false` there); each caller gets its own deep copy with its own id.
+- Tests: `tests/test_graph_stats_cache.py`. `tests/test_save_lane.py` runs with the TTL at 0 (graph_stats is its parking
+  read, one slot per call) and `tests/test_stats_intercept.py` clears the cache per test.
+
+### Tests — *a real `/mine` preview, side by side with a real mine of the same directory* (Flow 370a9f55)
+
+- `tests/test_mine_preview_output.py`: for projects, convos and session, one file filed by a real mine and one new, then
+  a real preview and a real mine. Every line of the preview's stdout and stderr is a line the real mine printed (counts
+  aside) or a documented addition naming a fixture file; a positive control proves the comparison flags an unknown line.
+- `docs/MINE-PREVIEW-AUDIT.md` section 1 now reports the captured run instead of the source reading, with two
+  corrections: a convos preview does **not** list a file already filed, and a session preview prints each file's drawer
+  id (the path the audit had thought unreached) and `Wrote <n> session manifest drawers` though it writes nothing.
+
+### Fixed — *`/search/age-fused` skips stop-word and hub entities before the graph lookup* (Flow fd306ee7)
+
+- CHECK pg-timeouts failed 2026-12-27 22:07. In the 21:26-21:47 block 158 `/search/age-fused` calls ran (all from
+  127.0.0.1; not the palace-auto-query hook, which never calls this route), some looking up stop words. The builtin
+  extractor lowercases every capitalized word, and each query entity ran one unbounded
+  `MATCH (d:Drawer)-[r:MENTIONS]->(e:Entity {name})`: an entity on a large share of the palace walked every one of its
+  edges. A stop word (`AGE_FUSED_STOP_WORDS` in `search_routes.py`, matched in any case; it leaves out `may`, `will` and
+  `us`, which are also names: May, Will, US) now never reaches the graph, and each lookup stops at
+  `PALACE_AGE_FUSED_HUB_CAP` + 1 mention rows (MENTIONS edges, not drawers; default 1000). An entity that fills the cap
+  is a hub and adds no graph hits. `trace.skipped_entities` names both kinds. `0` turns the cap off and the lookup is
+  unbounded as before; stop words are still skipped and `trace.skipped_entities` is still returned.
+- Tests: `tests/test_age_fused_hub_entities.py`.
+
+### Fixed — *a `/mine` preview is refused on a mempalace that cannot keep its checkpoints aside* (Flow b2dc41c2)
+
+- `POST /mine?dry_run=true` hands the miner a throwaway checkpoint store through `MEMPALACE_MINE_CHECKPOINT_DIR`, and only
+  the fork's `mempalace.jsonl_checkpoint.checkpoint_dir()` reads it; no PyPI release has the module, and
+  `requirements.txt` still allows them. A preview now answers **409** with the reason, before anything runs or any store
+  is made, when that module does not import or has no `checkpoint_dir`; the import failure is logged. A plain mine is
+  unchanged.
+- Tests: `TestMineDryRun` in `tests/test_dry_run_routes.py` (module missing, module without the function, and two controls).
+
+### Fixed — *an MCP `mempalace_mine` pauses on any hold, as every other mine does* (Flow dd1b5e86; Oracle r1 L8 on #464)
+
+- `mempalace_mine` through `/mcp` was refused only when its own wing was held (#464). A mine into another wing still ran
+  under a hold, a mining-only hold, a bench lock or `PALACE_DISABLE_AUTOMINE`, all of which pause POST /mine, the drain
+  and the watcher. It now asks the same `_mine_pause_problem()`, before its slot and again inside it.
+- The answer is `success: false, held: true, skipped: true` with the reason and an `error_code`: `mining_paused`, or
+  `wing_held` as before when the mine's wing is held (or it names none while a wing is held). Nothing is queued: mine again
+  once the hold is gone. A dry run pauses too, as it does on POST /mine.
+- **Limit:** a mine that is already running when a hold appears finishes, as on the other paths.
+- Tests: `tests/test_mcp_mine_honours_holds.py`; `tests/test_holds_bind_every_writer.py` no longer expects such a mine to run.
+
+### Fixed — *the CHECK palace-secrets probe outranks the 5-pass escape, so a deep queue cannot outlast its wait* (Flow 31d7d1dc)
+
+- `_drain_entry_priority` ranks the check's probe transcript -1, checked before the escape: wing `palace_probe` and a
+  `dir` that is one `.jsonl` directly under the check's probe dir (`$PALACE_SECRETS_STATE_DIR/probe`, by default
+  `~/.local/state/palace-secrets/probe`, as the check computes it; absolute and normalised). Any other `palace_probe`
+  entry keeps its old rank 1. At 1 the probe sorted behind every
+  entry deferred 5 passes (0): with 20 or more of those queued (the pass cap is 20) it was not in the pass at all, and a
+  deep backlog could outlast `PROBE_WAIT_S`. It is now first in the pass behind 20/21/40/64 escaped entries, and first
+  at a mine boundary behind a full escaped claim. The other classes keep their order (0 escape, 1 small mode, 2 hook
+  convos, 3 re-mine tail).
+- `/mine/status` `queued_by_priority` and `oldest_waiting_s` now carry a `"-1"` key for the probe; the check's lane text
+  says `probe lane p-1`.
+- Why the dir rule (Oracle on pd#482): any key holder can file wing `palace_probe`. When the wing alone ranked -1, 25
+  such entries and 5 escaped ones with a batch of 20 took 0 of the 5 escaped; now all 5 are in the pass and the real
+  probe is first. Near-miss wings (`palace`, `palace_probe2`, `PALACE_PROBE`) and the re-mine tail never rank -1.
+- Residual, accepted: a key holder who posts dirs under the probe dir still ranks -1 (such a mine reads a file there or
+  fails at once). A `palace_probe` drawer whose source file is under the probe dir is deleted by the check's cleanup on
+  its next run.
+- Tests: `tests/test_mine_queue.py` (`TestProbeWingDrainsFirst`, `TestQueueByPriority`),
+  `tests/test_palace_checks.py` (lane text).
+
+### Fixed — *the companion's search health probe gets a bounded path (Flow a9c8ec64)*
+
+- `GET /search?q=_health_probe&limit=1` (the companion's probe, every 1–5 min) took the whole search path: `_read_sem`,
+  the tool executor, the embedder, pgvector, BM25 and the graph, then the reranker. Under load it passed the
+  companion's 10 s budget, and the companion served 503 for 70 s. That exact request (no filters, `kind=content`,
+  postgres backend) is now one indexed keyword lookup on `doc_tsv` under `statement_timeout = '3s'`, on two
+  threads of its own (`_SEARCH_PROBE_EXECUTOR`), never queued behind `_read_sem` and never embedded. The API key is checked first.
+- It still fails honestly: a database that cannot connect, a missing table, a statement cancelled at its cap, or no
+  answer within `PALACE_HEALTH_PROBE_TIMEOUT_S` (default 5) is a 503, never a 200. It does not prove that the embedder
+  or the graph answer. Any near-miss (case, spaces, another limit, a filter) takes the normal search path unchanged.
+- The worker ends at the request's deadline (CodeRabbit on pd#480): the lookup runs on an async psycopg2 connection the
+  thread polls to `PALACE_HEALTH_PROBE_TIMEOUT_S` and then closes, so a backend that stops answering cannot hold both
+  threads and make later probes time out without reaching the database. Not bounded: resolving a host name in the DSN.
+- `PALACE_HEALTH_PROBE_TIMEOUT_S` that is 0, negative, nan, inf or not a number falls back to 5.
+- A driver failure after connect (a statement cancelled at its cap, a lost connection, a missing table) is recorded in
+  `/health` `db_errors`, once; before, only a connect failure was.
+- The pool has its own name: the first cut reused `_PROBE_EXECUTOR`, which replaced the memcg probe's one-thread pool.
+- The lookup (`_health_probe_lookup`) runs against the request's own deadline, fixed before submit: one a worker takes after
+  its request was answered 503 returns at once instead of running a cap of its own (pd#480 Oracle r1). A test pins it
+  to a `palace-search-probe` thread.
+
+### Fixed — *CHECK palace-secret-drawers keeps a best-effort 12 min run deadline, so it writes its line inside the unit's 15 min* (Flow da26f153)
+
+- The unit runs under `TimeoutStartSec=15min`, and a check systemd kills writes no line at all. Over a 24 h window of
+  192,742 drawers (2026-12-27, nice 15) the deployed check took 1727 s and the #478 version went past 1800 s twice.
+  `RUN_DEADLINE_S` (12 min), measured on the monotonic clock from the process's start, is now checked between rows: on
+  every row the window count and the window scan fetch, before the window cut drops any. The split pass's
+  `SPLIT_DEADLINE_S` is cut to it, so split time comes out of the run's budget. The deadline is best-effort: it cannot
+  interrupt a fetch already in flight or one redaction; the 3 min left of the unit's 15 cover one 150 s statement timeout.
+- At the first check between rows after the deadline, the run stops reading and still writes one line; a fetch or a
+  redaction already in flight can delay that check (the 3 min slack to the 15 min unit covers one statement timeout). The
+  line says how far the run got: drawers judged of the drawers in the window, and wings finished (a cheap count of the
+  window by wing runs first, without the text). It is a warn at least, never ok; a raw hit found before the deadline still
+  fails. When the count is cut, the scan is not started; when the window was cut, the split query is not sent and the
+  line says the split drawers were not joined. A run that finishes in time prints the same line as before.
+- #478 (metadata judged as a write does) was reverted with this change, its deploy held; it is back with the cheaper
+  metadata judging above.
+- Tests: `tests/test_secret_drawers_run_deadline.py` uses a fake clock that a fake redactor advances, and a stub psycopg.
 
 ### Fixed — *`--refile` judges metadata as a write does; it would have overwritten every `source_key`* (Flow 0346b107)
 
@@ -54,12 +276,22 @@
 - A second backup in the same second gets its own file (`-2`); it used to fail its batch.
 - `redact_rows` writes a page in one transaction across tables, with every backup on disk before the first update. It committed
   table by table, so a failure could leave a split half written, and a rerun with `--skip-kind code` could skip the rest. A page
-  that fails is now counted whole as failed, also when the embedder raises. The nightly palace-secrets redaction uses the same
-  writer: its hits are one batch, so one changed row fails that night's batch in every table, not in its own only.
+  that fails is now counted whole as failed, also when the embedder raises.
 - A split the old writer may have left half written (one table's chunks done, the other's raw) shows as `part-redacted` and is
   never skipped as only code.
 - A split is taken once per run by drawer: a chunk that changed after its split's page failed is no longer written alone.
 - `of which code-only` is counted without `--skip-kind` too. Tests: `tests/test_refile_page_is_one_transaction.py`.
+
+### Fixed — *CHECK palace-refile-zero suggests a bounded refile* (Flow 0346b107)
+
+- Its next step was `--refile --since 2000-01-01`, which reads the whole palace into memory. A warn now names today's own slice
+  (`--refile --slice K/N`: just what the check counted), a window hit the window's first day (`--since <date>`, with the
+  `--wing` filters as before), and both when both are needed.
+- Undated drawers no longer ask for a manual look: `--slice` reaches them.
+- A drawer that gains only `code` no longer fails or warns: it is counted apart, as information, except in money, squire and
+  ha. The check uses the refile's own rule, and its commands carry the new `--as-check`: `--skip-kind code` with that same
+  wing list, which the check and the refile now read from one place (`FULL_WINGS`).
+- The tests run the suggested commands over the same fake rows and compare what they would write with what was counted.
 
 ### Fixed — *CodeRabbit's round on #464: an unreadable hold no longer eats a queued save* (Flow a930b6e9)
 
@@ -1134,7 +1366,6 @@ logger, so it is visible in the daemon's own stream. That is one of #292's 19
 sites, routed here because #290 requires the failure to surface; the other 14 in
 this file remain #292's.
 
-
 ### Fixed — *#289: two warnings wrote to the root logger, not the daemon's*
 
 The daemon logs through `palace-daemon` (`main._log`) and `palace-daemon.rooms`
@@ -1165,7 +1396,6 @@ assertion red and no other.
 
 Records are matched by message content, never by line number: #289 cites
 `main.py:3631`, and the fix moves it.
-
 
 ### Fixed — *#285: a `room` filter may name any room that EXISTS, not only a canonical one*
 
