@@ -177,9 +177,25 @@ def invalidate_source(target: str) -> None:
             del _SOURCE_CACHE[key]
 
 
+_COUNT_SQL = "SELECT count(*) FROM mempalace_drawers WHERE metadata->>'source_file' = %s"
+
+
 def drawer_count(path: str, connect) -> int:
-    """Drawers filed under ``path`` exactly, through the same cache as ``source_status`` (GET /mine/drain-state)."""
-    return _drawer_side(path, connect)[0]
+    """Drawers filed under ``path`` exactly, read fresh (GET /mine/drain-state).
+
+    Never from or into the source cache: scripts/mine_share.py releases a share copy on a zero here, and a cached
+    lookup in flight across ``invalidate_source`` can store a stale zero (CodeRabbit 5087713607 on pd#495).
+    """
+    conn = connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SET LOCAL statement_timeout = '5s'")
+        cur.execute(_COUNT_SQL, (path,))
+        row = cur.fetchone()
+        conn.rollback()
+    finally:
+        conn.close()
+    return int(row[0])
 
 
 def _drawer_side(path: str, connect) -> "tuple[int, float | None, bool]":

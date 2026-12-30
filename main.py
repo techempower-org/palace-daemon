@@ -5597,7 +5597,8 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
 
 
 @app.get("/mine/drain-state")
-async def mine_drain_state(path: str, mode: str = "convos", x_api_key: str | None = Header(default=None)):
+async def mine_drain_state(path: str | None = None, mode: str = "convos",
+                           x_api_key: str | None = Header(default=None)):
     """The drain's state for ONE source path, and the drawers filed under it (Flow 26367afd).
 
     For scripts/mine_share.py: a share copy the daemon answered 202 (queued for its drain) whose file has gone is
@@ -5607,9 +5608,8 @@ async def mine_drain_state(path: str, mode: str = "convos", x_api_key: str | Non
     or when the count fails. ``done`` comes from the mined-state witness, which a long map prunes (gone files
     first), so the drawer count is what says whether anything was filed.
     """
-    _check_auth(x_api_key)
-    p = Path(path)
-    if not path or not p.is_absolute() or ".." in p.parts:
+    _check_auth(x_api_key)  # first: ``path`` is optional at the boundary so a missing one is 401, not 422 (CR 5087713630)
+    if not path or not Path(path).is_absolute() or ".." in Path(path).parts:
         raise HTTPException(status_code=422, detail="path must be absolute, with no '..'")
     if mode not in _MINE_VALID_MODES:
         raise HTTPException(status_code=422, detail=f"mode must be one of {sorted(_MINE_VALID_MODES)}")

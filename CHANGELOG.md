@@ -21,6 +21,10 @@
   active while mining, pending while owed back in memory, a failed mine dropped, done after, a gone file
   dropped);
   `tests/test_mine_share.py` (each answer's outcome; the one-release tests replaced).
+- CodeRabbit on 7d136254: the drawer count that can release a copy is read fresh (`count(*)`), never from or into the
+  source cache, where a lookup in flight across a mine's invalidation could leave a stale zero. A request with no
+  `path` is refused by auth first (401), then validated (422). A hold state whose count cannot be used (missing,
+  null, negative or boolean) still holds, and now fails the run (exit 1) like any unusable answer.
 
 ### Fixed — *CHECK palace-secret-drawers finishes the window of a run that was cut* (Flow 74811eb2)
 
