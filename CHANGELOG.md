@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+### Fixed — *the share sweep mines no session the palace holds under another path* (Flows 28b20196, 104ffdd8)
+
+- `POST /mine` names its `outcome` in every answer. An oversized transcript the drain has finished, unchanged since,
+  is answered `skipped` with `outcome: already_mined`; it used to be queued again each time, and dropped by the drain.
+- `GET /status/source?any_path=true` adds `session_paths`: the drawer count of every source path with that file name.
+  It steps through the distinct values of the `source_file` index at most once in ten minutes, and adds the paths the
+  daemon mines in between. A failed lookup is a 503, and so is one asked while another runs: it never waits, so a
+  plain `/status/source` is not held up. Without the flag nothing changes.
+  The walk and the paths mined since it are read in one lock hold, so a prune between them cannot drop a path the walk
+  lacks. `&exclude=<client path>` leaves that path out of `session_paths`, as sent and as `PALACE_DAEMON_PATH_MAP`
+  stores it.
+- `scripts/mine_share.py` skips a session that holds drawers under any other path (a differently encoded project dir,
+  another host's share path), and records an `already_mined` copy as mined, so no other copy is. It names the copy in
+  `exclude`, so the copy's own partial drawers never count as held elsewhere.
+- Deploy: restart the daemon before the next sweep. A sweep that asks the older daemon about a copy with no record
+  stops with exit 1, posts nothing and records nothing. A copy with its own record is refreshed as before: its check
+  asks about its home path alone, which every daemon answers. Another path's count that fails after a cached walk
+  is the lookup's 503 too, not a 500. The home path's own count failing is a 500, as on the plain route.
+
+### Security — *`/search/fast` and `/search/hybrid` search the sanitized query and say so* (Flow 6a099671; Oracle M1 on mempalace#783)
+
+- `GET /search/fast` put `q` in its SQL as given, and `POST /search/hybrid` reranked, and fell back to BM25, on the raw
+  text (its tool call did sanitize). Both now run mempalace's `sanitize_query` first and use only the cleaned query.
+- **`/search/hybrid` reports a changed query** as the `mempalace_search` tool does: `query_sanitized: true` and
+  `sanitizer`. If the tool's own second pass changes the query again, `sanitizer.clean_query` names the one it searched,
+  and the rerank uses that one.
+- Whitespace trimmed at the ends is not reported, by mempalace's own rule.
+- A query over 500 characters is sanitized on one of two threads of its own, so the event loop goes on meanwhile.
+- **`/search/fast` still answers a bare list in every case** and reports a changed query in headers:
+  `X-Palace-Query-Sanitized: 1`, and `X-Palace-Sanitizer` with the report's numbers as compact JSON. No header carries
+  query text; counts that would take the headers over 1 KB are left out. An in-process caller that passes no `response`
+  gets the hits without the report.
+- **A missing sanitizer refuses the search** (503). The raw query is never searched in its place.
+- Not changed: `/search/keyword` searches the raw query; `/search/age-fused` uses it for its graph step and rerank, and
+  `/search` for its rerank (their tool calls sanitize).
+
 ### Added — *CHECK palace-pg-idle-backends: idle postgres client backends, nightly*
 
 - `scripts/checks/pg_idle_backends.py` with `palace-check-pg-idle-backends.{service,timer}` (user units, 04:35): one

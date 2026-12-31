@@ -39,7 +39,12 @@ A session the palace already holds is not posted (2026-12-23, Flow 26ac2563: a t
 after its drawers were confirmed left its id with no local file, and this sweep re-filed lane hosts' stale copies
 of it under share paths, 27994 and 64305 duplicate drawers). Before a post the sweep asks the daemon's
 /status/source for the drawers at the session's own transcript path, ~/.claude/projects/<enc>/<id>.jsonl, where
-the Stop hook files them; any drawer there is a skip, and a count the daemon cannot give is a failure, not a mine. The checks run inside
+the Stop hook files them, and at every other source path with that file name (any_path=true, Flow 104ffdd8): a copy
+under a differently encoded project dir, or a share path the drain or an unrecorded mine filed. Any drawer there is a
+skip, and a count the daemon cannot give is a failure, not a mine. The copy's own share path does not count (the
+miner files it again without duplicates), and a copy with a record of its own asks about the home path alone, as it is
+the one chosen before. A daemon that answers without the other paths is older than this script: the run stops failed
+and records nothing, until the daemon is restarted. The checks run inside
 the post loop: at most --max-checks per run (default 50), and an unreachable daemon stops the run at the first
 one, recording that check as failed (a request refused before sending, for an off-host daemon URL, stops the
 run before any check). A held session is remembered per session id for HELD_RECHECK_S (6 h) and then asked again, through
@@ -60,27 +65,22 @@ other copies again. A dry run goes on from empty and says so.
 
 Limit: the mined record is written after the daemon answers. A mine that succeeds while the state write fails (or
 the run is killed between the two), or one the daemon took whose answer never came back (the connection dropped),
-leaves no record; if that copy then disappears, another host's copy could be mined again under its own path. A
-write failure stops the run and says so; the sweep cannot close the gap alone (the daemon has no session identity
-across paths).
-That also covers a session archived to the disks host, which happens only after its drawers there are counted. A
+leaves no record. The drawer check of another host's copy then finds the drawers under the first one's path, once
+any are filed. A write failure stops the run and says so.
+The check also covers a session archived to the disks host, which happens only after its drawers there are counted. A
 session mined from one host's copy (in the state file) is not mined again from another's, nor one whose copy the
-daemon queued for its drain (the drain files those drawers under the share path, which the drawer check does not
-read); a copy with a record of its own is still mined again when it changes. One run takes one copy of a
+daemon queued for its drain (which may not have filed a drawer yet); a copy with a record of its own is still mined again when it changes. One run takes one copy of a
 session: the oldest. A queued copy whose share file has gone (not there at all; any other stat failure keeps the
 hold) no longer holds its siblings back (xreview r1 #3 on #437, Sen 00:1x): a dropped drain entry must not keep a
 session out of the palace for ever. That happens once per session, ever: the release is written to the state
 (_released), and a second gone queued copy of the same session keeps holding (xreview r2 #2, Sen 00:3x).
 
 Limits, each with its own row (xreview r1 on #437):
-  - Releasing a gone queued copy can mine a session twice (once, by the one-release bound) when the drain had
-    filed drawers under that share path, which the sibling's check (its home path) does not read; and a session
-    whose second queued copy has gone stays held. The real answer is the drain's own state for
-    that path (pending / active / done / dropped): Flow 26367afd.
-  - A /mine skip that means "already mined from this path" records no ownership, so a later sibling can be mined
-    under another path: Flow 28b20196.
-  - Copies of one session under differently encoded project dirs check different home paths; a daemon lookup by
-    session id over all paths would close it: Flow 104ffdd8.
+  - Releasing a gone queued copy can mine a session twice (once, by the one-release bound) when the drain files its
+    first drawers for that share path only after the sibling's check; and a session whose second queued copy has gone
+    stays held. The real answer is the drain's own state for that path (pending / active / done / dropped): Flow
+    26367afd.
+  - Drawers filed privately are not counted, at any path: /status/source reads the shared collection.
   - The arrival-order schedule above (a persisted first-seen time): its own row from the #435 split.
 
 A file mined with rc 0 is recorded by (size, mtime_ns) in the state file (0600) and not posted again until
@@ -89,8 +89,9 @@ subprocess and the mine lock per settled file per run.
 
 A file the daemon answers 202 queued (an oversized transcript it mines in pieces through its drain) is recorded as
 queued, not mined: it is left alone for QUEUED_RECHECK_S (6 h), so a few oversized files cannot take every run's
---max posts, and then posted again (a drain that dropped it is retried; one that finished makes it a quick skip),
-or at once if it changes.
+--max posts, and then posted again (a drain that dropped it is retried), or at once if it changes. When the drain has
+finished it, the daemon answers that post with a skip whose outcome is already_mined, and it is recorded as mined
+(Flow 28b20196). Any other skip (paused, rebuilding, low disk) records nothing.
 """
 from __future__ import annotations
 
@@ -116,6 +117,7 @@ CHECK_TIMEOUT_S = 30.0  # urllib socket timeout for one /status/source read (per
 HELD_RECHECK_S = 6 * 3600.0  # a session found held is asked again after this, through any of its copies
 FAIL_BACKOFF_S = 3 * 3600.0  # a session whose check failed waits this long, so later sessions get the checks
 QUEUED_RECHECK_S = 6 * 3600.0  # a file the daemon queued for its drain is posted again after this (or on a change)
+OUTDATED = -2  # _held_drawers' status when the daemon answered without the session's other paths
 _RELEASED = "_released"  # state key: {session id: the one gone queued share path that released its siblings}
 _CHECKS = "_checks"  # state key: {session id: {"asked": t[, "held": n | "failed": true]}}; mined entries are paths
 TIMEOUT_S = 3600.0  # urllib socket timeout: per blocking read, not a whole-request deadline (the unit has that)
@@ -243,16 +245,34 @@ def _backed_off(seen: dict, now: float) -> bool:
     return seen.get("failed") is True and _age(now, seen.get("asked")) < FAIL_BACKOFF_S
 
 
-def _held_drawers(f: Path) -> tuple[int, int | None, str]:
-    """(HTTP status, drawers the palace holds from this session's own transcript path, that path). The count is
-    None when the daemon could not say (status 0 = not asked at all). The path is the one the Stop hook mines here,
-    built from the home dir like the wing (never from --local)."""
+def _is_count(n) -> bool:
+    return type(n) is int and n >= 0  # JSON true is an int subclass: not a count
+
+
+def _held_drawers(f: Path, chosen: bool) -> tuple[int, int | None, str]:
+    """(HTTP status, drawers the palace holds from this session, the path that holds them). The count is None when the
+    daemon could not say (status 0 = not asked at all). First the session's own transcript path, the one the Stop hook
+    mines here, built from the home dir like the wing (never from --local); then, unless this copy is the one
+    ``chosen`` before (it has a record), whichever other path but its own holds most: of equal ones the first in the
+    daemon's answer. When none holds any, the count is 0 and the path means nothing."""
     own = str(Path.home() / ".claude" / "projects" / f.parent.name / f.name)
-    status, doc = get_json("/status/source", {"path": own}, timeout=CHECK_TIMEOUT_S, who=WHO)
-    n = (doc or {}).get("drawers")
-    if status != 200 or type(n) is not int or n < 0:  # JSON true is an int subclass: not a count
+    # exclude: the daemon leaves this copy out of session_paths as /mine stores it, after its path map; the filter below
+    # still drops the untranslated path for a daemon that does not know the parameter.
+    params = {"path": own} if chosen else {"path": own, "any_path": "true", "exclude": str(f)}
+    status, doc = get_json("/status/source", params, timeout=CHECK_TIMEOUT_S, who=WHO)
+    doc = doc or {}
+    n = doc.get("drawers")
+    if status != 200 or not _is_count(n):
         return status, None, own
-    return status, n, own
+    if n or chosen:
+        return status, n, own
+    if "session_paths" not in doc:
+        return OUTDATED, None, own
+    paths = doc["session_paths"]
+    if not isinstance(paths, dict) or not all(_is_count(v) for v in paths.values()):
+        return status, None, own
+    where = max((p for p in paths if p != str(f)), key=lambda p: paths[p], default=own)
+    return status, paths.get(where, 0), where
 
 
 def main(argv: list[str]) -> int:
@@ -395,16 +415,22 @@ def main(argv: list[str]) -> int:
             say(f"{WHO}: drawer-check cap ({args.max_checks}) reached; the rest wait for the next run")
             break
         checks += 1
-        status, held, own = _held_drawers(f)
+        status, held, own = _held_drawers(f, str(f) in state)
         asked = _now()  # not the run's start: posts before this check may have taken hours (CodeRabbit)
         if status == REFUSED:
             # refused before sending (the env changed after the preflight): no check, nothing recorded, and every
             # later request would be refused the same way (xreview r2 #1 on pd#437)
             return 1
         if status == 503:
-            # the daemon has no postgres backend: true of every session, so no session is recorded or backed off and
-            # the run stops failed (CodeRabbit on b8cf2af6); a per-session answer such as 422 goes on below
-            say(f"{WHO}: the daemon has no postgres backend (503 from /status/source); nothing checked", err=True)
+            # the daemon has no postgres backend, or could not look the paths up: true of every session, so no session
+            # is recorded or backed off and the run stops failed (CodeRabbit on b8cf2af6); a per-session answer such as
+            # 422 goes on below
+            say(f"{WHO}: the daemon has no postgres backend, or its lookup failed (503 from /status/source); "
+                "nothing checked", err=True)
+            return 1
+        if status == OUTDATED:  # true of every session too
+            say(f"{WHO}: the daemon did not answer for the session's other paths; it is older than this script: "
+                "restart it", err=True)
             return 1
         if status == 0:
             # sent and no answer (refused connection, timeout): recorded, so this session backs off and the next run
@@ -452,7 +478,8 @@ def main(argv: list[str]) -> int:
         if status == 202 and doc is not None and doc.get("queued") is True:
             # The daemon took an oversized transcript into its drain, which mines it in pieces. Recorded as queued,
             # not mined: left alone for QUEUED_RECHECK_S so it does not take this run's --max budget every run
-            # (xreview r2 on #436), then posted again (a dropped drain entry is retried; a finished one skips).
+            # (xreview r2 on #436), then posted again (a dropped drain entry is retried; a finished one is answered
+            # already_mined, below).
             skipped += 1
             state[str(f)] = {"queued": [st.st_size, st.st_mtime_ns], "at": _now()}
             try:
@@ -468,7 +495,16 @@ def main(argv: list[str]) -> int:
             continue
         if doc.get("skipped"):
             skipped += 1
-            say(f"  skipped {label}: {shown(doc.get('reason', ''), head=200)}")
+            if doc.get("outcome") != "already_mined":
+                say(f"  skipped {label}: {shown(doc.get('reason', ''), head=200)}")
+                continue
+            state[str(f)] = [st.st_size, st.st_mtime_ns]  # the palace's, from this copy: no sibling is mined
+            try:
+                _save_state(state_path, state)
+            except OSError as exc:
+                say(f"{WHO}: state {state_path} not written: {type(exc).__name__}: {exc.strerror}; stopping", err=True)
+                return 1
+            say(f"  skipped {label}: already mined ({shown(doc.get('reason', ''), head=200)})")
             continue
         rc = doc.get("returncode")
         if type(rc) is int and rc == 0:  # JSON false and 0.0 also == 0: neither is a mine's exit code (xreview r1)
