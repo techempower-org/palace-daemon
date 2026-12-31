@@ -708,19 +708,25 @@ async def search_age_fused(
         ) | ({"wing": wing} if wing else {}) | ({"room": room} if room else {})
           | ({"all_classes": True} if body.all_classes else {})},
     })
-    vec_hits = (main._unwrap(vec_result) or {}).get("results") or []
+    vec_payload = main._unwrap(vec_result) if isinstance(vec_result, dict) else {}
+    if not isinstance(vec_payload, dict):
+        vec_payload = {}
+    vec_hits = vec_payload.get("results") or []
+    # CodeRabbit 5112320174: the tool sanitizes the query again, and a second pass can change it. Its hits are for
+    # the query it searched, so the extractor, the rerank and the report use that one (as /search/hybrid does).
+    query = search_sanitize.searched_query(vec_payload, query)
 
     # Step 2: AGE graph entity-overlap.
     dsn = os.environ.get("MEMPALACE_POSTGRES_DSN")
     if not dsn:
         # No AGE access — fall through to vector-only with a warning trace.
         if include_trace:
-            return search_sanitize.attach_report(main._rerank.rerank_response(query, {"results": vec_hits[:limit], "trace": {
+            return search_sanitize.attach_report(_with_tool_report(main._rerank.rerank_response(query, {"results": vec_hits[:limit], "trace": {
                 "n_vector": len(vec_hits), "n_graph": 0, "n_after_fusion": min(limit, len(vec_hits)),
                 "warning": "MEMPALACE_POSTGRES_DSN not set; age-fused falls back to vector-only",
-            }}, enabled=rr), report)
-        return search_sanitize.attach_report(
-            main._rerank.rerank_response(query, {"results": vec_hits[:limit]}, enabled=rr), report)
+            }}, enabled=rr), vec_payload), report)
+        return search_sanitize.attach_report(_with_tool_report(
+            main._rerank.rerank_response(query, {"results": vec_hits[:limit]}, enabled=rr), vec_payload), report)
 
     # Initialize *before* the AGE lookup so the trace block can read it
     # even when the lookup raises before extraction happens.
@@ -903,8 +909,7 @@ async def search_age_fused(
         out_hits.append(hit)
 
     response = {"results": out_hits}
-    vec_payload = main._unwrap(vec_result) if isinstance(vec_result, dict) else {}
-    if isinstance(vec_payload, dict):
+    if vec_payload:
         if vec_payload.get("judged_excluded"):
             response["judged_excluded"] = vec_payload["judged_excluded"]
         if vec_payload.get("warnings"):
@@ -918,7 +923,20 @@ async def search_age_fused(
             "query_entities": [e.name for e in query_entities],
             "skipped_entities": skipped_entities,
         }
-    return search_sanitize.attach_report(main._rerank.rerank_response(query, response, enabled=rr), report)
+    return search_sanitize.attach_report(
+        _with_tool_report(main._rerank.rerank_response(query, response, enabled=rr), vec_payload), report)
+
+
+def _with_tool_report(response, vec_payload: dict):
+    """Carry the mempalace_search tool's own sanitize report onto a response age-fused built from its hits.
+
+    ``attach_report`` then names the query the tool searched when its second pass changed it, as on /search/hybrid,
+    whose answer is the tool's payload itself (CodeRabbit 5112320174 on #505)."""
+    if isinstance(response, dict):
+        for key in ("query_sanitized", "sanitizer"):
+            if key in vec_payload:
+                response[key] = vec_payload[key]
+    return response
 
 
 @router.get("/context")

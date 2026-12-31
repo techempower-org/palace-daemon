@@ -11,6 +11,9 @@
 - A changed query is reported on the response as `query_sanitized: true` and `sanitizer`, as on `/search/hybrid`; on
   `/search/age-fused` that holds for the vector-only fallback too.
 - A missing sanitizer refuses the search (503) before any search, extraction or tool call.
+- The `mempalace_search` tool sanitizes the cleaned query again, and a second pass can change it. `/search/age-fused`
+  now gives the extractor and the rerank the query the tool searched, and reports that one, on every answer (CodeRabbit
+  on #505).
 - `/search`'s health probe still compares the raw `q`, so a contaminated query the sanitizer cuts down to the probe takes
   the normal search path; that query now reaches `mempalace_search` cleaned (`tests/test_search_health_probe.py` says so).
 - Tests: `tests/test_search_doors_sanitize.py`.
