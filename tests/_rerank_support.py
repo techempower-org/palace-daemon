@@ -18,9 +18,11 @@ directory from the code under test, so it cannot drift from what
 `rerank.py` will load:
 
 * model  — ``rerank._RERANK_MODEL`` (honours ``PALACE_RERANK_MODEL``)
-* cache  — ``rerank.cache_dir_path()``, the directory ``rerank.py`` passes to
-  ``Ranker(cache_dir=...)`` (``PALACE_RERANK_CACHE_DIR``, else
-  ``~/.cache/palace-daemon/flashrank``). It used to be FlashRank's default,
+* cache  — ``rerank.cache_dir_path()``, the persistent cache root
+  (``PALACE_RERANK_CACHE_DIR``, else ``~/.cache/palace-daemon/flashrank``) where
+  the model is kept. It is not the directory FlashRank is given: each load
+  copies the model into a fresh ``.load-*`` directory inside it and passes that
+  to ``Ranker(cache_dir=...)``. The root used to be FlashRank's default,
   ``/tmp``, shared with every user on the host.
 
 On a CI runner that directory is empty at the start of every job, so a live
