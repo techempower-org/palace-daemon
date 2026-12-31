@@ -15,6 +15,25 @@
   the normal search path; that query now reaches `mempalace_search` cleaned (`tests/test_search_health_probe.py` says so).
 - Tests: `tests/test_search_doors_sanitize.py`.
 
+### Fixed — *the share sweep mines no session the palace holds under another path* (Flows 28b20196, 104ffdd8)
+
+- `POST /mine` names its `outcome` in every answer. An oversized transcript the drain has finished, unchanged since,
+  is answered `skipped` with `outcome: already_mined`; it used to be queued again each time, and dropped by the drain.
+- `GET /status/source?any_path=true` adds `session_paths`: the drawer count of every source path with that file name.
+  It steps through the distinct values of the `source_file` index at most once in ten minutes, and adds the paths the
+  daemon mines in between. A failed lookup is a 503, and so is one asked while another runs: it never waits, so a
+  plain `/status/source` is not held up. Without the flag nothing changes.
+  The walk and the paths mined since it are read in one lock hold, so a prune between them cannot drop a path the walk
+  lacks. `&exclude=<client path>` leaves that path out of `session_paths`, as sent and as `PALACE_DAEMON_PATH_MAP`
+  stores it.
+- `scripts/mine_share.py` skips a session that holds drawers under any other path (a differently encoded project dir,
+  another host's share path), and records an `already_mined` copy as mined, so no other copy is. It names the copy in
+  `exclude`, so the copy's own partial drawers never count as held elsewhere.
+- Deploy: restart the daemon before the next sweep. A sweep that asks the older daemon about a copy with no record
+  stops with exit 1, posts nothing and records nothing. A copy with its own record is refreshed as before: its check
+  asks about its home path alone, which every daemon answers. Another path's count that fails after a cached walk
+  is the lookup's 503 too, not a 500. The home path's own count failing is a 500, as on the plain route.
+
 ### Security — *`/search/fast` and `/search/hybrid` search the sanitized query and say so* (Flow 6a099671; Oracle M1 on mempalace#783)
 
 - `GET /search/fast` put `q` in its SQL as given, and `POST /search/hybrid` reranked, and fell back to BM25, on the raw
@@ -30,6 +49,16 @@
   gets the hits without the report.
 - **A missing sanitizer refuses the search** (503). The raw query is never searched in its place.
 - `/search/keyword`, `/search/age-fused` and `/search` are covered by the entry above (Flow 823f0119).
+
+### Added — *CHECK palace-pg-idle-backends: idle postgres client backends, nightly*
+
+- `scripts/checks/pg_idle_backends.py` with `palace-check-pg-idle-backends.{service,timer}` (user units, 04:35): one
+  read-only `pg_stat_activity` query in the database container gives client backends in total, idle, idle in
+  transaction and active, the oldest idle age, and the count idle over `PG_IDLE_MAX_AGE_H` (24). It warns above
+  `PG_IDLE_WARN_COUNT` (8) idle or on any backend idle over the age limit, and fails when the query cannot run.
+- Why a check and not a cap: there is no pool to cap, and an idle backend's own memory measured 0-15 MiB (its resident
+  size is the shared buffers, counted once per process). A connection left idle for a day is still worth seeing.
+- Deploy: `scripts/systemd/install-checks.sh` installs the new timer with the others and runs it once.
 
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 
