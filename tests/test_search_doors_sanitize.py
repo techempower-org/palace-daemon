@@ -155,12 +155,12 @@ class SearchAgeFused(_Door):
             p.start()
             self.addCleanup(p.stop)
 
-    async def _post(self, q, dsn=True):
+    async def _post(self, q, dsn=True, trace=True):
         env = {"MEMPALACE_POSTGRES_DSN": "postgresql://fake/none"} if dsn else {}
         with patch.dict(os.environ, env, clear=False):
             if not dsn:
                 os.environ.pop("MEMPALACE_POSTGRES_DSN", None)
-            return await search_routes.search_age_fused(SearchAgeFusedBody(query=q, include_trace=True),
+            return await search_routes.search_age_fused(SearchAgeFusedBody(query=q, include_trace=trace),
                                                         x_api_key=None, dry_run_given=False)
 
     async def test_a_changed_query_is_searched_extracted_and_reranked_clean(self):
@@ -176,6 +176,14 @@ class SearchAgeFused(_Door):
         response = await self._post(RAW, dsn=False)
         self.assertEqual(self.sent, [CLEAN])
         self.assertEqual(self.reranked, [CLEAN])
+        self.assert_reported(response)
+
+    async def test_the_vector_only_fallback_without_a_trace_reranks_clean_and_reports(self):
+        # The fallback has a second return when no trace is asked for (mutant agefused-plain-fallback-no-report).
+        response = await self._post(RAW, dsn=False, trace=False)
+        self.assertEqual(self.sent, [CLEAN])
+        self.assertEqual(self.reranked, [CLEAN])
+        self.assertNotIn("trace", response)
         self.assert_reported(response)
 
     async def test_an_unchanged_query_is_used_as_given_and_not_reported(self):
