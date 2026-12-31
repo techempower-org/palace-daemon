@@ -21,6 +21,23 @@
   asks about its home path alone, which every daemon answers. Another path's count that fails after a cached walk
   is the lookup's 503 too, not a 500. The home path's own count failing is a 500, as on the plain route.
 
+### Security — *`/search/fast` and `/search/hybrid` search the sanitized query and say so* (Flow 6a099671; Oracle M1 on mempalace#783)
+
+- `GET /search/fast` put `q` in its SQL as given, and `POST /search/hybrid` reranked, and fell back to BM25, on the raw
+  text (its tool call did sanitize). Both now run mempalace's `sanitize_query` first and use only the cleaned query.
+- **`/search/hybrid` reports a changed query** as the `mempalace_search` tool does: `query_sanitized: true` and
+  `sanitizer`. If the tool's own second pass changes the query again, `sanitizer.clean_query` names the one it searched,
+  and the rerank uses that one.
+- Whitespace trimmed at the ends is not reported, by mempalace's own rule.
+- A query over 500 characters is sanitized on one of two threads of its own, so the event loop goes on meanwhile.
+- **`/search/fast` still answers a bare list in every case** and reports a changed query in headers:
+  `X-Palace-Query-Sanitized: 1`, and `X-Palace-Sanitizer` with the report's numbers as compact JSON. No header carries
+  query text; counts that would take the headers over 1 KB are left out. An in-process caller that passes no `response`
+  gets the hits without the report.
+- **A missing sanitizer refuses the search** (503). The raw query is never searched in its place.
+- Not changed: `/search/keyword` searches the raw query; `/search/age-fused` uses it for its graph step and rerank, and
+  `/search` for its rerank (their tool calls sanitize).
+
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 
 - 2026-12-27 21:43/21:48: two Stop-hook diary saves were logged FAILED during a statement-timeout burst. The hook
