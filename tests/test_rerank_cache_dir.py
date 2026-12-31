@@ -1173,6 +1173,30 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
 
         self.reload_bounded(add, detail="planted.bin is not in the manifest")
 
+    # CodeRabbit 5054222630 and xreview r6 LOW 5 on #412: the helper must end a reload that blocks on anything, not
+    # only one that reads past the limit, and leave no worker holding its patches after the test
+    def test_a_reload_that_blocks_without_reading_is_ended_at_the_limit_and_leaves_nothing_running(self):
+        self.load()
+        real_check = rerank._check_inside
+        block = threading.Event()
+        self.addCleanup(block.set)  # lets a worker the helper failed to end finish, so it cannot hang the suite
+
+        def hang(_path):
+            block.wait()  # never set during the call: no read, no open, just a stall
+
+        threads_before = set(threading.enumerate())
+        started = time.monotonic()
+        with self.assertRaises(AssertionError) as caught:
+            self.reload_bounded(hang, limit=1.0)
+        self.assertLess(time.monotonic() - started, 15.0)
+        self.assertIn("did not finish within 1 s", str(caught.exception))
+        self.assertIs(rerank._check_inside, real_check, "a worker still holds the reload's patch")
+        left = [x for x in set(threading.enumerate()) - threads_before if x.is_alive()]
+        self.assertEqual(left, [], "a reload worker outlived the call")
+        import multiprocessing
+
+        self.assertEqual(multiprocessing.active_children(), [], "a reload child outlived the call")
+
 
 
 if __name__ == "__main__":
