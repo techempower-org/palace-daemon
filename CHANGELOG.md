@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixed — *`mempalace_mined`: `limit: 0` means all, and `page_size` / `after` page every source off the index* (Flow c4d44b85, mempalace#620)
+
+- The CLI documents `mempalace mined --limit 0` as "show all"; the tool refused 0 ("limit must be positive"). It now
+  means all, as omitting it does. A negative limit is still refused.
+- `limit` never bounded the query: the whole `GROUP BY wing, source_file` ran under the tool's 10 s statement timeout
+  and the per-wing cut came after, so on a large palace every call could time out. New `page_size` (1..5000) returns
+  one keyset page of `(source_file, wing)` groups in source_file order, with `page: {size, returned, next_after}`;
+  pass `next_after` as `after` for the next page (`None` on the last). That order is mempalace's source_file lookup
+  index (`((metadata->>'source_file'), id)`), so a page reads only its own groups' drawers. `page_size` with `limit`
+  is refused (a per-wing cut means nothing on a page), and so is `after` without `page_size`.
+- Without `page_size` the query and the answer are as before.
+- Tests: `tests/test_mined_paging.py`; `tests/test_mined_paging_live.py` (with `MINED_TEST_DSN`: every page together
+  is the full listing, and a page's plan reads the index under its LIMIT with no sequential scan; run on a throwaway
+  postgres 16). `tests/test_daemon_native_tools.py`'s refusal of 0 is now a refusal of -1.
+- The mempalace CLI's `--limit 0` still says "only with --palace" until its side pages through `page_size`.
+
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 
 - 2026-12-27 21:43/21:48: two Stop-hook diary saves were logged FAILED during a statement-timeout burst. The hook
