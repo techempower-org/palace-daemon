@@ -3348,6 +3348,139 @@ class PalaceBackup(unittest.TestCase):
                              ["mempalace-20261118.sql.gz", "mempalace-20261120.sql.gz"])
 
 
+    # --- the off-host copy (Flow 223d9387: a failed copy on the backup server alerted nobody) ---
+
+    OFF_UNIT = {"LoadState": "loaded", "Result": "success", "ExecMainStatus": "0", "ActiveState": "inactive"}
+
+    def _off(self, found, copies=None, **unit):
+        u = dict(self.OFF_UNIT, **unit)
+        return {"copies": [found[-2][:2] + (0.0,), found[-1][:2] + (0.0,)] if copies is None else copies, "unit": u}
+
+    def _assess_off(self, off, sizes=(4e9, 4.1e9, 4.2e9)):
+        found = self._dumps(list(sizes))
+        if callable(off):
+            off = off(found)
+        return pbk.assess(found, self.NOW, self.unit(), "active", self.wrap(self.good(found)),
+                          (found[-1][1], found[-1][2]), None, off)
+
+    def test_offhost_not_configured_says_nothing(self):
+        state, fact = self._assess_off(None)
+        self.assertEqual(state, "ok", fact)
+        self.assertNotIn("off-host", fact)
+
+    def test_offhost_newest_same_size_and_a_good_unit_is_ok(self):
+        state, fact = self._assess_off(lambda f: self._off(f))
+        self.assertEqual(state, "ok", fact)
+        self.assertIn("off-host copy 20261112 same size", fact)
+        self.assertIn("off-host unit last result success (exit 0)", fact)
+
+    def test_offhost_behind_the_newest_dump_fails_and_warns_while_the_copy_runs(self):
+        behind = lambda f, **u: self._off(f, copies=[f[-2][:2] + (0.0,)], **u)
+        state, fact = self._assess_off(lambda f: behind(f))
+        self.assertEqual(state, "fail", fact)
+        self.assertIn("the newest off-host copy is 20261111, not the newest dump", fact)
+        state, fact = self._assess_off(lambda f: behind(f, ActiveState="active"))
+        self.assertEqual(state, "warn", fact)
+        self.assertIn("off-host copy still running", fact)
+
+    def test_offhost_size_differs_fails(self):
+        state, fact = self._assess_off(lambda f: self._off(f, copies=[(f[-1][0], f[-1][1] - 1, 0.0)]))
+        self.assertEqual(state, "fail", fact)
+        self.assertIn("differs in size", fact)
+
+    def test_offhost_unit_failed_fails_although_the_copy_is_there(self):
+        state, fact = self._assess_off(lambda f: self._off(f, Result="exit-code", ExecMainStatus="1"))
+        self.assertEqual(state, "fail", fact)
+        self.assertIn("the off-host copy unit's last run failed", fact)
+
+    def test_offhost_unit_not_loaded_fails_whatever_result_it_shows(self):
+        # systemctl show on a unit that does not exist prints Result=success ExecMainStatus=0
+        state, fact = self._assess_off(lambda f: self._off(f, LoadState="not-found"))
+        self.assertEqual(state, "fail", fact)
+        self.assertIn("the off-host copy unit is not-found", fact)
+
+    def test_offhost_unreadable_or_empty_fails(self):
+        state, fact = self._assess_off({"error": "ssh exit 255"})
+        self.assertEqual(state, "fail", fact)
+        self.assertIn("the off-host copy could not be read: ssh exit 255", fact)
+        state, fact = self._assess_off(lambda f: self._off(f, copies=[]))
+        self.assertEqual(state, "fail", fact)
+        self.assertIn("no off-host copy", fact)
+        state, fact = self._assess_off(lambda f: self._off(f, copies=[], ActiveState="activating"))
+        self.assertEqual(state, "warn", fact)
+
+    def test_parse_offhost_shapes(self):
+        unit = "Result=success\nExecMainStatus=0\nLoadState=loaded\nActiveState=inactive\n"
+        out = pbk.parse_offhost("mempalace-20261230.sql.gz 7346400883 1798626951.8594\n"
+                                "mempalace-20261229.sql.gz 7092546671 1798541124.12\n---\n" + unit)
+        self.assertEqual([c[:2] for c in out["copies"]],
+                         [("mempalace-20261229.sql.gz", 7092546671), ("mempalace-20261230.sql.gz", 7346400883)])
+        self.assertEqual(out["unit"]["LoadState"], "loaded")
+        self.assertEqual(pbk.parse_offhost("---\n" + unit)["copies"], [])
+        self.assertEqual(pbk.parse_offhost("!find-failed\n---\n" + unit),
+                         {"error": "the copy directory could not be listed"})
+        self.assertEqual(pbk.parse_offhost("secret.txt 12 1.0\n---\n" + unit), {"error": "unexpected output"})
+        self.assertEqual(pbk.parse_offhost("mempalace-20261230.sql.gz 1 1.0\n"), {"error": "unexpected output"})
+        self.assertEqual(pbk.parse_offhost(""), {"error": "unexpected output"})
+
+    def test_read_offhost_refuses_settings_it_cannot_trust_before_any_ssh(self):
+        bad = [("-oProxyCommand=x", "/d", "database-backup.service"), ("host", "rel/dir", "database-backup.service"),
+               ("host", "/d/../etc", "database-backup.service"), ("host", "/d;rm", "database-backup.service"),
+               ("host", "/d", "x.timer"), ("host", "/d", "a b.service"), ("", "/d", "database-backup.service")]
+        with mock.patch.object(pbk.subprocess, "run", side_effect=AssertionError("ssh ran")):
+            for args in bad:
+                self.assertEqual(pbk.read_offhost(*args), {"error": "the off-host settings are not understood"},
+                                 args)
+
+    def test_read_offhost_argv_and_a_failed_ssh(self):
+        seen = []
+
+        def fake(argv, **kw):
+            seen.append((argv, kw.get("input")))
+            return mock.Mock(returncode=0, stdout="---\nLoadState=loaded\n")
+        with mock.patch.object(pbk.subprocess, "run", side_effect=fake):
+            pbk.read_offhost("backuphost", "/srv/dumps", "database-backup.service")
+        argv, script = seen[0]
+        self.assertEqual(argv[:6], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--"])
+        self.assertEqual(argv[6:], ["backuphost", "bash", "-s", "--", "/srv/dumps", "database-backup.service"])
+        self.assertIn("sudo -n find", script)
+        with mock.patch.object(pbk.subprocess, "run", return_value=mock.Mock(returncode=255, stdout="x")):
+            self.assertEqual(pbk.read_offhost("h", "/d", "database-backup.service"), {"error": "ssh exit 255"})
+        with mock.patch.object(pbk.subprocess, "run", side_effect=pbk.subprocess.TimeoutExpired("ssh", 90)):
+            self.assertEqual(pbk.read_offhost("h", "/d", "database-backup.service"),
+                             {"error": "ssh failed (TimeoutExpired)"})
+
+    def _body_line(self, env):
+        found = self._dumps([4e9, 4.1e9, 4.2e9])
+        lines, calls = [], []
+
+        def fake_read(*a):
+            calls.append(a)
+            return {"error": "ssh exit 255"}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, dict({"PALACE_CHECKS_DIR": d, "PALACE_BACKUP_DIR": d}, **env)), \
+                mock.patch.object(pbk, "dumps", return_value=found), \
+                mock.patch.object(pbk, "show", side_effect=lambda *a: dict(self.unit())), \
+                mock.patch.object(pbk, "read_offhost", side_effect=fake_read), \
+                mock.patch.object(pbk.dt, "datetime", wraps=dt.datetime) as fake_dt, \
+                mock.patch.object(pbk, "emit", side_effect=lambda _n, text: lines.append(text)):
+            if not env:
+                os.environ.pop("PALACE_BACKUP_OFFHOST_HOST", None)
+            fake_dt.now.return_value = dt.datetime.fromtimestamp(self.NOW)
+            pbk.body(False)
+        return lines[0], calls
+
+    def test_body_reads_offhost_only_when_configured(self):
+        line, calls = self._body_line({})
+        self.assertEqual(calls, [])
+        self.assertNotIn("off-host", line)
+        line, calls = self._body_line({"PALACE_BACKUP_OFFHOST_HOST": "backuphost",
+                                       "PALACE_BACKUP_OFFHOST_DIR": "/srv/dumps"})
+        self.assertEqual(calls, [("backuphost", "/srv/dumps", "database-backup.service")])
+        self.assertIn("off-host copy could not be read", line)
+        self.assertNotIn("backuphost", line)
+        self.assertNotIn("/srv/dumps", line)
+
 class _FakeCursor:
     def __init__(self, row):
         self._row = row

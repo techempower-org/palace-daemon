@@ -14,7 +14,13 @@ unit's env file; no path or host is named in this repo):
 - the dump unit's last result and exit status, and whether its timer is active;
 - the last COMPLETED ``--integrity`` run, bound to the dump it read (name, size, mtime): a dump changed
   since or a failed run fails the line; a re-run in progress only adds a note, and one that never
-  finishes fails it.
+  finishes fails it;
+- the off-host copy, when ``PALACE_BACKUP_OFFHOST_HOST`` and ``PALACE_BACKUP_OFFHOST_DIR`` are set (Flow 223d9387:
+  a failed copy on the backup server alerted nobody). One ssh read (BatchMode, the dump directory through
+  ``sudo -n find``, since it is root-only there): the newest copy there must be the newest dump here, byte for
+  byte the same size, and the copying unit (``PALACE_BACKUP_OFFHOST_UNIT``, default ``database-backup.service``)
+  loaded with a successful last run. A copy run still going only warns; a host that cannot be read fails. The
+  line says "off-host" and never names the host or the path.
 
 Weekly, ``--integrity`` decompresses the newest dump end to end at idle I/O; gzip must exit 0 and the
 last non-empty line must be pg_dump's closing line. It defers (no record) while the dump unit runs or
@@ -51,6 +57,19 @@ PERIOD_H = float(os.environ.get("PALACE_BACKUP_PERIOD_H", "24"))
 SETTLE_MIN = 10
 FOOTER = b"-- PostgreSQL database dump complete"
 TAIL = 4096
+OFFHOST_UNIT_DEFAULT = "database-backup.service"
+_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+_ABSDIR = re.compile(r"^/[A-Za-z0-9._/-]+$")
+_UNITNAME = re.compile(r"^[A-Za-z0-9@._-]+\.service$")
+_COPY = re.compile(r"^(mempalace-\d{8}\.sql\.gz) (\d+) (\d+(?:\.\d+)?)$")
+# Runs on the backup server (bash -s DIR UNIT); both arguments are checked against _ABSDIR/_UNITNAME first.
+OFFHOST_REMOTE = r"""
+set -u
+sudo -n find "$1" -maxdepth 1 -type f -name 'mempalace-[0-9]*.sql.gz' -printf '%f %s %T@\n' 2>/dev/null \
+  || echo '!find-failed'
+echo '---'
+systemctl show "$2" --timestamp=unix -p LoadState -p Result -p ExecMainStatus -p ActiveState
+"""
 
 
 def dumps(directory: Path) -> list[tuple[str, int, float]]:
@@ -151,6 +170,74 @@ def integrity_facts(rec: dict | None, current: tuple[int, float] | None, newest:
             fact.append(f"integrity re-run in progress since {hhmm(since)}")
 
 
+def parse_offhost(out: str) -> dict:
+    """The remote read's stdout as {"copies": [(name, size, mtime)…] oldest first, "unit": {…}}, or {"error": why}
+    when its shape is not the one OFFHOST_REMOTE prints (never what it printed)."""
+    lines = out.splitlines()
+    if "---" not in lines:
+        return {"error": "unexpected output"}
+    cut = lines.index("---")
+    head, tail = "\n".join(lines[:cut]), "\n".join(lines[cut + 1:])
+    rows = [ln for ln in head.splitlines() if ln.strip()]
+    if "!find-failed" in rows:
+        return {"error": "the copy directory could not be listed"}
+    copies = []
+    for ln in rows:
+        m = _COPY.match(ln.strip())
+        if not m:
+            return {"error": "unexpected output"}
+        copies.append((m.group(1), int(m.group(2)), float(m.group(3))))
+    copies.sort(key=lambda c: DUMP.match(c[0]).group(1))
+    return {"copies": copies, "unit": unit_state(tail)}
+
+
+def read_offhost(host: str, directory: str, unit: str) -> dict:
+    """One ssh read of the backup server (see OFFHOST_REMOTE); {"error": why} when it cannot be done."""
+    if not (_HOST.match(host) and _ABSDIR.match(directory) and ".." not in directory and _UNITNAME.match(unit)):
+        return {"error": "the off-host settings are not understood"}
+    try:
+        p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", host, "bash", "-s", "--",
+                            directory, unit], input=OFFHOST_REMOTE, capture_output=True, text=True, timeout=90,
+                           check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"error": f"ssh failed ({type(exc).__name__})"}
+    if p.returncode != 0:
+        return {"error": f"ssh exit {p.returncode}"}
+    return parse_offhost(p.stdout)
+
+
+def offhost_facts(off: dict | None, found, fails: list, warns: list, fact: list) -> None:
+    """The off-host copy against the newest dump here (``off`` None: not configured, nothing said)."""
+    if off is None:
+        return
+    if off.get("error"):
+        fails.append(f"the off-host copy could not be read: {off['error']}")
+        return
+    copies, unit = off.get("copies") or [], off.get("unit") or {}
+    running = unit.get("ActiveState") in ("activating", "active", "deactivating")
+    if not copies:
+        (warns if running else fails).append("no off-host copy" + (" yet (the copy is running)" if running else ""))
+    elif found:
+        name, size, _ = copies[-1]
+        date = DUMP.match(name).group(1)
+        if name != found[-1][0]:
+            if running:
+                warns.append(f"off-host copy still running (newest off-host {date})")
+            else:
+                fails.append(f"the newest off-host copy is {date}, not the newest dump")
+        elif size != found[-1][1]:
+            fails.append(f"the off-host copy of {date} differs in size from the dump")
+        else:
+            fact.append(f"off-host copy {date} same size")
+    load, result, status = unit.get("LoadState", "?"), unit.get("Result", "?"), unit.get("ExecMainStatus", "?")
+    if load != "loaded":
+        fails.append(f"the off-host copy unit is {load}")
+    else:
+        fact.append(f"off-host unit last result {result} (exit {status})")
+        if result != "success" or status != "0":
+            fails.append("the off-host copy unit's last run failed")
+
+
 def globals_name(dump: str) -> str:
     """The globals file written by the same run as ``dump`` (the role and its settings, no passwords)."""
     return f"mempalace-globals-{DUMP.match(dump).group(1)}.sql.gz"
@@ -158,10 +245,10 @@ def globals_name(dump: str) -> str:
 
 def assess(found: list[tuple[str, int, float]], now: float, unit: dict, timer_active: str,
            integrity: dict | None, integrity_current: tuple[int, float] | None = None,
-           globals_ok: bool | None = None) -> tuple[str, str]:
+           globals_ok: bool | None = None, offhost: dict | None = None) -> tuple[str, str]:
     """(state, fact). ``integrity_current`` is (size, mtime) of the dump the integrity record names, as it
     is now, or None when that dump has aged out. ``globals_ok``: whether the newest dump's globals file exists
-    and is non-empty (None: not looked at)."""
+    and is non-empty (None: not looked at). ``offhost``: the off-host read (None: not configured)."""
     fails, warns, fact = [], [], []
     if found and globals_ok is not None:
         if globals_ok:
@@ -197,6 +284,7 @@ def assess(found: list[tuple[str, int, float]], now: float, unit: dict, timer_ac
     if result != "success" or status not in ("0", "?"):
         fails.append("the dump unit's last run failed")
     integrity_facts(integrity, integrity_current, found[-1][0] if found else None, now, fails, warns, fact)
+    offhost_facts(offhost, found, fails, warns, fact)
     state = "fail" if fails else "warn" if warns else "ok"
     return state, ", ".join(fact) + (f" [{'; '.join(fails + warns)}]" if fails or warns else "")
 
@@ -359,7 +447,12 @@ def body(do_integrity: bool) -> None:
             gok = (directory / globals_name(found[-1][0])).stat().st_size > 0
         except OSError:
             gok = False
-    state, fact = assess(found, dt.datetime.now().timestamp(), unit, timer, rec, current, gok)
+    off = None
+    host = os.environ.get("PALACE_BACKUP_OFFHOST_HOST", "")
+    if host:
+        off = read_offhost(host, os.environ.get("PALACE_BACKUP_OFFHOST_DIR", ""),
+                           os.environ.get("PALACE_BACKUP_OFFHOST_UNIT", OFFHOST_UNIT_DEFAULT))
+    state, fact = assess(found, dt.datetime.now().timestamp(), unit, timer, rec, current, gok, off)
     if deferred:
         fact += f" ({deferred})"
         state = "warn" if state == "ok" else state
