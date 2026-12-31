@@ -27,6 +27,7 @@ from search_models import SearchAgeFusedBody, SearchKeywordBody  # noqa: E402
 
 RAW = "You are a helpful assistant. " * 40 + "Where is the config?"
 CLEAN = sanitize_query(RAW)["clean_query"]
+SECOND = "config location after the tool's second pass"  # what a second sanitize could leave
 NO_SANITIZER = {"mempalace.query_sanitizer": None}  # what an import of a missing module sees
 
 
@@ -185,6 +186,35 @@ class SearchAgeFused(_Door):
         self.assertEqual(self.reranked, [CLEAN])
         self.assertNotIn("trace", response)
         self.assert_reported(response)
+
+    # CodeRabbit 5112320174 on #505: the mempalace_search tool sanitizes the cleaned query again, and a second pass
+    # can change it. The vector hits are for the tool's query, so extraction, rerank and the report use that one
+    async def _post_second_pass(self, dsn=True, trace=True):
+        async def tool(envelope, **_kw):
+            self.sent.append(envelope["params"]["arguments"]["query"])
+            return _tool_result(sanitizer={"clean_query": SECOND, "method": "second-pass"})
+
+        with patch.object(main, "_call", side_effect=tool):
+            return await self._post(RAW, dsn=dsn, trace=trace)
+
+    def assert_second_pass(self, response):
+        self.assertEqual(self.sent, [CLEAN])
+        self.assertEqual(self.reranked, [SECOND])
+        self.assertIs(response.get("query_sanitized"), True, response)
+        self.assertEqual(response["sanitizer"]["clean_query"], SECOND)
+        self.assertEqual(response["sanitizer"]["clean_length"], len(SECOND))
+        self.assertEqual(response["sanitizer"]["original_length"], len(RAW))
+
+    async def test_the_tools_second_pass_is_extracted_reranked_and_reported(self):
+        response = await self._post_second_pass()
+        self.assertEqual(self.extracted, [SECOND])
+        self.assert_second_pass(response)
+
+    async def test_the_tools_second_pass_is_reranked_and_reported_on_the_traced_fallback(self):
+        self.assert_second_pass(await self._post_second_pass(dsn=False))
+
+    async def test_the_tools_second_pass_is_reranked_and_reported_on_the_plain_fallback(self):
+        self.assert_second_pass(await self._post_second_pass(dsn=False, trace=False))
 
     async def test_an_unchanged_query_is_used_as_given_and_not_reported(self):
         response = await self._post("pjsip registration")
