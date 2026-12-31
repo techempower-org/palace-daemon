@@ -19,8 +19,8 @@ unit's env file; no path or host is named in this repo):
   a failed copy on the backup server alerted nobody). One ssh read (BatchMode, the dump directory through
   ``sudo -n find``, since it is root-only there): the newest copy there must be the newest dump here, byte for
   byte the same size, and the copying unit (``PALACE_BACKUP_OFFHOST_UNIT``, default ``database-backup.service``)
-  loaded with a successful last run. A copy run still going only warns; a host that cannot be read fails. The
-  line says "off-host" and never names the host or the path.
+  loaded with a successful last run. A copy run still going (the unit "activating") only warns; a host that
+  cannot be read fails. The line says "off-host" and never names the host or the path.
 
 Weekly, ``--integrity`` decompresses the newest dump end to end at idle I/O; gzip must exit 0 and the
 last non-empty line must be pg_dump's closing line. It defers (no record) while the dump unit runs or
@@ -193,7 +193,9 @@ def parse_offhost(out: str) -> dict:
 
 def read_offhost(host: str, directory: str, unit: str) -> dict:
     """One ssh read of the backup server (see OFFHOST_REMOTE); {"error": why} when it cannot be done."""
-    if not (_HOST.match(host) and _ABSDIR.match(directory) and ".." not in directory and _UNITNAME.match(unit)):
+    # fullmatch: re.match with $ accepts a trailing newline (r1 F2)
+    if not (_HOST.fullmatch(host) and _ABSDIR.fullmatch(directory) and ".." not in directory
+            and _UNITNAME.fullmatch(unit)):
         return {"error": "the off-host settings are not understood"}
     try:
         p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", host, "bash", "-s", "--",
@@ -214,7 +216,9 @@ def offhost_facts(off: dict | None, found, fails: list, warns: list, fact: list)
         fails.append(f"the off-host copy could not be read: {off['error']}")
         return
     copies, unit = off.get("copies") or [], off.get("unit") or {}
-    running = unit.get("ActiveState") in ("activating", "active", "deactivating")
+    # Only "activating" is a copy in progress: a oneshot with RemainAfterExit=yes, or a long-running unit, reads
+    # "active" after it finished (r1 F1).
+    running = unit.get("ActiveState") == "activating"
     if not copies:
         (warns if running else fails).append("no off-host copy" + (" yet (the copy is running)" if running else ""))
     elif found:
@@ -226,7 +230,7 @@ def offhost_facts(off: dict | None, found, fails: list, warns: list, fact: list)
             else:
                 fails.append(f"the newest off-host copy is {date}, not the newest dump")
         elif size != found[-1][1]:
-            fails.append(f"the off-host copy of {date} differs in size from the dump")
+            (warns if running else fails).append(f"the off-host copy of {date} differs in size from the dump")
         else:
             fact.append(f"off-host copy {date} same size")
     load, result, status = unit.get("LoadState", "?"), unit.get("Result", "?"), unit.get("ExecMainStatus", "?")
