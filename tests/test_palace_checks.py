@@ -3379,9 +3379,24 @@ class PalaceBackup(unittest.TestCase):
         state, fact = self._assess_off(lambda f: behind(f))
         self.assertEqual(state, "fail", fact)
         self.assertIn("the newest off-host copy is 20261111, not the newest dump", fact)
-        state, fact = self._assess_off(lambda f: behind(f, ActiveState="active"))
+        state, fact = self._assess_off(lambda f: behind(f, ActiveState="activating"))
         self.assertEqual(state, "warn", fact)
         self.assertIn("off-host copy still running", fact)
+
+    def test_offhost_unit_active_after_its_run_is_not_a_copy_in_progress(self):
+        # r1 F1: a oneshot with RemainAfterExit=yes (or a long-running unit) reads "active" once finished;
+        # only "activating" is a copy in progress, so a copy behind or missing must still fail
+        behind = self._assess_off(lambda f: self._off(f, copies=[f[-2][:2] + (0.0,)], ActiveState="active"))
+        self.assertEqual(behind[0], "fail", behind[1])
+        none = self._assess_off(lambda f: self._off(f, copies=[], ActiveState="active"))
+        self.assertEqual(none[0], "fail", none[1])
+
+    def test_offhost_size_differs_while_the_copy_runs_warns(self):
+        # r1 F3: the docstring's rule (a copy still running only warns) holds on the size branch too
+        state, fact = self._assess_off(lambda f: self._off(f, copies=[(f[-1][0], f[-1][1] - 1, 0.0)],
+                                                           ActiveState="activating"))
+        self.assertEqual(state, "warn", fact)
+        self.assertIn("differs in size", fact)
 
     def test_offhost_size_differs_fails(self):
         state, fact = self._assess_off(lambda f: self._off(f, copies=[(f[-1][0], f[-1][1] - 1, 0.0)]))
@@ -3426,7 +3441,10 @@ class PalaceBackup(unittest.TestCase):
     def test_read_offhost_refuses_settings_it_cannot_trust_before_any_ssh(self):
         bad = [("-oProxyCommand=x", "/d", "database-backup.service"), ("host", "rel/dir", "database-backup.service"),
                ("host", "/d/../etc", "database-backup.service"), ("host", "/d;rm", "database-backup.service"),
-               ("host", "/d", "x.timer"), ("host", "/d", "a b.service"), ("", "/d", "database-backup.service")]
+               ("host", "/d", "x.timer"), ("host", "/d", "a b.service"), ("", "/d", "database-backup.service"),
+               # r1 F2: re.match with $ accepted a trailing newline
+               ("host\n", "/d", "database-backup.service"), ("host", "/d\n", "database-backup.service"),
+               ("host", "/d", "database-backup.service\n")]
         with mock.patch.object(pbk.subprocess, "run", side_effect=AssertionError("ssh ran")):
             for args in bad:
                 self.assertEqual(pbk.read_offhost(*args), {"error": "the off-host settings are not understood"},
