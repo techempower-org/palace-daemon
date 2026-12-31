@@ -2952,6 +2952,12 @@ class PgIdleBackends(unittest.TestCase):
         self.assertIn("hours => 6)", sql)
         self.assertNotIn("hours => 24", sql)
 
+    def test_the_user_unit_loads_the_checks_env_file(self):
+        # a PG_IDLE_* threshold set where docs/CHECKS.md says to set it reaches the timer's run; no secrets file
+        unit = (CHECKS.parent / "systemd" / "palace-check-pg-idle-backends.service").read_text(encoding="utf-8")
+        env_files = [ln.split("=", 1)[1].strip() for ln in unit.splitlines() if ln.startswith("EnvironmentFile=")]
+        self.assertEqual(env_files, ["%h/.config/palace-checks/env"])
+
 
 class PgTimeouts(unittest.TestCase):
     """palace-pg-timeouts: cancellation RECORDS by fixed kind code, paired by backend pid; never statement text."""
