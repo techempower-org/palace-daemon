@@ -39,6 +39,7 @@ needles = _load("redact_needles")
 psec = _load("palace_secrets")
 pclass = _load("palace_secrets_classify")
 pgt = _load("pg_timeouts")
+pgi = _load("pg_idle_backends")
 pbk = _load("palace_backup")
 pvac = _load("palace_vacuum")
 udrift = _load("unit_drift")
@@ -2892,6 +2893,70 @@ def _pg_log(*statements, pid=77, t="22:46:40.123"):
         out.append(head + "STATEMENT:  " + lines[0])
         out.extend("\t" + x for x in lines[1:])
     return out
+
+
+class PgIdleBackends(unittest.TestCase):
+    """palace-pg-idle-backends: counts and the oldest idle age from one row; never an address, a name or a query."""
+
+    def test_a_quiet_palace_is_ok(self):
+        state, fact = pgi.assess(pgi.parse("9|7|0|2|71800|0\n"))
+        self.assertEqual(state, "ok")
+        self.assertEqual(
+            fact, "9 client backend(s): 7 idle (oldest idle 19 h, 0 idle over 24 h), 0 idle in transaction, 2 active"
+        )
+        self.assertRegex(checklib.line(pgi.NAME, state, fact), SHAPE)
+
+    def test_more_idle_backends_than_the_limit_warn(self):
+        self.assertEqual(pgi.assess(pgi.parse("10|9|0|1|60|0"))[0], "warn")
+        self.assertEqual(pgi.assess(pgi.parse("9|8|0|1|60|0"))[0], "ok")  # the limit itself is still ok
+        self.assertEqual(pgi.assess(pgi.parse("9|8|0|1|60|0"), warn_count=7)[0], "warn")
+
+    def test_one_backend_idle_over_the_age_warns(self):
+        state, fact = pgi.assess(pgi.parse("3|1|0|2|90000|1"))
+        self.assertEqual(state, "warn")
+        self.assertIn("1 idle over 24 h", fact)
+
+    def test_the_age_named_is_the_one_asked(self):
+        self.assertIn("idle over 6 h", pgi.assess(pgi.parse("3|1|0|2|90000|1"), age_h=6)[1])
+
+    def test_an_unreadable_answer_fails_never_reads_as_zero(self):
+        for out in ("", "9|7|0|2|71800", "9|7|0|2|x|0", "9|7|0|2|1|0\n9|7|0|2|1|0", "2|7|0|2|1|0", "9|1|0|2|1|3"):
+            with self.subTest(out=out):
+                self.assertIsNone(pgi.parse(out))
+                self.assertEqual(pgi.assess(pgi.parse(out))[0], "fail")
+        self.assertEqual(pgi.assess(None)[0], "fail")
+
+    def test_invalid_thresholds_are_refused(self):
+        for env in ({"PG_IDLE_WARN_COUNT": "-1"}, {"PG_IDLE_MAX_AGE_H": "0"}, {"PG_IDLE_WARN_COUNT": "x"}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                with self.assertRaises(ValueError):
+                    pgi.thresholds()
+
+    def test_a_failed_docker_call_is_a_fail_line(self):
+        lines = []
+        with mock.patch.object(pgi, "_query", return_value=None), mock.patch.object(
+            pgi, "emit", lambda name, text: lines.append(text)
+        ):
+            pgi.body()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(" fail · pg_stat_activity could not be read", lines[0])
+
+    def test_the_query_names_no_client_and_reads_only(self):
+        sql = pgi.sql(24)
+        for word in ("client_addr", "application_name", "usename", "query", "INSERT", "UPDATE", "DELETE"):
+            self.assertNotIn(word, sql.replace("pg_backend_pid", ""))
+        self.assertIn("hours => 24", sql)
+
+    def test_the_query_counts_over_the_age_it_is_given(self):
+        sql = pgi.sql(6)
+        self.assertIn("hours => 6)", sql)
+        self.assertNotIn("hours => 24", sql)
+
+    def test_the_user_unit_loads_the_checks_env_file(self):
+        # a PG_IDLE_* threshold set where docs/CHECKS.md says to set it reaches the timer's run; no secrets file
+        unit = (CHECKS.parent / "systemd" / "palace-check-pg-idle-backends.service").read_text(encoding="utf-8")
+        env_files = [ln.split("=", 1)[1].strip() for ln in unit.splitlines() if ln.startswith("EnvironmentFile=")]
+        self.assertEqual(env_files, ["%h/.config/palace-checks/env"])
 
 
 class PgTimeouts(unittest.TestCase):

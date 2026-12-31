@@ -38,6 +38,16 @@
 - Not changed: `/search/keyword` searches the raw query; `/search/age-fused` uses it for its graph step and rerank, and
   `/search` for its rerank (their tool calls sanitize).
 
+### Added — *CHECK palace-pg-idle-backends: idle postgres client backends, nightly*
+
+- `scripts/checks/pg_idle_backends.py` with `palace-check-pg-idle-backends.{service,timer}` (user units, 04:35): one
+  read-only `pg_stat_activity` query in the database container gives client backends in total, idle, idle in
+  transaction and active, the oldest idle age, and the count idle over `PG_IDLE_MAX_AGE_H` (24). It warns above
+  `PG_IDLE_WARN_COUNT` (8) idle or on any backend idle over the age limit, and fails when the query cannot run.
+- Why a check and not a cap: there is no pool to cap, and an idle backend's own memory measured 0-15 MiB (its resident
+  size is the shared buffers, counted once per process). A connection left idle for a day is still worth seeing.
+- Deploy: `scripts/systemd/install-checks.sh` installs the new timer with the others and runs it once.
+
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 
 - 2026-12-27 21:43/21:48: two Stop-hook diary saves were logged FAILED during a statement-timeout burst. The hook
