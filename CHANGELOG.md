@@ -11,6 +11,20 @@
 - New [docs/ops/stuck-mine.md](docs/ops/stuck-mine.md): what to look at, how to take the stack, what to keep.
 - Tests: `tests/test_drain_mine_heartbeat.py`.
 
+### Fixed — *the rerank tests' bounded reload ends a stalled reload and leaves nothing running*
+
+- `reload_bounded` in `tests/test_rerank_cache_dir.py` ran the reload in a thread and could only stop reads made after
+  its limit: a read, an open or any other step that blocked kept the thread, and its patch of `rerank._check_inside`,
+  alive past the test, where it broke the next test in the class (CodeRabbit 5054222630 and xreview r6 LOW 5 on #412).
+  The reload now runs in a forked child that answers through a pipe and is killed if it has not answered by the
+  limit; its patches live and die in the child, and the FIFO test needs no unblocking step. A child with no answer
+  is killed at once, not after a 5 s grace join; the kill reaches its pid only, which is enough while the reload
+  starts no process (review 8269148810 on #507).
+- `tests/_rerank_support.py`: `rerank.cache_dir_path()` is the persistent cache root, not the directory FlashRank is
+  given (each load gives it a fresh `.load-*` directory inside the root; xreview r6 LOW 6 on #412).
+- Tests: a reload that stalls without reading fails at its limit, leaves `_check_inside` as it was, and leaves no
+  thread or child behind; a stalled reload ends within its limit plus 2.5 s.
+
 ### Fixed — *`mempalace_mined`: `limit: 0` means all, and `page_size` / `after` page every source off the index* (mempalace#620)
 
 - The CLI documents `mempalace mined --limit 0` as "show all"; the tool refused 0 ("limit must be positive"). It now
@@ -633,7 +647,7 @@ On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` 
   - round 6: a lock held past the deadline fails closed; the probe checks an existing lock as the loader does and makes none; FlashRank is given a fresh directory in the cache; a write through a kept descriptor on the model files after the check never reaches the load (the manifest trusted); a write between the check and the copy is refused; a staged zip already in the cache is never opened; a fresh directory a crash left is removed; a file grown after the check is refused before its growth is copied.
   - round 7: a lock freed after the deadline is not taken, and no try follows a sleep that woke past it; a zero wait still tries once; a FIFO put in a recorded file's place before the fingerprint is refused without blocking; a file grown before the fingerprint is read only to its recorded size; a file added before it is refused unread.
   - round 8: a lock acquired past the deadline on a later try is let go, and a first try that takes long still holds; the walk stops at the entry bound without listing the rest; no more than one byte past a recorded size is read.
-  - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose read outlives its limit ends instead of keeping its patches.
+  - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose reads go on past its limit ends at the next read (a single read, an open or any other step that blocks was not ended: see the test-helper entry under Unreleased).
 ### Fixed — *a burst read that outlasts its bound keeps the wall-time rest*
 
 - `_drain_settle_burst` checked the 30 s freshness bound before the read after a mine, an await of up to 4 s. A
@@ -689,6 +703,21 @@ A first mine of a large transcript parsed and embedded all of it in one child: a
 - The flag is passed only when the installed mempalace has the bounded read (`mempalace.jsonl_checkpoint.read_bounded`): an older miner exits 2 on an unknown flag. A phase record without `partial_files` reads as whole, as before.
 - Not changed: `session` mode, and the memory and disk floors, which still gate each piece.
 - Tests: `tests/test_drain_mine_pieces.py` (a fake miner that writes the phase record).
+
+### Changed — *glibc malloc arenas capped at 2, not 8*
+
+- 28 h after a restart (2026-12-22) the daemon held 2146 MiB of RSS + swap. Its 64 MiB-aligned arena heaps held
+  255 MiB of that (12 %). Nine anonymous mappings over 64 MiB held 1217 MiB (57 %). On this 64-bit host an arena
+  heap is at most 64 MiB (glibc's default; no `glibc.malloc.hugetlb` tunable is set), so those nine are not arena
+  heaps. `smaps` alone does not say what made them (one large allocation, or adjacent mappings merged into one),
+  and an arena cap need not shrink them.
+- `MALLOC_ARENA_MAX=2` (was 8) in `palace-daemon.service`, installed with
+  `scripts/systemd/install_daemon_unit.py --expect Environment` and a restart chosen separately. The value
+  reaches the daemon, and the mine children it starts, only at its next start.
+- The 11-20 bench of 2 arenas (8 threads × 15 searches) lowered RSS by about 9 %. The cost to watch: threads
+  that allocate at the same time outside the GIL (the ONNX Runtime reranker and embedder, other native
+  libraries, startup work) share fewer allocator locks, so `/search` throughput can drop or its latency rise.
+  The same `smaps` split is read before and after, at equal age, with `/search` latency alongside.
 
 ### Added — *CHECK palace-roadmap-sync: the Roadmap Sync rule gets a mechanism*
 
