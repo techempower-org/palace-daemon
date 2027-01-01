@@ -18,6 +18,67 @@
   postgres 16). `tests/test_daemon_native_tools.py`'s refusal of 0 is now a refusal of -1.
 - The mempalace CLI's `--limit 0` still says "only with --palace" until its side pages through `page_size`.
 
+### Security — *`/search`, `/search/keyword` and `/search/age-fused` use only the sanitized query and say so* (Flow 823f0119)
+
+- The three search doors #475 left: `POST /search/keyword` searched (and refetched, and reranked) the raw query;
+  `POST /search/age-fused` gave it to the graph step's entity extractor and to the rerank; `GET /search` reranked on it.
+  Their `mempalace_search` calls were already sanitized by the tool. Each door now runs `sanitize_query` once, through
+  #475's `search_sanitize`, and nothing after it sees the raw query.
+- A changed query is reported on the response as `query_sanitized: true` and `sanitizer`, as on `/search/hybrid`; on
+  `/search/age-fused` that holds for the vector-only fallback too.
+- A missing sanitizer refuses the search (503) before any search, extraction or tool call.
+- The `mempalace_search` tool sanitizes the cleaned query again, and a second pass can change it. `/search/age-fused`
+  now gives the extractor and the rerank the query the tool searched, and reports that one, on every answer (CodeRabbit
+  on #505).
+- `/search`'s health probe still compares the raw `q`, so a contaminated query the sanitizer cuts down to the probe takes
+  the normal search path; that query now reaches `mempalace_search` cleaned (`tests/test_search_health_probe.py` says so).
+- Tests: `tests/test_search_doors_sanitize.py`.
+
+### Fixed — *the share sweep mines no session the palace holds under another path* (Flows 28b20196, 104ffdd8)
+
+- `POST /mine` names its `outcome` in every answer. An oversized transcript the drain has finished, unchanged since,
+  is answered `skipped` with `outcome: already_mined`; it used to be queued again each time, and dropped by the drain.
+- `GET /status/source?any_path=true` adds `session_paths`: the drawer count of every source path with that file name.
+  It steps through the distinct values of the `source_file` index at most once in ten minutes, and adds the paths the
+  daemon mines in between. A failed lookup is a 503, and so is one asked while another runs: it never waits, so a
+  plain `/status/source` is not held up. Without the flag nothing changes.
+  The walk and the paths mined since it are read in one lock hold, so a prune between them cannot drop a path the walk
+  lacks. `&exclude=<client path>` leaves that path out of `session_paths`, as sent and as `PALACE_DAEMON_PATH_MAP`
+  stores it.
+- `scripts/mine_share.py` skips a session that holds drawers under any other path (a differently encoded project dir,
+  another host's share path), and records an `already_mined` copy as mined, so no other copy is. It names the copy in
+  `exclude`, so the copy's own partial drawers never count as held elsewhere.
+- Deploy: restart the daemon before the next sweep. A sweep that asks the older daemon about a copy with no record
+  stops with exit 1, posts nothing and records nothing. A copy with its own record is refreshed as before: its check
+  asks about its home path alone, which every daemon answers. Another path's count that fails after a cached walk
+  is the lookup's 503 too, not a 500. The home path's own count failing is a 500, as on the plain route.
+
+### Security — *`/search/fast` and `/search/hybrid` search the sanitized query and say so* (Flow 6a099671; Oracle M1 on mempalace#783)
+
+- `GET /search/fast` put `q` in its SQL as given, and `POST /search/hybrid` reranked, and fell back to BM25, on the raw
+  text (its tool call did sanitize). Both now run mempalace's `sanitize_query` first and use only the cleaned query.
+- **`/search/hybrid` reports a changed query** as the `mempalace_search` tool does: `query_sanitized: true` and
+  `sanitizer`. If the tool's own second pass changes the query again, `sanitizer.clean_query` names the one it searched,
+  and the rerank uses that one.
+- Whitespace trimmed at the ends is not reported, by mempalace's own rule.
+- A query over 500 characters is sanitized on one of two threads of its own, so the event loop goes on meanwhile.
+- **`/search/fast` still answers a bare list in every case** and reports a changed query in headers:
+  `X-Palace-Query-Sanitized: 1`, and `X-Palace-Sanitizer` with the report's numbers as compact JSON. No header carries
+  query text; counts that would take the headers over 1 KB are left out. An in-process caller that passes no `response`
+  gets the hits without the report.
+- **A missing sanitizer refuses the search** (503). The raw query is never searched in its place.
+- `/search/keyword`, `/search/age-fused` and `/search` are covered by the entry above (Flow 823f0119).
+
+### Added — *CHECK palace-pg-idle-backends: idle postgres client backends, nightly*
+
+- `scripts/checks/pg_idle_backends.py` with `palace-check-pg-idle-backends.{service,timer}` (user units, 04:35): one
+  read-only `pg_stat_activity` query in the database container gives client backends in total, idle, idle in
+  transaction and active, the oldest idle age, and the count idle over `PG_IDLE_MAX_AGE_H` (24). It warns above
+  `PG_IDLE_WARN_COUNT` (8) idle or on any backend idle over the age limit, and fails when the query cannot run.
+- Why a check and not a cap: there is no pool to cap, and an idle backend's own memory measured 0-15 MiB (its resident
+  size is the shared buffers, counted once per process). A connection left idle for a day is still worth seeing.
+- Deploy: `scripts/systemd/install-checks.sh` installs the new timer with the others and runs it once.
+
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 
 - 2026-12-27 21:43/21:48: two Stop-hook diary saves were logged FAILED during a statement-timeout burst. The hook
