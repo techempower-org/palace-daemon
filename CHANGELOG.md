@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed — *the rerank tests' bounded reload ends a stalled reload and leaves nothing running*
+
+- `reload_bounded` in `tests/test_rerank_cache_dir.py` ran the reload in a thread and could only stop reads made after
+  its limit: a read, an open or any other step that blocked kept the thread, and its patch of `rerank._check_inside`,
+  alive past the test, where it broke the next test in the class (CodeRabbit 5054222630 and xreview r6 LOW 5 on #412).
+  The reload now runs in a forked child that answers through a pipe and is killed if it has not answered by the
+  limit; its patches live and die in the child, and the FIFO test needs no unblocking step. A child with no answer
+  is killed at once, not after a 5 s grace join; the kill reaches its pid only, which is enough while the reload
+  starts no process (review 8269148810 on #507).
+- `tests/_rerank_support.py`: `rerank.cache_dir_path()` is the persistent cache root, not the directory FlashRank is
+  given (each load gives it a fresh `.load-*` directory inside the root; xreview r6 LOW 6 on #412).
+- Tests: a reload that stalls without reading fails at its limit, leaves `_check_inside` as it was, and leaves no
+  thread or child behind; a stalled reload ends within its limit plus 2.5 s.
+
 ### Fixed — *`mempalace_mined`: `limit: 0` means all, and `page_size` / `after` page every source off the index* (mempalace#620)
 
 - The CLI documents `mempalace mined --limit 0` as "show all"; the tool refused 0 ("limit must be positive"). It now
@@ -624,7 +638,7 @@ On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` 
   - round 6: a lock held past the deadline fails closed; the probe checks an existing lock as the loader does and makes none; FlashRank is given a fresh directory in the cache; a write through a kept descriptor on the model files after the check never reaches the load (the manifest trusted); a write between the check and the copy is refused; a staged zip already in the cache is never opened; a fresh directory a crash left is removed; a file grown after the check is refused before its growth is copied.
   - round 7: a lock freed after the deadline is not taken, and no try follows a sleep that woke past it; a zero wait still tries once; a FIFO put in a recorded file's place before the fingerprint is refused without blocking; a file grown before the fingerprint is read only to its recorded size; a file added before it is refused unread.
   - round 8: a lock acquired past the deadline on a later try is let go, and a first try that takes long still holds; the walk stops at the entry bound without listing the rest; no more than one byte past a recorded size is read.
-  - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose read outlives its limit ends instead of keeping its patches.
+  - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose reads go on past its limit ends at the next read (a single read, an open or any other step that blocks was not ended: see the test-helper entry under Unreleased).
 ### Fixed — *a burst read that outlasts its bound keeps the wall-time rest*
 
 - `_drain_settle_burst` checked the 30 s freshness bound before the read after a mine, an await of up to 4 s. A
