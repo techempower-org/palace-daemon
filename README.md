@@ -227,7 +227,8 @@ The installer makes the unit's root-owned env file, `/etc/palace-daemon/env`, fr
 `~/.config/palace-daemon/env` when it is absent (a unit copied by hand would not start without it), backs up any unit
 it replaces and reloads systemd; it never starts or restarts the daemon. Settings change in `palace-daemon.service`
 by PR. The steps, the exit codes, the first move to `/etc` and its rollback are in
-[docs/ops/palace-daemon-unit.md](docs/ops/palace-daemon-unit.md).
+[docs/ops/palace-daemon-unit.md](docs/ops/palace-daemon-unit.md). A mine that seems stuck:
+[docs/ops/stuck-mine.md](docs/ops/stuck-mine.md).
 
 System unit is the only supported configuration. Per `CLAUDE.md` "Service Management" rule: `sudo systemctl [start|stop|restart] palace-daemon` is the canonical control path.
 
