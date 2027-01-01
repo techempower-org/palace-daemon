@@ -146,9 +146,22 @@ time.sleep(0.9)
 """
 
 
+# One that armed its stack dump, and says so. It outlives the budget by far, so a slow start still ends in a warning
+# that comes after the record.
+_ARMED_MINE = """
+import json, os, sys, time
+path = sys.argv[1]
+with open(path + ".tmp", "w") as f:
+    json.dump({"phase": "file", "since": time.time(), "pid": os.getpid(),
+               "stack_file": path + ".stack", "stack_signal": "SIGUSR1"}, f)
+os.replace(path + ".tmp", path)
+time.sleep(4)
+"""
+
+
 class DrainMinePhase(unittest.TestCase):
-    def run_mine(self, code, phase_file, args=()):
-        env = {"MEMPALACE_DRAIN_HEARTBEAT_S": "0.25", "MEMPALACE_DRAIN_MINE_BUDGET_S": "0.4"}
+    def run_mine(self, code, phase_file, args=(), budget=0.4):
+        env = {"MEMPALACE_DRAIN_HEARTBEAT_S": "0.25", "MEMPALACE_DRAIN_MINE_BUDGET_S": str(budget)}
         seen = {}
 
         async def go():
@@ -168,6 +181,33 @@ class DrainMinePhase(unittest.TestCase):
         with patch.dict(os.environ, env), self.assertLogs(main._log.name, level="INFO") as logs:
             asyncio.run(go())
         return logs.output, seen
+
+    def test_a_mine_that_can_dump_its_stack_is_dumped_by_signal(self):
+        """py-spy is not in the daemon's venv; the mine writes its own stack on SIGUSR1 and its record says where."""
+        path = main._new_mine_phase_file()
+        try:
+            out, seen = self.run_mine(_ARMED_MINE, path, args=(path,), budget=2)
+        finally:
+            main._drop_mine_phase_file(path)
+        [warning] = [line for line in out if line.startswith("WARNING") and "over its" in line]
+        self.assertIn(f"`kill -USR1 {seen['pid']}`", warning)
+        self.assertIn(f"{path}.stack", warning)
+        self.assertNotIn("py-spy", warning)
+
+    def test_a_mine_that_did_not_arm_the_dump_is_never_signalled(self):
+        """Unarmed, SIGUSR1 ends the mine: only a record of this pid that names this mine's own file will do."""
+        armed = {"phase": "file", "pid": 7, "stack_file": "/p/phase.json.stack", "stack_signal": "SIGUSR1"}
+        self.assertIn("`kill -USR1 7`", main._stack_dump_advice(7, armed, "/p/phase.json"))
+        for what, rec, phase_file in (
+            ("no record", None, "/p/phase.json"),
+            ("no phase file", armed, None),
+            ("no stack file", {**armed, "stack_file": None}, "/p/phase.json"),
+            ("another stack file", {**armed, "stack_file": "/q/x.stack"}, "/p/phase.json"),
+            ("another signal", {**armed, "stack_signal": "SIGTERM"}, "/p/phase.json"),
+            ("another pid", {**armed, "pid": 1}, "/p/phase.json"),
+        ):
+            with self.subTest(what):
+                self.assertEqual(main._stack_dump_advice(7, rec, phase_file), "`py-spy dump --pid 7`")
 
     def test_beat_and_budget_warning_name_the_phase(self):
         path = main._new_mine_phase_file()
