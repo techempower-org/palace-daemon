@@ -1,4 +1,4 @@
-"""mempalace_mined's pages, pinned against a real postgres (Flow c4d44b85, mempalace#620).
+"""mempalace_mined's pages, pinned against a real postgres (mempalace#620).
 
 Needs a scratch postgres: set ``MINED_TEST_DSN`` to run; skipped otherwise. Everything happens in a throwaway schema
 dropped afterwards, with mempalace's source_file lookup index (``((metadata->>'source_file'), id)``). It proves:

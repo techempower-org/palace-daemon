@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Fixed — *`mempalace_mined`: `limit: 0` means all, and `page_size` / `after` page every source off the index* (Flow c4d44b85, mempalace#620)
+### Fixed — *`mempalace_mined`: `limit: 0` means all, and `page_size` / `after` page every source off the index* (mempalace#620)
 
 - The CLI documents `mempalace mined --limit 0` as "show all"; the tool refused 0 ("limit must be positive"). It now
   means all, as omitting it does. A negative limit is still refused.

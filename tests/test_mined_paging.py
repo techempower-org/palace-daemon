@@ -1,4 +1,4 @@
-"""mempalace_mined: ``limit: 0`` means all, and ``page_size`` / ``after`` page the sources (Flow c4d44b85, mempalace#620).
+"""mempalace_mined: ``limit: 0`` means all, and ``page_size`` / ``after`` page the sources (mempalace#620).
 
 The CLI documents ``--limit 0`` as "show all" but the tool refused 0. And ``limit`` never bounded the query: the
 whole ``GROUP BY wing, source_file`` ran under a 10 s statement timeout and the per-wing cut came after, so on a large
