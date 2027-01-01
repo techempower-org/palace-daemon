@@ -1206,6 +1206,17 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
 
         self.assertEqual(multiprocessing.active_children(), [], "a reload child outlived the call")
 
+    # review 8269148810 on #507 (nit 1): a stalled child is killed at the limit, not after a grace join on top of it
+    def test_a_stalled_reload_is_killed_at_the_limit_not_after_a_grace_wait(self):
+        self.load()
+
+        def hang(_path):
+            threading.Event().wait()  # the child's own event: nothing can set it
+
+        started = time.monotonic()
+        with self.assertRaises(AssertionError):
+            self.reload_bounded(hang, limit=1.0)
+        self.assertLess(time.monotonic() - started, 1.0 + 2.5, "the stalled child was killed later than the limit")
 
 
 if __name__ == "__main__":
