@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Fixed — *`mempalace_mined`: `limit: 0` means all, and `page_size` / `after` page every source off the index* (mempalace#620)
+
+- The CLI documents `mempalace mined --limit 0` as "show all"; the tool refused 0 ("limit must be positive"). It now
+  means all, as omitting it does. A negative limit is still refused.
+- `limit` never bounded the query: the whole `GROUP BY wing, source_file` ran under the tool's 10 s statement timeout
+  and the per-wing cut came after, so on a large palace every call could time out. New `page_size` (1..5000) returns
+  one keyset page of `(source_file, wing)` groups in source_file order, with `page: {size, returned, next_after}`;
+  pass `next_after` as `after` for the next page (`None` on the last). That order is mempalace's source_file lookup
+  index (`((metadata->>'source_file'), id)`), so a page reads only its own groups' drawers. `page_size` with `limit`
+  is refused (a per-wing cut means nothing on a page), and so is `after` without `page_size`.
+- Without `page_size` the query and the answer are as before.
+- Order: unpaged, each wing's sources come by drawer count (most first). A page keeps `source_file` order, since
+  drawer-count order needs every group, which is the aggregation paging avoids. A caller that wants drawer-count order
+  across pages sorts after its last page. The tool description, the `page_size` description and the docstring say so.
+- An empty final page (at an exact multiple of `page_size`) is the last: `returned: 0`, `next_after: None`.
+- Tests: `tests/test_mined_paging.py`; `tests/test_mined_paging_live.py` (with `MINED_TEST_DSN`: every page together
+  is the full listing, and a page's plan reads the index under its LIMIT with no sequential scan; run on a throwaway
+  postgres 16). `tests/test_daemon_native_tools.py`'s refusal of 0 is now a refusal of -1.
+- The mempalace CLI's `--limit 0` still says "only with --palace" until its side pages through `page_size`.
+
 ### Security — *`/search`, `/search/keyword` and `/search/age-fused` use only the sanitized query and say so* (Flow 823f0119)
 
 - The three search doors #475 left: `POST /search/keyword` searched (and refetched, and reranked) the raw query;

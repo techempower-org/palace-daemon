@@ -401,9 +401,10 @@ class TestMined(_BaseTool):
             main._fast_mcp_mined({"limit": "ten"})
         self.assertEqual(cm.exception.code, main._RPC_INVALID_PARAMS)
 
-    def test_zero_limit_raises_invalid_params(self):
+    def test_a_negative_limit_raises_invalid_params(self):
+        # 0 means all since mempalace#620 (tests/test_mined_paging.py); below 0 is still refused.
         with self.assertRaises(main._DaemonToolError) as cm:
-            main._fast_mcp_mined({"limit": 0})
+            main._fast_mcp_mined({"limit": -1})
         self.assertEqual(cm.exception.code, main._RPC_INVALID_PARAMS)
 
     def test_non_string_wing_raises_invalid_params(self):
