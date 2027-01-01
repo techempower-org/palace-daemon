@@ -257,6 +257,10 @@ async def search(
     those params (FastAPI strips unknown query args, and the signature
     didn't accept them) — callers asking for scoped results got
     palace-wide results back instead.
+
+    The sanitized query is searched and reranked; when sanitizing changed
+    it, the response carries ``query_sanitized`` and ``sanitizer``, as the
+    mempalace_search tool's does.
     """
     import main
     main._check_auth(x_api_key)
@@ -268,10 +272,12 @@ async def search(
     if main.is_health_probe(q, limit, kind, wing, room, all_classes):
         # Flow a9c8ec64: the companion's probe, after the key check, on a bounded path (main.search_health_probe).
         return await main.search_health_probe()
+    # Flow 823f0119: the clean query is searched and reranked; the tool cleans what it searches, the rerank did not.
+    clean, report = await search_sanitize.sanitize_off_loop(q)
     # `wing` and `room` already canonicalized by the FastAPI dependencies
     # in the signature above (palace-daemon#179). Handler body just uses
     # them as filters.
-    args = main._search_args(q, limit)
+    args = main._search_args(clean, limit)
     if wing:
         args["wing"] = wing
     if room:
@@ -287,7 +293,8 @@ async def search(
     # only the kind-eligible pool. mempalace no longer carries a read-side
     # kind= filter (companion 7ba28dc retired it), so it's enforced here.
     filtered = _apply_kind_filter(main._unwrap(result), kind)
-    return main._rerank.rerank_response(q, filtered, enabled=rerank)
+    searched = search_sanitize.searched_query(filtered, clean)
+    return search_sanitize.attach_report(main._rerank.rerank_response(searched, filtered, enabled=rerank), report)
 
 
 # ── Postgres-native BM25 search ──────────────────────────────────────
@@ -580,6 +587,9 @@ async def search_keyword(
     the two (each hit has id, document, wing, room, metadata, score).
     Uses ``websearch_to_tsquery`` for user-friendly query parsing
     (phrase syntax, OR, negation).
+
+    The sanitized query is searched and reranked; when sanitizing changed
+    it, the response carries ``query_sanitized`` and ``sanitizer``.
     """
     import main
     main._check_auth(x_api_key)
@@ -589,6 +599,8 @@ async def search_keyword(
             status_code=503,
             detail="/search/keyword requires MEMPALACE_BACKEND=postgres; daemon is on chroma.",
         )
+    clean, report = await search_sanitize.sanitize_off_loop(body.query)
+    body = body.model_copy(update={"query": clean})  # nothing below sees the raw query (Flow 823f0119)
     # palace-daemon#179: body fields (query, wing, room, limit) already
     # validated + canonicalized by SearchKeywordBody at parse time.
     dsn = os.environ.get("MEMPALACE_POSTGRES_DSN")
@@ -617,7 +629,7 @@ async def search_keyword(
             # (and filters) the page we already had.
             usable = isinstance(wider, dict) and bool(wider.get("results")) and "error" not in wider
             result = await asyncio.to_thread(_drop_judged, wider if usable else result, dsn, body.limit)
-    return main._rerank.rerank_response(body.query, result, enabled=body.rerank)
+    return search_sanitize.attach_report(main._rerank.rerank_response(body.query, result, enabled=body.rerank), report)
 
 
 @router.post("/search/age-fused")
@@ -656,6 +668,10 @@ async def search_age_fused(
 
     Empty graph or extractor producing zero entities falls through to
     vector-only — the endpoint never errors on a missing AGE state.
+
+    The sanitized query is searched, given to the entity extractor and
+    reranked; when sanitizing changed it, the response carries
+    ``query_sanitized`` and ``sanitizer``.
     """
     import main
     main._check_auth(x_api_key)
@@ -665,6 +681,9 @@ async def search_age_fused(
             status_code=503,
             detail="/search/age-fused requires MEMPALACE_BACKEND=postgres; daemon is on chroma.",
         )
+    clean, report = await search_sanitize.sanitize_off_loop(body.query)
+    # Flow 823f0119: nothing below sees the raw query: the vector search, the entity extractor and the rerank.
+    body = body.model_copy(update={"query": clean})
     # palace-daemon#179: body fields (query, wing, room, limit,
     # graph_top_k, fusion_k, include_trace) already validated +
     # canonicalized by SearchAgeFusedBody at parse time. Pull locals so
@@ -689,18 +708,25 @@ async def search_age_fused(
         ) | ({"wing": wing} if wing else {}) | ({"room": room} if room else {})
           | ({"all_classes": True} if body.all_classes else {})},
     })
-    vec_hits = (main._unwrap(vec_result) or {}).get("results") or []
+    vec_payload = main._unwrap(vec_result) if isinstance(vec_result, dict) else {}
+    if not isinstance(vec_payload, dict):
+        vec_payload = {}
+    vec_hits = vec_payload.get("results") or []
+    # CodeRabbit 5112320174: the tool sanitizes the query again, and a second pass can change it. Its hits are for
+    # the query it searched, so the extractor, the rerank and the report use that one (as /search/hybrid does).
+    query = search_sanitize.searched_query(vec_payload, query)
 
     # Step 2: AGE graph entity-overlap.
     dsn = os.environ.get("MEMPALACE_POSTGRES_DSN")
     if not dsn:
         # No AGE access — fall through to vector-only with a warning trace.
         if include_trace:
-            return main._rerank.rerank_response(query, {"results": vec_hits[:limit], "trace": {
+            return search_sanitize.attach_report(_with_tool_report(main._rerank.rerank_response(query, {"results": vec_hits[:limit], "trace": {
                 "n_vector": len(vec_hits), "n_graph": 0, "n_after_fusion": min(limit, len(vec_hits)),
                 "warning": "MEMPALACE_POSTGRES_DSN not set; age-fused falls back to vector-only",
-            }}, enabled=rr)
-        return main._rerank.rerank_response(query, {"results": vec_hits[:limit]}, enabled=rr)
+            }}, enabled=rr), vec_payload), report)
+        return search_sanitize.attach_report(_with_tool_report(
+            main._rerank.rerank_response(query, {"results": vec_hits[:limit]}, enabled=rr), vec_payload), report)
 
     # Initialize *before* the AGE lookup so the trace block can read it
     # even when the lookup raises before extraction happens.
@@ -883,8 +909,7 @@ async def search_age_fused(
         out_hits.append(hit)
 
     response = {"results": out_hits}
-    vec_payload = main._unwrap(vec_result) if isinstance(vec_result, dict) else {}
-    if isinstance(vec_payload, dict):
+    if vec_payload:
         if vec_payload.get("judged_excluded"):
             response["judged_excluded"] = vec_payload["judged_excluded"]
         if vec_payload.get("warnings"):
@@ -898,7 +923,20 @@ async def search_age_fused(
             "query_entities": [e.name for e in query_entities],
             "skipped_entities": skipped_entities,
         }
-    return main._rerank.rerank_response(query, response, enabled=rr)
+    return search_sanitize.attach_report(
+        _with_tool_report(main._rerank.rerank_response(query, response, enabled=rr), vec_payload), report)
+
+
+def _with_tool_report(response, vec_payload: dict):
+    """Carry the mempalace_search tool's own sanitize report onto a response age-fused built from its hits.
+
+    ``attach_report`` then names the query the tool searched when its second pass changed it, as on /search/hybrid,
+    whose answer is the tool's payload itself (CodeRabbit 5112320174 on #505)."""
+    if isinstance(response, dict):
+        for key in ("query_sanitized", "sanitizer"):
+            if key in vec_payload:
+                response[key] = vec_payload[key]
+    return response
 
 
 @router.get("/context")

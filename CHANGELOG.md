@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Security — *`/search`, `/search/keyword` and `/search/age-fused` use only the sanitized query and say so* (Flow 823f0119)
+
+- The three search doors #475 left: `POST /search/keyword` searched (and refetched, and reranked) the raw query;
+  `POST /search/age-fused` gave it to the graph step's entity extractor and to the rerank; `GET /search` reranked on it.
+  Their `mempalace_search` calls were already sanitized by the tool. Each door now runs `sanitize_query` once, through
+  #475's `search_sanitize`, and nothing after it sees the raw query.
+- A changed query is reported on the response as `query_sanitized: true` and `sanitizer`, as on `/search/hybrid`; on
+  `/search/age-fused` that holds for the vector-only fallback too.
+- A missing sanitizer refuses the search (503) before any search, extraction or tool call.
+- The `mempalace_search` tool sanitizes the cleaned query again, and a second pass can change it. `/search/age-fused`
+  now gives the extractor and the rerank the query the tool searched, and reports that one, on every answer (CodeRabbit
+  on #505).
+- `/search`'s health probe still compares the raw `q`, so a contaminated query the sanitizer cuts down to the probe takes
+  the normal search path; that query now reaches `mempalace_search` cleaned (`tests/test_search_health_probe.py` says so).
+- Tests: `tests/test_search_doors_sanitize.py`.
+
 ### Fixed — *the share sweep mines no session the palace holds under another path* (Flows 28b20196, 104ffdd8)
 
 - `POST /mine` names its `outcome` in every answer. An oversized transcript the drain has finished, unchanged since,
@@ -35,8 +51,7 @@
   query text; counts that would take the headers over 1 KB are left out. An in-process caller that passes no `response`
   gets the hits without the report.
 - **A missing sanitizer refuses the search** (503). The raw query is never searched in its place.
-- Not changed: `/search/keyword` searches the raw query; `/search/age-fused` uses it for its graph step and rerank, and
-  `/search` for its rerank (their tool calls sanitize).
+- `/search/keyword`, `/search/age-fused` and `/search` are covered by the entry above (Flow 823f0119).
 
 ### Added — *CHECK palace-pg-idle-backends: idle postgres client backends, nightly*
 
