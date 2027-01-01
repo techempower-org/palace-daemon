@@ -2107,6 +2107,25 @@ def _describe_mine_phase(rec: dict | None) -> str:
     return text
 
 
+def _stack_dump_advice(pid: int, rec: dict | None, phase_file: str | None) -> str:
+    """How to get the stack of the running mine ``pid`` (docs/ops/stuck-mine.md).
+
+    A mine that armed its own dump says so in its phase record, and SIGUSR1 then writes every thread's stack next to
+    the phase file. In a mine that did not arm it, SIGUSR1's default action ends the process, so the signal is
+    advised only for a record of this pid that names this mine's own file.
+    """
+    armed = (
+        rec is not None
+        and phase_file is not None
+        and rec.get("pid") == pid
+        and rec.get("stack_signal") == "SIGUSR1"
+        and rec.get("stack_file") == f"{phase_file}.stack"
+    )
+    if armed:
+        return f"`kill -USR1 {pid}`, then read {phase_file}.stack before the mine ends"
+    return f"`py-spy dump --pid {pid}`"
+
+
 def _env_seconds(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -2190,10 +2209,10 @@ async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None 
                 _ACTIVE_MINE_STATE["over_budget"] = True
                 _log.warning(
                     "drain-mine: %s (pid %s) is over its %dm budget at %dm, %s CPU s in total; "
-                    "%s; not killed: dump it with `py-spy dump --pid %s` (#548)",
+                    "%s; not killed: dump its stack with %s (#548)",
                     target, proc.pid, int(budget // 60), int(elapsed // 60),
                     "?" if cpu is None else f"{cpu:.0f}",
-                    _describe_mine_phase(phase), proc.pid,
+                    _describe_mine_phase(phase), _stack_dump_advice(proc.pid, phase, phase_file),
                 )
     finally:
         if not communicate.done():

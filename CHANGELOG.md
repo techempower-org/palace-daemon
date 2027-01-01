@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed — *a mine over its time budget is dumped with its own signal, not with a tool that is not installed* (mempalace#548)
+
+- The warning for a drain mine past `MEMPALACE_DRAIN_MINE_BUDGET_S` said to run `py-spy dump`, which is not in the
+  daemon's venv. A current mempalace mine writes every thread's stack on SIGUSR1 and names the file in its phase
+  record. The warning now gives that command and that file. It falls back to py-spy when the record does not show the
+  dump is armed for this pid, because an unarmed mine is ended by the signal.
+- New [docs/ops/stuck-mine.md](docs/ops/stuck-mine.md): what to look at, how to take the stack, what to keep.
+- Tests: `tests/test_drain_mine_heartbeat.py`.
+
 ### Fixed — *`mempalace_mined`: `limit: 0` means all, and `page_size` / `after` page every source off the index* (mempalace#620)
 
 - The CLI documents `mempalace mined --limit 0` as "show all"; the tool refused 0 ("limit must be positive"). It now
