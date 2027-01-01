@@ -91,6 +91,10 @@ class ShortSpansAndKnownShapes(unittest.TestCase):
         m = {**meta(), "aaak_source": "DEC|exit code 2 then PIN 4150 ok"}
         self.assert_found([row("d1", m)], gone="4150")
 
+    def test_short_code_runs_in_another_metadata_key_are_still_a_reason(self):
+        m = {**meta(), "note": "DEC|exit code 2 then code 17 and PIN 415 ok"}
+        self.assert_found([row("d1", m)])
+
     def test_short_code_runs_in_the_document_are_still_a_reason(self):
         self.assert_found([row("d1", meta(), doc="DEC|exit code 2 then code 17 and PIN 415 ok")])
         self.assert_found([row("d2", meta(), doc="the door PIN 415 opens the side gate")])
@@ -164,6 +168,22 @@ class ShortSpansAndKnownShapes(unittest.TestCase):
         found, refused = self.judge(rows)
         self.assertEqual(sorted(h[1] for h in found), ["p_c0", "p_c1"], found)
         self.assertEqual(refused[NOT_A_REASON], 0)
+
+    def test_a_cut_across_chunks_is_refiled_when_both_chunks_gain_a_placeholder(self):
+        # the tail also gains its own code, so neither chunk shows the "straddle" kind; the crossing still counts
+        docs = ["the passcode 20261101-093015", "-07123 then PIN 4150 ok"]
+        rows = [row(f"p_c{i}", meta(parent_drawer_id="p", split_total=2, chunk_index=i), doc=docs[i]) for i in range(2)]
+        found, refused = self.judge(rows)
+        self.assertEqual(sorted(h[1] for h in found), ["p_c0", "p_c1"], found)
+        self.assertEqual(refused[NOT_A_REASON], 0)
+
+    def test_refile_split_reports_the_chunks_a_crossing_touches(self):
+        crossed = []
+        psec.refile_split(["the passcode 20261101-093015", "-07123 then PIN 4150 ok"], psec.full_redactor(), crossed)
+        self.assertEqual(sorted(set(crossed)), [0, 1])
+        crossed = []
+        psec.refile_split(["the key " + fake_key() + " here", " and a plain tail"], psec.full_redactor(), crossed)
+        self.assertEqual(crossed, [])
 
     # -- the rule sees only what a placeholder stands for --
 

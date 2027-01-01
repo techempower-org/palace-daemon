@@ -326,13 +326,14 @@ def refile_meta(meta, redact) -> tuple:
     return (out if isinstance(meta, dict) else out[""]), hit
 
 
-def refile_split(docs: list, redact):
+def refile_split(docs: list, redact, crossed: list | None = None):
     """The chunks of one split drawer, re-filed: the whole is redacted once and each placeholder placed back on
     the chunks (secret_drawers._place), so a run across a cut is hidden in every chunk it touches: the chunk
     where it starts gets the placeholder, the others lose their part of it. Each chunk is then redacted on its own
     too (what a chunk alone matches). None when the whole's redaction cannot be placed, or a placeholder's place is
     ambiguous (periodic text: its possible span is wider than its certain one), so no text a redaction did not
-    match is ever cut (refused, never guessed or widened; CodeRabbit on pd#457)."""
+    match is ever cut (refused, never guessed or widened; CodeRabbit on pd#457). When ``crossed`` is a list, the
+    index of every chunk a replacement crossing a cut touches is appended to it, whatever else that chunk gains."""
     sd = _sd()
     whole = "".join(docs)
     cleaned = redact(whole)
@@ -349,6 +350,14 @@ def refile_split(docs: list, redact):
         if pb > pa and (pa < ca or pb > cb):
             return None
         hides.append((ca, cb, m.group(0)))
+    if crossed is not None:
+        starts = [0]
+        for d in docs:
+            starts.append(starts[-1] + len(d))
+        for a, b, _ph in hides:
+            touched = [i for i in range(len(docs)) if a < starts[i + 1] and b > starts[i]]
+            if len(touched) > 1:
+                crossed.extend(touched)
     out, s = [], 0
     for d in docs:
         e = s + len(d)
@@ -549,7 +558,8 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
             refused["incomplete"] += 1
             continue
         chunks.sort(key=lambda c: int(c[1][3]["chunk_index"]))
-        new = refile_split([c[1][2] or "" for c in chunks], redact)
+        crossed: list = []
+        new = refile_split([c[1][2] or "" for c in chunks], redact, crossed)
         if new is None:
             refused["unplaced"] += 1
             continue
@@ -569,9 +579,11 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
         if link:
             refused["link"] += 1
             continue
-        # a part-redacted split, or one where a replacement crosses a chunk cut (a straddle: one half may look like a
-        # short span alone), is re-filed in every chunk it touches; otherwise a chunk that loses only such spans is left
-        if not part and not any("straddle" in h[5] for h in out):
+        # a part-redacted split, or one where a replacement crosses a chunk cut (one half may look like a short span
+        # alone), is re-filed in every chunk it touches: the crossing is read from the placement itself, since a chunk
+        # that also gains another placeholder shows no "straddle" kind; otherwise a chunk that loses only such spans
+        # is left
+        if not part and not crossed and not any("straddle" in h[5] for h in out):
             keep = [h for h in out if not _only_not_a_reason(*olds[(h[0], h[1])], h)]
             refused[NOT_A_REASON] += len(out) - len(keep)
             out = keep
