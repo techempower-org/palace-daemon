@@ -535,7 +535,9 @@ def _drop_code_tokens(plan: dict, dsn: str, psycopg) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    # allow_abbrev=False: with the default, --app or --appl parsed as --apply and a dry run became a graph write
+    # (likewise a prefix of --i-have-a-backup, --drop-code-tokens or --remap-existing). Every option in full.
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--freq-file", help="JSON [{rt,n}] (skip the live read)")
     ap.add_argument("--threshold", type=float, default=0.45)
     ap.add_argument("--lexical", action="store_true",

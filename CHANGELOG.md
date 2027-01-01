@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed — *`canonical_migration.py` refuses an abbreviated option; `--app` no longer means `--apply`*
+
+- The script's one parser kept argparse's default `allow_abbrev=True`, so `--a`, `--app` or `--appl` parsed as
+  `--apply` and a dry run became a graph write; a prefix of `--i-have-a-backup`, `--drop-code-tokens` or
+  `--remap-existing` widened a write the same way. It is now `allow_abbrev=False`: every option must be spelled in
+  full, and a prefix exits 2 before the vocabulary is read.
+- Tests: `tests/test_canonical_migration_args.py` (in-process; the read, mapper, plan and apply step patched).
+
 ### Fixed — *`--refile` refuses an abbreviated option; `--com` no longer means `--commit`* (Flow e1243f38)
 
 - The `--refile` parser kept argparse's default `allow_abbrev=True`, so `--c`, `--com` or any prefix of `--commit` parsed as
