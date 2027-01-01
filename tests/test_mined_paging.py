@@ -71,6 +71,28 @@ class Paging(unittest.TestCase):
         result, _ = _run({"page_size": 3}, rows)
         self.assertEqual(result["page"], {"size": 3, "returned": 1, "next_after": None})
 
+    def test_an_empty_final_page_at_an_exact_multiple_is_the_last(self):
+        # review r1 nit b: 6 groups at page size 3 end with a page of 0 rows; it is the last, and names nothing.
+        result, _ = _run({"page_size": 3, "after": ["/f", "w"]}, [])
+        self.assertEqual(result["page"], {"size": 3, "returned": 0, "next_after": None})
+        self.assertEqual(result["sources_by_wing"], {})
+        self.assertEqual((result["total_wings"], result["total_sources"]), (0, 0))
+
+    def test_a_page_keeps_source_file_order_and_the_docs_say_it_is_not_drawer_count(self):
+        # review r1 nit a: unpaged, each wing's sources come by drawer count (n DESC); a page cannot (that order needs
+        # every group, the aggregation paging avoids), so a page keeps the keyset's source_file order, and says so.
+        rows = [("w", "/a", 1, None), ("w", "/b", 5, None), ("w", "/c", 9, None)]
+        result, sql = _run({"page_size": 3}, rows)
+        self.assertEqual([s["source_file"] for s in result["sources_by_wing"]["w"]["sources"]], ["/a", "/b", "/c"])
+        _, unpaged = _run({})
+        self.assertIn("ORDER BY wing, n DESC", unpaged[0][0])
+        tool = next(t for t in daemon_tools.DAEMON_NATIVE_TOOL_DESCRIPTORS if t["name"] == "mempalace_mined")
+        for text in (tool["description"], tool["inputSchema"]["properties"]["page_size"]["description"],
+                     daemon_tools.fast_mcp_mined.__doc__):
+            with self.subTest(text=text[:40]):
+                self.assertIn("source_file order", text)
+                self.assertIn("drawer count", text)
+
     def test_after_starts_strictly_past_the_cursor(self):
         _, sql = _run({"page_size": 3, "after": ["/b", "w"]})
         text, params = sql[0]
