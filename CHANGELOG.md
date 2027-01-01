@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-pg-idle-backends warns on a transaction left idle past the age limit*
+
+- The over-age count and the oldest age covered `state = 'idle'` only, so a backend idle in a transaction for days
+  never warned, and `parse()` refused a row whose over-age count was above the idle count. Both now cover either idle
+  state (`idle`, `idle in transaction%`), and the line says so: `…; idle or idle in transaction: oldest h h, n over
+  24 h`.
+- Pinned by tests, unchanged: a probe that exits non-zero or cannot start is a fail line and its output is never read;
+  unset thresholds are 8 and 24; the body judges by the thresholds set, not the defaults; a bad threshold value is a
+  fail line and nothing is queried.
+- Tests: `tests/test_palace_checks.py` (`PgIdleBackends`).
+
 ### Fixed — *`canonical_migration.py` refuses an abbreviated option; `--app` no longer means `--apply`*
 
 - The script's one parser kept argparse's default `allow_abbrev=True`, so `--a`, `--app` or `--appl` parsed as

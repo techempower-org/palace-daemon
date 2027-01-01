@@ -2903,7 +2903,9 @@ class PgIdleBackends(unittest.TestCase):
         state, fact = pgi.assess(pgi.parse("9|7|0|2|71800|0\n"))
         self.assertEqual(state, "ok")
         self.assertEqual(
-            fact, "9 client backend(s): 7 idle (oldest idle 19 h, 0 idle over 24 h), 0 idle in transaction, 2 active"
+            fact,
+            "9 client backend(s): 7 idle, 0 idle in transaction, 2 active; "
+            "idle or idle in transaction: oldest 19 h, 0 over 24 h",
         )
         self.assertRegex(checklib.line(pgi.NAME, state, fact), SHAPE)
 
@@ -2915,10 +2917,10 @@ class PgIdleBackends(unittest.TestCase):
     def test_one_backend_idle_over_the_age_warns(self):
         state, fact = pgi.assess(pgi.parse("3|1|0|2|90000|1"))
         self.assertEqual(state, "warn")
-        self.assertIn("1 idle over 24 h", fact)
+        self.assertIn("1 over 24 h", fact)
 
     def test_the_age_named_is_the_one_asked(self):
-        self.assertIn("idle over 6 h", pgi.assess(pgi.parse("3|1|0|2|90000|1"), age_h=6)[1])
+        self.assertIn("1 over 6 h", pgi.assess(pgi.parse("3|1|0|2|90000|1"), age_h=6)[1])
 
     def test_an_unreadable_answer_fails_never_reads_as_zero(self):
         for out in ("", "9|7|0|2|71800", "9|7|0|2|x|0", "9|7|0|2|1|0\n9|7|0|2|1|0", "2|7|0|2|1|0", "9|1|0|2|1|3"):
