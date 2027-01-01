@@ -214,6 +214,10 @@ def fast_mcp_mined(arguments: dict) -> dict:
     gives ``next_after`` to pass as ``after`` for the next page (None on the last). The totals then count that page.
     A large palace can list every source only by paging: the whole aggregation can pass the 10 s statement timeout.
 
+    Order: unpaged, each wing's sources come by drawer count, most first (``n DESC``). A page keeps source_file order
+    instead: drawer-count order needs every group, the very aggregation paging avoids. A caller that wants drawer
+    count order across pages sorts after its last page, as it already holds every page.
+
     Walks ``mempalace_drawers.metadata`` for `source_file` and groups by
     wing. Skips drawers whose metadata lacks the key entirely OR has a
     blank source_file (diary entries / kg drawers / manual additions).
@@ -644,7 +648,10 @@ DAEMON_NATIVE_TOOL_DESCRIPTORS = [
             "(diary, KG, manual additions). Returns "
             "{sources_by_wing, total_wings, total_sources}, plus "
             "{page: {size, returned, next_after}} when paging. On a large "
-            "palace, list every source by paging with page_size."
+            "palace, list every source by paging with page_size. Unpaged, "
+            "each wing's sources come by drawer count (most first); pages "
+            "come in source_file order, so sort after the last page for "
+            "drawer count order."
         ),
         "inputSchema": {
             "type": "object",
@@ -657,7 +664,8 @@ DAEMON_NATIVE_TOOL_DESCRIPTORS = [
                 "page_size": {
                     "type": "integer",
                     "description": f"Optional: return one page of at most this many (source_file, wing) "
-                    f"groups, 1..{MINED_PAGE_MAX}, in source_file order. Not with limit.",
+                    f"groups, 1..{MINED_PAGE_MAX}, in source_file order (not by drawer count, as unpaged). "
+                    f"Not with limit.",
                 },
                 "after": {
                     "type": "array",

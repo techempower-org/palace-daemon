@@ -82,7 +82,7 @@ class Paging(unittest.TestCase):
         # review r1 nit a: unpaged, each wing's sources come by drawer count (n DESC); a page cannot (that order needs
         # every group, the aggregation paging avoids), so a page keeps the keyset's source_file order, and says so.
         rows = [("w", "/a", 1, None), ("w", "/b", 5, None), ("w", "/c", 9, None)]
-        result, sql = _run({"page_size": 3}, rows)
+        result, _ = _run({"page_size": 3}, rows)
         self.assertEqual([s["source_file"] for s in result["sources_by_wing"]["w"]["sources"]], ["/a", "/b", "/c"])
         _, unpaged = _run({})
         self.assertIn("ORDER BY wing, n DESC", unpaged[0][0])

@@ -13,6 +13,10 @@
   index (`((metadata->>'source_file'), id)`), so a page reads only its own groups' drawers. `page_size` with `limit`
   is refused (a per-wing cut means nothing on a page), and so is `after` without `page_size`.
 - Without `page_size` the query and the answer are as before.
+- Order: unpaged, each wing's sources come by drawer count (most first). A page keeps `source_file` order, since
+  drawer-count order needs every group, which is the aggregation paging avoids. A caller that wants drawer-count order
+  across pages sorts after its last page. The tool description, the `page_size` description and the docstring say so.
+- An empty final page (at an exact multiple of `page_size`) is the last: `returned: 0`, `next_after: None`.
 - Tests: `tests/test_mined_paging.py`; `tests/test_mined_paging_live.py` (with `MINED_TEST_DSN`: every page together
   is the full listing, and a page's plan reads the index under its LIMIT with no sequential scan; run on a throwaway
   postgres 16). `tests/test_daemon_native_tools.py`'s refusal of 0 is now a refusal of -1.
