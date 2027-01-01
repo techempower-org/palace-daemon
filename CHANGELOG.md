@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Fixed — *the rerank tests' bounded reload ends a stalled reload and leaves nothing running* (Flow 52e17d42)
+### Fixed — *the rerank tests' bounded reload ends a stalled reload and leaves nothing running*
 
 - `reload_bounded` in `tests/test_rerank_cache_dir.py` ran the reload in a thread and could only stop reads made after
   its limit: a read, an open or any other step that blocked kept the thread, and its patch of `rerank._check_inside`,
