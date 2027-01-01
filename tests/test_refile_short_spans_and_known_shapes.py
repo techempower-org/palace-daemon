@@ -90,6 +90,9 @@ class ShortSpansAndKnownShapes(unittest.TestCase):
     def test_a_six_digit_code_is_still_a_reason(self):
         self.assert_found([row("d1", meta(), doc="the verification code: 482113 came by text")], gone="482113")
 
+    def test_a_placeholder_the_document_already_held_is_not_a_reason(self):
+        self.assert_left([row("d1", meta(), doc="[redacted token] then code 17 and PIN 415 ok")])
+
     def test_a_short_run_beside_a_real_secret_is_refiled_in_full(self):
         m = {**meta(), "aaak_source": "DEC|exit code 2 then code 17 and PIN 415 ok"}
         hit = self.assert_found([row("d1", m, doc=f"the key {fake_key()} was here")], gone=fake_key())
