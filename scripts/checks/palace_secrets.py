@@ -396,6 +396,93 @@ def _part_redacted(chunks: list, gains: list) -> bool:
     return bool(raw and done - raw)
 
 
+NOT_A_REASON = "short or known shape"  # refused: a change that takes out only what not_a_refile_reason names
+_TIMESTAMP_ID = re.compile(r"([0-9]{8})-([0-9]{6})(?:-[0-9]{1,3})?")
+_LABEL_PART = re.compile(r"[A-Z]+|[0-9]+|[A-Z][a-z]+|[a-z]+")
+_PATH_PART = re.compile(r"[A-Za-z0-9]{3,}")
+
+
+def not_a_refile_reason(kind: str, text: str) -> bool:
+    """True when what a placeholder of ``kind`` stands for is, by its shape alone, no reason to re-file a drawer:
+    a one- to three-digit code run (the short-span rule); a code that is a timestamp id, YYYYMMDD-HHMMSS with an
+    optional -N..NNN, whose date and time are real and in 2000-2099; a token that is an upper-case label of three or
+    more parts split on _ or -, each all capitals, all digits, a capitalised word or a lower-case word; an encoded
+    value that is a path of three or more parts of three or more letters and digits, with no + or =, no two
+    capitals in a row and no digit before a lower-case letter. Those last two rule out nearly every random
+    base64 string (checked against the shapes a nightly refile count called noise, 2027-01-01). Every other kind,
+    and any other text, is a reason."""
+    if kind == "code":
+        if re.fullmatch(r"[0-9]{1,3}", text):
+            return True
+        m = _TIMESTAMP_ID.fullmatch(text)
+        if not m:
+            return False
+        try:
+            when = dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+        except ValueError:
+            return False
+        return 2000 <= when.year <= 2099
+    if kind == "token":
+        parts = re.split(r"[_-]", text)
+        return len(parts) >= 3 and all(_LABEL_PART.fullmatch(p) for p in parts)
+    if kind == "encoded":
+        parts = text.split("/")
+        return (len(parts) >= 3 and all(_PATH_PART.fullmatch(p) for p in parts)
+                and not re.search(r"[A-Z]{2}|[0-9][a-z]", text))
+    return False
+
+
+def _spans(old: str, new: str):
+    """(kind, text) for each placeholder ``new`` (``old`` redacted) adds; None when a placeholder cannot be placed
+    in ``old`` exactly (secret_drawers._place: no placement, or one whose certain and possible spans differ)."""
+    if old == new:
+        return []
+    sd = _sd()
+    placed = sd._place(old, new)
+    if placed is None:
+        return None
+    out = []
+    for (ca, cb, pa, pb, kind), m in zip(placed, sd.PLACEHOLDER.finditer(new)):
+        if (ca, cb) != (pa, pb):
+            return None
+        if old[ca:cb] != m.group(0):  # a placeholder ``old`` already held stands for itself
+            out.append((kind, old[ca:cb]))
+    return out
+
+
+def _meta_spans(old, new):
+    """_spans over every string of a metadata value, at any depth; None when a key or a non-string value changed."""
+    if isinstance(old, str) and isinstance(new, str):
+        return _spans(old, new)
+    if isinstance(old, dict) and isinstance(new, dict):
+        if set(old) != set(new):
+            return None
+        pairs = [(old[k], new[k]) for k in old]
+    elif isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+        pairs = list(zip(old, new))
+    else:
+        return [] if old == new else None
+    out = []
+    for a, b in pairs:
+        s = _meta_spans(a, b)
+        if s is None:
+            return None
+        out += s
+    return out
+
+
+def _only_not_a_reason(doc: str, meta, hit) -> bool:
+    """True when everything ``hit`` would change in its row's document and metadata is a span not_a_refile_reason
+    names. A kind that is no placeholder (a straddle, an unplaced change, a part-redacted split), a changed key or a
+    span that cannot be placed exactly is a reason: judged as before."""
+    if not hit[5] or any(k in ("straddle", "unknown", PART_REDACTED) for k in hit[5]):
+        return False
+    d, m = _spans(doc, hit[3]), _meta_spans(meta, hit[4])
+    if d is None or m is None or not d + m:
+        return False
+    return all(not_a_refile_reason(kind, text) for kind, text in d + m)
+
+
 def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> list:
     """Scan rows (table, id, wing, new_doc, new_meta, kinds, md5s) for redact_rows, from (id, wing, document,
     metadata, md5...) rows: each changed by the full redaction. ``tables`` (parallel to ``rows``) names each
@@ -405,7 +492,10 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
     chunk is there; the writers before split_total are left to another path), one with a chunk missing or
     doubled ("incomplete"), one whose redaction cannot be placed or is ambiguous ("unplaced"), and a row or a
     split whose source_file the redaction would change ("link": closets and drawers link by it, and refile
-    reads a window, so a one-sided change would part them; the nightly scan's linked_rows handles both sides).
+    reads a window, so a one-sided change would part them; the nightly scan's linked_rows handles both sides),
+    and a row or chunk whose every change is a span not_a_refile_reason names (NOT_A_REASON: a short code run
+    or a known non-secret shape; a row that loses anything else is re-filed with the full redaction, those
+    spans included).
     The rows of a split one table of which is already done gain PART_REDACTED too (_part_redacted)."""
     refused = collections.Counter() if refused is None else refused
     tables = [table] * len(rows) if tables is None else list(tables)
@@ -424,7 +514,11 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
         if _source(meta0) != _source(nm):
             refused["link"] += 1
             continue
-        found.append((t, did, wing, nd, nm, kinds, tuple(md5)))
+        hit = (t, did, wing, nd, nm, kinds, tuple(md5))
+        if _only_not_a_reason(doc or "", meta0, hit):
+            refused[NOT_A_REASON] += 1
+            continue
+        found.append(hit)
     for parent, chunks in groups.items():
         totals = {c[1][3].get("split_total") for c in chunks}
         if totals == {None}:
@@ -444,7 +538,7 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
         if new is None:
             refused["unplaced"] += 1
             continue
-        out, gains, link = [], [], False
+        out, gains, link, olds = [], [], False, {}
         for (t, (did, wing, doc, meta0, *md5)), nd in zip(chunks, new):
             nm, km = refile_meta(meta0, redact)
             link = link or _source(meta0) != _source(nm)
@@ -452,12 +546,18 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
             gains.append(kinds)
             if kinds:
                 out.append((t, did, wing, nd, nm, kinds, tuple(md5)))
-        if _part_redacted(chunks, gains):
+                olds[(t, did)] = (doc or "", meta0)
+        part = _part_redacted(chunks, gains)
+        if part:
             for hit in out:
                 hit[5][PART_REDACTED] = 1
         if link:
             refused["link"] += 1
             continue
+        if not part:  # a part-redacted split is re-filed in full; otherwise a chunk that loses only such spans is left
+            keep = [h for h in out if not _only_not_a_reason(*olds[(h[0], h[1])], h)]
+            refused[NOT_A_REASON] += len(out) - len(keep)
+            out = keep
         found += out
     return found
 
