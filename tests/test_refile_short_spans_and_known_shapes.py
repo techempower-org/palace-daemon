@@ -87,6 +87,10 @@ class ShortSpansAndKnownShapes(unittest.TestCase):
         m = {**meta(), "aaak_source": "DEC|exit code 2 then code 17 and PIN 415 ok"}  # as an older write stored it
         self.assert_left([row("d1", m)])
 
+    def test_a_four_digit_run_in_a_metadata_value_is_still_a_reason(self):
+        m = {**meta(), "aaak_source": "DEC|exit code 2 then PIN 4150 ok"}
+        self.assert_found([row("d1", m)], gone="4150")
+
     def test_short_code_runs_in_the_document_are_still_a_reason(self):
         self.assert_found([row("d1", meta(), doc="DEC|exit code 2 then code 17 and PIN 415 ok")])
         self.assert_found([row("d2", meta(), doc="the door PIN 415 opens the side gate")])
@@ -152,6 +156,14 @@ class ShortSpansAndKnownShapes(unittest.TestCase):
         self.assertEqual(sorted(h[1] for h in found), ["p_c0", "p_c1"], found)
         self.assertEqual(refused[NOT_A_REASON], 0)
         self.assertNotIn("482", found[0][3] if found[0][1] == "p_c0" else found[1][3])
+
+    def test_a_straddle_whose_head_looks_like_a_known_shape_is_refiled_in_every_chunk(self):
+        # the head chunk keeps a path-shaped part of a longer value: on its own it would pass the path rule
+        docs = ["key: src/fakeName/Fake123Name", "/moreName then plain text"]
+        rows = [row(f"p_c{i}", meta(parent_drawer_id="p", split_total=2, chunk_index=i), doc=docs[i]) for i in range(2)]
+        found, refused = self.judge(rows)
+        self.assertEqual(sorted(h[1] for h in found), ["p_c0", "p_c1"], found)
+        self.assertEqual(refused[NOT_A_REASON], 0)
 
     # -- the rule sees only what a placeholder stands for --
 
