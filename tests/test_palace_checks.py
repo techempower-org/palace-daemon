@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -2951,6 +2952,70 @@ class PgIdleBackends(unittest.TestCase):
         sql = pgi.sql(6)
         self.assertIn("hours => 6)", sql)
         self.assertNotIn("hours => 24", sql)
+
+    def test_a_backend_idle_in_transaction_over_the_age_warns(self):
+        # total|idle|idle-in-transaction|active|oldest-s|over: the one backend over the age is idle in a transaction
+        state, fact = pgi.assess(pgi.parse("1|0|1|0|90000|1"))
+        self.assertEqual(state, "warn", fact)
+        self.assertIn("1 over 24 h", fact)
+
+    def test_the_query_counts_both_idle_states_over_the_age(self):
+        sql = pgi.sql(24)
+        cut = sql.index("make_interval")
+        over = sql[sql.rindex("count(*)", 0, cut) : cut]  # the over-age count's own FILTER clause
+        self.assertIn("idle in transaction", over, "the over-age count must cover idle in transaction")
+        self.assertIn("state = 'idle'", over)
+        oldest = sql[sql.index("max(") : sql.index("::bigint")]
+        self.assertIn("idle in transaction", oldest, "the oldest age must cover idle in transaction")
+
+    def test_a_probe_that_exits_non_zero_is_a_fail_never_its_output(self):
+        # psql printed a well-formed row, then failed: the row is not read as the answer
+        done = subprocess.CompletedProcess([], 1, stdout="1|1|0|0|0|0\n", stderr="ERROR")
+        lines = []
+        with mock.patch.object(pgi.subprocess, "run", return_value=done), mock.patch.object(
+            pgi, "emit", lambda name, text: lines.append(text)
+        ):
+            self.assertIsNone(pgi._query(24))
+            pgi.body()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(" fail · pg_stat_activity could not be read", lines[0])
+
+    def test_a_probe_that_cannot_start_is_a_fail(self):
+        for exc in (OSError("no docker"), subprocess.TimeoutExpired("docker", 60)):
+            with self.subTest(exc=type(exc).__name__), mock.patch.object(pgi.subprocess, "run", side_effect=exc):
+                self.assertIsNone(pgi._query(24))
+
+    def test_unset_thresholds_are_the_documented_defaults(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("PG_IDLE_WARN_COUNT", "PG_IDLE_MAX_AGE_H")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(pgi.thresholds(), (8, 24))
+
+    def test_the_body_judges_by_the_thresholds_set_not_the_defaults(self):
+        asked, lines = [], []
+
+        def query(age_h):
+            asked.append(age_h)
+            return "3|3|0|0|30000|1\n"
+
+        env = {"PG_IDLE_WARN_COUNT": "2", "PG_IDLE_MAX_AGE_H": "6"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(pgi, "_query", query), mock.patch.object(
+            pgi, "emit", lambda name, text: lines.append(text)
+        ):
+            pgi.body()
+        self.assertEqual(asked, [6])
+        self.assertEqual(len(lines), 1)
+        self.assertIn(" warn · ", lines[0])  # 3 idle > 2; with the default 8 it would be ok
+        self.assertIn("over 6 h", lines[0])
+
+    def test_a_bad_threshold_value_is_a_fail_line_not_the_default(self):
+        for env in ({"PG_IDLE_WARN_COUNT": "x"}, {"PG_IDLE_MAX_AGE_H": ""}, {"PG_IDLE_MAX_AGE_H": "0"}):
+            lines = []
+            with self.subTest(env=env), mock.patch.dict(os.environ, env), mock.patch.object(
+                pgi, "_query", side_effect=AssertionError("queried with a bad threshold")
+            ), mock.patch.object(pgi, "emit", lambda name, text, lines=lines: lines.append(text)):
+                pgi.body()
+                self.assertEqual(len(lines), 1)
+                self.assertIn(" fail · invalid thresholds", lines[0])
 
     def test_the_user_unit_loads_the_checks_env_file(self):
         # a PG_IDLE_* threshold set where docs/CHECKS.md says to set it reaches the timer's run; no secrets file
