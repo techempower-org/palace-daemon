@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed — *`palace_secrets.py --help` printed nothing and ran the full nightly check* (Flow 31d7d1dc)
+
+- `main()` branched only on `--refile` and `--stopped`, so `--help`, `-h` or any typo ran the whole check (miner probe, shard
+  scan, and the redact pass under `PALACE_SECRETS_REDACT=1`); it was run by hand with `--help` on 2026-12-27 07:44.
+  `--help`/`-h` now print usage on stdout and exit 0. Any other argument the check does not know, `--stopped` followed by
+  anything included, prints the argument and the usage on stderr and exits 2, before anything starts. `--refile …` still goes
+  to its own parser, and the bare run and the unit's `--stopped` are unchanged.
+- Tests: `tests/test_palace_secrets_args.py`, in-process, with the check's entry points patched to fail if reached.
+
 ### Fixed — *a mine over its time budget is dumped with its own signal, not with a tool that is not installed* (mempalace#548)
 
 - The warning for a drain mine past `MEMPALACE_DRAIN_MINE_BUDGET_S` said to run `py-spy dump`, which is not in the
