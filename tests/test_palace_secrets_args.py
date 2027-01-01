@@ -118,6 +118,12 @@ class TestAnUnknownArgumentPrintsUsageAndExitsTwo(ArgsBase):
         self.assertEqual(rc, 2)
         self.assertIn("--hepl", err)
 
+    def test_the_first_unknown_argument_is_named_not_the_first_argument(self):
+        # A known flag followed by an unknown word: the message names the word, not the flag.
+        rc, _out, err = self.call(["--stopped", "extra"])
+        self.assertEqual(rc, 2)
+        self.assertIn("'extra'", err)
+
 
 class TestTheKnownFormsAreUnchanged(ArgsBase):
     def test_no_argument_runs_the_nightly_check(self):
