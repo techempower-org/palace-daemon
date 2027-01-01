@@ -7,7 +7,8 @@
 - The warning for a drain mine past `MEMPALACE_DRAIN_MINE_BUDGET_S` said to run `py-spy dump`, which is not in the
   daemon's venv. A current mempalace mine writes every thread's stack on SIGUSR1 and names the file in its phase
   record. The warning now gives that command and that file. It falls back to py-spy when the record does not show the
-  dump is armed for this pid, because an unarmed mine is ended by the signal.
+  dump is armed for this pid, because an unarmed mine is ended by the signal. It says to read `/mine/status` again
+  right before the signal, since the mine may have ended meanwhile, and to signal that pid only.
 - New [docs/ops/stuck-mine.md](docs/ops/stuck-mine.md): what to look at, how to take the stack, what to keep.
 - Tests: `tests/test_drain_mine_heartbeat.py`.
 

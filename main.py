@@ -2112,7 +2112,8 @@ def _stack_dump_advice(pid: int, rec: dict | None, phase_file: str | None) -> st
 
     A mine that armed its own dump says so in its phase record, and SIGUSR1 then writes every thread's stack next to
     the phase file. In a mine that did not arm it, SIGUSR1's default action ends the process, so the signal is
-    advised only for a record of this pid that names this mine's own file.
+    advised only for a record of this pid that names this mine's own file. The reader acts later than this is
+    written, when the mine may be gone and its pid another process's: the advice says to look again first.
     """
     armed = (
         rec is not None
@@ -2122,7 +2123,11 @@ def _stack_dump_advice(pid: int, rec: dict | None, phase_file: str | None) -> st
         and rec.get("stack_file") == f"{phase_file}.stack"
     )
     if armed:
-        return f"`kill -USR1 {pid}`, then read {phase_file}.stack before the mine ends"
+        return (
+            f"its own signal: read /mine/status again and, only while active_mine still shows pid {pid} and "
+            f"stack_file {phase_file}.stack, `kill -USR1 {pid}` (that pid only, never its process group), then read "
+            "the stack_file before the mine ends"
+        )
     return f"`py-spy dump --pid {pid}`"
 
 
