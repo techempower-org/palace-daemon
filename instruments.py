@@ -168,11 +168,122 @@ _SOURCE_CACHE: "dict[str, tuple[float, int, float | None]]" = {}
 _SOURCE_LOCK = threading.Lock()
 
 
+# The transcripts' paths that hold drawers, for ``session_paths``: when the walk that read them began, and the paths by
+# file name. _MINED_SINCE adds what the daemon mined after that (path -> when its mine ended), so a new path needs no
+# second walk. Both under _SOURCE_LOCK, which no query is made under: invalidate_source runs on the event loop.
+_WALK: "tuple[float, dict[str, list[str]]] | None" = None
+_MINED_SINCE: "dict[str, float]" = {}
+_WALK_LOCK = threading.Lock()  # one walk at a time; held for as long as it takes, so never waited for
+_WALK_TIMEOUT_S = 25  # under mine_share's 30 s wait for an answer
+
+# No index finds a path by its file name. This steps through the distinct values of the source_file index the miner
+# keeps, one probe each, where a LIKE would read every drawer. 60,000 distinct paths took 4.4 s on a test server.
+_SOURCE_PATHS_SQL = (
+    "WITH RECURSIVE p(path) AS ("
+    " (SELECT metadata->>'source_file' FROM mempalace_drawers WHERE metadata->>'source_file' > ''"
+    "  ORDER BY metadata->>'source_file' LIMIT 1)"
+    " UNION ALL"
+    " SELECT (SELECT d.metadata->>'source_file' FROM mempalace_drawers d WHERE d.metadata->>'source_file' > p.path"
+    "  ORDER BY d.metadata->>'source_file' LIMIT 1) FROM p WHERE p.path IS NOT NULL)"
+    " SELECT path FROM p WHERE right(path, 6) = '.jsonl'"
+)
+
+
+class SessionLookupUnavailable(RuntimeError):
+    """The walk over the source paths failed, or another is running: true of every session, not of the one asked about."""
+
+
+def forget_sources() -> None:
+    """Empty every cache of this module's drawer side (tests)."""
+    global _WALK
+    with _SOURCE_LOCK:
+        _SOURCE_CACHE.clear()
+        _MINED_SINCE.clear()
+        _WALK = None
+
+
+def _fresh_walk() -> "tuple[dict[str, list[str]], list[str]] | None":
+    """(the last walk, the transcript paths noted as mined) from ONE _SOURCE_LOCK hold, while the walk is fresh.
+
+    One hold, because invalidate_source prunes a noted path once it is older than _SOURCE_CACHE_TTL_S, on the ground
+    that every walk still in use began after it. That holds only at the moment the walk is judged fresh: a walk taken
+    in one hold and the noted paths read in a later one could meet a prune in between, losing a path mined after the
+    walk began, which the walk lacks."""
+    with _SOURCE_LOCK:
+        walk = _WALK
+        if walk is None or time.monotonic() - walk[0] >= _SOURCE_CACHE_TTL_S:
+            return None
+        return walk[1], list(_MINED_SINCE)
+
+
+def _walked_paths(connect) -> "tuple[dict[str, list[str]], list[str]]":
+    """(every transcript path that holds drawers, by file name; the transcript paths noted as mined), both from one
+    moment (_fresh_walk). The walk is the last one while it is fresh. While another thread walks this raises at once:
+    the daemon reads sources on two threads, and one that waited here would leave a plain /status/source none."""
+    global _WALK
+    fresh = _fresh_walk()
+    if fresh is not None:
+        return fresh
+    if not _WALK_LOCK.acquire(blocking=False):
+        raise SessionLookupUnavailable("another walk is running")
+    try:
+        fresh = _fresh_walk()  # a walk may have ended since the look above
+        if fresh is not None:
+            return fresh
+        started = time.monotonic()
+        try:
+            conn = connect()
+            try:
+                cur = conn.cursor()
+                cur.execute(f"SET LOCAL statement_timeout = '{_WALK_TIMEOUT_S}s'")
+                cur.execute(_SOURCE_PATHS_SQL)
+                rows = cur.fetchall()
+                conn.rollback()
+            finally:
+                conn.close()
+        except Exception as exc:
+            raise SessionLookupUnavailable(type(exc).__name__) from exc
+        by_name: "dict[str, list[str]]" = {}
+        for (path,) in rows:
+            by_name.setdefault(os.path.basename(path), []).append(path)
+        with _SOURCE_LOCK:
+            _WALK = (started, by_name)
+            mined = list(_MINED_SINCE)  # in the hold that stores the walk: no prune between them
+        return by_name, mined
+    finally:
+        _WALK_LOCK.release()
+
+
+def session_paths(path: str, connect) -> "dict[str, int]":
+    """``{source path: drawers}`` for every path with the file name of ``path`` that holds any.
+
+    A transcript's file name is its session id, so these are the copies of one session: under differently encoded
+    project dirs, or a share path the drain or mine_share filed. A path that only a mine outside the daemon, or a
+    mine of a whole directory, has filed is found up to _SOURCE_CACHE_TTL_S late. Raises SessionLookupUnavailable.
+    """
+    name = os.path.basename(path)
+    walk, mined = _walked_paths(connect)
+    paths = set(walk.get(name, ()))
+    paths.update(p for p in mined if os.path.basename(p) == name)
+    try:
+        counts = {p: _drawer_side(p, connect)[0] for p in sorted(paths)}
+    except Exception as exc:
+        # The counts reach the backend even when the walk came from the cache: a failure there (a dropped connection,
+        # a statement timeout) is the lookup failing, the same 503 as a failed walk, never a 500.
+        raise SessionLookupUnavailable(type(exc).__name__) from exc
+    return {p: n for p, n in counts.items() if n}
+
+
 def invalidate_source(target: str) -> None:
-    """Forget the cached drawer side for ``target`` and every path under it."""
+    """Forget the cached drawer side for ``target`` and every path under it; note a transcript as mined."""
     target = str(target)
     prefix = target.rstrip("/") + "/"
+    now = time.monotonic()
     with _SOURCE_LOCK:
+        for old in [p for p, at in _MINED_SINCE.items() if now - at > _SOURCE_CACHE_TTL_S]:
+            del _MINED_SINCE[old]  # any walk still in use began after it
+        if target.endswith(".jsonl"):
+            _MINED_SINCE[target] = now
         for key in [k for k in _SOURCE_CACHE if k == target or k.startswith(prefix)]:
             del _SOURCE_CACHE[key]
 

@@ -2,6 +2,101 @@
 
 ## Unreleased
 
+### Fixed — *the rerank tests' bounded reload ends a stalled reload and leaves nothing running*
+
+- `reload_bounded` in `tests/test_rerank_cache_dir.py` ran the reload in a thread and could only stop reads made after
+  its limit: a read, an open or any other step that blocked kept the thread, and its patch of `rerank._check_inside`,
+  alive past the test, where it broke the next test in the class (CodeRabbit 5054222630 and xreview r6 LOW 5 on #412).
+  The reload now runs in a forked child that answers through a pipe and is killed if it has not answered by the
+  limit; its patches live and die in the child, and the FIFO test needs no unblocking step. A child with no answer
+  is killed at once, not after a 5 s grace join; the kill reaches its pid only, which is enough while the reload
+  starts no process (review 8269148810 on #507).
+- `tests/_rerank_support.py`: `rerank.cache_dir_path()` is the persistent cache root, not the directory FlashRank is
+  given (each load gives it a fresh `.load-*` directory inside the root; xreview r6 LOW 6 on #412).
+- Tests: a reload that stalls without reading fails at its limit, leaves `_check_inside` as it was, and leaves no
+  thread or child behind; a stalled reload ends within its limit plus 2.5 s.
+
+### Fixed — *`mempalace_mined`: `limit: 0` means all, and `page_size` / `after` page every source off the index* (mempalace#620)
+
+- The CLI documents `mempalace mined --limit 0` as "show all"; the tool refused 0 ("limit must be positive"). It now
+  means all, as omitting it does. A negative limit is still refused.
+- `limit` never bounded the query: the whole `GROUP BY wing, source_file` ran under the tool's 10 s statement timeout
+  and the per-wing cut came after, so on a large palace every call could time out. New `page_size` (1..5000) returns
+  one keyset page of `(source_file, wing)` groups in source_file order, with `page: {size, returned, next_after}`;
+  pass `next_after` as `after` for the next page (`None` on the last). That order is mempalace's source_file lookup
+  index (`((metadata->>'source_file'), id)`), so a page reads only its own groups' drawers. `page_size` with `limit`
+  is refused (a per-wing cut means nothing on a page), and so is `after` without `page_size`.
+- Without `page_size` the query and the answer are as before.
+- Order: unpaged, each wing's sources come by drawer count (most first). A page keeps `source_file` order, since
+  drawer-count order needs every group, which is the aggregation paging avoids. A caller that wants drawer-count order
+  across pages sorts after its last page. The tool description, the `page_size` description and the docstring say so.
+- An empty final page (at an exact multiple of `page_size`) is the last: `returned: 0`, `next_after: None`.
+- Tests: `tests/test_mined_paging.py`; `tests/test_mined_paging_live.py` (with `MINED_TEST_DSN`: every page together
+  is the full listing, and a page's plan reads the index under its LIMIT with no sequential scan; run on a throwaway
+  postgres 16). `tests/test_daemon_native_tools.py`'s refusal of 0 is now a refusal of -1.
+- The mempalace CLI's `--limit 0` still says "only with --palace" until its side pages through `page_size`.
+
+### Security — *`/search`, `/search/keyword` and `/search/age-fused` use only the sanitized query and say so* (Flow 823f0119)
+
+- The three search doors #475 left: `POST /search/keyword` searched (and refetched, and reranked) the raw query;
+  `POST /search/age-fused` gave it to the graph step's entity extractor and to the rerank; `GET /search` reranked on it.
+  Their `mempalace_search` calls were already sanitized by the tool. Each door now runs `sanitize_query` once, through
+  #475's `search_sanitize`, and nothing after it sees the raw query.
+- A changed query is reported on the response as `query_sanitized: true` and `sanitizer`, as on `/search/hybrid`; on
+  `/search/age-fused` that holds for the vector-only fallback too.
+- A missing sanitizer refuses the search (503) before any search, extraction or tool call.
+- The `mempalace_search` tool sanitizes the cleaned query again, and a second pass can change it. `/search/age-fused`
+  now gives the extractor and the rerank the query the tool searched, and reports that one, on every answer (CodeRabbit
+  on #505).
+- `/search`'s health probe still compares the raw `q`, so a contaminated query the sanitizer cuts down to the probe takes
+  the normal search path; that query now reaches `mempalace_search` cleaned (`tests/test_search_health_probe.py` says so).
+- Tests: `tests/test_search_doors_sanitize.py`.
+
+### Fixed — *the share sweep mines no session the palace holds under another path* (Flows 28b20196, 104ffdd8)
+
+- `POST /mine` names its `outcome` in every answer. An oversized transcript the drain has finished, unchanged since,
+  is answered `skipped` with `outcome: already_mined`; it used to be queued again each time, and dropped by the drain.
+- `GET /status/source?any_path=true` adds `session_paths`: the drawer count of every source path with that file name.
+  It steps through the distinct values of the `source_file` index at most once in ten minutes, and adds the paths the
+  daemon mines in between. A failed lookup is a 503, and so is one asked while another runs: it never waits, so a
+  plain `/status/source` is not held up. Without the flag nothing changes.
+  The walk and the paths mined since it are read in one lock hold, so a prune between them cannot drop a path the walk
+  lacks. `&exclude=<client path>` leaves that path out of `session_paths`, as sent and as `PALACE_DAEMON_PATH_MAP`
+  stores it.
+- `scripts/mine_share.py` skips a session that holds drawers under any other path (a differently encoded project dir,
+  another host's share path), and records an `already_mined` copy as mined, so no other copy is. It names the copy in
+  `exclude`, so the copy's own partial drawers never count as held elsewhere.
+- Deploy: restart the daemon before the next sweep. A sweep that asks the older daemon about a copy with no record
+  stops with exit 1, posts nothing and records nothing. A copy with its own record is refreshed as before: its check
+  asks about its home path alone, which every daemon answers. Another path's count that fails after a cached walk
+  is the lookup's 503 too, not a 500. The home path's own count failing is a 500, as on the plain route.
+
+### Security — *`/search/fast` and `/search/hybrid` search the sanitized query and say so* (Flow 6a099671; Oracle M1 on mempalace#783)
+
+- `GET /search/fast` put `q` in its SQL as given, and `POST /search/hybrid` reranked, and fell back to BM25, on the raw
+  text (its tool call did sanitize). Both now run mempalace's `sanitize_query` first and use only the cleaned query.
+- **`/search/hybrid` reports a changed query** as the `mempalace_search` tool does: `query_sanitized: true` and
+  `sanitizer`. If the tool's own second pass changes the query again, `sanitizer.clean_query` names the one it searched,
+  and the rerank uses that one.
+- Whitespace trimmed at the ends is not reported, by mempalace's own rule.
+- A query over 500 characters is sanitized on one of two threads of its own, so the event loop goes on meanwhile.
+- **`/search/fast` still answers a bare list in every case** and reports a changed query in headers:
+  `X-Palace-Query-Sanitized: 1`, and `X-Palace-Sanitizer` with the report's numbers as compact JSON. No header carries
+  query text; counts that would take the headers over 1 KB are left out. An in-process caller that passes no `response`
+  gets the hits without the report.
+- **A missing sanitizer refuses the search** (503). The raw query is never searched in its place.
+- `/search/keyword`, `/search/age-fused` and `/search` are covered by the entry above (Flow 823f0119).
+
+### Added — *CHECK palace-pg-idle-backends: idle postgres client backends, nightly*
+
+- `scripts/checks/pg_idle_backends.py` with `palace-check-pg-idle-backends.{service,timer}` (user units, 04:35): one
+  read-only `pg_stat_activity` query in the database container gives client backends in total, idle, idle in
+  transaction and active, the oldest idle age, and the count idle over `PG_IDLE_MAX_AGE_H` (24). It warns above
+  `PG_IDLE_WARN_COUNT` (8) idle or on any backend idle over the age limit, and fails when the query cannot run.
+- Why a check and not a cap: there is no pool to cap, and an idle backend's own memory measured 0-15 MiB (its resident
+  size is the shared buffers, counted once per process). A connection left idle for a day is still worth seeing.
+- Deploy: `scripts/systemd/install-checks.sh` installs the new timer with the others and runs it once.
+
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 
 - 2026-12-27 21:43/21:48: two Stop-hook diary saves were logged FAILED during a statement-timeout burst. The hook
@@ -543,7 +638,7 @@ On 2026-12-26 CHECK palace-secret-drawers failed: 11573 raw runs of kind `code` 
   - round 6: a lock held past the deadline fails closed; the probe checks an existing lock as the loader does and makes none; FlashRank is given a fresh directory in the cache; a write through a kept descriptor on the model files after the check never reaches the load (the manifest trusted); a write between the check and the copy is refused; a staged zip already in the cache is never opened; a fresh directory a crash left is removed; a file grown after the check is refused before its growth is copied.
   - round 7: a lock freed after the deadline is not taken, and no try follows a sleep that woke past it; a zero wait still tries once; a FIFO put in a recorded file's place before the fingerprint is refused without blocking; a file grown before the fingerprint is read only to its recorded size; a file added before it is refused unread.
   - round 8: a lock acquired past the deadline on a later try is let go, and a first try that takes long still holds; the walk stops at the entry bound without listing the rest; no more than one byte past a recorded size is read.
-  - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose read outlives its limit ends instead of keeping its patches.
+  - round 9: a negative recorded size is refused as a bad manifest; the grown-file copy writes no byte of that file past its recorded size, and its counter is seen to count; a bounded reload whose reads go on past its limit ends at the next read (a single read, an open or any other step that blocks was not ended: see the test-helper entry under Unreleased).
 ### Fixed — *a burst read that outlasts its bound keeps the wall-time rest*
 
 - `_drain_settle_burst` checked the 30 s freshness bound before the read after a mine, an await of up to 4 s. A
