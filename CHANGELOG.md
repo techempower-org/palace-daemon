@@ -8,11 +8,13 @@
   its limit: a read, an open or any other step that blocked kept the thread, and its patch of `rerank._check_inside`,
   alive past the test, where it broke the next test in the class (CodeRabbit 5054222630 and xreview r6 LOW 5 on #412).
   The reload now runs in a forked child that answers through a pipe and is killed if it has not answered by the
-  limit; its patches live and die in the child, and the FIFO test needs no unblocking step.
+  limit; its patches live and die in the child, and the FIFO test needs no unblocking step. A child with no answer
+  is killed at once, not after a 5 s grace join; the kill reaches its pid only, which is enough while the reload
+  starts no process (review 8269148810 on #507).
 - `tests/_rerank_support.py`: `rerank.cache_dir_path()` is the persistent cache root, not the directory FlashRank is
   given (each load gives it a fresh `.load-*` directory inside the root; xreview r6 LOW 6 on #412).
 - Tests: a reload that stalls without reading fails at its limit, leaves `_check_inside` as it was, and leaves no
-  thread or child behind.
+  thread or child behind; a stalled reload ends within its limit plus 2.5 s.
 
 ### Fixed — *the share sweep mines no session the palace holds under another path* (Flows 28b20196, 104ffdd8)
 

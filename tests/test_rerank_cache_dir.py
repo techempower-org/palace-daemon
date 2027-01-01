@@ -1097,7 +1097,9 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         """Reload with ``after_inside(path)`` run right after the cache's content check, in a forked child that is
         killed if it has not answered within ``limit`` seconds. A read, an open or any other step that blocks fails
         the test instead of hanging it, and nothing outlives the call: the patches live and die in the child, the
-        parent's are never touched (CodeRabbit 5054222630, xreview r6 LOW 5 on #412)."""
+        parent's are never touched (CodeRabbit 5054222630, xreview r6 LOW 5 on #412). The kill reaches the child's pid,
+        not a process group: enough because the reload runs in-process and starts nothing; an ``after_inside`` that
+        spawns a process would need ``os.setsid()`` in the child and ``os.killpg`` here (review 8269148810, nit 2)."""
         import multiprocessing
 
         _Base._reset()
@@ -1134,9 +1136,10 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
                     result = ("raised", f"the child exited without an answer (exit code {proc.exitcode})", None)
         finally:
             receive.close()
-            proc.join(5.0)
+            if result is not None:
+                proc.join(5.0)  # it answered: give it a moment to exit on its own
             if proc.is_alive():
-                proc.kill()
+                proc.kill()  # no answer by the limit (or no exit after one): end it now
                 proc.join()
         self.assertIsNotNone(result, f"the reload did not finish within {limit:g} s (its child was killed)")
         kind, error, sessions = result
@@ -1188,7 +1191,9 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         self.load()
         real_check = rerank._check_inside
         block = threading.Event()
-        self.addCleanup(block.set)  # lets a worker the helper failed to end finish, so it cannot hang the suite
+        # ends a thread worker left by main's thread helper (the red run); under fork the child's copy of the event
+        # cannot be woken from here, and the helper's kill ends the child instead
+        self.addCleanup(block.set)
 
         def hang(_path):
             block.wait()  # never set during the call: no read, no open, just a stall
