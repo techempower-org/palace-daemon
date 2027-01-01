@@ -194,6 +194,16 @@ class DrainMinePhase(unittest.TestCase):
         self.assertIn(f"{path}.stack", warning)
         self.assertNotIn("py-spy", warning)
 
+    def test_the_signal_advice_says_to_look_again_first_and_to_signal_one_process(self):
+        """The warning is read later than it is written: by then the mine may be gone and its pid another's."""
+        rec = {"phase": "file", "pid": 7, "stack_file": "/p/phase.json.stack", "stack_signal": "SIGUSR1"}
+        before, after = main._stack_dump_advice(7, rec, "/p/phase.json").split("`kill -USR1 7`")
+        self.assertIn("/mine/status", before)
+        self.assertIn("pid 7", before)
+        self.assertIn("stack_file /p/phase.json.stack", before)
+        self.assertIn("that pid only, never its process group", after)
+        self.assertIn("then read the stack_file", after)
+
     def test_a_mine_that_did_not_arm_the_dump_is_never_signalled(self):
         """Unarmed, SIGUSR1 ends the mine: only a record of this pid that names this mine's own file will do."""
         armed = {"phase": "file", "pid": 7, "stack_file": "/p/phase.json.stack", "stack_signal": "SIGUSR1"}
