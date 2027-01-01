@@ -201,8 +201,22 @@ def fast_mcp_rooms_remove(arguments: dict) -> dict:
     return {"name": name, "removed": bool(removed)}
 
 
+# The largest page mempalace_mined serves. A page reads only its own groups' drawers off the source_file index, so it
+# stays far inside the 10 s statement timeout that the whole aggregation could pass on a large palace (mempalace#620).
+MINED_PAGE_MAX = 5000
+
+
 def fast_mcp_mined(arguments: dict) -> dict:
-    """`mempalace_mined({wing?, limit?})` → grouped sources by wing.
+    """`mempalace_mined({wing?, limit?, page_size?, after?})` → grouped sources by wing.
+
+    ``limit`` cuts the sources reported per wing; 0 or omitted means all. ``page_size`` (1..MINED_PAGE_MAX) asks for
+    one page of at most that many (source_file, wing) groups, in source_file order, and the answer's ``page`` block
+    gives ``next_after`` to pass as ``after`` for the next page (None on the last). The totals then count that page.
+    A large palace can list every source only by paging: the whole aggregation can pass the 10 s statement timeout.
+
+    Order: unpaged, each wing's sources come by drawer count, most first (``n DESC``). A page keeps source_file order
+    instead: drawer-count order needs every group, the very aggregation paging avoids. A caller that wants drawer
+    count order across pages sorts after its last page, as it already holds every page.
 
     Walks ``mempalace_drawers.metadata`` for `source_file` and groups by
     wing. Skips drawers whose metadata lacks the key entirely OR has a
@@ -240,45 +254,19 @@ def fast_mcp_mined(arguments: dict) -> dict:
             raise _DaemonToolError(
                 _RPC_INVALID_PARAMS, "limit must be an integer or omitted"
             )
-        if limit <= 0:
+        if limit < 0:
             raise _DaemonToolError(
-                _RPC_INVALID_PARAMS, "limit must be positive"
+                _RPC_INVALID_PARAMS, "limit must be 0 (all) or positive"
             )
+        if limit == 0:  # mempalace#620: the CLI documents --limit 0 as "show all"
+            limit = None
+    page_size, after = _mined_page_args(arguments, limit)
+    sql, params_list = mined_sql(wing_filter, page_size, after)
     conn = connect_postgres()
     try:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL statement_timeout = '10s'")
-                # The mtime cast is guarded rather than written as a bare
-                # ``::double precision``: one malformed value in one drawer
-                # would otherwise abort the whole aggregation and take the
-                # check out for every file in the wing. A bad value becomes
-                # NULL, which max() ignores.
-                #
-                # The regex alone is not enough. It rejects 'NaN' and
-                # 'Infinity' (verified in Postgres: both would otherwise cast
-                # fine and produce invalid JSON), but a long run of digits
-                # passes it and OVERFLOWS the cast — measured, a 400-digit
-                # integer raises "value out of range". The length bound is
-                # what closes that: a real mtime is ~10 digits plus a
-                # fractional part, so 20 characters is far past any true
-                # value and far short of the ~308 where double precision
-                # gives out.
-                sql = (
-                    "SELECT wing, metadata->>'source_file' AS source_file, count(*) AS n, "
-                    "max(CASE WHEN metadata->>'source_mtime' ~ "
-                    "'^[0-9]+(\\.[0-9]+)?$' "
-                    "AND length(metadata->>'source_mtime') <= 20 "
-                    "THEN (metadata->>'source_mtime')::double precision END) AS max_mtime "
-                    "FROM mempalace_drawers "
-                    "WHERE metadata ? 'source_file' "
-                    "  AND metadata->>'source_file' <> '' "
-                )
-                params_list: list = []
-                if wing_filter:
-                    sql += "AND wing = %s "
-                    params_list.append(wing_filter)
-                sql += "GROUP BY wing, source_file ORDER BY wing, n DESC"
                 cur.execute(sql, params_list)
                 rows = cur.fetchall()
     finally:
@@ -302,12 +290,100 @@ def fast_mcp_mined(arguments: dict) -> dict:
         slot["total_sources"] += 1
         slot["total_drawers"] += int(n)
     total_sources = sum(slot["total_sources"] for slot in by_wing.values())
-    return {
+    result = {
         "sources_by_wing": by_wing,
         "wing_filter": wing_filter,
         "total_wings": len(by_wing),
         "total_sources": total_sources,
     }
+    if page_size is not None:
+        # The totals above count this page only. A full page names where the next one starts; a short one is the last.
+        last = rows[-1] if len(rows) == page_size else None
+        result["page"] = {
+            "size": page_size,
+            "returned": len(rows),
+            "next_after": [last[1], last[0]] if last else None,
+        }
+    return result
+
+
+def _mined_page_args(arguments: dict, limit) -> tuple:
+    """``(page_size, after)`` of a mempalace_mined call, both None when it does not page. Raises -32602 on a bad one."""
+    page_size = arguments.get("page_size")
+    after = arguments.get("after")
+    if page_size is None:
+        if after is not None:
+            raise _DaemonToolError(_RPC_INVALID_PARAMS, "after needs page_size")
+        return None, None
+    if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= MINED_PAGE_MAX:
+        raise _DaemonToolError(
+            _RPC_INVALID_PARAMS, f"page_size must be an integer from 1 to {MINED_PAGE_MAX}"
+        )
+    if limit is not None:
+        raise _DaemonToolError(
+            _RPC_INVALID_PARAMS, "limit (a per-wing cut) and page_size cannot be combined; page with page_size alone"
+        )
+    if after is not None and not (
+        isinstance(after, list) and len(after) == 2 and all(isinstance(x, str) for x in after)
+    ):
+        raise _DaemonToolError(
+            _RPC_INVALID_PARAMS, "after must be the next_after of the previous page: [source_file, wing]"
+        )
+    return page_size, after
+
+
+def mined_sql(wing_filter, page_size=None, after=None) -> tuple[str, list]:
+    """The mempalace_mined aggregation, as ``(sql, params)``.
+
+    Without ``page_size`` it is the whole ``GROUP BY wing, source_file``. With it, it is one keyset page ordered by
+    ``(source_file, wing)``: the order of mempalace's source_file lookup index (``((metadata->>'source_file'), id)``),
+    so the groups stream from the index and the LIMIT stops the read (tests/test_mined_paging_live.py checks the plan).
+    ``after`` is the previous page's last ``[source_file, wing]``; the ``>=`` on source_file is the index bound, the
+    OR clause excludes what that page already had.
+    """
+    # The mtime cast is guarded rather than written as a bare
+    # ``::double precision``: one malformed value in one drawer
+    # would otherwise abort the whole aggregation and take the
+    # check out for every file in the wing. A bad value becomes
+    # NULL, which max() ignores.
+    #
+    # The regex alone is not enough. It rejects 'NaN' and
+    # 'Infinity' (verified in Postgres: both would otherwise cast
+    # fine and produce invalid JSON), but a long run of digits
+    # passes it and OVERFLOWS the cast — measured, a 400-digit
+    # integer raises "value out of range". The length bound is
+    # what closes that: a real mtime is ~10 digits plus a
+    # fractional part, so 20 characters is far past any true
+    # value and far short of the ~308 where double precision
+    # gives out.
+    sql = (
+        "SELECT wing, metadata->>'source_file' AS source_file, count(*) AS n, "
+        "max(CASE WHEN metadata->>'source_mtime' ~ "
+        "'^[0-9]+(\\.[0-9]+)?$' "
+        "AND length(metadata->>'source_mtime') <= 20 "
+        "THEN (metadata->>'source_mtime')::double precision END) AS max_mtime "
+        "FROM mempalace_drawers "
+        "WHERE metadata ? 'source_file' "
+        "  AND metadata->>'source_file' <> '' "
+    )
+    params: list = []
+    if wing_filter:
+        sql += "AND wing = %s "
+        params.append(wing_filter)
+    if page_size is None:
+        return sql + "GROUP BY wing, source_file ORDER BY wing, n DESC", params
+    if after is not None:
+        sql += (
+            "AND metadata->>'source_file' >= %s "
+            "AND (metadata->>'source_file' > %s OR wing > %s) "
+        )
+        params += [after[0], after[0], after[1]]
+    sql += (
+        "GROUP BY metadata->>'source_file', wing "
+        "ORDER BY metadata->>'source_file', wing LIMIT %s"
+    )
+    params.append(page_size)
+    return sql, params
 
 
 def fast_mcp_wakeup(arguments: dict) -> dict:
@@ -570,13 +646,33 @@ DAEMON_NATIVE_TOOL_DESCRIPTORS = [
             "List source files that have been mined into drawers, grouped "
             "by wing. Skips drawers with no source_file metadata "
             "(diary, KG, manual additions). Returns "
-            "{sources_by_wing, total_wings, total_sources}."
+            "{sources_by_wing, total_wings, total_sources}, plus "
+            "{page: {size, returned, next_after}} when paging. On a large "
+            "palace, list every source by paging with page_size. Unpaged, "
+            "each wing's sources come by drawer count (most first); pages "
+            "come in source_file order, so sort after the last page for "
+            "drawer count order."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "wing": {"type": "string", "description": "Optional: restrict to one wing."},
-                "limit": {"type": "integer", "description": "Optional: cap sources reported per wing."},
+                "limit": {
+                    "type": "integer",
+                    "description": "Optional: cap sources reported per wing; 0 or omitted means all.",
+                },
+                "page_size": {
+                    "type": "integer",
+                    "description": f"Optional: return one page of at most this many (source_file, wing) "
+                    f"groups, 1..{MINED_PAGE_MAX}, in source_file order (not by drawer count, as unpaged). "
+                    f"Not with limit.",
+                },
+                "after": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional, with page_size: the previous page's next_after "
+                    "([source_file, wing]); the page starts after it.",
+                },
             },
         },
     },
