@@ -1538,7 +1538,11 @@ def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, r
     The filter and the append run under the appenders' lock (CodeRabbit on #447): a /mine POST for the same target
     that landed between them would sit before the older owed line, which would then win. A lock that cannot be
     taken is logged and the write goes on without it: an unlocked write risks that order, a skipped one loses work.
-    An error raised as the lock is released (flock LOCK_UN, the close) is logged too (Oracle r1 on #447)."""
+    An error raised as the lock is released (flock LOCK_UN, the close) is logged too (Oracle r1 on #447).
+
+    When that write fails, what it did not clear is still only in memory (a partial mine's next piece, a failed line):
+    a second, plainer write appends it to ``.processing``, which recovery folds back into the queue (Flow 948194ae).
+    A piece may then run twice, never be lost."""
     try:
         with contextlib.ExitStack() as stack:
             try:
@@ -1550,12 +1554,21 @@ def _drain_write_owed_on_cancel(path: str, proc_path: str, failed_lines: list, r
                 requeue_lines[:] = _drain_lines_not_superseded((proc_path, path), requeue_lines)
             except Exception:  # noqa: BLE001 -- the filter only drops doubles: on any error write them all
                 _log.exception("drain-mine: superseded filter failed on cancel; every owed line is written")
+            failed = failed_lines
             try:
-                _drain_write_pass_lines(
-                    path, proc_path, _drain_lines_not_on_disk(proc_path, failed_lines), requeue_lines
-                )
+                failed = _drain_lines_not_on_disk(proc_path, failed_lines)
+                _drain_write_pass_lines(path, proc_path, failed, requeue_lines)
             except Exception:  # noqa: BLE001
                 _log.exception("drain-mine: owed entries not written on cancel")
+                owed = list(requeue_lines) + list(failed)  # the filtered list: a line `.processing` holds is not owed twice (L2)
+                if owed:
+                    try:
+                        with open(proc_path, "a", encoding="utf-8") as f:
+                            f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln in owed)
+                        requeue_lines.clear()
+                        failed_lines.clear()
+                    except Exception:  # noqa: BLE001
+                        _log.exception("drain-mine: owed entries not kept in %s either", proc_path)
     except Exception:  # noqa: BLE001 -- only the lock's release can raise here
         _log.exception("drain-mine: pending-mines lock release failed on cancel")
 
@@ -1644,6 +1657,19 @@ async def _drain_settle_burst() -> None:
     _drain_cooldown_until = ended + _drain_burst_cooldown_s(blks_before, blks_after, mine_seconds, window)
 
 
+def _entry_deferrals(entry) -> int:
+    """An entry's ``drain_deferrals`` as a count; a missing or junk value (``"x"``, a list, inf, a bool) is 0.
+    A queue line is outside input: the plain ``int()`` raised in a boundary after its merge file was removed,
+    losing that boundary's arrivals (Flow 88c2da65)."""
+    v = entry.get("drain_deferrals", 0) if isinstance(entry, dict) else 0
+    if isinstance(v, bool):
+        return 0
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _probe_state_dir() -> str:
     """CHECK palace-secrets' probe dir, as the check computes it (palace_secrets.py state_dir("probe")): the
     check runs as the daemon's user with the same HOME. Read per call, no disk access."""
@@ -1679,7 +1705,7 @@ def _drain_entry_priority(entry: dict) -> int:
     # palace_probe drawer whose source file is under the probe dir is deleted by the check's next cleanup.
     if _is_probe_transcript(payload):
         return -1
-    if int(entry.get("drain_deferrals", 0) or 0) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
+    if _entry_deferrals(entry) >= _DRAIN_PRIORITY_ESCAPE_DEFERRALS:
         return 0
     # The re-mine tail pass (Flow b459078a) fills idle time: behind every hook entry, still under the
     # escape hatch above, so it cannot starve.
@@ -2201,6 +2227,28 @@ async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None 
         _ACTIVE_MINE_STATE.clear()
 
 
+_mine_watch_tasks: set = set()
+
+
+def _forget_mine_when_done(proc, active_mines: set) -> None:
+    """Keep ``proc`` in ``active_mines`` until it exits, then drop it. No await here: the caller may be a cancel."""
+    async def _wait():
+        try:
+            await proc.wait()
+        except Exception as e:  # noqa: BLE001
+            _log.warning("drain-mine: waiting for mine pid %s failed: %s", getattr(proc, "pid", "?"), e)
+        finally:
+            active_mines.discard(proc)
+
+    try:
+        task = asyncio.ensure_future(_wait())
+        _mine_watch_tasks.add(task)  # a reference until done: a bare task can be collected while pending (L3)
+        task.add_done_callback(_mine_watch_tasks.discard)
+    except RuntimeError as e:  # no running loop: nothing will ever walk the set either
+        _log.warning("drain-mine: could not watch mine pid %s: %s", getattr(proc, "pid", "?"), e)
+        active_mines.discard(proc)
+
+
 def _entry_pieces(entry: dict) -> int:
     """An entry's ``pieces`` (a continuation's piece count) as an int; 0 for anything else, a bool included."""
     value = entry.get("pieces", 0)
@@ -2220,6 +2268,17 @@ def _carry_pieces(kept: dict, dropped: dict) -> None:
 def _dedup_key(entry: dict) -> tuple:
     payload = entry.get("payload") or {}
     return (payload.get("dir"), payload.get("wing"), payload.get("mode", "convos"))
+
+
+def _hand_arrivals_back(arrivals: list, path: str) -> None:
+    """Append the raw lines of a boundary's arrivals to the live queue (they are held only in memory)."""
+    if not arrivals:
+        return
+    try:
+        with _pending_mines_lock(path), open(path, "a", encoding="utf-8") as f:
+            f.writelines(ln if ln.endswith("\n") else ln + "\n" for ln, _e in arrivals)
+    except Exception:  # noqa: BLE001
+        _log.exception("drain-mine: %d arrival(s) not handed back to the queue", len(arrivals))
 
 
 def _rebalance_claim(
@@ -2286,67 +2345,84 @@ def _rebalance_claim(
             except OSError:
                 pass
 
-    # Dedup arrivals against the claim and against each other, newest wins but
-    # the HIGHEST deferral count survives — same rule the pass-level dedup uses,
-    # so a target that keeps being reposted while being deferred still escapes.
-    owned = list(owned)
-    by_key: dict = {}
-    owned_at: dict = {}
-    for i, (_ln, e) in enumerate(owned):
-        by_key[_dedup_key(e)] = e
-        owned_at[_dedup_key(e)] = i
-    unique_arrivals: list = []
-    arrival_at: dict = {}
-    for ln, e in reversed(arrivals):
-        k = _dedup_key(e)
-        prior = by_key.get(k)
-        if prior is not None:
-            d = max(int(e.get("drain_deferrals", 0) or 0), int(prior.get("drain_deferrals", 0) or 0))
-            if prior.get("origin") == _REMINE_ORIGIN and e.get("origin") != _REMINE_ORIGIN:
-                # A request someone made replaces the re-mine pass's inferred one: its extract, tunnels and
-                # limit are what run (CodeRabbit on pd#403), whether the re-mine line is owned or a newer
-                # arrival in the same boundary (Oracle r1 L1). The highest deferral count still survives.
-                if d:
-                    e["drain_deferrals"] = d
-                if k in owned_at:
-                    owned[owned_at[k]] = (ln, e)
-                else:
-                    unique_arrivals[arrival_at[k]] = (ln, e)
-                by_key[k] = e
+    # From here the arrivals are held only in memory (their merge file is gone) until `.processing` says so:
+    # whatever stops the boundary before that hands their lines back to the live queue and goes on
+    # (Flow e6486a48, 88c2da65). A duplicate on the next pass is collapsed by its dedup; a loss is not.
+    handed_back = False
+    try:
+        # Dedup arrivals against the claim and against each other, newest wins but
+        # the HIGHEST deferral count survives — same rule the pass-level dedup uses,
+        # so a target that keeps being reposted while being deferred still escapes.
+        owned = list(owned)
+        owned_ids = {id(e) for _ln, e in owned}
+        replaced: dict = {}  # id of an arrival that took an owned line's place -> that line
+        by_key: dict = {}
+        owned_at: dict = {}
+        for i, (_ln, e) in enumerate(owned):
+            by_key[_dedup_key(e)] = e
+            owned_at[_dedup_key(e)] = i
+        unique_arrivals: list = []
+        arrival_at: dict = {}
+        for ln, e in reversed(arrivals):
+            k = _dedup_key(e)
+            prior = by_key.get(k)
+            if prior is not None:
+                d = max(_entry_deferrals(e), _entry_deferrals(prior))
+                if prior.get("origin") == _REMINE_ORIGIN and e.get("origin") != _REMINE_ORIGIN:
+                    # A request someone made replaces the re-mine pass's inferred one: its extract, tunnels and
+                    # limit are what run (CodeRabbit on pd#403), whether the re-mine line is owned or a newer
+                    # arrival in the same boundary (Oracle r1 L1). The highest deferral count still survives.
+                    if d:
+                        e["drain_deferrals"] = d
+                    if k in owned_at:
+                        replaced[id(e)] = owned[owned_at[k]]
+                        owned[owned_at[k]] = (ln, e)
+                    else:
+                        unique_arrivals[arrival_at[k]] = (ln, e)
+                    by_key[k] = e
+                    continue
+                if d > _entry_deferrals(prior):
+                    prior["drain_deferrals"] = d
+                _carry_pieces(prior, e)
                 continue
-            if d > int(prior.get("drain_deferrals", 0) or 0):
-                prior["drain_deferrals"] = d
-            _carry_pieces(prior, e)
-            continue
-        by_key[k] = e
-        arrival_at[k] = len(unique_arrivals)
-        unique_arrivals.append((ln, e))
-    unique_arrivals.reverse()
+            by_key[k] = e
+            arrival_at[k] = len(unique_arrivals)
+            unique_arrivals.append((ln, e))
+        unique_arrivals.reverse()
 
-    combined = list(owned) + unique_arrivals
-    order = sorted(
-        range(len(combined)),
-        key=lambda i: (_drain_entry_priority(combined[i][1]), i),
-    )
-    keep_idx = order[:budget]
-    keep = [combined[i] for i in keep_idx]
-    displaced = [combined[i] for i in range(len(combined)) if i not in set(keep_idx)]
-    # NOT written back here. A deferral written mid-pass is re-absorbed by the
-    # NEXT boundary — which re-increments its counter every boundary, so a
-    # backlog entry reaches #261's escape threshold within one pass and starts
-    # outranking the very projects mines this change exists to promote. Caught
-    # by #260's own tests. Deferrals are accumulated and written ONCE, at the
-    # end of the pass; `.processing` carries ALL of them meanwhile — `held`
-    # from earlier plus this boundary's — so a crash still recovers them
-    # (#244). `processing` in /mine/status therefore legitimately exceeds the
-    # cap mid-pass: it is the remainder plus every deferral the pass holds.
-    _write_processing(proc_path, keep + list(held) + displaced)
+        combined = list(owned) + unique_arrivals
+        order = sorted(
+            range(len(combined)),
+            key=lambda i: (_drain_entry_priority(combined[i][1]), i),
+        )
+        keep_idx = order[:budget]
+        keep = [combined[i] for i in keep_idx]
+        displaced = [combined[i] for i in range(len(combined)) if i not in set(keep_idx)]
+        # NOT written back here. A deferral written mid-pass is re-absorbed by the
+        # NEXT boundary — which re-increments its counter every boundary, so a
+        # backlog entry reaches #261's escape threshold within one pass and starts
+        # outranking the very projects mines this change exists to promote. Caught
+        # by #260's own tests. Deferrals are accumulated and written ONCE, at the
+        # end of the pass; `.processing` carries ALL of them meanwhile — `held`
+        # from earlier plus this boundary's — so a crash still recovers them
+        # (#244). `processing` in /mine/status therefore legitimately exceeds the
+        # cap mid-pass: it is the remainder plus every deferral the pass holds.
+        if not _write_processing(proc_path, keep + list(held) + displaced):
+            handed_back = True
+            _hand_arrivals_back(arrivals, path)
+            # back in the live queue: not also mined, or held, in this pass (#462 Oracle r1 L1)
+            # an arrival that took a re-mine line's place goes back too, and that line returns
+            keep = [replaced.get(id(x[1]), x) for x in keep if id(x[1]) in owned_ids or id(x[1]) in replaced]
+            displaced = [replaced.get(id(x[1]), x) for x in displaced if id(x[1]) in owned_ids or id(x[1]) in replaced]
 
-    owned_ids = {id(e) for _ln, e in owned}
-    absorbed = sum(1 for _ln, e in keep if id(e) not in owned_ids)
-    _DRAIN_BOUNDARY_STATE["last_boundary_merge_at"] = datetime.now().isoformat(timespec="seconds")
-    _DRAIN_BOUNDARY_STATE["arrivals_absorbed_this_pass"] += absorbed
-    return keep, absorbed, displaced
+        absorbed = sum(1 for _ln, e in keep if id(e) not in owned_ids and id(e) not in replaced)
+        _DRAIN_BOUNDARY_STATE["last_boundary_merge_at"] = datetime.now().isoformat(timespec="seconds")
+        _DRAIN_BOUNDARY_STATE["arrivals_absorbed_this_pass"] += absorbed
+        return keep, absorbed, displaced
+    except BaseException:
+        if not handed_back:
+            _hand_arrivals_back(arrivals, path)
+        raise
 
 
 def _defer_entries(entries: list, path: str) -> None:
@@ -2357,10 +2433,13 @@ def _defer_entries(entries: list, path: str) -> None:
         with open(path, "a", encoding="utf-8") as f:
             for _ln, entry in entries:
                 carried = dict(entry)
-                carried["drain_deferrals"] = int(carried.get("drain_deferrals", 0) or 0) + 1
+                carried["drain_deferrals"] = _entry_deferrals(carried) + 1
                 f.write(json.dumps(carried) + "\n")
     except OSError:
+        # Raised, not swallowed: the pass removes `.processing` next, and it holds the only copy of these
+        # entries (#462 Oracle r1 M2). The pass's except leaves the file for recovery.
         _log.warning("drain-mine: could not defer %d entr(ies) back to the queue", len(entries))
+        raise
 
 
 def _atomic_write_lines(path: str, lines) -> None:
@@ -2397,12 +2476,14 @@ def _processing_line(line: str, entry: dict) -> str:
     return json.dumps(entry)
 
 
-def _write_processing(proc_path: str, entries: list) -> None:
-    """``.processing`` must describe exactly what the pass still owes (#244)."""
+def _write_processing(proc_path: str, entries: list) -> bool:
+    """``.processing`` must describe exactly what the pass still owes (#244). True when it was rewritten."""
     try:
         _atomic_write_lines(proc_path, [_processing_line(ln, entry) for ln, entry in entries])
+        return True
     except OSError:
         _log.warning("drain-mine: could not rewrite %s", proc_path)
+        return False
 
 
 def _recover_orphaned_processing(path: str, proc_path: str) -> int:
@@ -2506,7 +2587,7 @@ async def _drain_pending_mines() -> int:
                 entry = json.loads(line)
                 payload = entry.get("payload", {})
                 key = (payload.get("dir"), payload.get("wing"), payload.get("mode", "convos"))
-                deferrals = int(entry.get("drain_deferrals", 0) or 0)
+                deferrals = _entry_deferrals(entry)
                 if key in seen:
                     # Keep the newest entry but the HIGHEST deferral count of
                     # the group: a target that keeps being re-posted while it
@@ -2517,12 +2598,12 @@ async def _drain_pending_mines() -> int:
                     if kept.get("origin") == _REMINE_ORIGIN and entry.get("origin") != _REMINE_ORIGIN:
                         # Except over a re-mine pass's line: an older request someone made wins over the
                         # inferred one (CodeRabbit on pd#403).
-                        entry["drain_deferrals"] = max(deferrals, int(kept.get("drain_deferrals", 0) or 0))
+                        entry["drain_deferrals"] = max(deferrals, _entry_deferrals(kept))
                         idx = next(i for i, (_l, e) in enumerate(unique_entries) if e is kept)
                         unique_entries[idx] = (line, entry)
                         seen[key] = entry
                         continue
-                    if deferrals > int(kept.get("drain_deferrals", 0) or 0):
+                    if deferrals > _entry_deferrals(kept):
                         kept["drain_deferrals"] = deferrals
                     _carry_pieces(kept, entry)
                     continue
@@ -2771,7 +2852,12 @@ async def _drain_pending_mines() -> int:
                         # cancelled (no await in a finally a cancel runs through)
                         _drain_cooldown_until = ended + _drain_cooldown_s(ended - mine_started)
                         if active_mines is not None:
-                            active_mines.discard(proc)
+                            if proc.returncode is None:
+                                # cancelled (or raised) while it ran: shutdown must still reach it, or it
+                                # runs on beside the requeued entry (Flow e556b9a8)
+                                _forget_mine_when_done(proc, active_mines)
+                            else:
+                                active_mines.discard(proc)
                         _drop_mine_phase_file(phase_file)
                         _instruments.invalidate_source(directory)
                         _STATUS_SNAPSHOT.invalidate()
@@ -2904,6 +2990,10 @@ async def _drain_pending_mines() -> int:
         await _drain_settle_burst()
     except Exception:
         _log.exception("drain-mine: read failed; leaving %s in place", proc_path)
+        # What the pass holds only in memory (a partial mine's next piece, a failed line) goes where recovery
+        # folds it back, as a cancel does (#462 Oracle r1 M1, M2): not a failed boundary, a full disk at the end
+        # of the pass or a deferral that could not be written may lose it.
+        _drain_write_owed_on_cancel(path, proc_path, failed_lines, requeue_lines)
     finally:
         _DRAIN_BOUNDARY_STATE["arrivals_absorbed_last_pass"] = _DRAIN_BOUNDARY_STATE[
             "arrivals_absorbed_this_pass"
