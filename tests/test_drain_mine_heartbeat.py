@@ -210,7 +210,8 @@ class DrainMinePhase(unittest.TestCase):
         self.assertIn("`kill -USR1 7`", main._stack_dump_advice(7, armed, "/p/phase.json"))
         for what, rec, phase_file in (
             ("no record", None, "/p/phase.json"),
-            ("no phase file", armed, None),
+            # The name "no file" would format to, so only the check for a missing phase file refuses it.
+            ("no phase file", {**armed, "stack_file": "None.stack"}, None),
             ("no stack file", {**armed, "stack_file": None}, "/p/phase.json"),
             ("another stack file", {**armed, "stack_file": "/q/x.stack"}, "/p/phase.json"),
             ("another signal", {**armed, "stack_signal": "SIGTERM"}, "/p/phase.json"),
