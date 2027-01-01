@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed — *`key_exposure.py` and `refile_zero.py` ran the whole check on `--help` or a typo*
+
+- Both mains compared argv with `["--stopped"]` only, so `--help`, `-h` or any other argument ran the full check, the
+  same fall-through `palace_secrets.py` had. A new `checklib.unit_argv()` lets through only the unit's two forms (no
+  argument, and `--stopped` alone); `--help`/`-h` print usage on stdout and exit 0, and anything else names the first
+  argument it does not know, prints usage on stderr and exits 2, before anything starts.
+- The checks that never read argv still run on any argument; they are unchanged here.
+- Tests: `tests/test_check_args_refused.py`, in-process, every entry point patched to fail if reached. The
+  `tests/test_check_key_exposure.py` calls of `main()` now set the unit's argv instead of inheriting the test
+  runner's.
+
 ### Fixed — *`palace_secrets.py --help` printed nothing and ran the full nightly check* (Flow 31d7d1dc)
 
 - `main()` branched only on `--refile` and `--stopped`, so `--help`, `-h` or any typo ran the whole check (miner probe, shard
