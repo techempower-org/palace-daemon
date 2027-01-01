@@ -398,22 +398,23 @@ def _part_redacted(chunks: list, gains: list) -> bool:
 
 NOT_A_REASON = "short or known shape"  # refused: a change that takes out only what not_a_refile_reason names
 _TIMESTAMP_ID = re.compile(r"([0-9]{8})-([0-9]{6})(?:-[0-9]{1,3})?")
-_LABEL_PART = re.compile(r"[A-Z]+|[0-9]+|[A-Z][a-z]+|[a-z]+")
 _PATH_PART = re.compile(r"[A-Za-z0-9]{3,}")
+INDEX_KEY = "aaak_source"  # the compressed index line: the one place a short code run is read as noise
 
 
-def not_a_refile_reason(kind: str, text: str) -> bool:
+def not_a_refile_reason(kind: str, text: str, in_index: bool = False) -> bool:
     """True when what a placeholder of ``kind`` stands for is, by its shape alone, no reason to re-file a drawer:
-    a one- to three-digit code run (the short-span rule); a code that is a timestamp id, YYYYMMDD-HHMMSS with an
-    optional -N..NNN, whose date and time are real and in 2000-2099; a token that is an upper-case label of three or
-    more parts split on _ or -, each all capitals, all digits, a capitalised word or a lower-case word; an encoded
-    value that is a path of three or more parts of three or more letters and digits, with no + or =, no two
-    capitals in a row and no digit before a lower-case letter. Those last two rule out nearly every random
-    base64 string (checked against the shapes a nightly refile count called noise, 2027-01-01). Every other kind,
-    and any other text, is a reason."""
+    a one- to three-digit code run, only ``in_index`` (the compressed index line, aaak_source: in the document it
+    may be a real short PIN or card code, and the cue that made the redactor take it is not seen here); a code that
+    is a timestamp id, YYYYMMDD-HHMMSS with an optional -N..NNN, whose date and time are real and in 2000-2099; an
+    encoded value that is a path of three or more parts of three or more letters and digits, with no + or =, no
+    two capitals in a row and no digit before a lower-case letter, which rules out nearly every random base64
+    string (checked against the shapes a nightly refile count called noise, 2027-01-01). A token is always a
+    reason: a label shape is also how people write passphrases. Every other kind, and any other text, is a
+    reason."""
     if kind == "code":
         if re.fullmatch(r"[0-9]{1,3}", text):
-            return True
+            return in_index
         m = _TIMESTAMP_ID.fullmatch(text)
         if not m:
             return False
@@ -422,9 +423,6 @@ def not_a_refile_reason(kind: str, text: str) -> bool:
         except ValueError:
             return False
         return 2000 <= when.year <= 2099
-    if kind == "token":
-        parts = re.split(r"[_-]", text)
-        return len(parts) >= 3 and all(_LABEL_PART.fullmatch(p) for p in parts)
     if kind == "encoded":
         parts = text.split("/")
         return (len(parts) >= 3 and all(_PATH_PART.fullmatch(p) for p in parts)
@@ -477,10 +475,27 @@ def _only_not_a_reason(doc: str, meta, hit) -> bool:
     span that cannot be placed exactly is a reason: judged as before."""
     if not hit[5] or any(k in ("straddle", "unknown", PART_REDACTED) for k in hit[5]):
         return False
-    d, m = _spans(doc, hit[3]), _meta_spans(meta, hit[4])
-    if d is None or m is None or not d + m:
+    d = _spans(doc, hit[3])
+    if d is None:
         return False
-    return all(not_a_refile_reason(kind, text) for kind, text in d + m)
+    spans = [(kind, text, False) for kind, text in d]
+    new = hit[4]
+    if isinstance(meta, dict) and isinstance(new, dict):
+        if set(meta) != set(new):
+            return False
+        for k in meta:
+            m = _meta_spans(meta[k], new[k])
+            if m is None:
+                return False
+            spans += [(kind, text, k == INDEX_KEY) for kind, text in m]
+    else:
+        m = _meta_spans(meta, new)
+        if m is None:
+            return False
+        spans += [(kind, text, False) for kind, text in m]
+    if not spans:
+        return False
+    return all(not_a_refile_reason(kind, text, in_index) for kind, text, in_index in spans)
 
 
 def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> list:
@@ -494,8 +509,8 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
     split whose source_file the redaction would change ("link": closets and drawers link by it, and refile
     reads a window, so a one-sided change would part them; the nightly scan's linked_rows handles both sides),
     and a row or chunk whose every change is a span not_a_refile_reason names (NOT_A_REASON: a short code run
-    or a known non-secret shape; a row that loses anything else is re-filed with the full redaction, those
-    spans included).
+    in the index line, or a known non-secret shape; a row that loses anything else is re-filed with the full
+    redaction, those spans included; a split with a straddle is re-filed in every chunk it touches).
     The rows of a split one table of which is already done gain PART_REDACTED too (_part_redacted)."""
     refused = collections.Counter() if refused is None else refused
     tables = [table] * len(rows) if tables is None else list(tables)
@@ -554,7 +569,9 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
         if link:
             refused["link"] += 1
             continue
-        if not part:  # a part-redacted split is re-filed in full; otherwise a chunk that loses only such spans is left
+        # a part-redacted split, or one where a replacement crosses a chunk cut (a straddle: one half may look like a
+        # short span alone), is re-filed in every chunk it touches; otherwise a chunk that loses only such spans is left
+        if not part and not any("straddle" in h[5] for h in out):
             keep = [h for h in out if not _only_not_a_reason(*olds[(h[0], h[1])], h)]
             refused[NOT_A_REASON] += len(out) - len(keep)
             out = keep

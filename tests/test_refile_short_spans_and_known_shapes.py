@@ -4,9 +4,12 @@ A drawer is re-filed when a write today would store it differently. Two things m
 
 * a metadata value (``aaak_source``, the compressed index line) whose only change is a one- to three-digit run
   after a word like "code" or "PIN": the one-time-code rule, as a write applies it today, takes "exit code 2";
-* three shapes the full redactor takes that are not secrets: a timestamp id (``YYYYMMDD-HHMMSS-NN``) after a
-  cue, an upper-case label (``FAKE_LABEL-2026_Status``) read as a token, and a path (``src/fakeName/Fake123Name``)
-  read as an encoded value.
+* two shapes the full redactor takes that are not secrets: a timestamp id (``YYYYMMDD-HHMMSS-NN``) after a
+  cue, and a path (``src/fakeName/Fake123Name``) read as an encoded value.
+
+A short run in the document itself stays a reason (it may be a real short PIN or card code, and the judge never
+sees the cue that made the redactor take it), and so does any token: a label shape is also how people write
+passphrases.
 
 Such a change is not a reason to re-file: the row is left as it is and counted under ``refused`` as
 ``short or known shape``. Whenever the same change takes out anything else (a key, a longer code, a token with a
@@ -84,14 +87,16 @@ class ShortSpansAndKnownShapes(unittest.TestCase):
         m = {**meta(), "aaak_source": "DEC|exit code 2 then code 17 and PIN 415 ok"}  # as an older write stored it
         self.assert_left([row("d1", m)])
 
-    def test_short_code_runs_in_the_document_alone_are_not_a_reason(self):
-        self.assert_left([row("d1", meta(), doc="DEC|exit code 2 then code 17 and PIN 415 ok")])
+    def test_short_code_runs_in_the_document_are_still_a_reason(self):
+        self.assert_found([row("d1", meta(), doc="DEC|exit code 2 then code 17 and PIN 415 ok")])
+        self.assert_found([row("d2", meta(), doc="the door PIN 415 opens the side gate")])
 
     def test_a_six_digit_code_is_still_a_reason(self):
         self.assert_found([row("d1", meta(), doc="the verification code: 482113 came by text")], gone="482113")
 
     def test_a_placeholder_the_document_already_held_is_not_a_reason(self):
-        self.assert_left([row("d1", meta(), doc="[redacted token] then code 17 and PIN 415 ok")])
+        m = {**meta(), "aaak_source": "DEC|[redacted token] then code 17 and PIN 415 ok"}
+        self.assert_left([row("d1", m)])
 
     def test_a_short_run_beside_a_real_secret_is_refiled_in_full(self):
         m = {**meta(), "aaak_source": "DEC|exit code 2 then code 17 and PIN 415 ok"}
@@ -106,8 +111,8 @@ class ShortSpansAndKnownShapes(unittest.TestCase):
     def test_a_timestamp_shape_that_is_no_date_is_still_a_reason(self):
         self.assert_found([row("d1", meta(), doc="the passcode 20261399-993015-07 run finished")])
 
-    def test_an_upper_case_label_read_as_a_token_is_not_a_reason(self):
-        self.assert_left([row("d1", meta(), doc="set FAKE_LABEL-2026_Status here")])
+    def test_a_label_shaped_token_is_still_a_reason(self):
+        self.assert_found([row("d1", meta(), doc="set FAKE_LABEL-2026_Status here")])
 
     def test_a_label_with_a_random_segment_is_still_a_reason(self):
         self.assert_found([row("d1", meta(), doc="set FAKE_Xk9qB4-2026_Status here")])
@@ -123,8 +128,8 @@ class ShortSpansAndKnownShapes(unittest.TestCase):
 
     def test_a_split_whose_only_change_is_a_short_run_is_left(self):
         rows = [
-            row(f"p_c{i}", meta(parent_drawer_id="p", split_total=2, chunk_index=i),
-                doc=("DEC|exit code 2 then code 17 and PIN 415 ok" if i else "a plain first half"))
+            row(f"p_c{i}", {**meta(parent_drawer_id="p", split_total=2, chunk_index=i),
+                            "aaak_source": ("DEC|exit code 2 then code 17 and PIN 415 ok" if i else "DEC|a first half")})
             for i in range(2)
         ]
         self.assert_left(rows)
@@ -139,16 +144,26 @@ class ShortSpansAndKnownShapes(unittest.TestCase):
         self.assertEqual([h[1] for h in found], ["p_c1"])
         self.assertEqual(refused[NOT_A_REASON], 0)
 
+    def test_a_code_cut_across_chunks_is_refiled_in_every_chunk_it_touches(self):
+        # the head keeps three digits of a six-digit code: a short span on its own, but one half of a straddle
+        docs = ["the verification code: 482", "113 came by text"]
+        rows = [row(f"p_c{i}", meta(parent_drawer_id="p", split_total=2, chunk_index=i), doc=docs[i]) for i in range(2)]
+        found, refused = self.judge(rows)
+        self.assertEqual(sorted(h[1] for h in found), ["p_c0", "p_c1"], found)
+        self.assertEqual(refused[NOT_A_REASON], 0)
+        self.assertNotIn("482", found[0][3] if found[0][1] == "p_c0" else found[1][3])
+
     # -- the rule sees only what a placeholder stands for --
 
     def test_not_a_reason_reads_each_span(self):
         nar = psec.not_a_refile_reason
-        self.assertTrue(nar("code", "7") and nar("code", "17") and nar("code", "415"))
+        self.assertTrue(nar("code", "7", in_index=True) and nar("code", "17", in_index=True)
+                        and nar("code", "415", in_index=True))
+        self.assertFalse(nar("code", "7") or nar("code", "415"))  # in the document: a reason
         self.assertFalse(nar("code", "4821") or nar("code", "17a") or nar("code", ""))
         self.assertTrue(nar("code", "20261101-093015-07") and nar("code", "20261101-093015"))
         self.assertFalse(nar("code", "20261301-093015-07") or nar("code", "19991101-093015-07"))
-        self.assertTrue(nar("token", "FAKE_LABEL-2026_Status"))
-        self.assertFalse(nar("token", "FAKE_Xk9qB4-2026_Status") or nar("token", "FAKE_LABEL"))
+        self.assertFalse(nar("token", "FAKE_LABEL-2026_Status") or nar("token", "FAKE_Xk9qB4-2026_Status"))
         self.assertTrue(nar("encoded", "src/fakeName/Fake123Name"))
         self.assertFalse(nar("encoded", "sR9/xKQpZ/aB3c7Wd1eQ") or nar("encoded", "src/fake+Name/Fake123Name=")
                          or nar("encoded", "src/fakeName") or nar("encoded", "src/fa4ke/Name12"))
