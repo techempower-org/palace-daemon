@@ -278,12 +278,16 @@ class EveryLineIsSynced(_Owed):
 
 
 class ARecoveryFileNobodyCanRead(_Owed):
-    def test_it_does_not_stop_the_drain_and_stays(self):
+    def test_it_does_not_stop_the_drain_and_its_bytes_are_kept(self):
+        """Its lines go back as bytes and the one that is not UTF-8 is quarantined alone (Flow 847f94a1); before, the
+        whole file stayed behind, and with it every good line in it."""
         self.owe()
         self.requeue.write_bytes(b"\xff\xfe not utf-8\n")
         self.drain()
         self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
-        self.assertTrue(self.requeue.exists())
+        self.assertFalse(self.requeue.exists())
+        kept = [(self.pending.parent / f).read_bytes() for f in self.quarantined()]
+        self.assertEqual(kept, [b"\xff\xfe not utf-8\n"])
 
 
 if __name__ == "__main__":
