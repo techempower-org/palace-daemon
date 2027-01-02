@@ -305,6 +305,8 @@ class TestHealthDoesNotWaitOnTheMemcgProbe(_Fixture):
             with self.assertLogs("palace-daemon", level="WARNING") as logs:
                 await main.health()
                 await asyncio.gather(main._memcg_task, return_exceptions=True)
+                # a probe that had ended already makes gather return at once: let its callback, which logs, run
+                await asyncio.sleep(0)
         text = "\n".join(logs.output)
         self.assertIn("RuntimeError", text)
         self.assertNotIn(PASSWORD, text)
