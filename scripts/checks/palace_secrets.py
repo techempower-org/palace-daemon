@@ -409,9 +409,145 @@ NOT_A_REASON = "short or known shape"  # refused: a change that takes out only w
 _TIMESTAMP_ID = re.compile(r"([0-9]{8})-([0-9]{6})(?:-[0-9]{1,3})?")
 _PATH_PART = re.compile(r"[A-Za-z0-9]{3,}")
 INDEX_KEY = "aaak_source"  # the compressed index line: the one place a short code run is read as noise
+CONTEXT = 120  # characters of the old text kept on each side of a span (the judge reads the cue near it)
+# The words that, near a number, say it is a secret. Only a number with one near it is a reason to re-file: the PIN
+# rule takes every digit run in a PIN word's window (dates, times, counts, flag values, pieces of ids).
+CUES = ("pin", "otp", "code", "passcode", "passwd", "password", "pw", "pass", "account", "acct", "routing", "card",
+        "cvv", "ssn", "member", "policy", "confirmation", "token", "secret", "key", "login", "wifi", "ssid")
+CUE_WORDS_BEFORE = 4  # a cue with at most this many words between it and the number ("the PIN for the gate is 4821")
+CUE_WORDS_AFTER = 3  # a cue among this many words after the number ("4821 is the pin")
+_WORD = re.compile(r"[A-Za-z0-9]+(?:['\u2019][A-Za-z]+)?")  # a word; "door-pin" and "DB_PASSWORD" are two or three
+_CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
+# A sentence end: . or ! (closing quotes and brackets allowed) then a space or a line break; a ';'; or a blank line.
+# A '?' ends none ("What's the PIN? 4821"), nor does a ':' ("PIN: 4821").
+_SENTENCE_END = re.compile(r"""[.!]+["')\]]*\s+|;|\n[ \t]*\n""")
+# What follows a cue that labels a value: '=' or ':' (after a closing quote, as in a JSON pair, escaped or not), then
+# any spaces and an opening quote. The token after it is the label's value.
+_LABEL = re.compile(r"""(?:\\?["'])?[ \t]*[=:]\s*(?:\\?["'])?""")
+# The start of a label's value token up to the number: a part of two or more letters in it, and the number joined
+# on by '-' or ':'.
+_NAME_BEFORE = re.compile(r"""[^\s"'\\]*[A-Za-z]{2}[^\s"'\\]*[-:]""")
+# Cues whose label names a value whatever its token looks like: "pin: gate-4821" is a PIN.
+_VALUE_CUES = frozenset(("pin", "otp", "code", "passcode", "cvv"))
+# What may follow a cue run together with it ("accountnumber", "acctno"), besides another cue ("pincode").
+_RUN_TAILS = ("number", "numbers", "no")
+# The ssn cue written out ("social security number", "social security no.", "social security:",
+# socialSecurityNumber) or as "SS#": read as "ssn" (a label's ':' is kept).
+_SSN_WORDS = re.compile(
+    r"(?i)\bsocial[\s_-]*security(?:[\s_-]*(?:numbers?|nums?|nos?|nr|#)(?![A-Za-z])|(?=[ \t]*:))|\bss#"
+)
+# An HTML entity (&nbsp; &quot; &#39; &#x27;): read as a space, so its ';' ends no sentence and it is no word.
+_ENTITY = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,31}|#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6});")
+# A sentence that points on to what follows ("Your PIN is shown below.", "Your PIN:"): the window crosses the one
+# sentence end or blank line after it.
+_POINTER = re.compile(r"(?i)(?:(?<![A-Za-z])below|:)[ \t]*$")
+_NOT_AN_END = ("no", "nr", "num")  # "account no. 4821": an abbreviation's period ends no sentence
+_FLAG = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_([A-Z0-9]+)=$")  # CONSTANT_NAME= right before
+_NUMERIC = re.compile(r"[0-9][0-9T:./ -]*")  # digits, or a date-time's characters (a date may use "/")
+_GROUPED = re.compile(r"[0-9]{3,4}(?:[ ./-][0-9]{3,4})+")  # 4821-7734, 4821 7734, 1234/5678/9012, 1234.5678.9012
 
 
-def not_a_refile_reason(kind: str, text: str, in_index: bool = False) -> bool:
+def _plain_cue(w: str):
+    """The cue a lower-case word is, as it is or plural; None for no cue."""
+    if w in CUES:
+        return w
+    if w.endswith("s") and w[:-1] in CUES:
+        return w[:-1]
+    return None
+
+
+def _cues_in(word: str) -> set:
+    """The cues a word is made of: as it is, plural or possessive ("PINs", "card's"), the first or last part of a
+    camelCase name ("accountNumber", "doorPin"), or a cue run together with another cue, "number" or "no"
+    ("pincode", "acctno")."""
+    found = set()
+    parts = _CAMEL.split(word)
+    for w in (word, parts[0], parts[-1]):
+        w = re.sub(r"['\u2019]s$", "", w.lower())
+        cue = _plain_cue(w)
+        if cue:
+            found.add(cue)
+            continue
+        for i in range(2, len(w) - 1):
+            tail = _plain_cue(w[i:])
+            if w[:i] in CUES and (tail or w[i:] in _RUN_TAILS):
+                found.update(c for c in (w[:i], tail) if c)
+    return found
+
+
+def _is_cue(word: str) -> bool:
+    """True for a cue word (_cues_in)."""
+    return bool(_cues_in(word))
+
+
+def _ends(text: str):
+    """The sentence ends in ``text``, as (start, end) pairs. None is a period after no / nr / num, or a period or
+    '!' right after a cue ("PIN! 4821")."""
+    out = []
+    for m in _SENTENCE_END.finditer(text):
+        c = text[m.start()]
+        if c in ".!":
+            w = re.search(r"[A-Za-z]+$", text[: m.start()])
+            if w and ((c == "." and w.group(0).lower() in _NOT_AN_END) or _is_cue(w.group(0))):
+                continue
+        out.append((m.start(), m.end()))
+    return out
+
+
+def _labels_a_name(word: str, rest: str) -> bool:
+    """True when ``rest``, the text from the cue ``word`` to the span, makes the cue a label (cue= or cue:) and puts
+    the span inside the token right after it, past a part of two or more letters and joined on by '-' or ':': the
+    number is part of the name the label names (key=gv:license-renew-2027), not its value (key=2027-renew,
+    key=x-4821). A value cue (_VALUE_CUES) labels a value whatever its token looks like (pin: gate-4821)."""
+    if _cues_in(word) & _VALUE_CUES:
+        return False
+    m = _LABEL.match(rest)
+    return bool(m) and bool(_NAME_BEFORE.fullmatch(rest, m.end()))
+
+
+def _cue_near(before: str, after: str) -> bool:
+    """True when a cue is among the CUE_WORDS_BEFORE + 1 words before the span or the CUE_WORDS_AFTER words after
+    it, in the same sentence. After a sentence that points on (_POINTER: it ends with "below" or ':'), the window
+    crosses the one sentence end or blank line that follows. A cue before the span that labels a name the span sits
+    inside (_labels_a_name) does not count. A raw escape such as ``\\n`` is left as it is: at most one more word
+    between cue and number, and never a sentence end that would drop a cue. An HTML entity reads as a space
+    ("PIN&nbsp;4821")."""
+    before, after = (_SSN_WORDS.sub("ssn", _ENTITY.sub(" ", t)) for t in (before, after))
+    ends = _ends(before)
+    if ends and _POINTER.search(before, 0, ends[-1][0]):
+        ends.pop()
+    if ends:
+        before = before[ends[-1][1] :]
+    ends = _ends(after)
+    if ends:
+        after = after[: ends[0][0]]
+    return any(
+        _is_cue(m.group(0)) and not _labels_a_name(m.group(0), before[m.end() :])
+        for m in list(_WORD.finditer(before))[-(CUE_WORDS_BEFORE + 1) :]
+    ) or any(_is_cue(w) for w in _WORD.findall(after)[:CUE_WORDS_AFTER])
+
+
+def _flag_value(text: str, before: str) -> bool:
+    """True for a one-digit value of a CONSTANT_NAME= whose last part is no cue (FAKE_STRICT_MODE=1): a flag."""
+    m = _FLAG.search(before)
+    return len(text) == 1 and text.isdigit() and bool(m) and not _is_cue(m.group(1))
+
+
+def _luhn(digits: str) -> bool:
+    """True when ``digits`` passes the Luhn check (what a card number carries)."""
+    total = 0
+    for i, c in enumerate(reversed(digits)):
+        d = int(c) * (2 if i % 2 else 1)
+        total += d - 9 if d > 9 else d
+    return total % 10 == 0
+
+
+def _secret_by_shape(text: str) -> bool:
+    """True for a number that is a reason with no cue: grouped, or 13 to 19 digits that pass the Luhn check."""
+    return bool(_GROUPED.fullmatch(text)) or (text.isdigit() and 13 <= len(text) <= 19 and _luhn(text))
+
+
+def not_a_refile_reason(kind: str, text: str, in_index: bool = False, before=None, after=None) -> bool:
     """True when what a placeholder of ``kind`` stands for is, by its shape alone, no reason to re-file a drawer:
     a one- to three-digit code run, only ``in_index`` (the compressed index line, aaak_source: in the document it
     may be a real short PIN or card code, and the cue that made the redactor take it is not seen here); a code that
@@ -419,19 +555,40 @@ def not_a_refile_reason(kind: str, text: str, in_index: bool = False) -> bool:
     encoded value that is a path of three or more parts of three or more letters and digits, with no + or =, no
     two capitals in a row and no digit before a lower-case letter, which rules out nearly every random base64
     string (checked against the shapes a nightly refile count called noise, 2027-01-01). A token is always a
-    reason: a label shape is also how people write passphrases. Every other kind, and any other text, is a
-    reason."""
+    reason: a label shape is also how people write passphrases.
+
+    The PIN rule takes every digit run in a PIN word's window, so a code span read with ``before`` and ``after``
+    (the old text around it) that is made of digits or a date-time's characters (_NUMERIC) is a reason only when a
+    cue word (CUES) is near it (_cue_near): among the words before it with at most CUE_WORDS_BEFORE between, or
+    among the CUE_WORDS_AFTER words after it, in the same sentence. A cue counts plural, possessive, as the last
+    part of a compound, setting or camelCase name, as the first part of a camelCase name, run together with another
+    cue, "number" or "no" ("pincode", "acctno"), and "social security number" / "no." / ":" and "SS#" count as
+    ssn; a sentence end (". ", "! ", ";", a blank line; not "?", ":", "no.", a cue's period or '!', or an HTML
+    entity's ';': an entity reads as a space) closes the window, except that after a sentence ending with "below"
+    or ':' it crosses the one end that follows. A cue= or cue: label names only the token right after it: a number
+    joined by '-' or ':' inside that token to a part of two or more letters is part of a name, so that label is no
+    cue for it (key=gv:license-renew-2027), unless the cue is pin, otp, code, passcode or cvv (pin: gate-4821 is a
+    reason); any other cue in the window still is. A date written as a PIN is a
+    reason; a date, time, count or piece of an id with no cue near is not, nor is a one-digit value of a
+    CONSTANT_NAME= whose last part is no cue (_flag_value: a flag, even near a cue). With no cue it stays a reason
+    when it is grouped or passes the Luhn check (_secret_by_shape). With ``before`` None (no context given) nothing
+    can show the cue is missing: a reason.
+    Every other kind, and any other text, is a reason."""
     if kind == "code":
-        if re.fullmatch(r"[0-9]{1,3}", text):
-            return in_index
+        if in_index and re.fullmatch(r"[0-9]{1,3}", text):
+            return True
         m = _TIMESTAMP_ID.fullmatch(text)
-        if not m:
+        if m:
+            try:
+                when = dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+            except ValueError:
+                return False
+            return 2000 <= when.year <= 2099
+        if before is None or not _NUMERIC.fullmatch(text) or _secret_by_shape(text):
             return False
-        try:
-            when = dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
-        except ValueError:
-            return False
-        return 2000 <= when.year <= 2099
+        if _flag_value(text, before):
+            return True
+        return not _cue_near(before, after or "")
     if kind == "encoded":
         parts = text.split("/")
         return (len(parts) >= 3 and all(_PATH_PART.fullmatch(p) for p in parts)
@@ -440,7 +597,8 @@ def not_a_refile_reason(kind: str, text: str, in_index: bool = False) -> bool:
 
 
 def _spans(old: str, new: str):
-    """(kind, text) for each placeholder ``new`` (``old`` redacted) adds; None when a placeholder cannot be placed
+    """(kind, text, before, after) for each placeholder ``new`` (``old`` redacted) adds, with up to CONTEXT characters
+    of ``old`` on each side; None when a placeholder cannot be placed
     in ``old`` exactly (secret_drawers._place: no placement, or one whose certain and possible spans differ)."""
     if old == new:
         return []
@@ -453,7 +611,7 @@ def _spans(old: str, new: str):
         if (ca, cb) != (pa, pb):
             return None
         if old[ca:cb] != m.group(0):  # a placeholder ``old`` already held stands for itself
-            out.append((kind, old[ca:cb]))
+            out.append((kind, old[ca:cb], old[max(0, ca - CONTEXT) : ca], old[cb : cb + CONTEXT]))
     return out
 
 
@@ -487,7 +645,7 @@ def _only_not_a_reason(doc: str, meta, hit) -> bool:
     d = _spans(doc, hit[3])
     if d is None:
         return False
-    spans = [(kind, text, False) for kind, text in d]
+    spans = [(kind, text, False, b, a) for kind, text, b, a in d]
     new = hit[4]
     if isinstance(meta, dict) and isinstance(new, dict):
         if set(meta) != set(new):
@@ -496,15 +654,15 @@ def _only_not_a_reason(doc: str, meta, hit) -> bool:
             m = _meta_spans(meta[k], new[k])
             if m is None:
                 return False
-            spans += [(kind, text, k == INDEX_KEY) for kind, text in m]
+            spans += [(kind, text, k == INDEX_KEY, b, a) for kind, text, b, a in m]
     else:
         m = _meta_spans(meta, new)
         if m is None:
             return False
-        spans += [(kind, text, False) for kind, text in m]
+        spans += [(kind, text, False, b, a) for kind, text, b, a in m]
     if not spans:
         return False
-    return all(not_a_refile_reason(kind, text, in_index) for kind, text, in_index in spans)
+    return all(not_a_refile_reason(kind, text, in_index, b, a) for kind, text, in_index, b, a in spans)
 
 
 def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> list:
