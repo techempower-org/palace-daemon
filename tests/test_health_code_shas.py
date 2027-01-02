@@ -23,7 +23,7 @@ _ROOT = os.path.dirname(_HERE)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-import main  # noqa: E402
+import main
 
 _SHA = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
