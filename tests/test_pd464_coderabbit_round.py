@@ -82,6 +82,22 @@ class TheDrainKeepsWhatAnUnreadableHoldRefused(_LockDir):
         self.assertEqual(asyncio.run(main._drain_pending_writes()), 0)
         self.assertFalse(self.pending.exists())
 
+    def test_an_all_wings_hold_keeps_the_entry_queued_until_it_is_lifted(self):
+        # the caller was told "queued", and nothing named its wing; only a hold that names the wing drops the save
+        self.hold("morpheus-palace-all-hold", "why\nwings: *\n")
+        line = self.entry("palace_nemotron", "queued text")
+        self.pending.write_text(line + "\n", encoding="utf-8")
+        self.assertEqual(asyncio.run(main._drain_pending_writes()), 0)
+        self.tool.assert_not_called()
+        self.assertTrue(self.pending.exists(), "the entry was lost")
+        self.assertEqual(self.pending.read_text(encoding="utf-8").splitlines(), [line])
+        names = sorted(q.name for q in Path(self.tmp.name).iterdir() if q.name not in (".bench-active.lock", self.pending.name))
+        self.assertEqual(names, [], "a requeued entry is not also quarantined or left as .processing")
+        (self.dir / "morpheus-palace-all-hold.hold").unlink()
+        self.assertEqual(asyncio.run(main._drain_pending_writes()), 1)
+        self.tool.assert_called_once()
+        self.assertFalse(self.pending.exists())
+
     def test_a_requeue_keeps_an_entry_that_arrived_during_the_drain(self):
         _unreadable(self.dir)
         first = self.entry("palace_nemotron", "first")
