@@ -118,7 +118,7 @@ class DatesTimesAndIds(unittest.TestCase):
         self.assert_left(["PIN notice, message id <r4417283901234567890@mail.example.org>"])
 
     def test_pieces_of_a_hex_id_are_not_a_reason(self):
-        self.assert_left(["PIN near 3921abcd1234 and 00ff12ab34cd"])
+        self.assert_left(["PIN near 3921abcd1234 and 00ff12ab34cd", "PIN near 1234abcd"])  # eight characters is an id
 
     # -- controls: still a reason --
 
@@ -148,7 +148,8 @@ class DatesTimesAndIds(unittest.TestCase):
         self.assert_found(["the door PIN 415 opens the side gate"])
 
     def test_a_digit_run_in_a_short_hex_looking_word_is_still_a_reason(self):
-        self.assert_found(["PIN 4821ab for the gate"])
+        # not right after the PIN word (the label would keep it a reason on its own); seven hex characters: no id
+        self.assert_found(["PIN near 4821abc for the gate"])
 
     def test_a_key_is_still_a_reason(self):
         self.assert_found([f"PIN reset 2031-04-17, key {fake_key()}"], gone=fake_key())

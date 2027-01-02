@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixed — *the refile judge leaves dates, times, section numbers and id pieces*
+
+- The PIN rule replaces every digit run in a PIN word's window, so a re-file would "add" code spans that are dates,
+  times, section numbers and pieces of ids. The judge now reads each code span with the old text around it, and
+  counts such a row under `short or known shape` instead of re-filing it when every new span is:
+  - a real calendar date in 2000-2099 followed only by digits, spaces and `T : . -` (a date or a date-time of any
+    tail length: a date-time is never a code by its length);
+  - a one- or two-digit field of a time (beside `:` or after a date's `T`), a cron field, or the number after
+    section / row / item / step / line / part / chapter / `#`;
+  - a digit run inside a `<...@...>` message id, or glued to a-f letters in one hex token of eight or more
+    characters.
+- None of these applies right after `pin`, `otp` or `code`: the label wins over the shape. Still reasons: a code
+  after its cue, a grouped PIN or account number (`4821-7734`), a real PIN beside a date, a run that is no real date,
+  and a short PIN in the document. A row that loses anything else is re-filed in full, as before.
+- Tests: `tests/test_refile_dates_and_ids.py` (made-up text, the real redactor, an empty HOME).
+
 ### Fixed — *`canonical_migration.py` refuses an abbreviated option; `--app` no longer means `--apply`*
 
 - The script's one parser kept argparse's default `allow_abbrev=True`, so `--a`, `--app` or `--appl` parsed as

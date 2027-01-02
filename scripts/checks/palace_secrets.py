@@ -409,9 +409,62 @@ NOT_A_REASON = "short or known shape"  # refused: a change that takes out only w
 _TIMESTAMP_ID = re.compile(r"([0-9]{8})-([0-9]{6})(?:-[0-9]{1,3})?")
 _PATH_PART = re.compile(r"[A-Za-z0-9]{3,}")
 INDEX_KEY = "aaak_source"  # the compressed index line: the one place a short code run is read as noise
+CONTEXT = 120  # characters of the old text read on each side of a span (a message id's whole <...@...> fits)
+# A run starting with a date, then only date-time characters: a date or a date-time of any tail length.
+_DATE_START = re.compile(r"(20[0-9]{2}-[0-9]{2}-[0-9]{2})[0-9T:. -]*")
+# Right after pin / otp / code (a word, then at most "is"/"was" and punctuation): the label says what the value is.
+_LABEL_BEFORE = re.compile(r"(?i)\b(?:pin|otp|code)\b[^A-Za-z0-9]{0,3}(?:(?:is|was)[^A-Za-z0-9]{0,3})?$")
+_TIME_FIELD = re.compile(r"([0-9]{1,2})(?:\.[0-9]+)?")  # one field of a time, seconds with a fraction included
+_CRON_AFTER = re.compile(r"(?:[ \t]+[0-9*/,-]+){2,4}")
+_SECTION_BEFORE = re.compile(r"(?i)(?:\b(?:section|sec|row|item|step|line|part|chapter)\.?[ \t]*#?[ \t]*|#)$")
 
 
-def not_a_refile_reason(kind: str, text: str, in_index: bool = False) -> bool:
+def _real_date_start(text: str) -> bool:
+    """True when ``text`` is a real calendar date in 2000-2099 followed only by digits, spaces and T : . - ."""
+    m = _DATE_START.fullmatch(text)
+    if not m:
+        return False
+    try:
+        dt.date.fromisoformat(m.group(1))
+    except ValueError:
+        return False
+    return True
+
+
+def _short_field(text: str, before: str, after: str) -> bool:
+    """True when a one- or two-digit run is a field of a time (beside ":" or after a date's "T"), a cron field, or
+    the number after section / row / item / step / line / part / chapter / "#"."""
+    m = _TIME_FIELD.fullmatch(text)
+    if not m:
+        return False
+    if int(m.group(1)) <= 59 and (re.search(r"[0-9][:T]$", before) or re.match(r":[0-9]", after)):
+        return True
+    if "." in text:
+        return False
+    cron = _CRON_AFTER.match(after)
+    if cron and "*" in cron.group(0):
+        return True
+    return bool(_SECTION_BEFORE.search(before))
+
+
+def _id_fragment(text: str, before: str, after: str) -> bool:
+    """True when a digit run sits inside a <...@...> message id, or is glued to a-f letters inside one hex token of
+    eight or more characters (a piece of an id the PIN rule cut at its digits)."""
+    if not text.isdigit():
+        return False
+    left, right = re.search(r"<[^\s<>]*$", before), re.match(r"[^\s<>]*>", after)
+    if left and right and "@" in left.group(0) + right.group(0):
+        return True
+    lb = re.search(r"[0-9A-Fa-f]*$", before).group(0)
+    la = re.match(r"[0-9A-Fa-f]*", after).group(0)
+    token = lb + text + la
+    edge_l = before[: len(before) - len(lb)][-1:]
+    edge_r = after[len(la) : len(la) + 1]
+    return (len(token) >= 8 and token != text and bool(re.search(r"[A-Fa-f]", token))
+            and not re.match(r"\w", edge_l) and not re.match(r"\w", edge_r))
+
+
+def not_a_refile_reason(kind: str, text: str, in_index: bool = False, before: str = "", after: str = "") -> bool:
     """True when what a placeholder of ``kind`` stands for is, by its shape alone, no reason to re-file a drawer:
     a one- to three-digit code run, only ``in_index`` (the compressed index line, aaak_source: in the document it
     may be a real short PIN or card code, and the cue that made the redactor take it is not seen here); a code that
@@ -419,19 +472,28 @@ def not_a_refile_reason(kind: str, text: str, in_index: bool = False) -> bool:
     encoded value that is a path of three or more parts of three or more letters and digits, with no + or =, no
     two capitals in a row and no digit before a lower-case letter, which rules out nearly every random base64
     string (checked against the shapes a nightly refile count called noise, 2027-01-01). A token is always a
-    reason: a label shape is also how people write passphrases. Every other kind, and any other text, is a
-    reason."""
+    reason: a label shape is also how people write passphrases.
+
+    The PIN rule takes every digit run in a PIN word's window, so a code span read with ``before`` and ``after``
+    (the old text around it) is no reason either when it is: a real date in 2000-2099 followed only by digits,
+    spaces and T : . - (a date or a date-time: never a code by its length); a one- or two-digit field of a time, a
+    cron field or a section / row / item number (_short_field); or a digit run inside a <...@...> message id or
+    glued to a-f letters in one hex token of eight or more characters (_id_fragment). Those rules never apply to
+    a span right after pin / otp / code: the label wins over the shape. A short run in the document is otherwise
+    still a reason (a real short PIN). Every other kind, and any other text, is a reason."""
     if kind == "code":
-        if re.fullmatch(r"[0-9]{1,3}", text):
-            return in_index
+        if in_index and re.fullmatch(r"[0-9]{1,3}", text):
+            return True
         m = _TIMESTAMP_ID.fullmatch(text)
-        if not m:
+        if m:
+            try:
+                when = dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+            except ValueError:
+                return False
+            return 2000 <= when.year <= 2099
+        if _LABEL_BEFORE.search(before):
             return False
-        try:
-            when = dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
-        except ValueError:
-            return False
-        return 2000 <= when.year <= 2099
+        return _real_date_start(text) or _short_field(text, before, after) or _id_fragment(text, before, after)
     if kind == "encoded":
         parts = text.split("/")
         return (len(parts) >= 3 and all(_PATH_PART.fullmatch(p) for p in parts)
@@ -440,7 +502,8 @@ def not_a_refile_reason(kind: str, text: str, in_index: bool = False) -> bool:
 
 
 def _spans(old: str, new: str):
-    """(kind, text) for each placeholder ``new`` (``old`` redacted) adds; None when a placeholder cannot be placed
+    """(kind, text, before, after) for each placeholder ``new`` (``old`` redacted) adds, with up to CONTEXT characters
+    of ``old`` on each side; None when a placeholder cannot be placed
     in ``old`` exactly (secret_drawers._place: no placement, or one whose certain and possible spans differ)."""
     if old == new:
         return []
@@ -453,7 +516,7 @@ def _spans(old: str, new: str):
         if (ca, cb) != (pa, pb):
             return None
         if old[ca:cb] != m.group(0):  # a placeholder ``old`` already held stands for itself
-            out.append((kind, old[ca:cb]))
+            out.append((kind, old[ca:cb], old[max(0, ca - CONTEXT) : ca], old[cb : cb + CONTEXT]))
     return out
 
 
@@ -487,7 +550,7 @@ def _only_not_a_reason(doc: str, meta, hit) -> bool:
     d = _spans(doc, hit[3])
     if d is None:
         return False
-    spans = [(kind, text, False) for kind, text in d]
+    spans = [(kind, text, False, b, a) for kind, text, b, a in d]
     new = hit[4]
     if isinstance(meta, dict) and isinstance(new, dict):
         if set(meta) != set(new):
@@ -496,15 +559,15 @@ def _only_not_a_reason(doc: str, meta, hit) -> bool:
             m = _meta_spans(meta[k], new[k])
             if m is None:
                 return False
-            spans += [(kind, text, k == INDEX_KEY) for kind, text in m]
+            spans += [(kind, text, k == INDEX_KEY, b, a) for kind, text, b, a in m]
     else:
         m = _meta_spans(meta, new)
         if m is None:
             return False
-        spans += [(kind, text, False) for kind, text in m]
+        spans += [(kind, text, False, b, a) for kind, text, b, a in m]
     if not spans:
         return False
-    return all(not_a_refile_reason(kind, text, in_index) for kind, text, in_index in spans)
+    return all(not_a_refile_reason(kind, text, in_index, b, a) for kind, text, in_index, b, a in spans)
 
 
 def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> list:
