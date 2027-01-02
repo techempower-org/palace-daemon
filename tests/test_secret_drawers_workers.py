@@ -16,6 +16,7 @@ import importlib.util
 import io
 import multiprocessing
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,7 @@ NOW = dt.datetime.now(dt.timezone.utc)
 NEW, OLD = NOW.isoformat(), (NOW - dt.timedelta(hours=5)).isoformat()
 LOADED = NOW - dt.timedelta(hours=1)  # the rules' load: NEW is after it, OLD before
 MARK = "the drawer that breaks its worker"
+HAVE_PSYCOPG = importlib.util.find_spec("psycopg") is not None  # asked before any test puts a stub in its place
 
 
 def rows(n=950):
@@ -265,6 +267,14 @@ class Deadline(Base):
         self.assertGreater(unjoined["out_of_time"], 0)
 
 
+def no_clock(line):
+    """The line without the minute its window starts at: two runs compared may stand on either side of a minute."""
+    out, n = re.subn(r"\bfiled since \w{3} \d\d:\d\d\b", "filed since <then>", line)
+    if not n:
+        raise AssertionError(f"no window in the line: {line}")
+    return out
+
+
 class Body(Base):
     """body() with its workers, over a stub database."""
 
@@ -341,7 +351,7 @@ class Body(Base):
         window, chunks = list(rows()), list(split())
         alone = self.line(window, chunks, count=1)
         self.assertIn(" fail · ", alone)
-        self.assertEqual(self.line(window, chunks), alone)
+        self.assertEqual(no_clock(self.line(window, chunks)), no_clock(alone))
         clean = [("w1", NEW, "clean", {"room": "code"})] * 5
         self.assertIn(" ok · ", self.line(clean))
 
@@ -367,12 +377,13 @@ class Body(Base):
         thread.start()
         try:
             with mock.patch.object(sd, "Workers", side_effect=AssertionError("forked")), contextlib.redirect_stderr(err):
-                self.assertEqual(self.line(window, chunks, others=None), alone)
+                self.assertEqual(no_clock(self.line(window, chunks, others=None)), no_clock(alone))
         finally:
             done.set()
             thread.join()
         self.assertIn("judged in one process", err.getvalue())
 
+    @unittest.skipUnless(HAVE_PSYCOPG, "psycopg 3 is not installed for this python, and the check imports it")
     def test_the_check_itself_has_one_thread_when_it_forks(self):
         """The control: the unit runs this file as a process of its own. If an import or the rules' load ever starts a
         thread, the workers are lost there, and the run is some three times slower: that must fail here."""
