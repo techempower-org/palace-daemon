@@ -748,7 +748,9 @@ def refile_main(argv) -> int:
     [--as-check | --skip-kind code [--full-wing W]...] [--commit]"""
     import argparse
 
-    ap = argparse.ArgumentParser(prog="palace_secrets.py --refile")
+    # allow_abbrev=False (Flow e1243f38): with the default, --c or --com parsed as --commit and a mistyped dry run
+    # became a real redact write. Every option must be spelled in full.
+    ap = argparse.ArgumentParser(prog="palace_secrets.py --refile", allow_abbrev=False)
     scope = ap.add_mutually_exclusive_group(required=True)
     scope.add_argument("--since", help="filed_at from (ISO; naive = local time); the whole scope is held in memory")
     scope.add_argument("--slice", type=_slice_arg, metavar="K/N",

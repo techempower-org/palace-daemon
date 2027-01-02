@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Fixed — *`canonical_migration.py` refuses an abbreviated option; `--app` no longer means `--apply`*
+
+- The script's one parser kept argparse's default `allow_abbrev=True`, so `--a`, `--app` or `--appl` parsed as
+  `--apply` and a dry run became a graph write; a prefix of `--i-have-a-backup`, `--drop-code-tokens` or
+  `--remap-existing` widened a write the same way. It is now `allow_abbrev=False`: every option must be spelled in
+  full, and a prefix exits 2 before the vocabulary is read.
+- Tests: `tests/test_canonical_migration_args.py` (in-process; the read, mapper, plan and apply step patched).
+
+### Fixed — *`--refile` refuses an abbreviated option; `--com` no longer means `--commit`* (Flow e1243f38)
+
+- The `--refile` parser kept argparse's default `allow_abbrev=True`, so `--c`, `--com` or any prefix of `--commit` parsed as
+  `--commit` and a mistyped dry run became a real redact write (Oracle pd#481 r1, Low, pre-existing). It is now
+  `allow_abbrev=False`: every option must be spelled in full, and a prefix exits 2 before any DSN read or query.
+- The other argparse parser under `scripts/checks/` (`mine_lag_build_indexes.py`) is unchanged: its write is the default
+  and `--dry-run` the opt-in, so a prefix there can only reach the dry run or a bounded number.
+- Tests: `tests/test_palace_secrets_refile.py` (`RefileCli`).
+
 ### Fixed — *`key_exposure.py` and `refile_zero.py` ran the whole check on `--help` or a typo*
 
 - Both mains compared argv with `["--stopped"]` only, so `--help`, `-h` or any other argument ran the full check, the
