@@ -418,19 +418,36 @@ CUE_WORDS_BEFORE = 4  # a cue with at most this many words between it and the nu
 CUE_WORDS_AFTER = 3  # a cue among this many words after the number ("4821 is the pin")
 _WORD = re.compile(r"[A-Za-z0-9]+(?:['\u2019][A-Za-z]+)?")  # a word; "door-pin" and "DB_PASSWORD" are two or three
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
-# A sentence end: . ! or ? (closing quotes and brackets allowed) then a space or a line break; or a blank line.
-_SENTENCE_END = re.compile(r"""[.!?]+["')\]]*\s+|\n[ \t]*\n""")
+# A sentence end: . or ! (closing quotes and brackets allowed) then a space or a line break; a ';'; or a blank line.
+# A '?' ends none ("What's the PIN? 4821"), nor does a ':' ("PIN: 4821").
+_SENTENCE_END = re.compile(r"""[.!]+["')\]]*\s+|;|\n[ \t]*\n""")
+# What follows a cue that labels a value: '=' or ':' (after a closing quote, as in a JSON pair, escaped or not), then
+# any spaces and an opening quote. The token after it is the label's value.
+_LABEL = re.compile(r"""(?:\\?["'])?[ \t]*[=:]\s*(?:\\?["'])?""")
+# The start of a label's value token up to the number: letters in it, and the number joined on by '-' or ':'.
+_NAME_BEFORE = re.compile(r"""[^\s"'\\]*[A-Za-z][^\s"'\\]*[-:]""")
+# The ssn cue written out ("social security number", "social security no.", socialSecurityNumber): read as "ssn".
+_SSN_WORDS = re.compile(r"(?i)\bsocial[\s_-]*security[\s_-]*(?:numbers?|nums?|nos?|nr|#)(?![A-Za-z])")
 _NOT_AN_END = ("no", "nr", "num")  # "account no. 4821": an abbreviation's period ends no sentence
 _FLAG = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_([A-Z0-9]+)=$")  # CONSTANT_NAME= right before
 _NUMERIC = re.compile(r"[0-9][0-9T:./ -]*")  # digits, or a date-time's characters (a date may use "/")
 _GROUPED = re.compile(r"[0-9]{3,4}(?:[ ./-][0-9]{3,4})+")  # 4821-7734, 4821 7734, 1234/5678/9012, 1234.5678.9012
 
 
+def _plain_cue(w: str) -> bool:
+    """True for a lower-case cue, as it is or plural."""
+    return w in CUES or (w.endswith("s") and w[:-1] in CUES)
+
+
 def _is_cue(word: str) -> bool:
-    """True for a cue word: as it is, plural or possessive ("PINs", "card's"), or the last part of a camelCase name."""
-    for w in (word, _CAMEL.split(word)[-1]):
+    """True for a cue word: as it is, plural or possessive ("PINs", "card's"), the first or last part of a camelCase
+    name ("accountNumber", "doorPin"), or a cue run together with another cue or "number" ("pincode")."""
+    parts = _CAMEL.split(word)
+    for w in (word, parts[0], parts[-1]):
         w = re.sub(r"['\u2019]s$", "", w.lower())
-        if w in CUES or (w.endswith("s") and w[:-1] in CUES):
+        if _plain_cue(w) or any(
+            w[:i] in CUES and (_plain_cue(w[i:]) or w[i:] in ("number", "numbers")) for i in range(2, len(w) - 1)
+        ):
             return True
     return False
 
@@ -447,19 +464,30 @@ def _ends(text: str):
     return out
 
 
+def _labels_a_name(rest: str) -> bool:
+    """True when ``rest``, the text from a cue word to the span, makes the cue a label (cue= or cue:) and puts the
+    span inside the token right after it, past letters and joined on by '-' or ':': the number is part of the name
+    the label names (key=gv:license-renew-2027), not its value (pin=4821, key=2027-renew)."""
+    m = _LABEL.match(rest)
+    return bool(m) and bool(_NAME_BEFORE.fullmatch(rest, m.end()))
+
+
 def _cue_near(before: str, after: str) -> bool:
     """True when a cue is among the CUE_WORDS_BEFORE + 1 words before the span or the CUE_WORDS_AFTER words after
-    it, in the same sentence. A raw escape such as ``\\n`` is left as it is: at most one more word between cue
-    and number, and never a sentence end that would drop a cue."""
+    it, in the same sentence. A cue before the span that labels a name the span sits inside (_labels_a_name) does
+    not count. A raw escape such as ``\\n`` is left as it is: at most one more word between cue and number, and
+    never a sentence end that would drop a cue."""
+    before, after = _SSN_WORDS.sub("ssn", before), _SSN_WORDS.sub("ssn", after)
     ends = _ends(before)
     if ends:
         before = before[ends[-1][1] :]
     ends = _ends(after)
     if ends:
         after = after[: ends[0][0]]
-    return any(_is_cue(w) for w in _WORD.findall(before)[-(CUE_WORDS_BEFORE + 1) :]) or any(
-        _is_cue(w) for w in _WORD.findall(after)[:CUE_WORDS_AFTER]
-    )
+    return any(
+        _is_cue(m.group(0)) and not _labels_a_name(before[m.end() :])
+        for m in list(_WORD.finditer(before))[-(CUE_WORDS_BEFORE + 1) :]
+    ) or any(_is_cue(w) for w in _WORD.findall(after)[:CUE_WORDS_AFTER])
 
 
 def _flag_value(text: str, before: str) -> bool:
@@ -495,9 +523,12 @@ def not_a_refile_reason(kind: str, text: str, in_index: bool = False, before=Non
     The PIN rule takes every digit run in a PIN word's window, so a code span read with ``before`` and ``after``
     (the old text around it) that is made of digits or a date-time's characters (_NUMERIC) is a reason only when a
     cue word (CUES) is near it (_cue_near): among the words before it with at most CUE_WORDS_BEFORE between, or
-    among the CUE_WORDS_AFTER words after it, in the same sentence. A cue counts plural, possessive and as the last
-    part of a compound, setting or camelCase name; a sentence end
-    (". ", "! ", "? ", a blank line; not "no." or a cue's period) closes the window. A date written as a PIN is a
+    among the CUE_WORDS_AFTER words after it, in the same sentence. A cue counts plural, possessive, as the last
+    part of a compound, setting or camelCase name, as the first part of a camelCase name, run together with another
+    cue or "number" ("pincode"), and "social security number" / "no." counts as ssn; a sentence end
+    (". ", "! ", ";", a blank line; not "?", ":", "no." or a cue's period) closes the window. A cue= or cue: label
+    names only the token right after it: a number joined by '-' or ':' to letters inside that token is part of a
+    name, so that label is no cue for it (key=gv:license-renew-2027); any other cue in the window still is. A date written as a PIN is a
     reason; a date, time, count or piece of an id with no cue near is not, nor is a one-digit value of a
     CONSTANT_NAME= whose last part is no cue (_flag_value: a flag, even near a cue). With no cue it stays a reason
     when it is grouped or passes the Luhn check (_secret_by_shape). With ``before`` None (no context given) nothing
