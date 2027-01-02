@@ -8,9 +8,11 @@
   tracks that code (`main.py`, and the imported `mempalace` package), read once at import next to `redact_sha`
   (`main._CODE_SHAS`). A deploy can be read back from the service; the trees on disk can move after the start.
 - A part is `null` when it is in no checkout, when the checkout around it does not track it (a package installed into
-  a venv that sits inside another checkout), when that checkout has no commit, or when git is missing, fails or runs
-  past 2 s. It never raises and never holds the start for longer than that. `GIT_*` variables are dropped, so the read
-  is the file's own checkout. Commit shas only: no path, branch or environment value, since `/health` is open.
+  a venv that sits inside another checkout), when that checkout has no commit, or when git is missing, fails or a git
+  call runs past its timeout. It never raises. The 2 s timeout is per git call, and each part makes up to two (is the
+  file tracked, then HEAD), so a git that hangs can hold the start for up to about 8 s in all; the reads normally take
+  some 20 ms. `GIT_*` variables are dropped, so the read is the file's own checkout. Commit shas only: no path, branch
+  or environment value, since `/health` is open.
 - Tests: `tests/test_health_code_shas.py` (real git repos in a temp dir; git missing, timing out or printing a non-sha;
   an untracked file inside another checkout; no git run during `/health`; no path in the payload).
 
