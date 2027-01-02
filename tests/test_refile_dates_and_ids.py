@@ -82,6 +82,7 @@ class DatesTimesAndIds(unittest.TestCase):
                 self.assertEqual(refused[NOT_A_REASON], 0)
                 if gone is not None:
                     self.assertNotIn(gone, found[0][3])
+        return found[0] if found else None  # a subtest above already failed when empty
 
     # -- shapes that are not a reason --
 
@@ -191,6 +192,16 @@ class DatesTimesAndIds(unittest.TestCase):
     def test_a_four_digit_number_with_no_cue_is_not_a_reason(self):
         self.assert_left(["PIN reminder: the gate is 4821"])
 
+    def test_a_date_with_slashes_and_no_cue_is_not_a_reason(self):
+        self.assert_left([
+            "PIN renewal expires (12/31) soon",
+            "PIN notice came 04/17 by mail",
+            "PIN set 4/7 ok",
+            "PIN set 04/17/2031 ok",
+            "PIN set 2031/04/17 ok",
+            "PIN set 04/17/2031 09:41 ok",
+        ])
+
     # -- the cue rule's controls --
 
     CUES = ("pin", "otp", "code", "passcode", "passwd", "password", "pw", "pass", "account", "acct", "routing",
@@ -210,6 +221,14 @@ class DatesTimesAndIds(unittest.TestCase):
 
     def test_a_cue_at_the_end_of_a_setting_name_is_still_a_reason(self):
         self.assert_found(["PIN note: FAKE_DB_PASSWORD=48213"], gone="48213")
+
+    def test_a_date_with_slashes_right_after_a_cue_is_still_a_reason(self):
+        self.assert_found(["the PIN 04/17 opens it", "PIN note: code 2031/04/17"])
+
+    def test_a_cued_pin_beside_a_slash_date_refiles_the_row_in_full(self):
+        # the PIN is a reason; the row is re-filed with the write's whole redaction, the date with it
+        hit = self.assert_found(["Your PIN is 4821, the notice came 04/17"], gone="4821")
+        self.assertNotIn("04/17", hit[3])
 
     def test_a_cue_inside_a_longer_word_is_no_cue(self):
         self.assert_left(["PIN note: the barcode 48213", "PIN note: keynote 48213"])
