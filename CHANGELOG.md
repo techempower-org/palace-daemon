@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Fixed — *the refile judge counts a number as a code only with a cue word near it*
+
+- The PIN rule replaces every digit run in a PIN word's window, so a re-file would "add" code spans that are dates,
+  times, counts, flag values, revision, gate and form numbers and pieces of ids. The judge now reads each code span
+  with the old text around it: a span of digits, or of a date-time's characters (digits, spaces and `T : . / -`), is a
+  reason to re-file only when a cue word is near it, in the same sentence: with at most four words between the cue
+  and the number ("the PIN for the gate is 4821"), or among the three words after it ("4821 is the pin"). The cues:
+  pin, otp, code, passcode, passwd, password, pw, pass, account, acct, routing, card, cvv, ssn, member, policy,
+  confirmation, token, secret, key, login, wifi, ssid; also plural or possessive, and as the last part of a compound,
+  setting or camelCase name (`DB_PASSWORD=`, `doorPin`). A cue inside a longer word (`barcode`) is none. A raw
+  escape such as `\n` between a cue and its number is one more word at most. A sentence end (". ", "! ", "? ", a blank
+  line; not "no." or a cue's own period) closes the window. A one-digit value of a `CONSTANT_NAME=` whose last part is no cue is a flag, never a reason. With no cue, a
+  row whose every new span is such a number is counted under `short or known shape` instead of being re-filed.
+- The cue wins over the shape: a date written as a PIN is a reason. With no cue, a grouped number (two or more groups
+  of three or four digits joined by a dash, a space, a slash or a dot: `4821-7734`, `1234/5678/9012`) and a run of
+  13 to 19 digits that passes the Luhn check stay reasons, as does any key. A row that loses anything else is
+  re-filed in full, as before. The short run in the index line and the timestamp id stay no reason.
+- Tests: `tests/test_refile_dates_and_ids.py` (made-up text in each shape, the real redactor, an empty HOME).
+
 ### Fixed — *CHECK palace-pg-idle-backends warns on a transaction left idle past the age limit*
 
 - The over-age count and the oldest age covered `state = 'idle'` only, so a backend idle in a transaction for days
@@ -29,6 +48,17 @@
 - The other argparse parser under `scripts/checks/` (`mine_lag_build_indexes.py`) is unchanged: its write is the default
   and `--dry-run` the opt-in, so a prefix there can only reach the dry run or a bounded number.
 - Tests: `tests/test_palace_secrets_refile.py` (`RefileCli`).
+
+### Fixed — *`key_exposure.py` and `refile_zero.py` ran the whole check on `--help` or a typo*
+
+- Both mains compared argv with `["--stopped"]` only, so `--help`, `-h` or any other argument ran the full check, the
+  same fall-through `palace_secrets.py` had. A new `checklib.unit_argv()` lets through only the unit's two forms (no
+  argument, and `--stopped` alone); `--help`/`-h` print usage on stdout and exit 0, and anything else names the first
+  argument it does not know, prints usage on stderr and exits 2, before anything starts.
+- The checks that never read argv still run on any argument; they are unchanged here.
+- Tests: `tests/test_check_args_refused.py`, in-process, every entry point patched to fail if reached. The
+  `tests/test_check_key_exposure.py` calls of `main()` now set the unit's argv instead of inheriting the test
+  runner's.
 
 ### Fixed — *`palace_secrets.py --help` printed nothing and ran the full nightly check* (Flow 31d7d1dc)
 

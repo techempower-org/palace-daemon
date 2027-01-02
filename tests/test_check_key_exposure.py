@@ -191,6 +191,7 @@ class Main(Base):
             mock.patch.object(ke, "offsite_sets", return_value=sets_files),
             mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(lines)}),
             mock.patch.object(ke, "TARGET", self.target),
+            mock.patch.object(sys, "argv", ["key_exposure.py"]),  # the unit's form, not the test runner's argv
         ):
             ke.main()
         return (lines / "palace-key-exposure.line").read_text()
@@ -312,6 +313,7 @@ class RoundOne(Base):
         with (
             mock.patch.object(ke, "syncthing_folders", side_effect=UnicodeError("x")),
             mock.patch.dict(os.environ, {"PALACE_CHECKS_DIR": str(lines)}),
+            mock.patch.object(sys, "argv", ["key_exposure.py"]),
         ):
             ke.main()
         self.assertIn(
