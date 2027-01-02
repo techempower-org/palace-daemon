@@ -4880,6 +4880,51 @@ def _loaded_redact_sha() -> str | None:
 _REDACT_SHA = _loaded_redact_sha()
 
 
+_GIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _checkout_head(path) -> str | None:
+    """The commit HEAD names in the git checkout that tracks ``path``, or None.
+
+    None when ``path`` is in no checkout, when the checkout around it does not track it (a package installed
+    into a venv that sits inside some other checkout is not that checkout's code), when the checkout has no
+    commit, or when git is missing, fails or takes longer than 2 s. Never raises. GIT_* variables are dropped
+    so the read is of the file's own checkout, not one the environment points at."""
+    try:
+        target = Path(path).resolve()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        common = {"capture_output": True, "text": True, "timeout": 2, "env": env, "stdin": subprocess.DEVNULL}
+        tracked = subprocess.run(
+            ["git", "-C", str(target.parent), "ls-files", "--error-unmatch", "--", target.name], check=False, **common)
+        if tracked.returncode != 0:
+            return None
+        head = subprocess.run(
+            ["git", "-C", str(target.parent), "rev-parse", "--verify", "-q", "HEAD"], check=False, **common)
+        sha = head.stdout.strip() if head.returncode == 0 else ""
+        return sha if _GIT_SHA.fullmatch(sha) else None
+    except Exception:  # noqa: BLE001 -- unknown, never fatal: /health then says None
+        return None
+
+
+def _loaded_code_shas() -> dict:
+    """The commit each part of the running code was started from, read once at import like redact_sha, so
+    /health can say what a deploy runs. The trees on disk can move after the start; these do not. Commit
+    shas or None only: /health is unauthenticated, so no path, branch or environment value."""
+    try:
+        import mempalace as _mempalace_pkg
+
+        mempalace_file = _mempalace_pkg.__file__
+    except Exception:  # noqa: BLE001
+        mempalace_file = None
+    return {
+        "palace_daemon": _checkout_head(__file__),
+        "mempalace": _checkout_head(mempalace_file) if mempalace_file else None,
+    }
+
+
+_CODE_SHAS = _loaded_code_shas()
+
+
 @app.get("/health")
 async def health():
     # Bypass semaphores — health must respond even when all slots are busy.
@@ -4919,6 +4964,7 @@ async def health():
         "palace": result, **cl,
         "db_errors": db_errors,
         "redact_sha": _REDACT_SHA,
+        "code": dict(_CODE_SHAS),
     }
     # How many holds the daemon cannot read: while one stands every wing write is refused (fail closed, Sen
     # 2026-12-26 10:51). /mine/status and the log name them (Flow a930b6e9). Informational: never a 503.
