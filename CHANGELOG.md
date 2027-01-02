@@ -2,20 +2,23 @@
 
 ## Unreleased
 
-### Fixed — *the refile judge counts a number as a code only after a cue word*
+### Fixed — *the refile judge counts a number as a code only with a cue word near it*
 
 - The PIN rule replaces every digit run in a PIN word's window, so a re-file would "add" code spans that are dates,
   times, counts, flag values, revision, gate and form numbers and pieces of ids. The judge now reads each code span
-  with the old text before it: a span of digits, or of a date-time's characters (digits, spaces and `T : . / -`), is a
-  reason to re-file only when a cue word comes directly before it (pin, otp, code, passcode, passwd, password, pw,
-  pass, account, acct, routing, card, cvv, ssn, member, policy, confirmation, token, secret, key, login, wifi, ssid;
-  then at most "is", "was", "no", "number", "num" or "nr" and a little punctuation). A cue inside a longer word
-  (`barcode`) is none; the last part of a setting name (`DB_PASSWORD=`) is one. With no cue, a row whose every new
-  span is such a number is counted under `short or known shape` instead of being re-filed.
+  with the old text around it: a span of digits, or of a date-time's characters (digits, spaces and `T : . / -`), is a
+  reason to re-file only when a cue word is near it, in the same sentence: with at most four words between the cue
+  and the number ("the PIN for the gate is 4821"), or among the three words after it ("4821 is the pin"). The cues:
+  pin, otp, code, passcode, passwd, password, pw, pass, account, acct, routing, card, cvv, ssn, member, policy,
+  confirmation, token, secret, key, login, wifi, ssid; also plural or possessive, and as the last part of a compound,
+  setting or camelCase name (`DB_PASSWORD=`, `doorPin`). A cue inside a longer word (`barcode`) is none. A raw
+  escape such as `\n` between a cue and its number is one more word at most. A sentence end (". ", "! ", "? ", a blank
+  line; not "no." or a cue's own period) closes the window. A one-digit value of a `CONSTANT_NAME=` whose last part is no cue is a flag, never a reason. With no cue, a
+  row whose every new span is such a number is counted under `short or known shape` instead of being re-filed.
 - The cue wins over the shape: a date written as a PIN is a reason. With no cue, a grouped number (two or more groups
-  of three or four digits joined by a dash or a space, `4821-7734`) and a run of 13 to 19 digits that passes the Luhn
-  check stay reasons, as does any key. A row that loses anything else is re-filed in full, as before. The short run in
-  the index line and the timestamp id stay no reason.
+  of three or four digits joined by a dash, a space, a slash or a dot: `4821-7734`, `1234/5678/9012`) and a run of
+  13 to 19 digits that passes the Luhn check stay reasons, as does any key. A row that loses anything else is
+  re-filed in full, as before. The short run in the index line and the timestamp id stay no reason.
 - Tests: `tests/test_refile_dates_and_ids.py` (made-up text in each shape, the real redactor, an empty HOME).
 
 ### Fixed — *`canonical_migration.py` refuses an abbreviated option; `--app` no longer means `--apply`*

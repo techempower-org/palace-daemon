@@ -409,19 +409,63 @@ NOT_A_REASON = "short or known shape"  # refused: a change that takes out only w
 _TIMESTAMP_ID = re.compile(r"([0-9]{8})-([0-9]{6})(?:-[0-9]{1,3})?")
 _PATH_PART = re.compile(r"[A-Za-z0-9]{3,}")
 INDEX_KEY = "aaak_source"  # the compressed index line: the one place a short code run is read as noise
-CONTEXT = 120  # characters of the old text kept on each side of a span (the judge reads the cue before it)
-# The words that, right before a number, say it is a secret. Only the number right after one is a reason to re-file:
-# the PIN rule takes every digit run in a PIN word's window (dates, times, counts, flag values, pieces of ids).
+CONTEXT = 120  # characters of the old text kept on each side of a span (the judge reads the cue near it)
+# The words that, near a number, say it is a secret. Only a number with one near it is a reason to re-file: the PIN
+# rule takes every digit run in a PIN word's window (dates, times, counts, flag values, pieces of ids).
 CUES = ("pin", "otp", "code", "passcode", "passwd", "password", "pw", "pass", "account", "acct", "routing", "card",
         "cvv", "ssn", "member", "policy", "confirmation", "token", "secret", "key", "login", "wifi", "ssid")
-# A cue word (not inside a longer word; a setting name's last part counts), then at most is / was / no / number /
-# num / nr and a little punctuation, right before the span.
-_CUE_BEFORE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:" + "|".join(CUES) + r")[^A-Za-z0-9]{0,3}"
-    r"(?:(?:is|was|no|number|num|nr)[^A-Za-z0-9]{0,3})?$"
-)
+CUE_WORDS_BEFORE = 4  # a cue with at most this many words between it and the number ("the PIN for the gate is 4821")
+CUE_WORDS_AFTER = 3  # a cue among this many words after the number ("4821 is the pin")
+_WORD = re.compile(r"[A-Za-z0-9]+(?:['\u2019][A-Za-z]+)?")  # a word; "door-pin" and "DB_PASSWORD" are two or three
+_CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
+# A sentence end: . ! or ? (closing quotes and brackets allowed) then a space or a line break; or a blank line.
+_SENTENCE_END = re.compile(r"""[.!?]+["')\]]*\s+|\n[ \t]*\n""")
+_NOT_AN_END = ("no", "nr", "num")  # "account no. 4821": an abbreviation's period ends no sentence
+_FLAG = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_([A-Z0-9]+)=$")  # CONSTANT_NAME= right before
 _NUMERIC = re.compile(r"[0-9][0-9T:./ -]*")  # digits, or a date-time's characters (a date may use "/")
-_GROUPED = re.compile(r"[0-9]{3,4}(?:[ -][0-9]{3,4})+")  # 4821-7734, 4821 7734, 1234-5678-9012
+_GROUPED = re.compile(r"[0-9]{3,4}(?:[ ./-][0-9]{3,4})+")  # 4821-7734, 4821 7734, 1234/5678/9012, 1234.5678.9012
+
+
+def _is_cue(word: str) -> bool:
+    """True for a cue word: as it is, plural or possessive ("PINs", "card's"), or the last part of a camelCase name."""
+    for w in (word, _CAMEL.split(word)[-1]):
+        w = re.sub(r"['\u2019]s$", "", w.lower())
+        if w in CUES or (w.endswith("s") and w[:-1] in CUES):
+            return True
+    return False
+
+
+def _ends(text: str):
+    """The sentence ends in ``text``, as (start, end) pairs; a period after no / nr / num or a cue ends none."""
+    out = []
+    for m in _SENTENCE_END.finditer(text):
+        if text[m.start()] == ".":
+            w = re.search(r"[A-Za-z]+$", text[: m.start()])
+            if w and (w.group(0).lower() in _NOT_AN_END or _is_cue(w.group(0))):
+                continue
+        out.append((m.start(), m.end()))
+    return out
+
+
+def _cue_near(before: str, after: str) -> bool:
+    """True when a cue is among the CUE_WORDS_BEFORE + 1 words before the span or the CUE_WORDS_AFTER words after
+    it, in the same sentence. A raw escape such as ``\\n`` is left as it is: at most one more word between cue
+    and number, and never a sentence end that would drop a cue."""
+    ends = _ends(before)
+    if ends:
+        before = before[ends[-1][1] :]
+    ends = _ends(after)
+    if ends:
+        after = after[: ends[0][0]]
+    return any(_is_cue(w) for w in _WORD.findall(before)[-(CUE_WORDS_BEFORE + 1) :]) or any(
+        _is_cue(w) for w in _WORD.findall(after)[:CUE_WORDS_AFTER]
+    )
+
+
+def _flag_value(text: str, before: str) -> bool:
+    """True for a one-digit value of a CONSTANT_NAME= whose last part is no cue (FAKE_STRICT_MODE=1): a flag."""
+    m = _FLAG.search(before)
+    return len(text) == 1 and text.isdigit() and bool(m) and not _is_cue(m.group(1))
 
 
 def _luhn(digits: str) -> bool:
@@ -448,11 +492,16 @@ def not_a_refile_reason(kind: str, text: str, in_index: bool = False, before=Non
     string (checked against the shapes a nightly refile count called noise, 2027-01-01). A token is always a
     reason: a label shape is also how people write passphrases.
 
-    The PIN rule takes every digit run in a PIN word's window, so a code span read with ``before`` (the old text
-    before it) that is made of digits or a date-time's characters (_NUMERIC) is a reason only when a cue word comes
-    directly before it (CUES, _CUE_BEFORE): a date written as a PIN is one, a date, time, count, flag value or piece
-    of an id with no cue is not. With no cue it stays a reason when it is grouped or passes the Luhn check
-    (_secret_by_shape). With ``before`` None (no context given) nothing can show the cue is missing: a reason.
+    The PIN rule takes every digit run in a PIN word's window, so a code span read with ``before`` and ``after``
+    (the old text around it) that is made of digits or a date-time's characters (_NUMERIC) is a reason only when a
+    cue word (CUES) is near it (_cue_near): among the words before it with at most CUE_WORDS_BEFORE between, or
+    among the CUE_WORDS_AFTER words after it, in the same sentence. A cue counts plural, possessive and as the last
+    part of a compound, setting or camelCase name; a sentence end
+    (". ", "! ", "? ", a blank line; not "no." or a cue's period) closes the window. A date written as a PIN is a
+    reason; a date, time, count or piece of an id with no cue near is not, nor is a one-digit value of a
+    CONSTANT_NAME= whose last part is no cue (_flag_value: a flag, even near a cue). With no cue it stays a reason
+    when it is grouped or passes the Luhn check (_secret_by_shape). With ``before`` None (no context given) nothing
+    can show the cue is missing: a reason.
     Every other kind, and any other text, is a reason."""
     if kind == "code":
         if in_index and re.fullmatch(r"[0-9]{1,3}", text):
@@ -466,7 +515,9 @@ def not_a_refile_reason(kind: str, text: str, in_index: bool = False, before=Non
             return 2000 <= when.year <= 2099
         if before is None or not _NUMERIC.fullmatch(text) or _secret_by_shape(text):
             return False
-        return not _CUE_BEFORE.search(before)
+        if _flag_value(text, before):
+            return True
+        return not _cue_near(before, after or "")
     if kind == "encoded":
         parts = text.split("/")
         return (len(parts) >= 3 and all(_PATH_PART.fullmatch(p) for p in parts)
