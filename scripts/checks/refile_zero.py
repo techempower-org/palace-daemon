@@ -13,7 +13,11 @@ lane's refile, the write path's. It never writes, never calls ``--commit``, and 
 2. **Rotating slice (b)**: the drawers whose md5(id) first byte mod ``PALACE_REFILE_SLICES`` (7) is the UTC day
    number mod 7, so the whole palace is re-judged weekly; read in keyset pages until ``PALACE_REFILE_BUDGET_S``
    (2400 s), then stopped cleanly at a page boundary with how far it got. A change is **warn**, with the exact
-   ``--refile --slice K/N`` command a lane runs; a slice not read to its end is **warn** too (not a pass).
+   ``--refile --slice K/N`` command a lane runs; a slice not read to its end is **warn** too (not a pass). A budget
+   stop keeps where it stopped (the table and the last judged id, ``RESUME_FILE`` in the line dir, 0600, no text),
+   and the slice's next run starts after it; a run that reads the slice to its end clears it, and the next starts
+   at the top. Before, every run began at the slice's lowest id and a slice bigger than the budget never had its
+   tail judged.
 3. Counts only: per wing (``safe_label``) and per kind. Rows refused by the refile ("no split_total", "incomplete",
    "unplaced", "link") are counted apart and are not a failure.
 4. A drawer that gains only ``code`` (the PIN pass) is information, counted on its own part of the line and never a
@@ -28,6 +32,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import datetime as dt
+import json
 import os
 import secrets
 import string
@@ -61,6 +66,59 @@ def budget_s() -> int:
 
 def today_slice(now: dt.datetime, n: int) -> int:
     return now.astimezone(dt.timezone.utc).date().toordinal() % n
+
+
+# Where a slice stopped at its budget (the module docstring, item 2). Each run of a slice started at
+# its lowest id, so a slice bigger than the budget had its tail never judged: seven runs of one slice stopped at the
+# same place. A budget stop now keeps (table, last judged id) for that slice here, and the slice's next run starts
+# after it; a run that reads the slice to its end clears it, so the one after starts at the top (the slice wraps).
+# Kept per slice count: a point saved under another PALACE_REFILE_SLICES names another slice and is not used.
+RESUME_FILE = "palace-refile-zero.resume.json"
+
+
+def _read_points(path: Path, n: int) -> dict:
+    """{slice: (table, id)} saved under ``n`` slices; {} when there is none, or the file cannot be read as such."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("slices") != n or not isinstance(data.get("points"), dict):
+            return {}
+        out = {}
+        for key, point in data["points"].items():
+            if (isinstance(point, list) and len(point) == 2 and point[0] in psec.TABLES
+                    and isinstance(point[1], str) and key.isdigit() and int(key) < n):
+                out[int(key)] = (point[0], point[1])
+        return out
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def load_resume(path: Path, k: int, n: int):
+    """The point slice ``k`` of ``n`` stopped at, or None (start at the top)."""
+    return _read_points(path, n).get(k)
+
+
+def save_resume(path: Path, k: int, n: int, point) -> bool:
+    """Keep ``point`` for slice ``k`` (None clears it), the other slices' points as they are; the file replaced in one
+    step, owner-only. False when it could not be written."""
+    points = _read_points(path, n)
+    if point is None:
+        points.pop(k, None)
+    else:
+        points[k] = tuple(point)
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        if not points:
+            path.unlink(missing_ok=True)
+            return True
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            json.dump({"slices": n, "points": {str(s): list(p) for s, p in sorted(points.items())}}, f)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        return False
 
 
 SKEW_STATE = "palace-secret-drawers.skew"  # secret_drawers' state file: the daemon runs an older redactor (#466)
@@ -107,8 +165,10 @@ def _select(hits) -> tuple:
     return keep, skipped
 
 
-def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=None) -> dict:
-    """Both measurements on ``conn``; no write. A dict of counts and labels only."""
+def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=None, resume_path=None) -> dict:
+    """Both measurements on ``conn``; no palace write. A dict of counts and labels only. With ``resume_path`` the
+    slice starts where its last run stopped at the budget, and where this run stops (or that it read to the end) is
+    kept there; without it the slice is read from the top and nothing is kept."""
     window_h = window_hours() if window_h is None else window_h
     n = slices() if n is None else n
     budget = budget_s() if budget is None else budget
@@ -129,8 +189,9 @@ def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=
 
     refused_b, progress_b = collections.Counter(), {}
     kwargs = {} if page is None else {"page": page}
+    start = load_resume(resume_path, out["slice"], n) if resume_path is not None else None
     hits_b = psec.refile_slice(
-        conn, out["slice"], n, refused_b, progress_b, stop_at=time.monotonic() + budget, **kwargs
+        conn, out["slice"], n, refused_b, progress_b, stop_at=time.monotonic() + budget, start=start, **kwargs
     )
     found_b, skipped_b = _select(hits_b.values())
     out["b"] = {
@@ -141,7 +202,12 @@ def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=
         "refused": refused_b,
         "stopped": bool(progress_b.get("stopped")),
         "complete": bool(progress_b.get("complete")),
+        "resumed": start is not None,
+        "resume_saved": True,
     }
+    if resume_path is not None and (out["b"]["stopped"] or out["b"]["complete"]):
+        point = progress_b.get("resume") if out["b"]["stopped"] else None
+        out["b"]["resume_saved"] = save_resume(resume_path, out["slice"], n, point)
     out["b"]["wings"], out["b"]["kinds"], out["b"]["undated"], out["b"]["raw"] = _tally(
         found_b, passes, placeholder
     )
@@ -201,7 +267,15 @@ def render(m: dict) -> str:
     if a["found"]:
         state = "fail"
         parts.append(f"wings {_counts(a['wings'])}; kinds {_counts(a['kinds'])}")
-    tail = "read to its end" if b["complete"] else ("stopped at the budget" if b["stopped"] else "not completed")
+    if b["complete"]:
+        tail = "read to its end" + (", resumed where its last run stopped" if b.get("resumed") else "")
+    elif b["stopped"]:
+        tail = "stopped at the budget" + (
+            "; the next run of this slice resumes there" if b.get("resume_saved", True)
+            else "; its resume point could not be saved"
+        )
+    else:
+        tail = "not completed"
     parts.append(f"slice {m['slice'] + 1}/{m['slices']}: read {b['read']}, {b['found']} would change ({tail})")
     if b["found"]:
         state = "fail" if state == "fail" else "warn"
@@ -255,7 +329,7 @@ def body() -> None:
             # a dry run; the session is set read-only (live PostgreSQL enforcement not verified here)
             conn.execute("SET default_transaction_read_only = on")
             conn.execute("SET statement_timeout = '300s'")
-            m = measure(conn, dt.datetime.now(dt.timezone.utc))
+            m = measure(conn, dt.datetime.now(dt.timezone.utc), resume_path=checks_dir() / RESUME_FILE)
     except Exception as exc:  # noqa: BLE001 -- the class only: an exception's text may hold drawer text
         emit(NAME, line(NAME, "fail", f"the refile dry run failed ({exc_reason(exc)})", "owner palace lane"))
         return
