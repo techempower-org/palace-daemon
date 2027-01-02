@@ -393,6 +393,7 @@ class DatesTimesAndIds(unittest.TestCase):
         self.assert_left(["The PIN was reset.\n\nRoom 4821"])  # no pointer: the blank line ends the window
         # one blank line only (the redactor takes no number this far, so the judge is asked directly)
         self.assertTrue(psec.not_a_refile_reason("code", "4821", before="Your PIN is shown below.\n\nSee it.\n\n"))
+        self.assertTrue(psec.not_a_refile_reason("code", "4821", before="PIN below.\n\nSee below:\n\n"))  # two pointers
 
     def test_a_label_of_a_value_cue_names_a_value_whatever_its_token(self):
         self.assert_found(["PIN note. Set pin: gate-4821", "PIN note. Set passcode=door-4821"], gone="4821")
