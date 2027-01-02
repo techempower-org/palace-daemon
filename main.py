@@ -5951,7 +5951,30 @@ async def bm25_fast(
     try:
         return await loop.run_in_executor(_FAST_EXECUTOR, _query)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/search/fast"))
+        detail = _class_only_errors.client_detail(e, "GET", "/search/fast")
+        if _statement_cancelled(e):
+            raise HTTPException(
+                status_code=503,
+                detail=f"{detail}: the BM25 statement ran past its cap; try again",
+                headers={"Retry-After": str(BM25_FAST_RETRY_AFTER_S)},
+            )
+        raise HTTPException(status_code=500, detail=detail)
+
+
+# A statement postgres cancels (QueryCanceled, SQLSTATE 57014: the statement_timeout above) is "busy", not broken.
+# Right after a restart the first /search/fast ran past its 5 s cap while startup work (the pending-mines drain, the
+# room graph's first build) shared the database, and answered 500 although nothing had failed; the next search
+# answered 200. It is a 503 with Retry-After now. The cap stays: it keeps a stalled lookup from holding the route's
+# threads. No retry here: the caller decides (the mempalace CLI falls back on any 5xx, as before).
+BM25_FAST_RETRY_AFTER_S = 5
+
+
+def _statement_cancelled(exc: BaseException) -> bool:
+    try:
+        import psycopg2.errors
+    except ImportError:  # pragma: no cover - the query itself needs psycopg2
+        return False
+    return isinstance(exc, psycopg2.errors.QueryCanceled)
 
 
 # ── The companion's health probe (Flow a9c8ec64) ─────────────────────
