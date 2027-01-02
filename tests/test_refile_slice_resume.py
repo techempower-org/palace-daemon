@@ -477,6 +477,31 @@ class BodySavesThePointAfterTheLine(unittest.TestCase):
         self.assertIn("its resume point could not be saved", self.lines[1][0])
         self.assertNotIn("resumes there", self.lines[1][0])
 
+    def test_a_point_that_cannot_be_cleared_after_a_full_read_is_said_on_a_second_line(self):
+        self.ids = slice_ids(self.k, 50)  # one page: the run reads the slice to its end
+        self.state.mkdir()  # a directory where the file goes: clearing it fails
+        self.run_body(self.conn(), pages=5)
+        self.assertEqual(len(self.lines), 2, [t for t, _ in self.lines])
+        self.assertIn("read to its end", self.lines[0][0])
+        second = self.lines[1][0]
+        self.assertIn("read to its end; its resume point could not be cleared", second)
+        self.assertTrue(second.startswith("CHECK palace-refile-zero warn "), second)
+
+    def test_the_line_of_a_full_read_whose_point_was_not_cleared_is_a_warn(self):
+        from collections import Counter
+
+        def part():
+            return {"read": 1, "found": 0, "refused": Counter(), "wings": Counter(), "kinds": Counter(), "undated": 0}
+
+        m = {"slice": 0, "slices": N, "window_h": 26, "a": part(), "b": part()}
+        m["b"].update(stopped=False, complete=True, resumed=True, resume_saved=False)
+        text = rz.render(m)
+        self.assertIn("read to its end, resumed where its last run stopped; its resume point could not be cleared",
+                      text)
+        self.assertTrue(text.startswith("CHECK palace-refile-zero warn "), text)
+        m["b"]["resume_saved"] = True
+        self.assertTrue(rz.render(m).startswith("CHECK palace-refile-zero ok "), "a cleared point stays ok")
+
     def test_a_read_that_fails_partway_keeps_the_point(self):
         self.run_body(self.conn())
         before = self.point()
