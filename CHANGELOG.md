@@ -16,6 +16,22 @@
   is unchanged (it reads from the top).
 - Tests: `tests/test_refile_slice_resume.py` (a fake clock that lets a set number of pages through, fakes only).
 
+### Fixed — *`/search/fast` answers 503 with Retry-After when postgres cancels its statement at the cap*
+
+- The BM25 query runs under a 5 s `statement_timeout`. Right after a restart the first search ran past it while
+  startup work (the pending-mines drain, the room graph's first build) shared the database; postgres cancelled it and
+  the route answered 500 (`GET /search/fast failed: QueryCanceled`), although nothing had failed and the next search
+  answered 200. A cancelled statement (`QueryCanceled`, SQLSTATE 57014: the cap, or an operator's
+  `pg_cancel_backend`) is now a 503 with `Retry-After: 5`, at startup or later; every other failure is still a 500,
+  and the cap is unchanged. The daemon does not retry. Callers are unchanged: the mempalace CLI reports the error
+  and exits 2 as before (no retry, no fallback; reading this 503 as "busy" there is a follow-up), and the
+  auto-query hook fails open at its own 2 s deadline, so it never sees the 503. The `/search/hybrid` budget fallback
+  still answers 504 when this query fails.
+- Tests: `tests/test_search_fast_statement_cancel.py` (fakes: the 503 and its header, other driver errors and a
+  connect failure still 500, the cap still set first, an in-process caller sees the 503) and
+  `tests/test_search_fast_cancel_live.py` (a scratch postgres, `SEARCH_FAST_TEST_DSN`: a lock held by another session
+  keeps the search past its cap; 503 after about 5 s, then 200 once the lock is gone).
+
 ### Added — *`/health` names the commit of the code the daemon runs*
 
 - `/health` carries `code`: `{"palace_daemon": <sha>, "mempalace": <sha>}`, each the HEAD of the git checkout that
