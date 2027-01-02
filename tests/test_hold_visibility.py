@@ -102,6 +102,27 @@ class UnreadableIsVisible(_LockDir):
         self.assertIs(type(self.health()["unreadable_holds"]), int)
         self.assertEqual(self.health()["unreadable_holds"], 0)
 
+    def test_a_slow_hold_scan_does_not_hold_up_the_event_loop(self):
+        """The scan reads files: a timer that runs beside it must fire while it still waits."""
+        fired, seen = threading.Event(), []
+
+        def slow_scan():
+            seen.append(fired.wait(2))
+            return []
+
+        async def health_beside_a_timer():
+            asyncio.get_running_loop().call_later(0.05, fired.set)
+            return await real()
+
+        real = main.health
+        with (
+            mock.patch.object(main, "_unreadable_holds", slow_scan),
+            mock.patch.object(main, "health", health_beside_a_timer),
+        ):
+            payload = self.health()
+        self.assertEqual(seen, [True])
+        self.assertEqual(payload["unreadable_holds"], 0)
+
     def test_mine_status_names_the_unreadable_holds(self):
         p = self.unreadable()
         out = asyncio.run(main.mine_status(x_api_key=None))
