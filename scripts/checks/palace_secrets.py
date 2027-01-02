@@ -810,20 +810,25 @@ def slice_of(drawer_id: str, n: int) -> int:
     return hashlib.md5(drawer_id.encode()).digest()[0] % n
 
 
-def refile_pages(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE):
+def refile_pages(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE, start=None):
     """The full redaction judged over the drawers in slice ``k`` of ``n`` (every table, probe rows left out), in keyset
     pages by id: yields each page's rows for redact_rows, so a caller holds one page at a time. Chunks of a split
     drawer are fetched whole whatever their slice (refile_add_split_chunks) and judged with it, so a split can come
     again on a later page (and be counted again in ``refused``). ``stop_at`` (a ``time.monotonic()`` value) stops at
-    the first page boundary past it. ``progress`` gets "rows" (rows read), "stopped" (budget ran out) and "complete"
-    (every table read to its end)."""
+    the first page boundary past it. ``progress`` gets "rows" (rows read), "stopped" (budget ran out), "complete"
+    (every table read to its end) and "resume": on a stop, (table, last id judged) to pass as ``start`` next time
+    ("" for a table not begun), else None. ``start`` skips the tables before its table and the ids up to its id
+    there; one naming a table not in TABLES is ignored (the run starts at the top)."""
     redact = full_redactor()
-    progress.update(rows=0, stopped=False, complete=False)
-    for table in TABLES:
-        last = ""
+    tables = list(TABLES)
+    first, after = start if start and start[0] in tables else (tables[0], "")
+    progress.update(rows=0, stopped=False, complete=False, resume=None)
+    for table in tables[tables.index(first):]:
+        last = after if table == first else ""
         while True:
             if stop_at is not None and time.monotonic() >= stop_at:
                 progress["stopped"] = True
+                progress["resume"] = (table, last)
                 return
             rows = conn.execute(
                 f"SELECT id, wing, document, metadata, {ROW_MD5} FROM {table} WHERE id > %s "
@@ -840,11 +845,12 @@ def refile_pages(conn, k: int, n: int, refused, progress, stop_at=None, page: in
     progress["complete"] = True
 
 
-def refile_slice(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE) -> dict:
+def refile_slice(conn, k: int, n: int, refused, progress, stop_at=None, page: int = PAGE, start=None) -> dict:
     """Every page of refile_pages in one {(table, id): row} (a row a later page sees again is counted once): for the
-    nightly check, whose weekly rotation re-judges the whole palace under today's rules."""
+    nightly check, whose weekly rotation re-judges the whole palace under today's rules. ``start`` and
+    ``progress["resume"]`` as in refile_pages."""
     found: dict = {}
-    for hits in refile_pages(conn, k, n, refused, progress, stop_at, page):
+    for hits in refile_pages(conn, k, n, refused, progress, stop_at, page, start):
         for hit in hits:
             found[(hit[0], hit[1])] = hit
     return found

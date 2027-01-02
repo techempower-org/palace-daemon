@@ -370,8 +370,10 @@ class Body(unittest.TestCase):
         conn.execute.side_effect = lambda sql, *a: executed.append(sql) or mock.MagicMock()
         fake = mock.MagicMock()
         fake.connect.return_value = conn
-        with mock.patch.dict(sys.modules, {"psycopg": fake}), mock.patch.object(rz, "measure") as measure:
-            measure.side_effect = lambda c, now: executed.append("MEASURE") or {
+        # saved() False: a line saved by an earlier test must not send body() on to keep the (mocked) resume point
+        with mock.patch.dict(sys.modules, {"psycopg": fake}), mock.patch.object(rz, "measure") as measure, \
+                mock.patch.object(rz, "saved", lambda _n: False):
+            measure.side_effect = lambda c, now, **_kw: executed.append("MEASURE") or {
                 "slice": 0, "slices": 7, "window_h": 26,
                 "a": {"read": 5, "found": 0, "refused": collections.Counter(), "wings": collections.Counter(),
                       "kinds": collections.Counter(), "undated": 0},

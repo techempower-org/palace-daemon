@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-refile-zero resumes a slice where its budget stopped it*
+
+- The rotating slice is read in keyset pages until `PALACE_REFILE_BUDGET_S` (2400 s). Every run started again at
+  the slice's lowest id, so a slice bigger than the budget stopped at the same place every week and its tail was
+  never judged. A budget stop now keeps where it stopped (the table and the last judged id) for that slice in
+  `palace-refile-zero.resume.json` in the line dir (0600, written in one step, no text, kept per
+  `PALACE_REFILE_SLICES`), and the slice's next run starts after it. A run that reads the slice to its end clears
+  it, so the run after starts at the top. A point that cannot be read, or names a table that is gone, starts at the
+  top. The point moves only after the run's line is saved: a line that is not saved, a kill before the point is
+  kept, or a read that fails partway leaves it where it was, so the next run judges those pages again and names
+  their hits on a saved line. A point that cannot be kept, or cleared after a full read, is said on the line (a warn).
+  The line says `the next run of this slice resumes there` or `read to its end, resumed where its last run stopped`;
+  counts only, as before. Still a read-only session; the only file written is that one.
+- `palace_secrets.refile_pages` and `refile_slice` take `start` and report `progress["resume"]`; `--refile --slice`
+  is unchanged (it reads from the top).
+- Tests: `tests/test_refile_slice_resume.py` (a fake clock that lets a set number of pages through, fakes only).
+
 ### Fixed — *`/search/fast` answers 503 with Retry-After when postgres cancels its statement at the cap*
 
 - The BM25 query runs under a 5 s `statement_timeout`. Right after a restart the first search ran past it while
