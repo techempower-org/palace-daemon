@@ -501,6 +501,10 @@ class BodySavesThePointAfterTheLine(unittest.TestCase):
         self.assertTrue(text.startswith("CHECK palace-refile-zero warn "), text)
         m["b"]["resume_saved"] = True
         self.assertTrue(rz.render(m).startswith("CHECK palace-refile-zero ok "), "a cleared point stays ok")
+        del m["b"]["resume_saved"]  # a measurement built without it (no resume file): nothing to clear
+        text = rz.render(m)
+        self.assertTrue(text.startswith("CHECK palace-refile-zero ok "), text)
+        self.assertNotIn("could not be cleared", text)
 
     def test_a_read_that_fails_partway_keeps_the_point(self):
         self.run_body(self.conn())
