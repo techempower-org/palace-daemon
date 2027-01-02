@@ -124,6 +124,10 @@ class StatusReadsWhatTheDaemonReads(unittest.TestCase):
         os.mkfifo(self.hold)
         self.assertIn("unreadable: every wing write refused (not a regular file)", self.line())
 
+    def test_a_hold_that_is_gone_before_the_read_is_a_read_error(self):
+        line = self.changed_before_the_read('rm "$1"')
+        self.assertIn("unreadable: every wing write refused (read error)", line)
+
     def test_a_python_that_fails_is_not_a_missing_one(self):
         line = self.changed_before_the_read("exit 1")
         self.assertIn("wings not read (python3 failed)", line)
@@ -131,12 +135,23 @@ class StatusReadsWhatTheDaemonReads(unittest.TestCase):
     def test_without_python_status_says_it_did_not_look(self):
         """Never a guess: a hold shown with no wings reads as mining-only."""
         self.hold.write_bytes(b"why\nwings: money\n")
+        line = self.line(PATH=self.no_python())
+        self.assertIn("wings not read (needs python3)", line)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_without_python_a_hold_nobody_can_read_is_still_named_as_one(self):
+        """The daemon refuses every write for it, whatever python status has."""
+        self.hold.write_bytes(b"wings: money\n")
+        self.hold.chmod(0)
+        line = self.line(PATH=self.no_python())
+        self.assertIn("unreadable: every wing write refused (permission denied)", line)
+
+    def no_python(self):
         bindir = self.dir / "bin"
         bindir.mkdir()
         for tool in ("date", "stat", "basename", "id", "sed", "tr", "paste", "rm"):
             (bindir / tool).symlink_to(next(p for d in ("/usr/bin", "/bin") if (p := Path(d, tool)).exists()))
-        line = self.line(PATH=str(bindir))
-        self.assertIn("wings not read (needs python3)", line)
+        return str(bindir)
 
 
 if __name__ == "__main__":
