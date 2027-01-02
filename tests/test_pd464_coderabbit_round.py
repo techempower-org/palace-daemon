@@ -38,6 +38,18 @@ class ThePayloadSaysWhyItRefused(_LockDir):
         got = bench_lock.refuse_if_held([bench_lock.wing_spellings("money")])
         self.assertFalse(got.payload().get("unreadable"))
 
+    def test_an_all_wings_hold_keeps_the_save_queued_and_is_not_called_unreadable(self):
+        self.hold("morpheus-palace-all-hold", "why\nwings: *\n")
+        payload = bench_lock.refuse_if_held([bench_lock.wing_spellings("palace_nemotron")]).payload()
+        self.assertIs(payload.get("keep_queued"), True)
+        self.assertNotIn("unreadable", payload)
+
+    def test_an_unreadable_hold_keeps_the_save_queued_and_says_unreadable(self):
+        _unreadable(self.dir)
+        payload = bench_lock.refuse_if_held([bench_lock.wing_spellings("palace_nemotron")]).payload()
+        self.assertIs(payload.get("keep_queued"), True)
+        self.assertIs(payload.get("unreadable"), True)
+
 
 class TheDrainKeepsWhatAnUnreadableHoldRefused(_LockDir):
     def setUp(self):
