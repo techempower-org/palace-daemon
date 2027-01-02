@@ -69,6 +69,16 @@ class UnreadableIsVisible(_LockDir):
         self.assertNotIn("unreadable", why)
         self.assertEqual(bench_lock.unreadable_holds(), [])
 
+    def test_the_lock_check_reads_no_hold(self):
+        """Mining's callers ask on the event loop: a hold that reads slowly must not stop it. The name is enough."""
+        (self.dir / "lane-fine.hold").write_text("why\nwings: money\n", encoding="utf-8")
+        p = self.unreadable()
+        with mock.patch.object(bench_lock, "open", side_effect=AssertionError("a hold was read"), create=True):
+            active, why = bench_lock.bench_lock_active()
+        self.assertTrue(active)
+        self.assertIn("lane-fine", why)
+        self.assertTrue(why.endswith(f" unreadable={p}"), why)
+
     def test_the_reason_names_the_path_never_the_contents(self):
         p = self.dir / f"{HOLD}.hold"
         p.write_text("secret-looking text\n", encoding="utf-8")
