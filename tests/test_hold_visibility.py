@@ -14,6 +14,7 @@ Fail closed stays as Sen ruled 2026-12-26 10:51: while any hold file is unreadab
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import subprocess
@@ -158,6 +159,20 @@ class UnreadableIsVisible(_LockDir):
         p = self.unreadable()
         out = asyncio.run(main.mine_status(x_api_key=None))
         self.assertEqual(out["unreadable_holds"], [str(p)])
+
+    def test_a_hold_that_opens_and_fails_on_read_is_named_by_the_status_views(self):
+        """They read each hold; the lock check only opens it, and still pauses mining for it."""
+        p = self.dir / f"{HOLD}.hold"
+        p.write_text("why\n", encoding="utf-8")
+        broken = mock.mock_open()
+        broken.return_value.read.side_effect = OSError(errno.EIO, "I/O error")
+        with mock.patch.object(bench_lock, "open", broken, create=True):
+            self.assertEqual(bench_lock.unreadable_holds(), [str(p)])
+            self.assertEqual(self.health()["unreadable_holds"], 1)
+            self.assertEqual(asyncio.run(main.mine_status(x_api_key=None))["unreadable_holds"], [str(p)])
+            active, why = bench_lock.bench_lock_active()
+        self.assertTrue(active)
+        self.assertIn(f"holds={HOLD}", why)
 
     def test_mine_status_wants_the_key(self):
         self.unreadable()
