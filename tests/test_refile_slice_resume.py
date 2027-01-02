@@ -361,6 +361,7 @@ class BodyResumes(unittest.TestCase):
             mock.patch.object(psec, "TABLES", ("mempalace_drawers",)),
             mock.patch.object(psec, "strong_passes", lambda: (None, None)),
             mock.patch.object(rz, "emit", lambda _n, t: self.lines.append(t)),
+            mock.patch.object(rz, "saved", lambda _n: True),  # each line saved, as emit reports it
             mock.patch.object(rz.time, "monotonic", lambda: 0.0),
         ):
             p.start()
@@ -382,6 +383,106 @@ class BodyResumes(unittest.TestCase):
         self.assertIn("stopped at the budget", self.lines[0])
         self.assertEqual(conn.slice_queries[0], ("mempalace_drawers", ids[psec.PAGE - 1]),
                          "the second run must start after the first run's last judged id")
+
+
+class FailingConn(Conn):
+    """A Conn whose slice query raises once it has answered ``ok`` of them (a statement timeout partway)."""
+
+    def __init__(self, tables: dict, ok: int):
+        super().__init__(tables)
+        self.ok = ok
+
+    def execute(self, sql, params=None):
+        if "mod(get_byte" in sql and len(self.slice_queries) >= self.ok:
+            raise TimeoutError("fake statement timeout")
+        return super().execute(sql, params)
+
+
+class BodySavesThePointAfterTheLine(unittest.TestCase):
+    """The point moves only after the run's line is saved (pd#519 r1): a line that is not saved, or a kill between the
+    line and the point, leaves the point where it was, so the next run judges those pages again and names their hits
+    on a saved line. A read that fails partway keeps the point too."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env_file = Path(self.tmp.name) / "env"
+        env_file.write_text("MEMPALACE_POSTGRES_DSN=postgresql://fake\n")
+        self.state = Path(self.tmp.name) / rz.RESUME_FILE
+        self.lines: list = []  # (text, the point on disk when the line was emitted)
+        self.line_saved = True
+        for p in (
+            mock.patch.dict(os.environ, {"PALACE_CHECKS_DSN_FILE": str(env_file),
+                                         "PALACE_CHECKS_DIR": self.tmp.name,
+                                         "PALACE_REFILE_SLICES": str(N)}),
+            mock.patch.object(psec, "full_redactor", lambda: fake_redact),
+            mock.patch.object(psec, "meta_redactor", lambda: list),
+            mock.patch.object(psec, "TABLES", ("mempalace_drawers",)),
+            mock.patch.object(psec, "strong_passes", lambda: (None, None)),
+            mock.patch.object(rz, "emit", lambda _n, t: self.lines.append((t, self.point()))),
+            mock.patch.object(rz, "saved", lambda _n: self.line_saved),
+            mock.patch.object(rz.time, "monotonic", lambda: 0.0),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.k = rz.today_slice(dt.datetime.now(dt.timezone.utc), N)
+        self.ids = slice_ids(self.k, 4100)  # more than two 2000-row pages
+
+    def point(self):
+        try:
+            return json.loads(self.state.read_text()).get("points", {}).get(str(self.k))
+        except (FileNotFoundError, IsADirectoryError):
+            return None
+
+    def run_body(self, conn, pages=1):
+        fake = mock.MagicMock()
+        fake.connect.return_value = conn
+        with mock.patch.dict(sys.modules, {"psycopg": fake}):
+            with mock.patch.object(psec.time, "monotonic", pages_then_stop(conn, pages)):
+                rz.body()
+
+    def conn(self):
+        return Conn({"mempalace_drawers": [row(i) for i in self.ids]})
+
+    def test_the_line_is_emitted_before_the_point_moves(self):
+        self.run_body(self.conn())
+        self.assertEqual(len(self.lines), 1, self.lines)
+        text, point_then = self.lines[0]
+        self.assertIn("stopped at the budget", text)
+        self.assertIsNone(point_then, "a kill right after the point moved would lose this run's line")
+        self.assertEqual(self.point(), ["mempalace_drawers", self.ids[psec.PAGE - 1]])
+
+    def test_a_first_run_whose_line_was_not_saved_keeps_no_point(self):
+        self.line_saved = False
+        self.run_body(self.conn())
+        self.assertIsNone(self.point())
+        self.assertFalse(self.state.exists())
+
+    def test_a_line_that_was_not_saved_leaves_the_point_where_it_was(self):
+        self.run_body(self.conn())
+        before = self.point()
+        self.assertIsNotNone(before)
+        self.line_saved = False
+        self.run_body(self.conn())
+        self.assertEqual(self.point(), before, "the unsaved run's pages are judged again by the next run")
+
+    def test_a_point_that_cannot_be_saved_after_the_line_is_said_on_a_second_line(self):
+        self.state.mkdir()  # a directory where the file goes: the save fails
+        self.run_body(self.conn())
+        self.assertEqual(len(self.lines), 2, [t for t, _ in self.lines])
+        self.assertIn("resumes there", self.lines[0][0])
+        self.assertIn("its resume point could not be saved", self.lines[1][0])
+        self.assertNotIn("resumes there", self.lines[1][0])
+
+    def test_a_read_that_fails_partway_keeps_the_point(self):
+        self.run_body(self.conn())
+        before = self.point()
+        self.assertIsNotNone(before)
+        conn = FailingConn({"mempalace_drawers": [row(i) for i in self.ids]}, ok=1)
+        self.run_body(conn, pages=5)
+        self.assertEqual(len(conn.slice_queries), 1, "one page answered, the next raised")
+        self.assertIn("the refile dry run failed", self.lines[-1][0])
+        self.assertEqual(self.point(), before, "a failed read must not move the point past pages it did not report")
 
 
 if __name__ == "__main__":
