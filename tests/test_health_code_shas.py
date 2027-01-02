@@ -96,7 +96,7 @@ class CheckoutHead(unittest.TestCase):
     def test_output_that_is_not_a_sha_is_none(self):
         f = self.tmp / "r" / "pkg" / "mod.py"
         _repo(self.tmp / "r")
-        for out in ("", "HEAD", "/home/someone/repo", "abc123", "g" * 40):
+        for out in ("", "HEAD", "/home/someone/repo", "abc123", "g" * 40, "a" * 40 + " main", "x" + "a" * 40):
             fake = MagicMock(returncode=0, stdout=out + "\n")
             with patch.object(main.subprocess, "run", return_value=fake):
                 self.assertIsNone(main._checkout_head(f), out)
@@ -124,6 +124,23 @@ class CheckoutHead(unittest.TestCase):
         _git(other, "commit", "-q", "-am", "two")
         with patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
             self.assertEqual(main._checkout_head(self.tmp / "r" / "pkg" / "mod.py"), sha)
+
+
+class LoadedCodeShas(unittest.TestCase):
+    def test_each_part_is_read_from_its_own_code(self):
+        tmp = Path(tempfile.mkdtemp(prefix="pd-code-sha-"))
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)], check=False))
+        sha = _repo(tmp / "mp", "mempalace/__init__.py")
+        fake = MagicMock(__file__=str(tmp / "mp" / "mempalace" / "__init__.py"))
+        with patch.dict(sys.modules, {"mempalace": fake}):
+            shas = main._loaded_code_shas()
+        self.assertEqual(shas["mempalace"], sha)
+        self.assertEqual(shas["palace_daemon"], main._checkout_head(main.__file__))
+        self.assertNotEqual(shas["palace_daemon"], sha)
+
+    def test_mempalace_not_importable_is_none(self):
+        with patch.dict(sys.modules, {"mempalace": None}):
+            self.assertIsNone(main._loaded_code_shas()["mempalace"])
 
 
 class HealthCode(unittest.IsolatedAsyncioTestCase):
