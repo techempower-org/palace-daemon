@@ -3456,8 +3456,8 @@ async def _drain_pending_writes_once() -> int:
                 if result.get("success"):
                     count += 1
                     settled = True
-                elif result.get("held") and result.get("unreadable"):
-                    # a hold nobody could read refuses every wing, this one included: the save was accepted
+                elif result.get("held") and result.get("keep_queued"):
+                    # an unreadable hold or an all-wings one refuses every wing, this one included: the save was accepted
                     # (queued: true) and is still owed, so it goes back to the pending file, not to the
                     # quarantine (never replayed) and not away (CodeRabbit 5062884878 on #464)
                     _log.warning("drain: queued save kept for the next drain: %s", result.get("error"))

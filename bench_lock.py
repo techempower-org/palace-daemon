@@ -359,6 +359,9 @@ class WingHeld(Exception):
             # the refusal is not about this wing: a hold file nobody could read refuses every wing, so a queued
             # save it refused is still owed (CodeRabbit 5062884878 on #464)
             out["unreadable"] = True
+        if self.unreadable or self.all_wings:
+            # no hold names this wing: the drain puts a queued save back in the queue instead of dropping it
+            out["keep_queued"] = True
         return out
 
 
