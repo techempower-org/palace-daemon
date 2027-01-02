@@ -106,7 +106,11 @@ class _Args:
                 self.assertIn("usage:", err.lower())
 
     def test_the_first_unknown_argument_is_named(self):
-        for argv, word in ((["--hepl"], "'--hepl'"), (["--stopped", "extra"], "'extra'")):
+        for argv, word in (
+            (["--hepl"], "'--hepl'"),
+            (["--stopped", "extra"], "'extra'"),
+            (["--bogus", "extra"], "'--bogus'"),  # the first one, not the last
+        ):
             with self.subTest(argv=argv):
                 rc, _out, err = self.call(argv)
                 self.assertEqual(rc, 2)
