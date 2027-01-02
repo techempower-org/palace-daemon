@@ -2993,21 +2993,23 @@ class PgIdleBackends(unittest.TestCase):
             self.assertEqual(pgi.thresholds(), (8, 24))
 
     def test_the_body_judges_by_the_thresholds_set_not_the_defaults(self):
-        asked, lines = [], []
-
-        def query(age_h):
-            asked.append(age_h)
-            return "3|3|0|0|30000|1\n"
-
+        # no backend is over the age (the oldest is 5 h, the limit 6 h), so only the count set here can warn
         env = {"PG_IDLE_WARN_COUNT": "2", "PG_IDLE_MAX_AGE_H": "6"}
-        with mock.patch.dict(os.environ, env), mock.patch.object(pgi, "_query", query), mock.patch.object(
-            pgi, "emit", lambda name, text: lines.append(text)
-        ):
-            pgi.body()
-        self.assertEqual(asked, [6])
-        self.assertEqual(len(lines), 1)
-        self.assertIn(" warn · ", lines[0])  # 3 idle > 2; with the default 8 it would be ok
-        self.assertIn("over 6 h", lines[0])
+        for row, state in (("3|3|0|0|18000|0\n", "warn"), ("1|1|0|0|18000|0\n", "ok")):  # 3 > 2; the default is 8
+            asked, lines = [], []
+
+            def query(age_h, row=row, asked=asked):
+                asked.append(age_h)
+                return row
+
+            with self.subTest(row=row), mock.patch.dict(os.environ, env), mock.patch.object(
+                pgi, "_query", query
+            ), mock.patch.object(pgi, "emit", lambda name, text, lines=lines: lines.append(text)):
+                pgi.body()
+                self.assertEqual(asked, [6])
+                self.assertEqual(len(lines), 1)
+                self.assertIn(f" {state} · ", lines[0])
+                self.assertIn("0 over 6 h", lines[0])
 
     def test_a_bad_threshold_value_is_a_fail_line_not_the_default(self):
         for env in ({"PG_IDLE_WARN_COUNT": "x"}, {"PG_IDLE_MAX_AGE_H": ""}, {"PG_IDLE_MAX_AGE_H": "0"}):
