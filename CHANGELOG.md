@@ -6,7 +6,7 @@
 
 - The PIN rule replaces every digit run in a PIN word's window, so a re-file would "add" code spans that are dates,
   times, counts, flag values, revision, gate and form numbers and pieces of ids. The judge now reads each code span
-  with the old text before it: a span of digits, or of a date-time's characters (digits, spaces and `T : . -`), is a
+  with the old text before it: a span of digits, or of a date-time's characters (digits, spaces and `T : . / -`), is a
   reason to re-file only when a cue word comes directly before it (pin, otp, code, passcode, passwd, password, pw,
   pass, account, acct, routing, card, cvv, ssn, member, policy, confirmation, token, secret, key, login, wifi, ssid;
   then at most "is", "was", "no", "number", "num" or "nr" and a little punctuation). A cue inside a longer word

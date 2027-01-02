@@ -2,7 +2,7 @@
 
 The PIN rule replaces every digit run in a window around a PIN word: dates, times, versions, counts, flag values and
 pieces of ids. Re-filing a stored drawer for such a run changes nothing that was a secret. So a 'code' span made of
-digits, or of a date-time's characters (digits, spaces and ``T : . -``), is a reason to re-file only when a cue word
+digits, or of a date-time's characters (digits, spaces and ``T : . / -``), is a reason to re-file only when a cue word
 comes directly before it: pin, otp, code, passcode, passwd, password, pw, pass, account, acct, routing, card, cvv,
 ssn, member, policy, confirmation, token, secret, key, login, wifi, ssid (then at most "is", "was", "no", "number",
 "num" or "nr" and a little punctuation). With no cue it is not a reason, and the row is counted under

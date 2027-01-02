@@ -420,7 +420,7 @@ _CUE_BEFORE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:" + "|".join(CUES) + r")[^A-Za-z0-9]{0,3}"
     r"(?:(?:is|was|no|number|num|nr)[^A-Za-z0-9]{0,3})?$"
 )
-_NUMERIC = re.compile(r"[0-9][0-9T:. -]*")  # digits, or a date-time's characters
+_NUMERIC = re.compile(r"[0-9][0-9T:./ -]*")  # digits, or a date-time's characters (a date may use "/")
 _GROUPED = re.compile(r"[0-9]{3,4}(?:[ -][0-9]{3,4})+")  # 4821-7734, 4821 7734, 1234-5678-9012
 
 
