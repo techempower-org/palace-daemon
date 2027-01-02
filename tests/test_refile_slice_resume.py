@@ -224,6 +224,20 @@ class ResumePoint(_Base):
                 self.assertEqual(conn.slice_queries[0], ("mempalace_drawers", ""))
                 self.assertTrue(m["b"]["complete"])
 
+    def test_load_refuses_a_point_that_is_not_a_table_and_an_id(self):
+        """Each field is checked on its own: a gone table, an id that is not text, a slice past N, a bad key."""
+        for points in ({str(self.k): ["mempalace_gone", "d00001"]},
+                       {str(self.k): ["mempalace_drawers", 5]},
+                       {str(self.k): ["mempalace_drawers"]},
+                       {str(N + 1): ["mempalace_drawers", "d00001"]},
+                       {"x": ["mempalace_drawers", "d00001"]}):
+            with self.subTest(points=points):
+                self.state.write_text(json.dumps({"slices": N, "points": points}))
+                for k in range(N + 2):
+                    self.assertIsNone(rz.load_resume(self.state, k, N))
+        self.state.write_text(json.dumps({"slices": N, "points": {str(self.k): ["mempalace_drawers", "d00001"]}}))
+        self.assertEqual(rz.load_resume(self.state, self.k, N), ("mempalace_drawers", "d00001"))
+
     def test_the_point_file_is_owner_only_and_holds_no_document_text(self):
         ids = slice_ids(self.k, 50)
         conn = Conn({"mempalace_drawers": [row(i, doc=f"body {NEEDLE}") for i in ids]})
