@@ -13,7 +13,7 @@ lane's refile, the write path's. It never writes, never calls ``--commit``, and 
 2. **Rotating slice (b)**: the drawers whose md5(id) first byte mod ``PALACE_REFILE_SLICES`` (7) is the UTC day
    number mod 7, so the whole palace is re-judged weekly; read in keyset pages until ``PALACE_REFILE_BUDGET_S``
    (2400 s), then stopped cleanly at a page boundary with how far it got. A change is **warn**, with the exact
-   ``--refile --slice K/N`` command a lane runs; a slice not read to its end is **warn** too (not a pass). A budget
+   ``--refile --slice K/N`` command to run; a slice not read to its end is **warn** too (not a pass). A budget
    stop keeps where it stopped (the table and the last judged id, ``RESUME_FILE`` in the line dir, 0600, no text),
    and the slice's next run starts after it; a run that reads the slice to its end clears it, and the next starts
    at the top. Before, every run began at the slice's lowest id and a slice bigger than the budget never had its
