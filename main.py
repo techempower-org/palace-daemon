@@ -5955,17 +5955,19 @@ async def bm25_fast(
         if _statement_cancelled(e):
             raise HTTPException(
                 status_code=503,
-                detail=f"{detail}: the BM25 statement ran past its cap; try again",
+                detail=f"{detail}: the BM25 statement was cancelled (its time cap, or an operator); try again",
                 headers={"Retry-After": str(BM25_FAST_RETRY_AFTER_S)},
             )
         raise HTTPException(status_code=500, detail=detail)
 
 
-# A statement postgres cancels (QueryCanceled, SQLSTATE 57014: the statement_timeout above) is "busy", not broken.
-# Right after a restart the first /search/fast ran past its 5 s cap while startup work (the pending-mines drain, the
-# room graph's first build) shared the database, and answered 500 although nothing had failed; the next search
-# answered 200. It is a 503 with Retry-After now. The cap stays: it keeps a stalled lookup from holding the route's
-# threads. No retry here: the caller decides (the mempalace CLI falls back on any 5xx, as before).
+# A statement postgres cancels (QueryCanceled, SQLSTATE 57014: the statement_timeout above, or pg_cancel_backend) is
+# "busy, try again", not broken. Right after a restart the first /search/fast ran past its 5 s cap while startup work
+# (the pending-mines drain, the room graph's first build) shared the database, and answered 500 although nothing had
+# failed; the next search answered 200. It is a 503 with Retry-After now. The cap stays: it keeps a stalled lookup
+# from holding the route's threads. No retry here. Callers are unchanged: the mempalace CLI reports any 5xx from
+# this route as an error and exits 2 (no retry, no fallback), and the auto-query hook fails open at its own 2 s
+# deadline, before the 5 s cap, so it never sees this 503.
 BM25_FAST_RETRY_AFTER_S = 5
 
 

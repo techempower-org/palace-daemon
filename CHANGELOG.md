@@ -7,10 +7,12 @@
 - The BM25 query runs under a 5 s `statement_timeout`. Right after a restart the first search ran past it while
   startup work (the pending-mines drain, the room graph's first build) shared the database; postgres cancelled it and
   the route answered 500 (`GET /search/fast failed: QueryCanceled`), although nothing had failed and the next search
-  answered 200. A cancelled statement (`QueryCanceled`, SQLSTATE 57014) is now a 503 with `Retry-After: 5`, at
-  startup or later; every other failure is still a 500, and the cap is unchanged. The daemon does not retry: the
-  caller decides, and the mempalace CLI's fallback on any 5xx is as before. The `/search/hybrid` budget fallback still
-  answers 504 when this query fails.
+  answered 200. A cancelled statement (`QueryCanceled`, SQLSTATE 57014: the cap, or an operator's
+  `pg_cancel_backend`) is now a 503 with `Retry-After: 5`, at startup or later; every other failure is still a 500,
+  and the cap is unchanged. The daemon does not retry. Callers are unchanged: the mempalace CLI reports the error
+  and exits 2 as before (no retry, no fallback; reading this 503 as "busy" there is a follow-up), and the
+  auto-query hook fails open at its own 2 s deadline, so it never sees the 503. The `/search/hybrid` budget fallback
+  still answers 504 when this query fails.
 - Tests: `tests/test_search_fast_statement_cancel.py` (fakes: the 503 and its header, other driver errors and a
   connect failure still 500, the cap still set first, an in-process caller sees the 503) and
   `tests/test_search_fast_cancel_live.py` (a scratch postgres, `SEARCH_FAST_TEST_DSN`: a lock held by another session

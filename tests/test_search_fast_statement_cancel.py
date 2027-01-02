@@ -8,8 +8,9 @@ inside the daemon had failed: the statement was refused for time, and the same s
 Every other failure is still a 500, and the cap itself stays where it is: it is what keeps a stalled lookup from
 holding the route's threads.
 
-Callers are unchanged: the mempalace CLI treats any 5xx from /search/fast as "use the fallback", and the
-/search/hybrid budget fallback turns any failure of this query into its own 504.
+Callers are unchanged: the mempalace CLI reports any 5xx from /search/fast as an error and exits 2 (no retry, no
+fallback), the auto-query hook fails open at its own 2 s deadline (before the 5 s cap), and the /search/hybrid
+budget fallback turns any failure of this query into its own 504.
 
 Run with::
 
