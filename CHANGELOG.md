@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed — *CHECK palace-refile-zero resumes a slice where its budget stopped it*
+
+- The rotating slice is read in keyset pages until `PALACE_REFILE_BUDGET_S` (2400 s). Every run started again at
+  the slice's lowest id, so a slice bigger than the budget stopped at the same place every week and its tail was
+  never judged. A budget stop now keeps where it stopped (the table and the last judged id) for that slice in
+  `palace-refile-zero.resume.json` in the line dir (0600, written in one step, no text, kept per
+  `PALACE_REFILE_SLICES`), and the slice's next run starts after it. A run that reads the slice to its end clears
+  it, so the run after starts at the top. A point that cannot be read, or names a table that is gone, starts at the
+  top. The line says `the next run of this slice resumes there` or `read to its end, resumed where its last run
+  stopped`; counts only, as before. Still a read-only session; the only file written is that one.
+- `palace_secrets.refile_pages` and `refile_slice` take `start` and report `progress["resume"]`; `--refile --slice`
+  is unchanged (it reads from the top).
+- Tests: `tests/test_refile_slice_resume.py` (a fake clock that lets a set number of pages through, fakes only).
+
 ### Added — *`/health` names the commit of the code the daemon runs*
 
 - `/health` carries `code`: `{"palace_daemon": <sha>, "mempalace": <sha>}`, each the HEAD of the git checkout that
