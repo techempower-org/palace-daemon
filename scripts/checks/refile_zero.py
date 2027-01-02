@@ -37,7 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import palace_secrets as psec
-from checklib import MAX_NEXT, checks_dir, emit, exc_reason, label, line, read_var, run, saved
+from checklib import MAX_NEXT, checks_dir, emit, exc_reason, label, line, read_var, run, saved, unit_argv
 
 NAME = "palace-refile-zero"
 
@@ -288,8 +288,18 @@ def stopped_line(invocation: str, result: str, code: str, status: str) -> str | 
                 "PALACE_REFILE_BUDGET_S)")
 
 
+USAGE = """\
+usage: refile_zero.py             the nightly dry-run refile check; writes one CHECK line (never writes a drawer)
+       refile_zero.py --stopped   ExecStopPost: a fail line if this invocation wrote none
+       refile_zero.py --help | -h this text
+"""
+
+
 def main() -> int:
     invocation = os.environ.get("INVOCATION_ID", "")
+    gate = unit_argv("refile_zero.py", sys.argv[1:], USAGE)
+    if gate is not None:  # --help, or an argument the unit never passes: nothing starts
+        return gate
     if sys.argv[1:] == ["--stopped"]:
         env = (os.environ.get(v, "") for v in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
         text = stopped_line(invocation, *env)

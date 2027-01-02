@@ -326,13 +326,14 @@ def refile_meta(meta, redact) -> tuple:
     return (out if isinstance(meta, dict) else out[""]), hit
 
 
-def refile_split(docs: list, redact):
+def refile_split(docs: list, redact, crossed: list | None = None):
     """The chunks of one split drawer, re-filed: the whole is redacted once and each placeholder placed back on
     the chunks (secret_drawers._place), so a run across a cut is hidden in every chunk it touches: the chunk
     where it starts gets the placeholder, the others lose their part of it. Each chunk is then redacted on its own
     too (what a chunk alone matches). None when the whole's redaction cannot be placed, or a placeholder's place is
     ambiguous (periodic text: its possible span is wider than its certain one), so no text a redaction did not
-    match is ever cut (refused, never guessed or widened; CodeRabbit on pd#457)."""
+    match is ever cut (refused, never guessed or widened; CodeRabbit on pd#457). When ``crossed`` is a list, the
+    index of every chunk a replacement crossing a cut touches is appended to it, whatever else that chunk gains."""
     sd = _sd()
     whole = "".join(docs)
     cleaned = redact(whole)
@@ -349,6 +350,14 @@ def refile_split(docs: list, redact):
         if pb > pa and (pa < ca or pb > cb):
             return None
         hides.append((ca, cb, m.group(0)))
+    if crossed is not None:
+        starts = [0]
+        for d in docs:
+            starts.append(starts[-1] + len(d))
+        for a, b, _ph in hides:
+            touched = [i for i in range(len(docs)) if a < starts[i + 1] and b > starts[i]]
+            if len(touched) > 1:
+                crossed.extend(touched)
     out, s = [], 0
     for d in docs:
         e = s + len(d)
@@ -396,6 +405,266 @@ def _part_redacted(chunks: list, gains: list) -> bool:
     return bool(raw and done - raw)
 
 
+NOT_A_REASON = "short or known shape"  # refused: a change that takes out only what not_a_refile_reason names
+_TIMESTAMP_ID = re.compile(r"([0-9]{8})-([0-9]{6})(?:-[0-9]{1,3})?")
+_PATH_PART = re.compile(r"[A-Za-z0-9]{3,}")
+INDEX_KEY = "aaak_source"  # the compressed index line: the one place a short code run is read as noise
+CONTEXT = 120  # characters of the old text kept on each side of a span (the judge reads the cue near it)
+# The words that, near a number, say it is a secret. Only a number with one near it is a reason to re-file: the PIN
+# rule takes every digit run in a PIN word's window (dates, times, counts, flag values, pieces of ids).
+CUES = ("pin", "otp", "code", "passcode", "passwd", "password", "pw", "pass", "account", "acct", "routing", "card",
+        "cvv", "ssn", "member", "policy", "confirmation", "token", "secret", "key", "login", "wifi", "ssid")
+CUE_WORDS_BEFORE = 4  # a cue with at most this many words between it and the number ("the PIN for the gate is 4821")
+CUE_WORDS_AFTER = 3  # a cue among this many words after the number ("4821 is the pin")
+_WORD = re.compile(r"[A-Za-z0-9]+(?:['\u2019][A-Za-z]+)?")  # a word; "door-pin" and "DB_PASSWORD" are two or three
+_CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
+# A sentence end: . or ! (closing quotes and brackets allowed) then a space or a line break; a ';'; or a blank line.
+# A '?' ends none ("What's the PIN? 4821"), nor does a ':' ("PIN: 4821").
+_SENTENCE_END = re.compile(r"""[.!]+["')\]]*\s+|;|\n[ \t]*\n""")
+# What follows a cue that labels a value: '=' or ':' (after a closing quote, as in a JSON pair, escaped or not), then
+# any spaces and an opening quote. The token after it is the label's value.
+_LABEL = re.compile(r"""(?:\\?["'])?[ \t]*[=:]\s*(?:\\?["'])?""")
+# The start of a label's value token up to the number: a part of two or more letters in it, and the number joined
+# on by '-' or ':'.
+_NAME_BEFORE = re.compile(r"""[^\s"'\\]*[A-Za-z]{2}[^\s"'\\]*[-:]""")
+# Cues whose label names a value whatever its token looks like: "pin: gate-4821" is a PIN.
+_VALUE_CUES = frozenset(("pin", "otp", "code", "passcode", "cvv"))
+# What may follow a cue run together with it ("accountnumber", "acctno"), besides another cue ("pincode").
+_RUN_TAILS = ("number", "numbers", "no")
+# The ssn cue written out ("social security number", "social security no.", "social security:",
+# socialSecurityNumber) or as "SS#" / "SS #": read as "ssn" (a label's ':' is kept).
+_SSN_WORDS = re.compile(
+    r"(?i)\bsocial[\s_-]*security(?:[\s_-]*(?:numbers?|nums?|nos?|nr|#)(?![A-Za-z])|(?=[ \t]*:))|\bss[ \t]*#"
+)
+# An HTML entity (&nbsp; &quot; &#39; &#x27;): read as a space, so its ';' ends no sentence and it is no word.
+_ENTITY = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,31}|#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6});")
+# A sentence that points on to what follows ("Your PIN is shown below.", "Your PIN:"): the window crosses the one
+# sentence end or blank line after it.
+_POINTER = re.compile(r"(?i)(?:(?<![A-Za-z])below|:)[ \t]*$")
+_NOT_AN_END = ("no", "nr", "num")  # "account no. 4821": an abbreviation's period ends no sentence
+_FLAG = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_([A-Z0-9]+)=$")  # CONSTANT_NAME= right before
+_NUMERIC = re.compile(r"[0-9][0-9T:./ -]*")  # digits, or a date-time's characters (a date may use "/")
+_GROUPED = re.compile(r"[0-9]{3,4}(?:[ ./-][0-9]{3,4})+")  # 4821-7734, 4821 7734, 1234/5678/9012, 1234.5678.9012
+
+
+def _plain_cue(w: str):
+    """The cue a lower-case word is, as it is or plural; None for no cue."""
+    if w in CUES:
+        return w
+    if w.endswith("s") and w[:-1] in CUES:
+        return w[:-1]
+    return None
+
+
+def _cues_in(word: str) -> set:
+    """The cues a word is made of: as it is, plural or possessive ("PINs", "card's"), the first or last part of a
+    camelCase name ("accountNumber", "doorPin"), or a cue run together with another cue, "number" or "no"
+    ("pincode", "acctno")."""
+    found = set()
+    parts = _CAMEL.split(word)
+    for w in (word, parts[0], parts[-1]):
+        w = re.sub(r"['\u2019]s$", "", w.lower())
+        cue = _plain_cue(w)
+        if cue:
+            found.add(cue)
+            continue
+        for i in range(2, len(w) - 1):
+            tail = _plain_cue(w[i:])
+            if w[:i] in CUES and (tail or w[i:] in _RUN_TAILS):
+                found.update(c for c in (w[:i], tail) if c)
+    return found
+
+
+def _is_cue(word: str) -> bool:
+    """True for a cue word (_cues_in)."""
+    return bool(_cues_in(word))
+
+
+def _ends(text: str):
+    """The sentence ends in ``text``, as (start, end) pairs. None is a period after no / nr / num, or a period or
+    '!' right after a cue ("PIN! 4821")."""
+    out = []
+    for m in _SENTENCE_END.finditer(text):
+        c = text[m.start()]
+        if c in ".!":
+            w = re.search(r"[A-Za-z]+$", text[: m.start()])
+            if w and ((c == "." and w.group(0).lower() in _NOT_AN_END) or _is_cue(w.group(0))):
+                continue
+        out.append((m.start(), m.end()))
+    return out
+
+
+def _labels_a_name(word: str, rest: str) -> bool:
+    """True when ``rest``, the text from the cue ``word`` to the span, makes the cue a label (cue= or cue:) and puts
+    the span inside the token right after it, past a part of two or more letters and joined on by '-' or ':': the
+    number is part of the name the label names (key=gv:license-renew-2027), not its value (key=2027-renew,
+    key=x-4821). A value cue (_VALUE_CUES) labels a value whatever its token looks like (pin: gate-4821)."""
+    if _cues_in(word) & _VALUE_CUES:
+        return False
+    m = _LABEL.match(rest)
+    return bool(m) and bool(_NAME_BEFORE.fullmatch(rest, m.end()))
+
+
+def _cue_near(before: str, after: str) -> bool:
+    """True when a cue is among the CUE_WORDS_BEFORE + 1 words before the span or the CUE_WORDS_AFTER words after
+    it, in the same sentence. After a sentence that points on (_POINTER: it ends with "below" or ':'), the window
+    crosses the one sentence end or blank line that follows. A cue before the span that labels a name the span sits
+    inside (_labels_a_name) does not count. A raw escape such as ``\\n`` is left as it is: at most one more word
+    between cue and number, and never a sentence end that would drop a cue. An HTML entity reads as a space
+    ("PIN&nbsp;4821")."""
+    before, after = (_SSN_WORDS.sub("ssn", _ENTITY.sub(" ", t)) for t in (before, after))
+    ends = _ends(before)
+    if ends and _POINTER.search(before, 0, ends[-1][0]):
+        ends.pop()
+    if ends:
+        before = before[ends[-1][1] :]
+    ends = _ends(after)
+    if ends:
+        after = after[: ends[0][0]]
+    return any(
+        _is_cue(m.group(0)) and not _labels_a_name(m.group(0), before[m.end() :])
+        for m in list(_WORD.finditer(before))[-(CUE_WORDS_BEFORE + 1) :]
+    ) or any(_is_cue(w) for w in _WORD.findall(after)[:CUE_WORDS_AFTER])
+
+
+def _flag_value(text: str, before: str) -> bool:
+    """True for a one-digit value of a CONSTANT_NAME= whose last part is no cue (FAKE_STRICT_MODE=1): a flag."""
+    m = _FLAG.search(before)
+    return len(text) == 1 and text.isdigit() and bool(m) and not _is_cue(m.group(1))
+
+
+def _luhn(digits: str) -> bool:
+    """True when ``digits`` passes the Luhn check (what a card number carries)."""
+    total = 0
+    for i, c in enumerate(reversed(digits)):
+        d = int(c) * (2 if i % 2 else 1)
+        total += d - 9 if d > 9 else d
+    return total % 10 == 0
+
+
+def _secret_by_shape(text: str) -> bool:
+    """True for a number that is a reason with no cue: grouped, or 13 to 19 digits that pass the Luhn check."""
+    return bool(_GROUPED.fullmatch(text)) or (text.isdigit() and 13 <= len(text) <= 19 and _luhn(text))
+
+
+def not_a_refile_reason(kind: str, text: str, in_index: bool = False, before=None, after=None) -> bool:
+    """True when what a placeholder of ``kind`` stands for is, by its shape alone, no reason to re-file a drawer:
+    a one- to three-digit code run, only ``in_index`` (the compressed index line, aaak_source: in the document it
+    may be a real short PIN or card code, and the cue that made the redactor take it is not seen here); a code that
+    is a timestamp id, YYYYMMDD-HHMMSS with an optional -N..NNN, whose date and time are real and in 2000-2099; an
+    encoded value that is a path of three or more parts of three or more letters and digits, with no + or =, no
+    two capitals in a row and no digit before a lower-case letter, which rules out nearly every random base64
+    string (checked against the shapes a nightly refile count called noise, 2027-01-01). A token is always a
+    reason: a label shape is also how people write passphrases.
+
+    The PIN rule takes every digit run in a PIN word's window, so a code span read with ``before`` and ``after``
+    (the old text around it) that is made of digits or a date-time's characters (_NUMERIC) is a reason only when a
+    cue word (CUES) is near it (_cue_near): among the words before it with at most CUE_WORDS_BEFORE between, or
+    among the CUE_WORDS_AFTER words after it, in the same sentence. A cue counts plural, possessive, as the last
+    part of a compound, setting or camelCase name, as the first part of a camelCase name, run together with another
+    cue, "number" or "no" ("pincode", "acctno"), and "social security number" / "no." / ":" and "SS#" / "SS #" count as
+    ssn; a sentence end (". ", "! ", ";", a blank line; not "?", ":", "no.", a cue's period or '!', or an HTML
+    entity's ';': an entity reads as a space) closes the window, except that after a sentence ending with "below"
+    or ':' it crosses the one end that follows. A cue= or cue: label names only the token right after it: a number
+    joined by '-' or ':' inside that token to a part of two or more letters is part of a name, so that label is no
+    cue for it (key=gv:license-renew-2027), unless the cue is pin, otp, code, passcode or cvv (pin: gate-4821 is a
+    reason); any other cue in the window still is. A date written as a PIN is a
+    reason; a date, time, count or piece of an id with no cue near is not, nor is a one-digit value of a
+    CONSTANT_NAME= whose last part is no cue (_flag_value: a flag, even near a cue). With no cue it stays a reason
+    when it is grouped or passes the Luhn check (_secret_by_shape). With ``before`` None (no context given) nothing
+    can show the cue is missing: a reason.
+    Every other kind, and any other text, is a reason."""
+    if kind == "code":
+        if in_index and re.fullmatch(r"[0-9]{1,3}", text):
+            return True
+        m = _TIMESTAMP_ID.fullmatch(text)
+        if m:
+            try:
+                when = dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+            except ValueError:
+                return False
+            return 2000 <= when.year <= 2099
+        if before is None or not _NUMERIC.fullmatch(text) or _secret_by_shape(text):
+            return False
+        if _flag_value(text, before):
+            return True
+        return not _cue_near(before, after or "")
+    if kind == "encoded":
+        parts = text.split("/")
+        return (len(parts) >= 3 and all(_PATH_PART.fullmatch(p) for p in parts)
+                and not re.search(r"[A-Z]{2}|[0-9][a-z]", text))
+    return False
+
+
+def _spans(old: str, new: str):
+    """(kind, text, before, after) for each placeholder ``new`` (``old`` redacted) adds, with up to CONTEXT characters
+    of ``old`` on each side; None when a placeholder cannot be placed
+    in ``old`` exactly (secret_drawers._place: no placement, or one whose certain and possible spans differ)."""
+    if old == new:
+        return []
+    sd = _sd()
+    placed = sd._place(old, new)
+    if placed is None:
+        return None
+    out = []
+    for (ca, cb, pa, pb, kind), m in zip(placed, sd.PLACEHOLDER.finditer(new)):
+        if (ca, cb) != (pa, pb):
+            return None
+        if old[ca:cb] != m.group(0):  # a placeholder ``old`` already held stands for itself
+            out.append((kind, old[ca:cb], old[max(0, ca - CONTEXT) : ca], old[cb : cb + CONTEXT]))
+    return out
+
+
+def _meta_spans(old, new):
+    """_spans over every string of a metadata value, at any depth; None when a key or a non-string value changed."""
+    if isinstance(old, str) and isinstance(new, str):
+        return _spans(old, new)
+    if isinstance(old, dict) and isinstance(new, dict):
+        if set(old) != set(new):
+            return None
+        pairs = [(old[k], new[k]) for k in old]
+    elif isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+        pairs = list(zip(old, new))
+    else:
+        return [] if old == new else None
+    out = []
+    for a, b in pairs:
+        s = _meta_spans(a, b)
+        if s is None:
+            return None
+        out += s
+    return out
+
+
+def _only_not_a_reason(doc: str, meta, hit) -> bool:
+    """True when everything ``hit`` would change in its row's document and metadata is a span not_a_refile_reason
+    names. A kind that is no placeholder (a straddle, an unplaced change, a part-redacted split), a changed key or a
+    span that cannot be placed exactly is a reason: judged as before."""
+    if not hit[5] or any(k in ("straddle", "unknown", PART_REDACTED) for k in hit[5]):
+        return False
+    d = _spans(doc, hit[3])
+    if d is None:
+        return False
+    spans = [(kind, text, False, b, a) for kind, text, b, a in d]
+    new = hit[4]
+    if isinstance(meta, dict) and isinstance(new, dict):
+        if set(meta) != set(new):
+            return False
+        for k in meta:
+            m = _meta_spans(meta[k], new[k])
+            if m is None:
+                return False
+            spans += [(kind, text, k == INDEX_KEY, b, a) for kind, text, b, a in m]
+    else:
+        m = _meta_spans(meta, new)
+        if m is None:
+            return False
+        spans += [(kind, text, False, b, a) for kind, text, b, a in m]
+    if not spans:
+        return False
+    return all(not_a_refile_reason(kind, text, in_index, b, a) for kind, text, in_index, b, a in spans)
+
+
 def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> list:
     """Scan rows (table, id, wing, new_doc, new_meta, kinds, md5s) for redact_rows, from (id, wing, document,
     metadata, md5...) rows: each changed by the full redaction. ``tables`` (parallel to ``rows``) names each
@@ -405,7 +674,10 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
     chunk is there; the writers before split_total are left to another path), one with a chunk missing or
     doubled ("incomplete"), one whose redaction cannot be placed or is ambiguous ("unplaced"), and a row or a
     split whose source_file the redaction would change ("link": closets and drawers link by it, and refile
-    reads a window, so a one-sided change would part them; the nightly scan's linked_rows handles both sides).
+    reads a window, so a one-sided change would part them; the nightly scan's linked_rows handles both sides),
+    and a row or chunk whose every change is a span not_a_refile_reason names (NOT_A_REASON: a short code run
+    in the index line, or a known non-secret shape; a row that loses anything else is re-filed with the full
+    redaction, those spans included; a split with a straddle is re-filed in every chunk it touches).
     The rows of a split one table of which is already done gain PART_REDACTED too (_part_redacted)."""
     refused = collections.Counter() if refused is None else refused
     tables = [table] * len(rows) if tables is None else list(tables)
@@ -424,7 +696,11 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
         if _source(meta0) != _source(nm):
             refused["link"] += 1
             continue
-        found.append((t, did, wing, nd, nm, kinds, tuple(md5)))
+        hit = (t, did, wing, nd, nm, kinds, tuple(md5))
+        if _only_not_a_reason(doc or "", meta0, hit):
+            refused[NOT_A_REASON] += 1
+            continue
+        found.append(hit)
     for parent, chunks in groups.items():
         totals = {c[1][3].get("split_total") for c in chunks}
         if totals == {None}:
@@ -440,11 +716,12 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
             refused["incomplete"] += 1
             continue
         chunks.sort(key=lambda c: int(c[1][3]["chunk_index"]))
-        new = refile_split([c[1][2] or "" for c in chunks], redact)
+        crossed: list = []
+        new = refile_split([c[1][2] or "" for c in chunks], redact, crossed)
         if new is None:
             refused["unplaced"] += 1
             continue
-        out, gains, link = [], [], False
+        out, gains, link, olds = [], [], False, {}
         for (t, (did, wing, doc, meta0, *md5)), nd in zip(chunks, new):
             nm, km = refile_meta(meta0, redact)
             link = link or _source(meta0) != _source(nm)
@@ -452,12 +729,22 @@ def judge_refile(table: str, rows: list, redact, refused=None, tables=None) -> l
             gains.append(kinds)
             if kinds:
                 out.append((t, did, wing, nd, nm, kinds, tuple(md5)))
-        if _part_redacted(chunks, gains):
+                olds[(t, did)] = (doc or "", meta0)
+        part = _part_redacted(chunks, gains)
+        if part:
             for hit in out:
                 hit[5][PART_REDACTED] = 1
         if link:
             refused["link"] += 1
             continue
+        # a part-redacted split, or one where a replacement crosses a chunk cut (one half may look like a short span
+        # alone), is re-filed in every chunk it touches: the crossing is read from the placement itself, since a chunk
+        # that also gains another placeholder shows no "straddle" kind; otherwise a chunk that loses only such spans
+        # is left
+        if not part and not crossed and not any("straddle" in h[5] for h in out):
+            keep = [h for h in out if not _only_not_a_reason(*olds[(h[0], h[1])], h)]
+            refused[NOT_A_REASON] += len(out) - len(keep)
+            out = keep
         found += out
     return found
 
@@ -619,7 +906,9 @@ def refile_main(argv) -> int:
     [--as-check | --skip-kind code [--full-wing W]...] [--commit]"""
     import argparse
 
-    ap = argparse.ArgumentParser(prog="palace_secrets.py --refile")
+    # allow_abbrev=False (Flow e1243f38): with the default, --c or --com parsed as --commit and a mistyped dry run
+    # became a real redact write. Every option must be spelled in full.
+    ap = argparse.ArgumentParser(prog="palace_secrets.py --refile", allow_abbrev=False)
     scope = ap.add_mutually_exclusive_group(required=True)
     scope.add_argument("--since", help="filed_at from (ISO; naive = local time); the whole scope is held in memory")
     scope.add_argument("--slice", type=_slice_arg, metavar="K/N",
@@ -1571,12 +1860,30 @@ def body() -> None:
     )
 
 
+USAGE = """\
+usage: palace_secrets.py                 the nightly check (miner probe, today's shard scan, redact if
+                                         PALACE_SECRETS_REDACT=1); writes one CHECK line
+       palace_secrets.py --refile ...    re-file a window of drawers (--refile --help for its arguments)
+       palace_secrets.py --stopped       ExecStopPost: a fail line if this invocation wrote none
+       palace_secrets.py --help | -h     this text
+"""
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     invocation = os.environ.get("INVOCATION_ID", "")
     if argv[:1] == ["--refile"]:  # a lane's re-file of a window, never the nightly check (Flow da26f153)
         return refile_main(argv[1:])
-    if argv[:1] == ["--stopped"]:  # ExecStopPost: did this invocation write its line?
+    # Flow 31d7d1dc: anything else this file does not know is refused before the check can start; --help ran the
+    # full nightly check by hand on 2026-12-27 07:44, since only --refile and --stopped were branched on.
+    if argv in (["--help"], ["-h"]):
+        sys.stdout.write(USAGE)
+        return 0
+    if argv and argv != ["--stopped"]:
+        bad = next((a for a in argv if a != "--stopped"), argv[-1])
+        sys.stderr.write(f"palace_secrets.py: unknown argument {bad!r}\n{USAGE}")
+        return 2
+    if argv == ["--stopped"]:  # ExecStopPost: did this invocation write its line?
         text = stopped_line(
             invocation, *(os.environ.get(v, "") for v in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
         )

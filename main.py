@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import uvicorn
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 # Hard fail if hnswlib isn't importable. ChromaDB has no error path for
@@ -101,6 +101,7 @@ import rerank as _rerank
 # its documentary intent.
 import rooms as _rooms
 import remine_tail as _remine_tail
+import search_sanitize
 
 # ── Config (env vars override CLI defaults) ───────────────────────────────────
 
@@ -1350,7 +1351,13 @@ def _quarantine_path(proc_path: str) -> str:
     (``-1000`` is still a new name, but sorts before ``-101``: xreview r1 on #444). Each drain
     is one coroutine of this one process and quarantines its own ``proc_path``, so no other writer can take
     the name between this check and the rename."""
-    base = proc_path + ".failed-" + datetime.now().strftime("%Y%m%d%H%M%S")
+    return _aside_path(proc_path + ".failed-")
+
+
+def _aside_path(prefix: str) -> str:
+    """``prefix`` plus the second, and ``-001``, ``-002`` … when an earlier file holds that name (see
+    ``_quarantine_path``)."""
+    base = prefix + datetime.now().strftime("%Y%m%d%H%M%S")
     qpath, n = base, 0
     while os.path.lexists(qpath):
         n += 1
@@ -2106,6 +2113,30 @@ def _describe_mine_phase(rec: dict | None) -> str:
     return text
 
 
+def _stack_dump_advice(pid: int, rec: dict | None, phase_file: str | None) -> str:
+    """How to get the stack of the running mine ``pid`` (docs/ops/stuck-mine.md).
+
+    A mine that armed its own dump says so in its phase record, and SIGUSR1 then writes every thread's stack next to
+    the phase file. In a mine that did not arm it, SIGUSR1's default action ends the process, so the signal is
+    advised only for a record of this pid that names this mine's own file. The reader acts later than this is
+    written, when the mine may be gone and its pid another process's: the advice says to look again first.
+    """
+    armed = (
+        rec is not None
+        and phase_file is not None
+        and rec.get("pid") == pid
+        and rec.get("stack_signal") == "SIGUSR1"
+        and rec.get("stack_file") == f"{phase_file}.stack"
+    )
+    if armed:
+        return (
+            f"its own signal: read /mine/status again and, only while active_mine still shows pid {pid} and "
+            f"stack_file {phase_file}.stack, `kill -USR1 {pid}` (that pid only, never its process group), then read "
+            "the stack_file before the mine ends"
+        )
+    return f"`py-spy dump --pid {pid}`"
+
+
 def _env_seconds(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -2189,10 +2220,10 @@ async def _communicate_with_heartbeat(proc, target: str, phase_file: str | None 
                 _ACTIVE_MINE_STATE["over_budget"] = True
                 _log.warning(
                     "drain-mine: %s (pid %s) is over its %dm budget at %dm, %s CPU s in total; "
-                    "%s; not killed: dump it with `py-spy dump --pid %s` (#548)",
+                    "%s; not killed: dump its stack with %s (#548)",
                     target, proc.pid, int(budget // 60), int(elapsed // 60),
                     "?" if cpu is None else f"{cpu:.0f}",
-                    _describe_mine_phase(phase), proc.pid,
+                    _describe_mine_phase(phase), _stack_dump_advice(proc.pid, phase, phase_file),
                 )
     finally:
         if not communicate.done():
@@ -2382,18 +2413,33 @@ def _atomic_write_lines(path: str, lines) -> None:
         raise
 
 
+# The fields both dedups carry into the kept entry (``_carry_pieces``, the deferral max).
+_CARRIED_COUNTS = ("pieces", "drain_deferrals")
+
+
 def _processing_line(line: str, entry: dict) -> str:
     """The line ``.processing`` holds for an entry: the entry as the dedup left it (CodeRabbit 5064316594 on #447).
 
     Both dedups carry the group's highest ``pieces`` and ``drain_deferrals`` into the kept entry; writing its
     original line dropped them, and a cancel or restart before the target ran lost the counts. An entry the dedup did
-    not change keeps its original bytes."""
+    not change keeps its original bytes.
+
+    The carried fields are compared by type too (Oracle delta4 Info, CodeRabbit 5064671443): ``true == 1`` and
+    ``1.0 == 1``, so a count the carry raised from ``true`` to 1 compared equal and its old line, which reads back as
+    0, was written. When the fallback serialization fails (a line nested near the limit parses in the dedup and fails
+    ``json.dumps`` a few frames deeper: CodeRabbit 5064671445), the original line is kept: a ``RecursionError`` here
+    escaped ``_write_processing`` after ``_rebalance_claim`` had removed ``.merge``."""
     try:
-        if json.loads(line) == entry:
+        old = json.loads(line)
+        if old == entry and all(type(old.get(k)) is type(entry.get(k)) for k in _CARRIED_COUNTS):
             return line
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, AttributeError):
         pass
-    return json.dumps(entry)
+    try:
+        return json.dumps(entry)
+    except (ValueError, TypeError, RecursionError):
+        _log.warning("drain-mine: an entry could not be serialized; .processing keeps its original line")
+        return line
 
 
 def _write_processing(proc_path: str, entries: list) -> None:
@@ -2458,6 +2504,51 @@ def _recover_orphaned_processing(path: str, proc_path: str) -> int:
         return 0
 
 
+# Flow 9f55e3a0 (Oracle delta4 L1 on #447): a drain whose recovery leaves ``.processing`` behind claims nothing,
+# since the claim would rename the live queue over the orphaned batch. A failure that clears (EMFILE) costs one pass;
+# one that persists (EACCES, EIO, an outside change) stopped every mine, one warning every 20 s for up to ~55 h.
+# After this many passes in a row the batch is renamed aside to ``.processing.orphan-<ts>``, kept like a quarantine,
+# and the drain claims. /mine/status shows the count while it climbs, and the last file set aside.
+# The threshold counts passes, not time: at the drain's cadence about a minute of a persistent fault. Setting a batch
+# aside is the one case that gives up replay: its queued mines run only when an operator re-queues them, so the
+# ERROR line and /mine/status name the file (Oracle r1 nit a on #472).
+_ORPHAN_PROCESSING_PASSES = 3
+_MINE_PROCESSING_WEDGE: dict = {
+    "stuck_passes": 0,
+    "stuck_since": None,
+    "last_orphan": None,
+    "last_orphaned_at": None,
+}
+
+
+def _set_aside_stuck_processing(proc_path: str) -> bool:
+    """Count one more pass that found ``proc_path`` after recovery; True once it has been renamed aside.
+
+    Below the threshold, or when the rename fails, the drain claims nothing this pass."""
+    wedge = _MINE_PROCESSING_WEDGE
+    wedge["stuck_passes"] += 1
+    if wedge["stuck_since"] is None:
+        wedge["stuck_since"] = datetime.now().isoformat(timespec="seconds")
+    if wedge["stuck_passes"] < _ORPHAN_PROCESSING_PASSES:
+        # Recovery failed (EMFILE opening the live queue once the lock was open, an unreadable batch): the claim
+        # would rename the live queue over the orphaned batch and lose it (CodeRabbit 5064316599 on #447).
+        _log.warning("drain-mine: %s is still there after recovery (%d of %d passes); no claim this pass",
+                     proc_path, wedge["stuck_passes"], _ORPHAN_PROCESSING_PASSES)
+        return False
+    orphan = _aside_path(proc_path + ".orphan-")
+    try:
+        os.rename(proc_path, orphan)
+    except OSError:
+        _log.exception("drain-mine: %s could not be recovered for %d passes nor set aside; no claim this pass",
+                       proc_path, wedge["stuck_passes"])
+        return False
+    _log.error("drain-mine: %s could not be recovered for %d passes; set aside at %s (kept, not replayed): "
+               "the queue moves on", proc_path, wedge["stuck_passes"], orphan)
+    wedge["last_orphan"] = os.path.basename(orphan)
+    wedge["last_orphaned_at"] = datetime.now().isoformat(timespec="seconds")
+    return True
+
+
 async def _drain_pending_mines() -> int:
     """Replay queued /mine requests after a rebuild completes.
 
@@ -2471,12 +2562,10 @@ async def _drain_pending_mines() -> int:
     path = _pending_mines_path()
     proc_path = path + ".processing"
     _recover_orphaned_processing(path, proc_path)
-    if os.path.lexists(proc_path):
-        # Recovery failed (EMFILE opening the live queue once the lock was open, an unreadable batch): the claim
-        # below would rename the live queue over the orphaned batch and lose it (CodeRabbit 5064316599 on #447).
-        # Claim nothing; the next drain recovers it.
-        _log.warning("drain-mine: %s is still there after recovery; no claim this pass", proc_path)
+    if os.path.lexists(proc_path) and not _set_aside_stuck_processing(proc_path):
         return 0
+    _MINE_PROCESSING_WEDGE["stuck_passes"] = 0
+    _MINE_PROCESSING_WEDGE["stuck_since"] = None
     if not os.path.isfile(path):
         return 0
     try:
@@ -5533,6 +5622,9 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         "oldest_waiting_s": oldest,
         # #344 r4: queue files that exist but could not be read; > 0 means the two maps above are partial.
         "queue_read_errors": read_errors,
+        # Flow 9f55e3a0: passes in a row that found .processing after recovery (no claim while it climbs; the batch
+        # is set aside at `threshold`), and the last batch set aside as .processing.orphan-<ts>.
+        "processing_wedge": {**_MINE_PROCESSING_WEDGE, "threshold": _ORPHAN_PROCESSING_PASSES},
         # Flow a930b6e9: the paths of the holds the daemon cannot read (never their contents); while one stands
         # every wing write is refused. /health gives the count. None: the scan failed, see the log.
         "unreadable_holds": unreadable_holds,
@@ -5595,12 +5687,23 @@ async def status_fast(x_api_key: str | None = Header(default=None)):
 
 
 @app.get("/status/source")
-async def status_source(path: str, x_api_key: str | None = Header(default=None)):
+async def status_source(
+    path: str,
+    any_path: bool = False,
+    exclude: str | None = None,
+    x_api_key: str | None = Header(default=None),
+):
     """What the palace holds from one transcript, against the file itself.
 
     For the SessionStart line: a session's own transcript whose newest drawer
     lags the file by hours, or that is over the miner's size cap, is not
     reaching the palace whatever the mines report (instruments.source_status).
+
+    ``?any_path=true`` adds ``session_paths``: ``{source path: drawers}`` for every path with this file name
+    that holds any (instruments.session_paths; mine_share asks). A 503 when that lookup failed, or while another
+    request makes it: it never waits. ``exclude`` (a client path) leaves that path out of ``session_paths``, as sent
+    and as ``POST /mine`` stores it after ``PALACE_DAEMON_PATH_MAP``: mine_share asks for a share copy's session
+    without the copy itself, whose own partial drawers are not held elsewhere.
     """
     _check_auth(x_api_key)
     if _instruments.resolve_source_path(path) is None:
@@ -5615,11 +5718,22 @@ async def status_source(path: str, x_api_key: str | None = Header(default=None))
     def _connect():
         return psycopg2.connect(_postgres_dsn(), connect_timeout=3)
 
+    def _read() -> dict:
+        out = _instruments.source_status(path, _connect)
+        if any_path:
+            held = _instruments.session_paths(path, _connect)
+            if exclude:
+                for own in {exclude, _translate_client_path(exclude)}:
+                    held.pop(own, None)
+            out["session_paths"] = held
+        return out
+
     loop = asyncio.get_running_loop()
     try:
-        return await loop.run_in_executor(
-            _SOURCE_EXECUTOR, _instruments.source_status, path, _connect
-        )
+        return await loop.run_in_executor(_SOURCE_EXECUTOR, _read)
+    except _instruments.SessionLookupUnavailable as e:
+        _log.warning("/status/source: the walk over the source paths failed: %s", e)
+        raise HTTPException(status_code=503, detail="the lookup of a session's other paths failed")
     except Exception as e:
         raise HTTPException(status_code=500, detail=_class_only_errors.client_detail(e, "GET", "/status/source"))
 
@@ -5649,15 +5763,23 @@ async def search_fast(
     # judged classes: include drawers flagged chatter/stale (left out by default).
     all_classes: bool = False,
     x_api_key: str | None = Header(default=None),
+    response: Response = None,  # FastAPI passes it; carries the sanitizer headers
 ):
     """Fast BM25 text search via direct SQL — no vector, no AGE locks.
 
     Drawers flagged ``judged_class`` chatter/stale are left out in the SQL itself unless
     ``all_classes=true``; the response is a bare list, so it carries no ``judged_excluded``
-    count (use /search or /search/keyword for the count)."""
+    count (use /search or /search/keyword for the count).
+
+    The sanitized query is searched. When sanitizing changed it, the headers say so
+    (``X-Palace-Query-Sanitized``, ``X-Palace-Sanitizer``); the body stays the bare list."""
     _check_auth(x_api_key)
+    clean, report = await search_sanitize.sanitize_off_loop(q)
     # wing already canonicalized by dependency (palace-daemon#179).
-    return await bm25_fast(q, limit, wing, all_classes)
+    hits = await bm25_fast(clean, limit, wing, all_classes)
+    if report is not None and response is not None:  # an in-process caller passes no response
+        response.headers.update(search_sanitize.report_headers(report))
+    return hits
 
 
 async def bm25_fast(
@@ -6779,6 +6901,11 @@ async def mine(
     The low-disk floor still applies (review round 3: it is not skipped on the
     strength of the no-write claim). The command is built by ``_mine_command``,
     the same builder the tests run for real.
+
+    Every 200 and 202 names its ``outcome``: ``mined`` (the miner ran and exited 0; a small file it found already
+    filed counts), ``failed`` (it ran and did not), ``preview``, ``queued``, ``already_mined`` (an oversized
+    transcript unchanged since the drain finished it: a skip, and the source is the palace's), or ``skipped``
+    (paused, rebuilding, low disk: nothing is known about the source, ask again later).
     """
     _check_auth(x_api_key)
     dry_run = _preview_flag(dry_run)  # after the auth check: a malformed flag is a 422 only for a caller with a key
@@ -6861,6 +6988,7 @@ async def mine(
         )
         return {
             "skipped": True,
+            "outcome": "skipped",
             "reason": _why,
             "systemMessage": (
                 f"Mine skipped — mining paused ({_why}). No subprocess spawned."
@@ -6882,6 +7010,7 @@ async def mine(
         # The replay below cannot carry an adapter; the hourly caller simply runs again next hour.
         return {
             "skipped": True,
+            "outcome": "skipped",
             "reason": "repair-in-progress",
             "systemMessage": "Source mine skipped — palace is rebuilding; the next scheduled run picks it up.",
         }
@@ -6903,6 +7032,7 @@ async def mine(
         })
         return {
             "queued": True,
+            "outcome": "queued",
             "reason": "repair-in-progress",
             "systemMessage": (
                 "Mine queued — palace is rebuilding. Will replay automatically "
@@ -6931,6 +7061,7 @@ async def mine(
             status_code=202,
             content={
                 "queued": True,
+                "outcome": "queued",
                 "reason": "background",
                 "dir": raw_dir,
                 "wing": wing,
@@ -6954,6 +7085,16 @@ async def mine(
         and getattr(_mp._config, "backend", "chroma") != "chroma"
         and _oversized_for_drain(directory, mode)
     ):
+        if _drain_should_skip_unchanged(directory, mode, _load_mined_state()):
+            # The drain would drop the entry for this very reason, and the caller would never learn that the file
+            # is mined: a 202 each time it asked (Flow 28b20196).
+            _log.info("POST /mine: %s is unchanged since its last successful mine; not queued", raw_dir)
+            return {
+                "skipped": True,
+                "outcome": "already_mined",
+                "reason": "unchanged since its last successful mine",
+                "systemMessage": "Mine skipped: this transcript is already mined.",
+            }
         await _enqueue_pending_mine({
             "dir": raw_dir,
             "wing": wing,
@@ -6968,6 +7109,7 @@ async def mine(
             status_code=202,
             content={
                 "queued": True,
+                "outcome": "queued",
                 "reason": "oversized",
                 "dir": raw_dir,
                 "wing": wing,
@@ -6984,6 +7126,7 @@ async def mine(
         _log.warning("POST /mine skipped: %s (dir=%s, wing=%s)", _floor, raw_dir, wing)
         return {
             "skipped": True,
+            "outcome": "skipped",
             "reason": _floor,
             "systemMessage": f"Mine skipped: {_floor}. No subprocess spawned.",
         }
@@ -7088,11 +7231,14 @@ async def mine(
     err = stderr.decode()
     result = {
         "returncode": proc.returncode,
+        "outcome": "mined" if proc.returncode == 0 else "failed",
         "stdout": out,
         "stderr": err,
     }
     if dry_run:
         result["dry_run"] = True
+        if proc.returncode == 0:
+            result["outcome"] = "preview"
         if not store_removed:
             result["scratch_store_removed"] = False
     # mempalace's mcp_server.py redirects stdout → stderr at import time
