@@ -2484,6 +2484,9 @@ def _recover_orphaned_processing(path: str, proc_path: str) -> int:
 # one that persists (EACCES, EIO, an outside change) stopped every mine, one warning every 20 s for up to ~55 h.
 # After this many passes in a row the batch is renamed aside to ``.processing.orphan-<ts>``, kept like a quarantine,
 # and the drain claims. /mine/status shows the count while it climbs, and the last file set aside.
+# The threshold counts passes, not time: at the drain's cadence about a minute of a persistent fault. Setting a batch
+# aside is the one case that gives up replay: its queued mines run only when an operator re-queues them, so the
+# ERROR line and /mine/status name the file (Oracle r1 nit a on #472).
 _ORPHAN_PROCESSING_PASSES = 3
 _MINE_PROCESSING_WEDGE: dict = {
     "stuck_passes": 0,

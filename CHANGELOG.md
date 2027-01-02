@@ -9,7 +9,9 @@
   outside change) stopped every mine, one warning every 20 s (Oracle delta4 L1 on #447, a mode-000 probe). After
   `_ORPHAN_PROCESSING_PASSES` (3) passes in a row that find it still there, the batch is renamed aside to
   `.processing.orphan-<ts>` (kept, never replayed or deleted: an operator reads it), the drain logs at ERROR and
-  claims. A rename that fails claims nothing, as before. `/mine/status` gains `processing_wedge`: `stuck_passes`,
+  claims. This is the one case that gives up replay: the batch's queued mines run only when an operator re-queues
+  them. The threshold counts passes, not time (about a minute of a persistent fault at the drain's cadence). A
+  rename that fails claims nothing, as before. `/mine/status` gains `processing_wedge`: `stuck_passes`,
   `stuck_since`, `threshold`, `last_orphan`, `last_orphaned_at`.
 - `.processing` kept an entry's original line when `json.loads(line) == entry`, which treats `true == 1` and
   `1.0 == 1`: a count the carry raised from `true` to 1 was written back as `true`, which reads as 0. The carried
