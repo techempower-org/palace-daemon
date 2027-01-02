@@ -12,8 +12,9 @@
   it, so the run after starts at the top. A point that cannot be read, or names a table that is gone, starts at the
   top. The point moves only after the run's line is saved: a line that is not saved, a kill before the point is
   kept, or a read that fails partway leaves it where it was, so the next run judges those pages again and names
-  their hits on a saved line. The line says `the next run of this slice resumes there` or `read to its end, resumed where its last run
-  stopped`; counts only, as before. Still a read-only session; the only file written is that one.
+  their hits on a saved line. A point that cannot be kept, or cleared after a full read, is said on the line (a warn).
+  The line says `the next run of this slice resumes there` or `read to its end, resumed where its last run stopped`;
+  counts only, as before. Still a read-only session; the only file written is that one.
 - `palace_secrets.refile_pages` and `refile_slice` take `start` and report `progress["resume"]`; `--refile --slice`
   is unchanged (it reads from the top).
 - Tests: `tests/test_refile_slice_resume.py` (a fake clock that lets a set number of pages through, fakes only).

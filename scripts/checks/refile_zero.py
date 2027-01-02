@@ -278,6 +278,8 @@ def render(m: dict) -> str:
         parts.append(f"wings {_counts(a['wings'])}; kinds {_counts(a['kinds'])}")
     if b["complete"]:
         tail = "read to its end" + (", resumed where its last run stopped" if b.get("resumed") else "")
+        if not b.get("resume_saved", True):  # the old point stays: the next run resumes there, not at the top
+            tail += "; its resume point could not be cleared"
     elif b["stopped"]:
         tail = "stopped at the budget" + (
             "; the next run of this slice resumes there" if b.get("resume_saved", True)
@@ -289,7 +291,7 @@ def render(m: dict) -> str:
     if b["found"]:
         state = "fail" if state == "fail" else "warn"
         parts.append(f"wings {_counts(b['wings'])}; kinds {_counts(b['kinds'])}")
-    if not b["complete"] and state == "ok":
+    if (not b["complete"] or not b.get("resume_saved", True)) and state == "ok":
         state = "warn"
     if a.get("skipped") or b.get("skipped"):
         parts.append(
