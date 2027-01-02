@@ -189,6 +189,17 @@
   line alone. Before, one in the pending file stopped its whole batch, and one in `.requeue` could lose a requeue.
 - Known limit, as before: the drain runs only after a rebuild, so a batch left behind by a crash waits for the next one.
 
+### Fixed — *`bench-lock.sh status` reads the part of a hold the daemon reads* (Flow 00657d97)
+
+- The daemon reads the first 65536 characters of a hold; status read the whole file, so a `wings:` line past that point
+  showed as "writes held" while the daemon paused mining only. Status now reads the same characters, with `python3`
+  (a cut in bytes would hide wings the daemon does hold in a file that is not plain ASCII). Without `python3` it says
+  "wings not read" instead of showing the hold as mining-only. Status only reports; what the daemon refuses is unchanged.
+- A hold that turns into a pipe between status's look and its read does not hang status, and an unreadable hold says why:
+  "not a regular file", "permission denied" or "read error". "needs python3" is said only when there is none.
+- A NUL byte in a hold shows as `�`, not a space: a space turned `wings<NUL>: money` into a wings line, which it is not for
+  the daemon (CodeRabbit on #474).
+
 ### Hold visibility (Flow a930b6e9; the pd#464 Oracle round 2 lows)
 
 Fail closed stays as Sen ruled (2026-12-26 10:51): while any hold file is unreadable, every wing write is refused with `wing_held` until the file is readable or removed. What changes is what an operator sees.
