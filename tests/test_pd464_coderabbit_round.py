@@ -38,6 +38,18 @@ class ThePayloadSaysWhyItRefused(_LockDir):
         got = bench_lock.refuse_if_held([bench_lock.wing_spellings("money")])
         self.assertFalse(got.payload().get("unreadable"))
 
+    def test_an_all_wings_hold_keeps_the_save_queued_and_is_not_called_unreadable(self):
+        self.hold("morpheus-palace-all-hold", "why\nwings: *\n")
+        payload = bench_lock.refuse_if_held([bench_lock.wing_spellings("palace_nemotron")]).payload()
+        self.assertIs(payload.get("keep_queued"), True)
+        self.assertNotIn("unreadable", payload)
+
+    def test_an_unreadable_hold_keeps_the_save_queued_and_says_unreadable(self):
+        _unreadable(self.dir)
+        payload = bench_lock.refuse_if_held([bench_lock.wing_spellings("palace_nemotron")]).payload()
+        self.assertIs(payload.get("keep_queued"), True)
+        self.assertIs(payload.get("unreadable"), True)
+
 
 class TheDrainKeepsWhatAnUnreadableHoldRefused(_LockDir):
     def setUp(self):
@@ -80,6 +92,22 @@ class TheDrainKeepsWhatAnUnreadableHoldRefused(_LockDir):
         self.hold("morpheus-palace-money-pin-hold", "why\nwings: money\n")
         self.pending.write_text(self.entry("money", "held text") + "\n", encoding="utf-8")
         self.assertEqual(asyncio.run(main._drain_pending_writes()), 0)
+        self.assertFalse(self.pending.exists())
+
+    def test_an_all_wings_hold_keeps_the_entry_queued_until_it_is_lifted(self):
+        # the caller was told "queued", and nothing named its wing; only a hold that names the wing drops the save
+        self.hold("morpheus-palace-all-hold", "why\nwings: *\n")
+        line = self.entry("palace_nemotron", "queued text")
+        self.pending.write_text(line + "\n", encoding="utf-8")
+        self.assertEqual(asyncio.run(main._drain_pending_writes()), 0)
+        self.tool.assert_not_called()
+        self.assertTrue(self.pending.exists(), "the entry was lost")
+        self.assertEqual(self.pending.read_text(encoding="utf-8").splitlines(), [line])
+        names = sorted(q.name for q in Path(self.tmp.name).iterdir() if q.name not in (".bench-active.lock", self.pending.name))
+        self.assertEqual(names, [], "a requeued entry is not also quarantined or left as .processing")
+        (self.dir / "morpheus-palace-all-hold.hold").unlink()
+        self.assertEqual(asyncio.run(main._drain_pending_writes()), 1)
+        self.tool.assert_called_once()
         self.assertFalse(self.pending.exists())
 
     def test_a_requeue_keeps_an_entry_that_arrived_during_the_drain(self):
@@ -127,6 +155,20 @@ class SilentSaveChecksAgainBeforeTheQueue(_LockDir):
         self.queue.assert_not_called()
         self.assertTrue(out["held"])
 
+    def test_the_check_in_the_slot_gates_the_wing_as_finally_stored(self):
+        """As the check before the slot does (M1 on #464): the wing checked again in the slot is the wing the save
+        is stored under, after the last normalization, not the wing as the caller spelled it."""
+        for raw in ("Wing Wing Money", "wing-wing-money"):
+            self.queue.reset_mock()
+            self.body = SilentSaveBody(session_id="s-1", wing=raw, entry="AUTO-SAVE:s-1|c", agent_name="c")
+            for held in self.dir.glob("*.hold"):
+                held.unlink()
+            with self.subTest(raw=raw):
+                out = self.run_save(self.hold)
+                self.queue.assert_not_called()
+                self.assertTrue(out.get("held"), out)
+                self.assertEqual(out["error_code"], "wing_held")
+
     def test_with_no_hold_the_save_is_still_queued_during_a_rebuild(self):
         out = self.run_save(None)
         self.queue.assert_awaited_once()
@@ -161,6 +203,27 @@ class BenchLockStatusCountsEveryEntryAndSaysWhatItChecked(unittest.TestCase):
         self.assertIn("local file check", text)
         self.assertIn("service user", text)
         self.assertIn("65536", text)
+
+
+class NoHoldReadsNoDrawer(_LockDir):
+    """_write_hold's contract: nothing is read beyond the hold files unless a hold names a wing, so with no hold an
+    update or a rating never looks up its drawer's wing in the live collection."""
+
+    def test_with_no_hold_the_drawer_is_not_looked_up(self):
+        lookup = mock.Mock(return_value="money")
+        with mock.patch.object(main, "_drawer_wing_of", lookup):
+            for tool in ("mempalace_update_drawer", "mempalace_rate_memory"):
+                with self.subTest(tool=tool):
+                    self.assertIsNone(asyncio.run(main._write_hold(tool, {"drawer_id": "d-1"})))
+        lookup.assert_not_called()
+
+    def test_with_a_hold_the_drawer_is_looked_up(self):
+        (self.dir / "x-why.hold").write_text("why\nwings: money\n", encoding="utf-8")
+        lookup = mock.Mock(return_value="money")
+        with mock.patch.object(main, "_drawer_wing_of", lookup):
+            got = asyncio.run(main._write_hold("mempalace_rate_memory", {"drawer_id": "d-1"}))
+        lookup.assert_called_once_with("d-1")
+        self.assertIsNotNone(got)
 
 
 if __name__ == "__main__":

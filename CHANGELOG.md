@@ -200,6 +200,17 @@
 - A NUL byte in a hold shows as `�`, not a space: a space turned `wings<NUL>: money` into a wings line, which it is not for
   the daemon (CodeRabbit on #474).
 
+### Hold visibility (Flow a930b6e9; the pd#464 Oracle round 2 lows)
+
+Fail closed stays as Sen ruled (2026-12-26 10:51): while any hold file is unreadable, every wing write is refused with `wing_held` until the file is readable or removed. What changes is what an operator sees.
+
+- `/health` carries `unreadable_holds`, a count of the holds the daemon cannot read. The authenticated `/mine/status` lists them by path (never their contents), the log line gives the path too, and `bench_lock_active`'s reason adds `unreadable=<path>,…`.
+- `scripts/bench-lock.sh status` listing a broken-symlink `*.hold` as unreadable, and the refcount counting it as the daemon does, came with #464's merged head; this entry adds the two tests that pin it.
+- A hold removed between the listing and the read is gone, not unreadable: only ENOENT on a name that no longer exists. A dangling symlink is still there and stays unreadable; every other error too.
+- A `wings: *` line answers `all wings are held (<hold>): not written`, not "a hold is unreadable", and still refuses every write (`held_wings` keeps unreadable holds under their own key). A queued save it refuses stays queued, as before: the refusal says so with `keep_queued`, which an unreadable hold's refusal carries too.
+- CodeRabbit on #499: a hold is read only when it is a regular file or a link to one. A pipe is unreadable and never makes the daemon wait. A hold removed during the scan is not named in the lock reason and does not pause mining. When the lock directory cannot be listed, `unreadable_holds` is `null` and the log says why, not `0` or `[]`.
+- **Known limit (L7):** the held-wing drawer lookup for update and rate runs on its own executor (`_HOLD_EXECUTOR`) inside the write slot, and is given up after the tool timeout when one is set. It is outside the in-flight counter, and giving it up ends the wait but not the thread, so the slot can be freed while the thread runs. The reason is written at `_drawer_wing_of`.
+
 ### Fixed — *hook diary writes wait past the daemon's timeout, carry an idempotency key, and spool a real failure* (Flow 60c93fdc)
 
 - 2026-12-27 21:43/21:48: two Stop-hook diary saves were logged FAILED during a statement-timeout burst. The hook

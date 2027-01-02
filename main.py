@@ -3456,8 +3456,8 @@ async def _drain_pending_writes_once() -> int:
                 if result.get("success"):
                     count += 1
                     settled = True
-                elif result.get("held") and result.get("unreadable"):
-                    # a hold nobody could read refuses every wing, this one included: the save was accepted
+                elif result.get("held") and result.get("keep_queued"):
+                    # an unreadable hold or an all-wings one refuses every wing, this one included: the save was accepted
                     # (queued: true) and is still owed, so it goes back to the pending file, not to the
                     # quarantine (never replayed) and not away (CodeRabbit 5062884878 on #464)
                     _log.warning("drain: queued save kept for the next drain: %s", result.get("error"))
@@ -3752,7 +3752,14 @@ def _wing_target(value) -> list[str]:
 def _drawer_wing_of(drawer_id: str) -> "str | None":
     """The wing a drawer is filed in, read as the update tool reads the drawer (a logical drawer's chunk group
     included); None when it is not found or has no wing. Runs in an executor: it reads the collection, which the
-    write that follows opens anyway. Only called while a hold names a wing."""
+    write that follows opens anyway. Only called while a hold names a wing.
+
+    Known limit (Oracle r1 L7 / r2 on #464, Flow a930b6e9): the read runs on ``_HOLD_EXECUTOR`` while the call holds
+    its write slot, and is given up after the tool timeout, when one is set. It is outside the in-flight counter, and
+    giving it up ends the wait but not the thread, so the slot can be freed while the thread still runs: the
+    thread-outlives-slot case ``_call`` documents, here limited to that executor's own threads. Bounding it properly
+    means running it on the slot's own thread with the slot held until the thread ends. It is one row by id, and only
+    while a wing is held."""
     col = _mp._get_collection()
     # the update tool's own resolver first (tools_write._logical_drawer_record), else the collection's
     resolve = getattr(_mp, "_logical_drawer_record", None) or getattr(_mp, "_collection_logical_drawer_record", None)
@@ -4913,6 +4920,13 @@ async def health():
         "db_errors": db_errors,
         "redact_sha": _REDACT_SHA,
     }
+    # How many holds the daemon cannot read: while one stands every wing write is refused (fail closed, Sen
+    # 2026-12-26 10:51). /mine/status and the log name them (Flow a930b6e9). Informational: never a 503.
+    try:
+        payload["unreadable_holds"] = len(await loop.run_in_executor(_FAST_EXECUTOR, _unreadable_holds))
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("/health: hold scan failed (%s)", type(exc).__name__)
+        payload["unreadable_holds"] = None  # not known, which is not 0
     if memcg is not None:
         payload["postgres_memcg"] = memcg
     # 503 only when palace_ok=False (the daemon truly can't serve). A
@@ -5448,6 +5462,7 @@ from bench_lock import bench_lock_path as _bench_lock_path  # noqa: E402
 from bench_lock import bench_lock_active as _bench_lock_active  # noqa: E402
 from bench_lock import automine_disabled as _automine_disabled  # noqa: E402 (#190)
 from bench_lock import held_wings as _held_wings  # noqa: E402 (ruling (a) on da26f153)
+from bench_lock import unreadable_holds as _unreadable_holds  # noqa: E402 (Flow a930b6e9)
 from bench_lock import ANY_WING as _ANY_WING  # noqa: E402 (row b67aa239)
 from bench_lock import WING_HELD as _WING_HELD  # noqa: E402
 from bench_lock import WingHeld  # noqa: E402
@@ -5625,6 +5640,11 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
     by_prio, oldest, read_errors = await asyncio.to_thread(_queue_by_priority, (path, proc_path))
     active = getattr(app.state, "active_mines", None)
     task = _mine_drain_task
+    try:
+        unreadable_holds = await asyncio.to_thread(_unreadable_holds)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("/mine/status: hold scan failed (%s)", type(exc).__name__)
+        unreadable_holds = None
     return {
         "queued": live,
         "processing": processing,
@@ -5658,6 +5678,9 @@ async def mine_status(x_api_key: str | None = Header(default=None)):
         # Flow 9f55e3a0: passes in a row that found .processing after recovery (no claim while it climbs; the batch
         # is set aside at `threshold`), and the last batch set aside as .processing.orphan-<ts>.
         "processing_wedge": {**_MINE_PROCESSING_WEDGE, "threshold": _ORPHAN_PROCESSING_PASSES},
+        # Flow a930b6e9: the paths of the holds the daemon cannot read (never their contents); while one stands
+        # every wing write is refused. /health gives the count. None: the scan failed, see the log.
+        "unreadable_holds": unreadable_holds,
     }
 
 
