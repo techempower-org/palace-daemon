@@ -13,8 +13,9 @@ It runs one read-only query through ``docker exec`` in the database container: c
 No client address, application name, query text or user name reaches the line.
 
 - **fail**: the query could not run or its answer could not be read, or the thresholds are invalid.
-- **warn**: more than ``PG_IDLE_WARN_COUNT`` idle backends (default 8), or any backend idle for longer than
-  ``PG_IDLE_MAX_AGE_H`` hours (default 24).
+- **warn**: more than ``PG_IDLE_WARN_COUNT`` idle backends (default 8), or any backend idle, or idle in a
+  transaction, for longer than ``PG_IDLE_MAX_AGE_H`` hours (default 24). A transaction left open holds its locks and
+  snapshot, so it is the likelier leak of the two.
 - **ok**: otherwise.
 """
 
@@ -35,15 +36,18 @@ SQL = (
     " count(*) FILTER (WHERE state = 'idle'),"
     " count(*) FILTER (WHERE state LIKE 'idle in transaction%'),"
     " count(*) FILTER (WHERE state = 'active'),"
-    " coalesce(max(extract(epoch FROM now() - state_change)) FILTER (WHERE state = 'idle'), 0)::bigint,"
-    " count(*) FILTER (WHERE state = 'idle' AND now() - state_change > make_interval(hours => @AGE_H@))"
+    " coalesce(max(extract(epoch FROM now() - state_change)) FILTER (WHERE @IDLE@), 0)::bigint,"
+    " count(*) FILTER (WHERE (@IDLE@) AND now() - state_change > make_interval(hours => @AGE_H@))"
     " FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()"
 )
 
 
+IDLE = "state = 'idle' OR state LIKE 'idle in transaction%'"  # both idle states: the age rule covers either
+
+
 def sql(age_h: int) -> str:
     """The query, with the idle-age limit in hours (an int, never text from outside)."""
-    return SQL.replace("@AGE_H@", str(int(age_h)))
+    return SQL.replace("@IDLE@", IDLE).replace("@AGE_H@", str(int(age_h)))
 
 
 def thresholds() -> tuple[int, int]:
@@ -55,7 +59,10 @@ def thresholds() -> tuple[int, int]:
 
 
 def parse(out: str) -> tuple[int, int, int, int, int, int] | None:
-    """The six counts of one answer row ``total|idle|idle-in-transaction|active|oldest-idle-s|idle-over-age``."""
+    """The six counts of one answer row ``total|idle|idle-in-transaction|active|oldest-idle-s|idle-over-age``.
+
+    The oldest age and the over-age count cover both idle states, so the over-age count is at most idle + in_tx.
+    """
     rows = [r for r in out.splitlines() if r.strip()]
     if len(rows) != 1:
         return None
@@ -63,7 +70,7 @@ def parse(out: str) -> tuple[int, int, int, int, int, int] | None:
     if len(parts) != 6 or not all(p.strip().isdigit() for p in parts):
         return None
     total, idle, in_tx, active, oldest, over = (int(p) for p in parts)
-    if idle + in_tx + active > total or over > idle:
+    if idle + in_tx + active > total or over > idle + in_tx:
         return None
     return total, idle, in_tx, active, oldest, over
 
@@ -73,8 +80,8 @@ def assess(counts: tuple[int, int, int, int, int, int] | None, warn_count: int =
         return "fail", "pg_stat_activity could not be read"
     total, idle, in_tx, active, oldest, over = counts
     fact = (
-        f"{total} client backend(s): {idle} idle (oldest idle {oldest // 3600} h, {over} idle over {age_h} h), "
-        f"{in_tx} idle in transaction, {active} active"
+        f"{total} client backend(s): {idle} idle, {in_tx} idle in transaction, {active} active; "
+        f"idle or idle in transaction: oldest {oldest // 3600} h, {over} over {age_h} h"
     )
     if idle > warn_count or over:
         return "warn", fact

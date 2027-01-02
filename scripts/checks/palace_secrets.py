@@ -432,9 +432,9 @@ _VALUE_CUES = frozenset(("pin", "otp", "code", "passcode", "cvv"))
 # What may follow a cue run together with it ("accountnumber", "acctno"), besides another cue ("pincode").
 _RUN_TAILS = ("number", "numbers", "no")
 # The ssn cue written out ("social security number", "social security no.", "social security:",
-# socialSecurityNumber) or as "SS#": read as "ssn" (a label's ':' is kept).
+# socialSecurityNumber) or as "SS#" / "SS #": read as "ssn" (a label's ':' is kept).
 _SSN_WORDS = re.compile(
-    r"(?i)\bsocial[\s_-]*security(?:[\s_-]*(?:numbers?|nums?|nos?|nr|#)(?![A-Za-z])|(?=[ \t]*:))|\bss#"
+    r"(?i)\bsocial[\s_-]*security(?:[\s_-]*(?:numbers?|nums?|nos?|nr|#)(?![A-Za-z])|(?=[ \t]*:))|\bss[ \t]*#"
 )
 # An HTML entity (&nbsp; &quot; &#39; &#x27;): read as a space, so its ';' ends no sentence and it is no word.
 _ENTITY = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,31}|#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6});")
@@ -562,7 +562,7 @@ def not_a_refile_reason(kind: str, text: str, in_index: bool = False, before=Non
     cue word (CUES) is near it (_cue_near): among the words before it with at most CUE_WORDS_BEFORE between, or
     among the CUE_WORDS_AFTER words after it, in the same sentence. A cue counts plural, possessive, as the last
     part of a compound, setting or camelCase name, as the first part of a camelCase name, run together with another
-    cue, "number" or "no" ("pincode", "acctno"), and "social security number" / "no." / ":" and "SS#" count as
+    cue, "number" or "no" ("pincode", "acctno"), and "social security number" / "no." / ":" and "SS#" / "SS #" count as
     ssn; a sentence end (". ", "! ", ";", a blank line; not "?", ":", "no.", a cue's period or '!', or an HTML
     entity's ';': an entity reads as a space) closes the window, except that after a sentence ending with "below"
     or ':' it crosses the one end that follows. A cue= or cue: label names only the token right after it: a number

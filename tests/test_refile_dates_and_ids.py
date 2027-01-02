@@ -374,6 +374,7 @@ class DatesTimesAndIds(unittest.TestCase):
         self.assert_found([
             "PIN note. My social security: 123-45-6789 is on file",
             "PIN note. My SS# 123-45-6789 is on file", "PIN note. My SSN# 123-45-6789 is on file",
+            "PIN note. My SS # 123-45-6789 is on file", "PIN note. My SSN # 123-45-6789 is on file",
         ], gone="123-45-6789")
 
     def test_account_no_run_together_or_spaced(self):
@@ -384,6 +385,11 @@ class DatesTimesAndIds(unittest.TestCase):
 
     def test_a_cue_word_then_an_exclamation_mark_ends_no_window(self):
         self.assert_found(["PIN! 4821"], gone="4821")
+
+    def test_no_then_an_exclamation_mark_still_ends_the_window(self):
+        # only "no." is an abbreviation; "no!" is an answer and ends its sentence
+        self.assert_left(["Is that the PIN? no! 4821 is the room"])
+        self.assert_found(["Is that the PIN? no. 4821 is the room"], gone="4821")
 
     def test_the_window_crosses_one_end_after_a_pointer(self):
         self.assert_found([

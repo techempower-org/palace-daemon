@@ -21,6 +21,17 @@
   re-filed in full, as before. The short run in the index line and the timestamp id stay no reason.
 - Tests: `tests/test_refile_dates_and_ids.py` (made-up text in each shape, the real redactor, an empty HOME).
 
+### Fixed — *CHECK palace-pg-idle-backends warns on a transaction left idle past the age limit*
+
+- The over-age count and the oldest age covered `state = 'idle'` only, so a backend idle in a transaction for days
+  never warned, and `parse()` refused a row whose over-age count was above the idle count. Both now cover either idle
+  state (`idle`, `idle in transaction%`), and the line says so: `…; idle or idle in transaction: oldest h h, n over
+  24 h`.
+- Pinned by tests, unchanged: a probe that exits non-zero or cannot start is a fail line and its output is never read;
+  unset thresholds are 8 and 24; the body judges by the thresholds set, not the defaults; a bad threshold value is a
+  fail line and nothing is queried.
+- Tests: `tests/test_palace_checks.py` (`PgIdleBackends`).
+
 ### Fixed — *`canonical_migration.py` refuses an abbreviated option; `--app` no longer means `--apply`*
 
 - The script's one parser kept argparse's default `allow_abbrev=True`, so `--a`, `--app` or `--appl` parsed as
@@ -163,6 +174,21 @@
   size is the shared buffers, counted once per process). A connection left idle for a day is still worth seeing.
 - Deploy: `scripts/systemd/install-checks.sh` installs the new timer with the others and runs it once.
 
+### Fixed — *a queued save survives a drain that was cut off* (Flows 847f94a1, 0bae99f0)
+
+- **The next drain takes back what an interrupted one left.** The drain of queued saves renames the pending file to
+  `.processing`. After a crash or a cancel that file stayed there, and the next drain's rename replaced it, so saves
+  their callers had been told were queued were lost. Now it is put back on the pending file first, older saves ahead; a
+  line that is in both is filed once. If it cannot be put back, nothing is drained and both files stay.
+- **`.processing` holds only what is still owed.** It is rewritten after each save that is filed or dropped, so a drain
+  that is cut off does not file the whole batch again. A crash between a write and that rewrite files one save twice.
+- **One drain at a time.** The rebuild flag is cleared before the drain, so two drains could overlap and share a batch.
+- **A save appended during the rename is not lost.** The rename takes the appenders' lock; without it a `/silent-save`
+  that had just opened the pending file wrote its line into `.processing` after the drain had read it.
+- **A line that is not UTF-8 costs no other line.** The three files are handled as bytes and the drain quarantines that
+  line alone. Before, one in the pending file stopped its whole batch, and one in `.requeue` could lose a requeue.
+- Known limit, as before: the drain runs only after a rebuild, so a batch left behind by a crash waits for the next one.
+
 ### Fixed — *`bench-lock.sh status` reads the part of a hold the daemon reads* (Flow 00657d97)
 
 - The daemon reads the first 65536 characters of a hold; status read the whole file, so a `wings:` line past that point
@@ -203,6 +229,24 @@
   reported as spooled, its detail adding "dir sync failed, not crash-durable".
 - Tests: `tests/test_hook_diary_spool.py` (stub daemon, no network; one loopback socket for the trickle). The diary fakes in
   `tests/test_hook_postcompact.py` and `tests/test_session_id_field.py` accept the `timeout=` keyword.
+
+### Fixed — *a batch the mine drain cannot recover no longer stops it; carried counts survive by type (Flow 9f55e3a0)*
+
+- Since #447 a drain whose recovery leaves `pending-mines.jsonl.processing` behind claims nothing (the claim would
+  rename the live queue over it). A failure that clears (EMFILE) costs one pass; one that persists (EACCES, EIO, an
+  outside change) stopped every mine, one warning every 20 s (Oracle delta4 L1 on #447, a mode-000 probe). After
+  `_ORPHAN_PROCESSING_PASSES` (3) passes in a row that find it still there, the batch is renamed aside to
+  `.processing.orphan-<ts>` (kept, never replayed or deleted: an operator reads it), the drain logs at ERROR and
+  claims. This is the one case that gives up replay: the batch's queued mines run only when an operator re-queues
+  them. The threshold counts passes, not time (about a minute of a persistent fault at the drain's cadence). A
+  rename that fails claims nothing, as before. `/mine/status` gains `processing_wedge`: `stuck_passes`,
+  `stuck_since`, `threshold`, `last_orphan`, `last_orphaned_at`.
+- `.processing` kept an entry's original line when `json.loads(line) == entry`, which treats `true == 1` and
+  `1.0 == 1`: a count the carry raised from `true` to 1 was written back as `true`, which reads as 0. The carried
+  fields (`pieces`, `drain_deferrals`) are compared by type too (Oracle delta4 Info, CodeRabbit 5064671443).
+- A `RecursionError` from the fallback `json.dumps(entry)` (a line nested near the limit parses in the dedup and fails
+  a few frames deeper) escaped `_write_processing` after `_rebalance_claim` had removed `.merge`; the original line is
+  now kept (CodeRabbit 5064671445).
 
 ### Fixed — *CHECK palace-secret-drawers finishes the window of a run that was cut* (Flow 74811eb2)
 
@@ -506,8 +550,7 @@
 - **`.requeue` goes only after the pending file's copies are on disk, and the drain waits while it cannot be read**
   (review 6518714309). A line the pending file already holds may come from an append whose sync failed, so the recovery
   writes those bytes again in place and syncs them before it removes `.requeue`. A `.requeue` that cannot be read now
-  stops the drain (the saves stay in the pending file until it can be read); one that does not decode stops it only
-  when it shares a line with the pending file.
+  stops the drain (the saves stay in the pending file until it can be read).
 - **The lookup of a drawer's wing is bounded.** It runs inside the write slot, so it is given up after
   `PALACE_MCP_TOOL_TIMEOUT_SECONDS` (0 = no limit) and the write is refused as before when the wing cannot be read. It
   has its own threads (`palace-hold`, one per write slot): stalled lookups never use up the shared ones.

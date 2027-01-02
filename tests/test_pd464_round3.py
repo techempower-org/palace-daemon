@@ -152,12 +152,14 @@ class ARecoveryFileThatCannotBeReadNow(_Owed):
         self.drain()
         self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
 
-    def test_a_file_that_does_not_decode_stops_the_drain_when_it_shares_a_line(self):
+    def test_a_file_with_a_line_that_does_not_decode_files_a_shared_line_once(self):
         self.owe()
         self.requeue.write_bytes(self.lines[1].encode("utf-8") + b"\n\xff\xfe\n")
-        self.assertEqual(self.drain(), 0)
-        self.assertEqual(self.filed(), [])
-        self.assertTrue(self.requeue.exists())
+        self.assertEqual(self.drain(), 3)
+        self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
+        self.assertFalse(self.requeue.exists())
+        self.drain()
+        self.assertEqual(self.filed(), ["text 0", "text 1", "text 2"])
 
 
 class TheWingLookupIsBounded(_LockDir):
