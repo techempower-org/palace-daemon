@@ -246,6 +246,18 @@ class ResumePoint(_Base):
             for did in ids:
                 self.assertNotIn(did, text)
 
+    def test_a_point_that_cannot_be_saved_is_said_on_the_line(self):
+        ids = slice_ids(self.k, 50)
+        conn = Conn({"mempalace_drawers": [row(i) for i in ids]})
+        blocker = Path(self.tmp.name) / "not-a-dir"
+        blocker.write_text("x")
+        self.state = blocker / "palace-refile-zero.resume.json"  # its parent is a file: the write fails
+        m = self.measure(conn, pages=1)
+        self.assertFalse(m["b"]["resume_saved"])
+        text = rz.render(m)
+        self.assertIn("its resume point could not be saved", text)
+        self.assertNotIn("resumes there", text)
+
     def test_without_a_point_file_the_measurement_is_as_before(self):
         """measure() with no resume_path (the tests of the check, a by-hand run) reads from the top and saves none."""
         ids = slice_ids(self.k, 50)
@@ -307,6 +319,14 @@ class ResumePages(unittest.TestCase):
         self.assertEqual(progress["rows"], 10)
         self.assertTrue(progress["complete"])
         self.assertIsNone(progress["resume"])
+
+    def test_a_start_point_in_a_table_that_is_gone_reads_from_the_top(self):
+        ids = slice_ids(2, 30)
+        conn = Conn({"mempalace_drawers": [row(i) for i in ids]})
+        progress: dict = {}
+        list(psec.refile_pages(conn, 2, N, {}, progress, page=20, start=("mempalace_gone", ids[10])))
+        self.assertEqual(conn.slice_queries[0], ("mempalace_drawers", ""))
+        self.assertEqual(progress["rows"], 30)
 
 
 class BodyResumes(unittest.TestCase):
