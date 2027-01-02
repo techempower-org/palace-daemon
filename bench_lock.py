@@ -132,7 +132,8 @@ def _refcount_active(dir_path: str, max_age: float, reap: bool = True) -> tuple[
     live = 0
     reaped = 0
     newest_age = None
-    holds, unreadable = _scan_holds(dir_path, entries)  # a hold removed since the listing holds nothing
+    # a hold removed since the listing holds nothing. Opened, not read: callers ask this on the event loop
+    holds, unreadable = _scan_holds(dir_path, entries, read=False)
     for name in entries:
         if not name.endswith(".marker"):
             continue
@@ -215,16 +216,19 @@ _log = logging.getLogger("bench_lock")
 _WARNED_UNREADABLE: set[str] = set()
 
 
-def _read_hold(full: str) -> tuple[str, "str | None"]:
+def _read_hold(full: str, read: bool = True) -> tuple[str, "str | None"]:
     """``("ok", text)`` for a hold read, ``("gone", None)`` for one removed since it was listed (ENOENT, and the name
     itself no longer exists), else ``(<error class>, None)``: unreadable. A dangling symlink is still there (the
     refcount counts it and mining stays paused), so it is unreadable, never gone (Oracle r2 on #464). Only a regular
-    file is read, or a link to one: a pipe would make every caller wait for its writer (CodeRabbit on #499)."""
+    file is read, or a link to one: a pipe would make every caller wait for its writer (CodeRabbit on #499).
+    ``read=False`` opens it and reads nothing: the text is then empty."""
     try:
         fd = os.open(full, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)  # non-blocking: opening a pipe never waits
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return "not a regular file", None
+            if not read:
+                return "ok", ""
             with open(fd, encoding="utf-8", errors="replace", closefd=False) as f:
                 return "ok", f.read(_HOLD_READ_MAX)
         finally:
@@ -237,13 +241,13 @@ def _read_hold(full: str) -> tuple[str, "str | None"]:
         return type(exc).__name__, None
 
 
-def _scan_holds(dir_path: str, entries) -> tuple[list[str], list[str]]:
+def _scan_holds(dir_path: str, entries, read: bool = True) -> tuple[list[str], list[str]]:
     """``(names, unreadable paths)`` of the holds among ``entries`` that are still there (never their contents)."""
     names, unreadable = [], []
     for name in sorted(entries):
         if name.endswith(".hold") and len(name) > len(".hold"):
             full = os.path.join(dir_path, name)
-            state, _text = _read_hold(full)
+            state, _text = _read_hold(full, read)
             if state == "gone":
                 continue
             names.append(name[: -len(".hold")])
