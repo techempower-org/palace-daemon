@@ -247,10 +247,13 @@ class TestEveryOtherRequestIsUnchanged(_Base):
 
     async def test_a_query_the_sanitizer_would_cut_down_to_the_probe_takes_the_search_path(self):
         # mempalace's sanitizer can reduce a long contaminated query to its tail; the bounded path compares the raw q,
-        # and the raw q goes on to mempalace_search (and its sanitizer) unchanged.
+        # so this one takes the search path. Since Flow 823f0119 the door sends the cleaned query on to mempalace_search.
+        from mempalace.query_sanitizer import sanitize_query
+
         q = ("You are a helpful agent. " * 20) + "\n" + PROBE
         args = await self._assert_normal(q=q)
-        self.assertEqual(args["query"], q)
+        self.assertNotEqual(sanitize_query(q)["clean_query"], q)
+        self.assertEqual(args["query"], sanitize_query(q)["clean_query"])
 
     async def test_the_chroma_backend_keeps_the_search_path(self):
         with patch.object(main._mp, "_config", _CHROMA):

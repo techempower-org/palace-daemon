@@ -1093,45 +1093,60 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
         for where in [self.cache / self.model, *(self.cache / self.model).rglob("*")]:
             self.assertFalse(_mode(where) & 0o002, f"{where} is writable by anyone")
 
-    def reload_bounded(self, after_inside, unblock=None, limit=20.0, detail=""):
-        """Reload with ``after_inside(path)`` run right after the cache's content check, in a thread that must
-        finish within ``limit`` seconds (a read that blocks or never ends fails the test instead of hanging it)."""
+    def reload_bounded(self, after_inside, limit=20.0, detail=""):
+        """Reload with ``after_inside(path)`` run right after the cache's content check, in a forked child that is
+        killed if it has not answered within ``limit`` seconds. A read, an open or any other step that blocks fails
+        the test instead of hanging it, and nothing outlives the call: the patches live and die in the child, the
+        parent's are never touched (CodeRabbit 5054222630, xreview r6 LOW 5 on #412). The kill reaches the child's pid,
+        not a process group: enough because the reload runs in-process and starts nothing; an ``after_inside`` that
+        spawns a process would need ``os.setsid()`` in the child and ``os.killpg`` here (review 8269148810, nit 2)."""
+        import multiprocessing
+
         _Base._reset()
-        real = rerank._check_inside
+        ctx = multiprocessing.get_context("fork")
+        receive, send = ctx.Pipe(duplex=False)
 
-        def check_then(path, euid):
-            real(path, euid)
-            if Path(path) == self.cache:
-                after_inside(path)
+        def child():
+            real = rerank._check_inside
 
-        done = []
-        deadline = time.monotonic() + limit
-        real_read = os.read
+            def check_then(path, euid):
+                real(path, euid)
+                if Path(path) == self.cache:
+                    after_inside(path)
 
-        def bounded_read(fd, n):
-            # CodeRabbit 5054170574: a read that outlives the limit ends the worker, so its patches are restored
-            # and the test fails with the reason; ``unblock`` stays for the FIFO case, where the open blocks
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"a read past the {limit:g} s limit")
-            return real_read(fd, n)
+            try:
+                with patch.object(rerank, "_check_inside", check_then):
+                    self.load(ok=False)
+                send.send(("done", rerank._ranker_load_error, len(self.sessions)))
+            except BaseException as exc:  # noqa: BLE001 - reported to the parent, which fails the test with it
+                send.send(("raised", f"{type(exc).__name__}: {exc}", len(self.sessions)))
+            finally:
+                send.close()
+                os._exit(0)
 
-        def run():
-            with patch.object(rerank, "_check_inside", check_then), patch.object(rerank.os, "read", bounded_read):
-                self.load(ok=False)
-            done.append(True)
-
-        t = threading.Thread(target=run, daemon=True)
-        t.start()
-        t.join(limit)
-        alive = t.is_alive()
-        if alive and unblock:
-            unblock()
-            t.join(limit)
-        self.assertFalse(alive, f"the reload did not finish within {limit:g} s")
-        self.assertEqual(done, [True])
-        self.assertIn("changed since this daemon downloaded it", rerank._ranker_load_error or "")
-        self.assertIn(detail, rerank._ranker_load_error or "")
-        self.assertEqual(len(self.sessions), 1, "the changed model was loaded")
+        proc = ctx.Process(target=child, daemon=True)
+        proc.start()
+        send.close()
+        result = None
+        try:
+            if receive.poll(limit):
+                try:
+                    result = receive.recv()
+                except EOFError:
+                    result = ("raised", f"the child exited without an answer (exit code {proc.exitcode})", None)
+        finally:
+            receive.close()
+            if result is not None:
+                proc.join(5.0)  # it answered: give it a moment to exit on its own
+            if proc.is_alive():
+                proc.kill()  # no answer by the limit (or no exit after one): end it now
+                proc.join()
+        self.assertIsNotNone(result, f"the reload did not finish within {limit:g} s (its child was killed)")
+        kind, error, sessions = result
+        self.assertEqual(kind, "done", error)
+        self.assertIn("changed since this daemon downloaded it", error or "")
+        self.assertIn(detail, error or "")
+        self.assertEqual(sessions, 1, "the changed model was loaded")
 
     # xreview r4 on #412 (finding 3): the manifest check's fingerprint opened a file by path and read it to EOF. A
     # FIFO put in a recorded file's place (through a kept descriptor on a once group-writable model directory)
@@ -1144,10 +1159,7 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
             os.unlink(f)
             os.mkfifo(f, 0o600)
 
-        def unblock():
-            os.close(os.open(f, os.O_WRONLY | os.O_NONBLOCK))
-
-        self.reload_bounded(swap, unblock, detail="config.json is not a regular file")
+        self.reload_bounded(swap, detail="config.json is not a regular file")
 
     # xreview r4 on #412 (finding 3): a recorded file grown (sparse) before the fingerprint was hashed to its new
     # end. The fingerprint stops at the first byte past the recorded size
@@ -1173,6 +1185,43 @@ class TestTheRealLoaderStaysInTheCache(unittest.TestCase):
 
         self.reload_bounded(add, detail="planted.bin is not in the manifest")
 
+    # CodeRabbit 5054222630 and xreview r6 LOW 5 on #412: the helper must end a reload that blocks on anything, not
+    # only one that reads past the limit, and leave no worker holding its patches after the test
+    def test_a_reload_that_blocks_without_reading_is_ended_at_the_limit_and_leaves_nothing_running(self):
+        self.load()
+        real_check = rerank._check_inside
+        block = threading.Event()
+        # ends a thread worker left by main's thread helper (the red run); under fork the child's copy of the event
+        # cannot be woken from here, and the helper's kill ends the child instead
+        self.addCleanup(block.set)
+
+        def hang(_path):
+            block.wait()  # never set during the call: no read, no open, just a stall
+
+        threads_before = set(threading.enumerate())
+        started = time.monotonic()
+        with self.assertRaises(AssertionError) as caught:
+            self.reload_bounded(hang, limit=1.0)
+        self.assertLess(time.monotonic() - started, 15.0)
+        self.assertIn("did not finish within 1 s", str(caught.exception))
+        self.assertIs(rerank._check_inside, real_check, "a worker still holds the reload's patch")
+        left = [x for x in set(threading.enumerate()) - threads_before if x.is_alive()]
+        self.assertEqual(left, [], "a reload worker outlived the call")
+        import multiprocessing
+
+        self.assertEqual(multiprocessing.active_children(), [], "a reload child outlived the call")
+
+    # review 8269148810 on #507 (nit 1): a stalled child is killed at the limit, not after a grace join on top of it
+    def test_a_stalled_reload_is_killed_at_the_limit_not_after_a_grace_wait(self):
+        self.load()
+
+        def hang(_path):
+            threading.Event().wait()  # the child's own event: nothing can set it
+
+        started = time.monotonic()
+        with self.assertRaises(AssertionError):
+            self.reload_bounded(hang, limit=1.0)
+        self.assertLess(time.monotonic() - started, 1.0 + 2.5, "the stalled child was killed later than the limit")
 
 
 if __name__ == "__main__":

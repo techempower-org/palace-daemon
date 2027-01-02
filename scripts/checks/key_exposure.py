@@ -46,7 +46,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from checklib import checks_dir, emit, label, line
+from checklib import checks_dir, emit, label, line, unit_argv
 
 NAME = "palace-key-exposure"
 NEXT = "next daily 06:35 · owner palace lane (palace-daemon scripts/checks/key_exposure.py)"
@@ -295,7 +295,17 @@ def stopped() -> int:
     return 0
 
 
+USAGE = """\
+usage: key_exposure.py             the check: is ~/.mempalace in a Syncthing folder or an offsite set; one CHECK line
+       key_exposure.py --stopped   ExecStopPost: a fail line if the run did not end in success
+       key_exposure.py --help | -h this text
+"""
+
+
 def main() -> int:
+    gate = unit_argv("key_exposure.py", sys.argv[1:], USAGE)
+    if gate is not None:  # --help, or an argument the unit never passes: nothing starts
+        return gate
     if sys.argv[1:] == ["--stopped"]:
         return stopped()
     try:
