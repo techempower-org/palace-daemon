@@ -10,7 +10,9 @@
   `palace-refile-zero.resume.json` in the line dir (0600, written in one step, no text, kept per
   `PALACE_REFILE_SLICES`), and the slice's next run starts after it. A run that reads the slice to its end clears
   it, so the run after starts at the top. A point that cannot be read, or names a table that is gone, starts at the
-  top. The line says `the next run of this slice resumes there` or `read to its end, resumed where its last run
+  top. The point moves only after the run's line is saved: a line that is not saved, a kill before the point is
+  kept, or a read that fails partway leaves it where it was, so the next run judges those pages again and names
+  their hits on a saved line. The line says `the next run of this slice resumes there` or `read to its end, resumed where its last run
   stopped`; counts only, as before. Still a read-only session; the only file written is that one.
 - `palace_secrets.refile_pages` and `refile_slice` take `start` and report `progress["resume"]`; `--refile --slice`
   is unchanged (it reads from the top).

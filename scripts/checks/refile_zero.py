@@ -167,8 +167,8 @@ def _select(hits) -> tuple:
 
 def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=None, resume_path=None) -> dict:
     """Both measurements on ``conn``; no palace write. A dict of counts and labels only. With ``resume_path`` the
-    slice starts where its last run stopped at the budget, and where this run stops (or that it read to the end) is
-    kept there; without it the slice is read from the top and nothing is kept."""
+    slice starts where its last run stopped at the budget; without it the slice is read from the top. Nothing is kept
+    here: :func:`keep_resume` keeps where this run stopped, and ``body`` calls it only after the line is saved."""
     window_h = window_hours() if window_h is None else window_h
     n = slices() if n is None else n
     budget = budget_s() if budget is None else budget
@@ -204,14 +204,23 @@ def measure(conn, now: dt.datetime, *, window_h=None, n=None, budget=None, page=
         "complete": bool(progress_b.get("complete")),
         "resumed": start is not None,
         "resume_saved": True,
+        # where the next run starts, kept by keep_resume() only after the line is saved (None: from the top)
+        "next_point": progress_b.get("resume") if progress_b.get("stopped") else None,
     }
-    if resume_path is not None and (out["b"]["stopped"] or out["b"]["complete"]):
-        point = progress_b.get("resume") if out["b"]["stopped"] else None
-        out["b"]["resume_saved"] = save_resume(resume_path, out["slice"], n, point)
     out["b"]["wings"], out["b"]["kinds"], out["b"]["undated"], out["b"]["raw"] = _tally(
         found_b, passes, placeholder
     )
     return out
+
+
+def keep_resume(m: dict, resume_path: Path) -> bool:
+    """Keep where ``measure``'s slice read stopped (a budget stop) or clear it (read to its end); a run that did
+    neither keeps the old point. Sets ``m["b"]["resume_saved"]`` and returns it. Called only once the run's line is
+    saved: a point moved before that would skip pages whose hits no saved line names."""
+    b = m["b"]
+    if b["stopped"] or b["complete"]:
+        b["resume_saved"] = save_resume(resume_path, m["slice"], m["slices"], b["next_point"])
+    return b["resume_saved"]
 
 
 def _counts(c: collections.Counter, limit: int = 6) -> str:
@@ -324,16 +333,21 @@ def body() -> None:
         emit(NAME, line(NAME, "fail", "blind: the redactor did not change a fake secret (positive control)",
                         "owner palace lane: mempalace.redact stopped matching"))
         return
+    resume_path = checks_dir() / RESUME_FILE
     try:
         with psycopg.connect(dsn, connect_timeout=20, autocommit=True) as conn:
             # a dry run; the session is set read-only (live PostgreSQL enforcement not verified here)
             conn.execute("SET default_transaction_read_only = on")
             conn.execute("SET statement_timeout = '300s'")
-            m = measure(conn, dt.datetime.now(dt.timezone.utc), resume_path=checks_dir() / RESUME_FILE)
+            m = measure(conn, dt.datetime.now(dt.timezone.utc), resume_path=resume_path)
     except Exception as exc:  # noqa: BLE001 -- the class only: an exception's text may hold drawer text
         emit(NAME, line(NAME, "fail", f"the refile dry run failed ({exc_reason(exc)})", "owner palace lane"))
         return
     emit(NAME, render(m))
+    # The point moves only after the line is saved: an unsaved line, or a kill before this, leaves it where it was,
+    # so the next run judges these pages again and names their hits on a saved line (pd#519 r1).
+    if saved(NAME) and not keep_resume(m, resume_path):
+        emit(NAME, render(m))  # the same line, now saying the point could not be saved
 
 
 def _receipt() -> Path:

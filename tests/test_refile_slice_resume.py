@@ -136,7 +136,9 @@ class _Base(unittest.TestCase):
         # rz.time and psec.time are one module: this clock also sets the deadline (0 + budget), so pages >= 1
         clock = pages_then_stop(conn, pages) if pages is not None else (lambda: 0.0)
         with mock.patch.object(psec.time, "monotonic", clock):
-            return rz.measure(conn, NOW, n=N, budget=budget, page=20, resume_path=self.state, **kw)
+            m = rz.measure(conn, NOW, n=N, budget=budget, page=20, resume_path=self.state, **kw)
+        rz.keep_resume(m, self.state)  # body()'s next step once the run's line is saved
+        return m
 
 
 class ResumePoint(_Base):
@@ -201,7 +203,8 @@ class ResumePoint(_Base):
         self.measure(conn, pages=1)
         tomorrow = NOW + dt.timedelta(days=1)
         with mock.patch.object(psec.time, "monotonic", pages_then_stop(conn, 1)):
-            rz.measure(conn, tomorrow, n=N, budget=60, page=20, resume_path=self.state)
+            m = rz.measure(conn, tomorrow, n=N, budget=60, page=20, resume_path=self.state)
+        rz.keep_resume(m, self.state)
         self.assertEqual(self._point(self.k), ["mempalace_drawers", ids[19]], "another slice's run keeps this one's")
         self.assertIsNotNone(self._point(other))
 
@@ -437,9 +440,9 @@ class BodySavesThePointAfterTheLine(unittest.TestCase):
     def run_body(self, conn, pages=1):
         fake = mock.MagicMock()
         fake.connect.return_value = conn
-        with mock.patch.dict(sys.modules, {"psycopg": fake}):
-            with mock.patch.object(psec.time, "monotonic", pages_then_stop(conn, pages)):
-                rz.body()
+        with (mock.patch.dict(sys.modules, {"psycopg": fake}),
+              mock.patch.object(psec.time, "monotonic", pages_then_stop(conn, pages))):
+            rz.body()
 
     def conn(self):
         return Conn({"mempalace_drawers": [row(i) for i in self.ids]})
