@@ -1,19 +1,17 @@
-"""--refile leaves a drawer whose only new 'code' spans are dates, times, section numbers or pieces of an id.
+"""--refile leaves a drawer whose only new 'code' spans are numbers with no cue word right before them.
 
-The PIN rule replaces every digit run in a window around a PIN word, years and amounts included (bound in the
-safe direction at write time). Re-filing a stored drawer for such a run changes nothing that was a secret, so these
-shapes are not a reason to re-file, and the row is counted under ``short or known shape``:
+The PIN rule replaces every digit run in a window around a PIN word: dates, times, versions, counts, flag values and
+pieces of ids. Re-filing a stored drawer for such a run changes nothing that was a secret. So a 'code' span made of
+digits, or of a date-time's characters (digits, spaces and ``T : . -``), is a reason to re-file only when a cue word
+comes directly before it: pin, otp, code, passcode, passwd, password, pw, pass, account, acct, routing, card, cvv,
+ssn, member, policy, confirmation, token, secret, key, login, wifi, ssid (then at most "is", "was", "no", "number",
+"num" or "nr" and a little punctuation). With no cue it is not a reason, and the row is counted under
+``short or known shape``. The cue also wins over the shape: a date written as a PIN is one.
 
-* a run that starts with a real calendar date, YYYY-MM-DD in 2000-2099, and holds nothing but digits, spaces and
-  ``T : . -`` after it (a date, or a date-time of any tail length: a date-time is never a code by its length);
-* a one- or two-digit run that is a field of a time (beside ``:`` or after a date's ``T``), a cron field, or a
-  number after section / row / item / step / line / part / chapter / ``#``;
-* a digit run inside a ``<...@...>`` message id;
-* a digit run glued to a-f letters inside one hex token of 8 or more characters (an id's fragment).
-
-Still reasons: a 4-8 digit code after its cue, a grouped PIN or account number, a short PIN in the document
-(pd#510's rule), a run that is no real date, a digit run in a short hex-looking word, and any key. When a real code
-sits beside one of these shapes, the row is re-filed in full.
+Reasons with no cue: a grouped number (two or more groups of three or four digits joined by a dash or a space), a run
+of 13 to 19 digits that passes the Luhn check, a span with any other character, and any key. When a real code sits
+beside a number with no cue, the row is re-filed in full. pd#510's rules are kept: a short run in the index line is no
+reason, nor is a timestamp id, and its short-PIN fixtures all carry a cue.
 
 The real redactor, with HOME an empty directory (never this host's config or vault). Every value is made up here.
 No database.
@@ -141,18 +139,101 @@ class DatesTimesAndIds(unittest.TestCase):
             "PIN reset, code: 2031-04-17T09:41:27",
         ])
 
-    def test_a_run_that_is_no_real_date_is_still_a_reason(self):
-        self.assert_found(["PIN set 2031-13-45", "PIN set 1931-04-17"])
+    def test_a_run_that_is_no_real_date_is_not_a_reason_without_a_cue(self):
+        self.assert_left(["PIN set 2031-13-45", "PIN set 1931-04-17"])
+        self.assert_found(["the PIN 2031-13-45 opens it"])
 
     def test_a_short_pin_in_the_document_is_still_a_reason(self):
         self.assert_found(["the door PIN 415 opens the side gate"])
 
-    def test_a_digit_run_in_a_short_hex_looking_word_is_still_a_reason(self):
-        # not right after the PIN word (the label would keep it a reason on its own); seven hex characters: no id
-        self.assert_found(["PIN near 4821abc for the gate"])
+    def test_a_digit_run_in_a_short_hex_looking_word_is_not_a_reason_without_a_cue(self):
+        self.assert_left(["PIN near 4821abc for the gate"])
 
     def test_a_key_is_still_a_reason(self):
         self.assert_found([f"PIN reset 2031-04-17, key {fake_key()}"], gone=fake_key())
+
+    # -- the cue rule: the shapes a sample of stored drawers still re-filed (made-up text in each shape) --
+
+    def test_a_whole_time_of_day_after_since_is_not_a_reason(self):
+        self.assert_left([
+            "PIN open since 14.05 today",
+            "PIN open since 14:05 - 16:10",
+            "PIN open since 14h05",
+        ])
+
+    def test_a_due_value_that_is_a_year_and_month_is_not_a_reason(self):
+        self.assert_left(["PIN renewal due=2031-06 soon"])
+
+    def test_a_short_hex_id_after_a_hash_is_not_a_reason(self):
+        self.assert_left(["PIN issue #5e0c7d1 fixed"])
+
+    def test_a_long_mail_id_glued_to_a_letter_is_not_a_reason(self):
+        self.assert_left(["PIN mail r4417283901234567891 queued"])  # 19 digits that fail the Luhn check
+
+    def test_pieces_of_an_uppercase_sortable_id_are_not_a_reason(self):
+        self.assert_left(["PIN job 01HZX3K9QW7M2T5V8B4N6R1D0F done"])
+
+    def test_a_revision_number_after_a_letter_is_not_a_reason(self):
+        self.assert_left(["PIN rollout r1 shipped"])
+
+    def test_a_count_after_a_plain_word_is_not_a_reason(self):
+        self.assert_left(["PIN retries cap 6 per hour"])
+
+    def test_a_flag_value_is_not_a_reason(self):
+        self.assert_left(["PIN check with FAKE_STRICT_MODE=1 set"])
+
+    def test_a_gate_number_is_not_a_reason(self):
+        self.assert_left(["PIN gate-14 opened"])
+
+    def test_a_form_number_is_not_a_reason(self):
+        self.assert_left(["PIN form FTB 568 filed"])
+
+    def test_a_four_digit_number_with_no_cue_is_not_a_reason(self):
+        self.assert_left(["PIN reminder: the gate is 4821"])
+
+    # -- the cue rule's controls --
+
+    CUES = ("pin", "otp", "code", "passcode", "passwd", "password", "pw", "pass", "account", "acct", "routing",
+            "card", "cvv", "ssn", "member", "policy", "confirmation", "token", "secret", "key", "login", "wifi",
+            "ssid")
+
+    def test_a_number_right_after_each_cue_is_still_a_reason(self):
+        self.assert_found([f"PIN note: {cue} 48213" for cue in self.CUES], gone="48213")
+        self.assert_found([f"PIN note: {cue.upper()}: 48213" for cue in self.CUES], gone="48213")
+
+    def test_a_cue_then_is_or_number_is_still_a_reason(self):
+        self.assert_found([
+            "PIN note: the account no. 48213",
+            "PIN note: card number 48213",
+            "PIN note: the wifi password is 48213",
+        ], gone="48213")
+
+    def test_a_cue_at_the_end_of_a_setting_name_is_still_a_reason(self):
+        self.assert_found(["PIN note: FAKE_DB_PASSWORD=48213"], gone="48213")
+
+    def test_a_cue_inside_a_longer_word_is_no_cue(self):
+        self.assert_left(["PIN note: the barcode 48213", "PIN note: keynote 48213"])
+
+    def test_a_grouped_number_with_no_cue_is_still_a_reason(self):
+        self.assert_found(["PIN note: 4821 7734 for the side door", "PIN note 482-773-9012 on file"])
+
+    def test_a_number_that_passes_luhn_with_no_cue_is_still_a_reason(self):
+        self.assert_found(["PIN note 1234567812345670 on file"], gone="1234567812345670")
+
+    def test_a_number_that_fails_luhn_with_no_cue_is_not_a_reason(self):
+        self.assert_left(["PIN note 1234567812345671 on file"])
+
+    def test_the_luhn_check_reads_13_to_19_digits(self):
+        self.assert_found(["PIN mail r4417283901234567898 queued"], gone="4417283901234567898")  # 19 digits, passes
+        self.assert_left(["PIN note 123456781236 on file"])  # 12 digits that pass the check: no card number
+
+    def test_not_a_reason_without_its_context_is_a_reason(self):
+        # a caller that passes no context gets the safe answer: no cue can be seen, so the span is kept a reason
+        nar = psec.not_a_refile_reason
+        self.assertFalse(nar("code", "4821") or nar("code", "14"))
+        self.assertTrue(nar("code", "4821", before="the gate is ", after=""))
+        self.assertFalse(nar("code", "4821", before="the PIN ", after=""))
+        self.assertFalse(nar("code", "AB12CD", before="the gate is ", after=""))  # letters: not a number, a reason
 
 
 if __name__ == "__main__":
