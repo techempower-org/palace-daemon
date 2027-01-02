@@ -227,7 +227,8 @@ The installer makes the unit's root-owned env file, `/etc/palace-daemon/env`, fr
 `~/.config/palace-daemon/env` when it is absent (a unit copied by hand would not start without it), backs up any unit
 it replaces and reloads systemd; it never starts or restarts the daemon. Settings change in `palace-daemon.service`
 by PR. The steps, the exit codes, the first move to `/etc` and its rollback are in
-[docs/ops/palace-daemon-unit.md](docs/ops/palace-daemon-unit.md).
+[docs/ops/palace-daemon-unit.md](docs/ops/palace-daemon-unit.md). A mine that seems stuck:
+[docs/ops/stuck-mine.md](docs/ops/stuck-mine.md).
 
 System unit is the only supported configuration. Per `CLAUDE.md` "Service Management" rule: `sudo systemctl [start|stop|restart] palace-daemon` is the canonical control path.
 
@@ -284,7 +285,7 @@ This installs `mempal-fast.py` as the Stop/PreCompact hook handler and `palace-m
 | `/memory/{id}` | DELETE | Drop a drawer — wraps `mempalace_delete_drawer`. `?dry_run=true` deletes nothing and answers `would_delete` (the drawer id and whether a delete would find it, read from the already-open collection) |
 | `/memory/{id}` | PATCH | Update drawer `content` / `wing` / `room` (all optional in body) — wraps `mempalace_update_drawer`. `?dry_run=true` updates nothing and answers `would_update` (the fields, and whether the drawer is found, read as the DELETE preview reads it) and `held` (a hold on the target wing) |
 | `/admin/refresh-rooms` | POST | Clear + eagerly rebuild the canonical rooms cache (after `mempalace rooms add`); returns `{refreshed, rooms, count}`. `?dry_run=true` re-reads the rooms, keeps the cache, and answers `would_refresh` with `added` / `removed` |
-| `/mine` | POST | Bulk import a directory (validated absolute path only). `?dry_run=true` runs `mempalace mine --dry-run`, blocking, and answers `dry_run: true`; it never queues, a `background` dry run is a 400, and on a mempalace without `mempalace.jsonl_checkpoint` (every PyPI release) it is a 409 that runs nothing |
+| `/mine` | POST | Bulk import a directory (validated absolute path only). `?dry_run=true` runs `mempalace mine --dry-run`, blocking, and answers `dry_run: true`; it never queues, a `background` dry run is a 400, and on a mempalace without `mempalace.jsonl_checkpoint` (every PyPI release) it is a 409 that runs nothing. Each answer names its `outcome`: `mined`, `failed`, `preview`, `queued`, `already_mined` (an oversized transcript unchanged since the drain finished it) or `skipped` (paused, rebuilding, low disk) |
 | `/watch` | GET | List directories the file-watcher is currently monitoring (configured via `PALACE_WATCH_DIRS`) |
 | `/flush` | POST | Acknowledge the last silent checkpoint (`mempalace_memories_filed_away`, which removes its acknowledgement file). `?dry_run=true` reads it and keeps it: `would_acknowledge` |
 | `/reload` | POST | Invalidate cached client + collection. `?dry_run=true` clears nothing and answers `would_clear` |

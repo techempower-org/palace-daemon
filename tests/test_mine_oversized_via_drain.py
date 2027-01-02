@@ -100,6 +100,69 @@ class TestMineOversizedViaDrain(unittest.IsolatedAsyncioTestCase):
         self.assertIs(doc["queued"], True)
         self.assertEqual(doc["reason"], "oversized")
 
+    # Flow 28b20196: once the drain has mined the file, the answer says so instead of queueing it again
+
+    def _mined(self, path, mode="convos", **changes):
+        return {main._mined_state_key(path, mode): {**main._source_witness(path), "mined_at": 1.0, **changes}}
+
+    async def test_an_oversized_file_the_drain_has_mined_is_answered_already_mined(self):
+        with patch.object(main, "_load_mined_state", return_value=self._mined(self.big)):
+            result, spawn, kick = await self._post()
+        spawn.assert_not_called()
+        kick.assert_not_called()
+        self.assertEqual(self.queued, [])
+        self.assertIs(result["skipped"], True)
+        self.assertEqual(result["outcome"], "already_mined")
+        self.assertIn("unchanged", result["reason"])
+
+    async def test_an_oversized_file_changed_since_its_mine_or_mined_in_another_mode_is_queued(self):
+        for state in ({}, self._mined(self.big, size=5), self._mined(self.big, mtime=5.0),
+                      self._mined(self.big, mode="session"), self._mined(self.small)):
+            with self.subTest(state=state), patch.object(main, "_load_mined_state", return_value=state):
+                self.queued.clear()
+                result, _, _ = await self._post()
+                self.assertEqual(getattr(result, "status_code", None), 202)
+                self.assertEqual(len(self.queued), 1)
+
+    async def test_the_mined_record_is_looked_up_under_the_translated_path(self):
+        raw = "/client-home/jp/.claude/projects/x/big.jsonl"
+        with patch.object(main, "_translate_client_path", side_effect=lambda p: self.big if p == raw else p), \
+                patch.object(main, "_load_mined_state", return_value=self._mined(self.big)):
+            result, _, _ = await self._post(dir=raw)
+        self.assertEqual(result["outcome"], "already_mined")
+
+    async def test_every_answer_names_its_outcome(self):
+        import json
+
+        result, _, _ = await self._post()
+        self.assertEqual(json.loads(result.body)["outcome"], "queued")
+        result, _, _ = await self._post(background=True)
+        self.assertEqual(json.loads(result.body)["outcome"], "queued")
+        result, _, _ = await self._post(dir=self.small)
+        self.assertEqual(result["outcome"], "mined")
+        result, _, _ = await self._post(dir=self.small, dry_run=True)
+        self.assertEqual(result["outcome"], "preview")
+        with patch.object(main, "_automine_disabled", return_value=(True, "paused")):
+            result, _, _ = await self._post()
+        self.assertEqual(result["outcome"], "skipped")
+        with patch.object(main, "_mine_disk_floor_problem", return_value="low disk"):
+            result, _, _ = await self._post(dir=self.small)
+        self.assertEqual(result["outcome"], "skipped")
+        main._repair_state.update(in_progress=True, mode="rebuild")
+        result, _, _ = await self._post(dir=self.small)
+        self.assertEqual(result["outcome"], "queued")
+
+    async def test_a_mine_that_failed_is_not_named_mined(self):
+        async def spawn(*args, **kwargs):
+            proc = MagicMock()
+            proc.communicate = AsyncMock(return_value=(b"", b"boom"))
+            proc.returncode = 1
+            return proc
+
+        with patch(__name__ + "._fake_spawn", return_value=spawn):
+            result, _, _ = await self._post(dir=self.small)
+        self.assertEqual((result["returncode"], result["outcome"]), (1, "failed"))
+
     async def test_a_file_under_the_chunk_still_runs_blocking(self):
         result, spawn, _ = await self._post(dir=self.small)
         spawn.assert_called_once()
