@@ -6,9 +6,12 @@ digits, or of a date-time's characters (digits, spaces and ``T : . / -``), is a 
 word is near it: within four words before it (any words between: "the PIN for the gate is 4821") or three words
 after it ("4821 is the pin"), in the same sentence. The cues: pin, otp, code, passcode, passwd, password, pw, pass,
 account, acct, routing, card, cvv, ssn, member, policy, confirmation, token, secret, key, login, wifi, ssid, also
-plural or possessive ("PINs", "card's") and as the last part of a compound, setting or camelCase name ("door-pin",
-"DB_PASSWORD", "doorPin"). A raw ``\\n`` escape reads as the line break it stands for. A sentence end (". ", "! ",
-"? " or a blank line) closes the window; "no." and a cue with a period do not end one. A one-digit value of a
+plural or possessive ("PINs", "card's"), as the last part of a compound, setting or camelCase name ("door-pin",
+"DB_PASSWORD", "doorPin"), as the first part of a camelCase name ("accountNumber"), run together with another cue or
+"number" ("pincode"), and "social security" for ssn. A raw ``\\n`` escape is left as it is. A sentence end (". ",
+"! ", a ';' or a blank line) closes the window; "?", ":", "no." and a cue with a period do not end one. A cue= or
+cue: label names only the token right after it: a number joined by '-' or ':' to letters inside that token is part
+of a name and that label is no cue for it. A one-digit value of a
 CONSTANT_NAME= whose last part is no cue is a flag value, never a reason. With no cue the row is counted under
 ``short or known shape``. The cue also wins over the shape: a date written as a PIN is one.
 
@@ -312,6 +315,58 @@ class DatesTimesAndIds(unittest.TestCase):
         self.assert_found(["PIN note FAKE_DOOR_PIN=4821 set"], gone="4821")
         self.assert_found(["PIN note. Set FAKE_DOOR_PIN=7 there"])  # a one-digit value whose name ends in a cue
         self.assert_found(["PIN note FAKE_LIMIT=4821 set"], gone="4821")  # more than one digit: no flag
+
+    def test_a_semicolon_ends_the_cue_window(self):
+        self.assert_left([
+            "PIN note. No tap since 12-24; a key, PIN or app password",  # the cue after, past a ';'
+            "PIN note. The pin was reset; it came 12-24 by mail",  # the cue before, past a ';'
+        ])
+        self.assert_found(["PIN note. Set PIN: 48213"], gone="48213")  # a ':' ends nothing
+
+    def test_a_cue_label_names_only_the_token_right_after_it(self):
+        self.assert_left([
+            "PIN note. Set key=gv:license-renew-2027 there",  # a number glued into the name the label names
+            "PIN note. Set key: gv:license-renew-2027 there",
+            'PIN note. Set {"key": "gv:license-renew-2027"} there',  # a JSON pair's name
+            'PIN note. Set {\\"key\\": \\"gv:2027-renew\\"} there',  # escaped JSON, the number after a ':'
+        ])
+        self.assert_found([
+            "PIN note. Set FAKE_DB_PASSWORD=48213", "PIN note. The PINs: 4821", "PIN note. Set pin=4821",
+            "PIN note. Set key=2027-renew there",  # the number starts the token: the label's value
+            "PIN note. The pin: the gate 4821",  # a standalone number: the window of words still holds
+        ])
+
+    def test_a_grouped_number_after_a_code_label_is_still_a_reason(self):
+        self.assert_found(["PIN note. code: 4821-7734"], gone="4821-7734")
+
+    def test_a_question_mark_ends_no_cue_window(self):
+        self.assert_found(["What's the PIN? 4821"], gone="4821")
+
+    def test_a_cue_as_the_first_part_of_a_camelcase_name(self):
+        self.assert_found([
+            "PIN note. Set accountNumber 48213377", "PIN note. Set cardNumber 48213377",
+            "PIN note. Set routingNumber 48213377", "PIN note. Set pinCode 4821",
+            "PIN note. Set accountId 48213377",  # the first part alone: "id" is no cue and no "number"
+        ])
+
+    def test_a_cue_run_together_with_another(self):
+        self.assert_found(["PIN note. The pincode 4821 works", "PIN note. The accountnumber 48213377 works"])
+        self.assert_left(["PIN note. The passport expires 2027"])  # a cue, then no cue: no cue
+
+    def test_social_security_alone_is_no_cue(self):
+        self.assert_left(["PIN note. The social security office opened 2027-01-05"])
+
+    def test_the_ssn_cue_written_out(self):
+        self.assert_found([
+            "PIN note. My social security number 123-45-6789 is on file",
+            "PIN note. My social security no. 123-45-6789 is on file",
+        ], gone="123-45-6789")
+
+    def test_a_key_shape_after_a_key_label_is_still_a_reason(self):
+        self.assert_found([f"PIN note. Set key={fake_key()} there"], gone=fake_key())
+
+    def test_a_grouped_number_inside_a_labelled_name_is_still_a_reason(self):
+        self.assert_found(["PIN note. Set key=gv:1234-5678-9012 there"], gone="1234-5678-9012")
 
     def test_not_a_reason_without_its_context_is_a_reason(self):
         # a caller that passes no context gets the safe answer: no cue can be seen, so the span is kept a reason
