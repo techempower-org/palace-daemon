@@ -8,10 +8,12 @@ after it ("4821 is the pin"), in the same sentence. The cues: pin, otp, code, pa
 account, acct, routing, card, cvv, ssn, member, policy, confirmation, token, secret, key, login, wifi, ssid, also
 plural or possessive ("PINs", "card's"), as the last part of a compound, setting or camelCase name ("door-pin",
 "DB_PASSWORD", "doorPin"), as the first part of a camelCase name ("accountNumber"), run together with another cue or
-"number" ("pincode"), and "social security" for ssn. A raw ``\\n`` escape is left as it is. A sentence end (". ",
-"! ", a ';' or a blank line) closes the window; "?", ":", "no." and a cue with a period do not end one. A cue= or
-cue: label names only the token right after it: a number joined by '-' or ':' to letters inside that token is part
-of a name and that label is no cue for it. A one-digit value of a
+"number" or "no" ("pincode", "acctno"), "social security number" / "no." / ":" and "SS#" for ssn. A raw ``\\n``
+escape is left as it is. A sentence end (". ", "! ", a ';' or a blank line) closes the window; "?", ":", "no.", an
+HTML entity's ';' and a cue with a period or '!' do not end one, and after a sentence that ends with "below" or ':'
+the window crosses the one end or blank line that follows. A cue= or cue: label names only the token right after
+it: a number joined by '-' or ':' inside that token to a part of two or more letters is part of a name, and that
+label is no cue for it, unless the cue is pin, otp, code, passcode or cvv. A one-digit value of a
 CONSTANT_NAME= whose last part is no cue is a flag value, never a reason. With no cue the row is counted under
 ``short or known shape``. The cue also wins over the shape: a date written as a PIN is one.
 
@@ -361,6 +363,41 @@ class DatesTimesAndIds(unittest.TestCase):
             "PIN note. My social security number 123-45-6789 is on file",
             "PIN note. My social security no. 123-45-6789 is on file",
         ], gone="123-45-6789")
+
+    def test_an_html_entity_semicolon_ends_no_cue_window(self):
+        self.assert_found([
+            "PIN&nbsp;4821", "the PIN is &quot;4821&quot;", "the PIN is &#39;4821&#39;",
+            "4821&#x27; is my PIN",  # the cue after, past an entity's ';'
+        ], gone="4821")
+
+    def test_the_ssn_cue_as_a_label_or_with_a_hash(self):
+        self.assert_found([
+            "PIN note. My social security: 123-45-6789 is on file",
+            "PIN note. My SS# 123-45-6789 is on file", "PIN note. My SSN# 123-45-6789 is on file",
+        ], gone="123-45-6789")
+
+    def test_account_no_run_together_or_spaced(self):
+        self.assert_found([
+            "PIN note. The acctno 48213377 works", "PIN note. The accountno 48213377 works",
+            "PIN note. The acct no 48213377 works", "PIN note. The account no 48213377 works",
+        ], gone="48213377")
+
+    def test_a_cue_word_then_an_exclamation_mark_ends_no_window(self):
+        self.assert_found(["PIN! 4821"], gone="4821")
+
+    def test_the_window_crosses_one_end_after_a_pointer(self):
+        self.assert_found([
+            "Your PIN is shown below.\n\n**4821**", "Your PIN:\n\n4821",
+            "Your PIN is shown below. 4821",  # the one sentence end after a pointer, with no blank line
+        ], gone="4821")
+        self.assert_left(["The PIN was reset.\n\nRoom 4821"])  # no pointer: the blank line ends the window
+        # one blank line only (the redactor takes no number this far, so the judge is asked directly)
+        self.assertTrue(psec.not_a_refile_reason("code", "4821", before="Your PIN is shown below.\n\nSee it.\n\n"))
+
+    def test_a_label_of_a_value_cue_names_a_value_whatever_its_token(self):
+        self.assert_found(["PIN note. Set pin: gate-4821", "PIN note. Set passcode=door-4821"], gone="4821")
+        self.assert_found(["PIN note. Set pin=x-4821", "PIN note. Set key=x-4821"], gone="4821")  # one letter: no name
+        self.assert_left(["PIN note. Set account: CHK-12345678", "PIN note. Set wifi=home-83726451"])
 
     def test_a_key_shape_after_a_key_label_is_still_a_reason(self):
         self.assert_found([f"PIN note. Set key={fake_key()} there"], gone=fake_key())
