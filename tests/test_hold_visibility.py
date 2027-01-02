@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -122,6 +123,26 @@ class UnreadableIsVisible(_LockDir):
             payload = self.health()
         self.assertEqual(seen, [True])
         self.assertEqual(payload["unreadable_holds"], 0)
+
+    def test_health_answers_while_the_shared_pool_is_full(self):
+        """Slow tool calls fill the default executor; the hold scan must not wait behind them (#286)."""
+        free = threading.Event()
+        self.addCleanup(free.set)
+
+        async def health_with_a_full_pool():
+            loop = asyncio.get_running_loop()
+            pool = ThreadPoolExecutor(1)
+            loop.set_default_executor(pool)
+            busy = loop.run_in_executor(None, free.wait, 10)
+            try:
+                return await asyncio.wait_for(real(), 2)
+            finally:
+                free.set()
+                await busy
+
+        real = main.health
+        with mock.patch.object(main, "health", health_with_a_full_pool):
+            self.assertEqual(self.health()["unreadable_holds"], 0)
 
     def test_mine_status_names_the_unreadable_holds(self):
         p = self.unreadable()

@@ -4781,7 +4781,7 @@ async def health():
     # How many holds the daemon cannot read: while one stands every wing write is refused (fail closed, Sen
     # 2026-12-26 10:51). /mine/status and the log name them (Flow a930b6e9). Informational: never a 503.
     try:
-        payload["unreadable_holds"] = len(_unreadable_holds())
+        payload["unreadable_holds"] = len(await loop.run_in_executor(_FAST_EXECUTOR, _unreadable_holds))
     except Exception as exc:  # noqa: BLE001
         _log.warning("/health: hold scan failed (%s)", type(exc).__name__)
         payload["unreadable_holds"] = None  # not known, which is not 0
