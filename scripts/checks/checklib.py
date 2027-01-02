@@ -13,6 +13,7 @@ from __future__ import annotations
 import fcntl
 import os
 import re
+import sys
 from pathlib import Path
 
 STATES = ("ok", "warn", "fail")
@@ -129,3 +130,21 @@ def read_var(path: Path, name: str) -> str:
     except OSError:
         pass
     return ""
+
+
+def unit_argv(prog: str, argv: list[str], usage: str) -> int | None:
+    """Gate a check whose unit runs it with no argument (the check) or ``--stopped`` (ExecStopPost).
+
+    None: argv is one of those two forms, go on. Otherwise the exit code, returned before anything starts:
+    ``--help``/``-h`` print ``usage`` on stdout and give 0; anything else names the first argument it does not know,
+    prints ``usage`` on stderr and gives 2. A check compared with ``["--stopped"]`` alone ran in full on ``--help``
+    or a typo.
+    """
+    if argv in ([], ["--stopped"]):
+        return None
+    if argv in (["--help"], ["-h"]):
+        sys.stdout.write(usage)
+        return 0
+    bad = next((a for a in argv if a != "--stopped"), argv[-1])
+    sys.stderr.write(f"{prog}: unknown argument {bad!r}\n{usage}")
+    return 2
